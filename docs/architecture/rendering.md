@@ -56,13 +56,22 @@ repository it touches, one PR per repository.
 | r1 | Ray streams: one way to trace every kind. AS refit and compaction in the fork. Skinned meshes and foliage traced. Ray queries on by default, AS memory and rays-per-signal statistics. | Everything after traces rays; nothing after should know a kind. |
 | r2 | The surface at a hit at full material quality, by ray class, through the materials' evaluator. A reference path tracer. | Reflections and a cache need real surfaces; every later technique is checked against the reference. |
 | r3 | One denoiser contract with history confidence. A world-space radiance cache. Per-pixel diffuse indirect; the probe clipmap stays as the tier without ray tracing and for media. | The largest visible gain; the cache also makes r4's secondary bounces cheap. |
-| r4 | Traced reflections with lit hits. | Needs r2's surfaces and r3's cache and denoiser. |
-| r5 | Direct light: many lights sampled with traced visibility, area and emissive lights, one shadow path. | Replaces the atlas as the primary path; the atlas stays for the tier without ray tracing. |
-| r6 | AS scale: opacity micromaps, cluster BLAS for virtual geometry, partitioned TLAS, where a backend offers them. | Vendor features; the engine must be right without them first. |
-| r7 | Vendor reconstruction and upscalers as optional backends; dynamic resolution. | They replace r3's denoiser where present. |
+| r4 | A regression suite: a fixed set of scenes (an interior, an open mesh scene, voxel worlds at example and planet scale, the editor's path through its headless harness) with stored reference images and numbers, run in every phase's gate. | r3 found its last fault by a screenshot at integration, and two tests had been stale since r2: a fault must show the day it is introduced. |
+| r5 | Direct light: many lights sampled with traced visibility, shared between pixels and ray hits; area and emissive lights; one shadow path; the terrain's and the light field's shadow denoisers on the frame's denoiser. | What r3 left open is direct light: a gather hit's one light sample, the ground's far visibility, the steps' shadowing. Reflections would inherit the same noise at their hits. The atlas stays for the tier without ray tracing. |
+| r6 | Cost: the terrain's ray walk and the denoiser's depth walk from a profile; the cache's working set where probes are the reader that claims. | The gather costs about 4 ms a frame, most of it rays; reflections add rays. |
+| r7 | Traced reflections with lit hits; a sampling texture (blue noise) as a frame contract first. | Needs r2's surfaces, r3's cache and denoiser, r5's light at a hit and r6's cheaper rays. |
+| r8 | AS scale: opacity micromaps, cluster BLAS for virtual geometry, partitioned TLAS, where a backend offers them. | Vendor features; the engine must be right without them first. |
+| r9 | Vendor reconstruction and upscalers as optional backends; dynamic resolution. | They replace r3's denoiser where present. |
 
-Geometry work (virtual-geometry shadows, texture streaming) is a separate
-track.
+The order after r3 changed on 2026-11-25 (it was reflections, direct light,
+AS scale, upscalers): the regression suite and the cost phase are new, and
+direct light moved ahead of reflections, for the reasons in the table.
+
+Other tracks, outside this document's phases: geometry (virtual geometry's
+reliability and shadows, in work on `main`), volumes and water lit by the
+same lighting at planet scale, texture streaming. An audit of each plugin
+against what a large, fully dynamic world needs comes before any of them is
+ordered.
 
 ## 3. r1: ray streams
 
