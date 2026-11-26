@@ -5977,3 +5977,310 @@ frames above are with 36); a faint warm patch a few metres across at about
   shadow denoisers onto the frame's history and denoiser, with their priors.
 - The probes test `a_roof_shadows_the_sun`'s early statement only catches a
   leak of 45% of the value.
+
+## 6. r4: a regression suite
+
+### The problem
+
+r3 found its last fault, glowing discs a few metres across on the ground of
+the editor's voxel planet, by a manual screenshot at integration; two meshes
+tests had been stale since r2; there was no open mesh scene until late; and
+which frame to capture and how many frames to average was settled mid-phase,
+after wrong conclusions had been drawn from unconverged captures (the
+cathedral's probes read 0.75 of the reference at frame 1200 and 0.82 at
+3000). Each measure was a scratch script outside the repositories
+(`speck.sh`, `cath.sh`, `cmp.py`, `stats.py`, `cost.py`, `imgdiff2.py`,
+voxel_craft's `flicker.py`), each run by hand with its own choice of frames,
+and none with a noise floor stored beside its reference. A fault must show the
+day it is introduced, on a scene set fixed before the phase starts, with a
+verdict nobody has to argue about.
+
+### How others do it
+
+- **Unreal's automation framework** (screenshot comparison tests,
+  `FAutomationScreenshotOptions`, the Screenshot Comparison tool): a test
+  places a camera in a map and takes a screenshot; ground truth is stored per
+  platform and per RHI (`<Project>/Test/Screenshots/<Platform>/...`), compared
+  with per-channel tolerances (a `Tolerance` preset: Zero, Low, Medium, High,
+  or custom per-channel and per-pixel thresholds, a maximum share of differing
+  pixels, an option to ignore anti-aliasing and colours). Temporal effects are
+  made deterministic by fixed frame rate and "disable noise" options
+  (`bDisableNoisyRenderingFeatures`, `bDisableTonemapping`): the comparison
+  turns off what is stochastic instead of measuring through it. New ground
+  truth is approved by a person in the tool and committed. Cost: one image a
+  test, cheap; breaks where the renderer is stochastic and temporally
+  accumulated (Lumen, MegaLights, TSR): their test maps run with the noisy
+  features off or with loose tolerances picked by eye.
+- **Unity's Graphics Test Framework** (`com.unity.testframework.graphics`,
+  the URP/HDRP test projects): a scene per test, reference images per
+  colour space, platform, graphics API and XR mode in a reference repository
+  (`ReferenceImages/<ColorSpace>/<Platform>/<API>/`), compared by an average
+  per-pixel error threshold and a share of incorrect pixels
+  (`ImageComparisonSettings.AverageCorrectnessThreshold`,
+  `PerPixelCorrectnessThreshold`), a fixed number of frames before the
+  capture (`WaitFrames`), and a `UseBackBuffer`/`TargetWidth` to fix the
+  resolution. Thresholds are set per test by hand. Failing tests' images
+  are uploaded by CI for a person to approve as new references.
+- **Perceptual metrics.** NVIDIA's FLIP (Andersson et al. 2020, HDR-FLIP
+  2021) models a viewer at a distance: colour difference in a perceptually
+  uniform space plus edge and point detection, a per-pixel error map and its
+  mean; used by NVIDIA's RTXPT and Falcor regression tests, and by research
+  denoisers. SSIM (Wang et al. 2004) compares local means, variances and
+  covariance. Both are built for two images of one deterministic renderer, or
+  for judging a converged image against a reference; on a single frame of a
+  stochastic estimate they mostly measure the noise.
+- **Noise-aware thresholds.** Offline renderers' test suites (Cycles,
+  Mitsuba, pbrt-v4's tests, Arnold's) render with fixed seeds and a fixed
+  sample count, so a run is bit-exact or nearly, and compare with a small
+  per-pixel tolerance; where the noise remains, a test compares statistics
+  (the mean over the image, its variance, a chi-square against the expected
+  distribution) instead of pixels. Frostbite and other studios that ship
+  temporally accumulated renderers describe golden-image suites where each
+  test runs N frames at a fixed time step, averages or picks the last frame,
+  and thresholds are set from runs of the same build (the "flake" rate).
+
+### The design
+
+**One owner for a case: the plugin that renders it.** The suite is a tool in
+Pulsar-Native, `tools/render_regress` (`just render-regress`), beside
+`hack_gen` and `todo_check`. It reads the cases each plugin contributes,
+`regression/cases.toml` beside its `pulsar-plugin.toml` (found by walking
+`plugins/`, no plugin named), and their stored references,
+`regression/refs/<case>/` in the same plugin. Helio stays ignorant of kinds
+and of the suite: what a scene needs is the plugins' (the cathedral and the
+open scene are GI's examples, the voxel worlds and the editor harness the
+voxel plugin's). It cannot live lower: a case runs an executable that links
+plugins (a GI example, the editor harness), and Helio's workspace has none;
+a test crate in each plugin would link Helio and the plugins again, and with
+`cargo test` under one GPU lock per binary, where the suite wants one run a
+case and one report. The tool links no plugin: it runs built executables
+named by the manifests, however the plugins were linked into them (one library
+a plugin with `-C prefer-dynamic` today, linked directly tomorrow), and puts
+the build's `deps` folder and the toolchain's runtime libraries on the library
+path itself.
+
+**A case** names its executable (a binary or an example of a package:
+`render_regress exes` prints the build), arguments and environment (`{out}`,
+`{cache}`, `{repo}`, `{plugin}`), folders copied fresh before the run (the
+editor's level), a time limit, the frames the run writes, and its metrics.
+Each case is one process and, given `--lock`, one hold of the machine's GPU
+lock, so a full suite interleaves with other sessions' runs. A burst whose
+frames show an event (over 5% of the image changing at once: NVIDIA's lost
+G-buffer writes) is retaken once.
+
+**Deterministic runs, from what the examples already offer.** Every case
+renders at a fixed step of 1/60 s (`Renderer::set_frame_delta_override`), with
+its clock held or stepped by the frame: the GI examples' captures
+(`SurfaceCapture::configure`), voxel_craft's tour (its sun held or stepped
+1/60 s a frame), voxel_flight's `HELIO_VOXEL_FLIGHT_HOLD_FRAMES` (the clock
+still while the view settles, then running by the frame; the last
+`HELIO_VOXEL_FLIGHT_BURST` frames saved), and the harness's `still` step (the
+toolbar's Realtime off, so the clouds and wind hold and the settled view goes
+idle, and the fixed step). A capture is at a fixed frame count after a
+settled view, and averages a burst.
+
+**Metrics, one implementation each** (`metrics.rs`):
+
+- *An image against its stored reference*: the frames' mean in linear light,
+  box-reduced by the smallest whole factor that brings its width to 320 or
+  less (the box is the comparison's blur: it averages the remaining noise over
+  16 to 36 pixels and keeps a fault a few pixels across as a tile's
+  difference), then the mean absolute difference of the sRGB-encoded values
+  (`mad`), the mean luminance's ratio (`lum_ratio`) and the largest 16x16
+  tile's mean absolute difference (`tile_max`: a local fault, a disc or a
+  leak along a wall, which a whole-image mean dilutes).
+- *Against the path tracer*: the reduced mean against the reference
+  tracer's reduced image of the same view, over the reference's lit pixels:
+  the ratio of the means and the mean relative error.
+- *Temporal measures of a burst* (the definitions voxel_craft's flicker work
+  settled, moved here from `flicker.py`): speckle pixels a frame (over 40/255
+  brighter than the frames before and after, in 8-connected clusters of 4 or
+  more), each pixel's standard deviation over the burst (mean and 99th
+  percentile), the mean luminance change and the share of pixels changing by
+  over 2% a frame, and event frames.
+- *Numbers from the log*: frame statistics (the radiance cache's cells and new
+  cells a frame, the share of the pixels' hits a cell lit) checked like any
+  value, and GPU times reported only, labelled this machine's.
+
+A perceptual metric (FLIP, SSIM) is not built. On a frame average of a
+stochastic renderer, reduced, the remaining difference between two runs is
+noise without structure, and a fault shows as a shift of the mean (a ratio)
+or a local excess (a tile): `lum_ratio`, `mad` and `tile_max` measure those
+directly, with a noise floor in their own units. FLIP's contrast and edge
+models would rank faults by visibility, which a gate does not need: any
+change outside the noise is either a fault or an intended change to
+re-bless.
+
+**Tolerances from measurement.** `render_regress bless <cases>` runs each case
+three times (at least) with the same build. The stored image is the runs'
+mean; each value's noise is its largest leave-one-out deviation (a run's
+image against the mean of the others' images; a run's value against the mean
+of the others' values), so a later run, compared with the mean of all, meets a
+reference at least as close as the noise assumed. The tolerance is three times
+the noise, and never below the value's resolution: a quarter of an 8-bit
+display step for `mad`, a step for `tile_max`, 0.2% for a ratio, one speckle
+pixel a frame, 2% of other values. GPU times take a band of a quarter of the
+value and never fail. A designed gate is kept beside the noise band (the
+canopy's 20 speckle pixels a frame). A bless run the others disagree with
+is set aside and another taken in its place (at most as many again; the
+reason goes into `expect.toml`'s `set_aside`): each run's score is its
+smallest `tile_max` to another run, and a run scoring over three times the
+others' median is a fault some runs show, which a noise floor must not take
+in. A bless whose runs keep disagreeing fails. The report prints the measured value, the
+reference, the noise, the tolerance and the verdict a row.
+
+**What is in git.** The plugin stores `expect.toml` (every value, its noise,
+its tolerance and the bless runs' values: the diff a reviewer reads) and each
+image metric's reduced mean as a 16-bit PNG (8 bits would put the rounding
+above the noise floor of a 16-frame mean). The path tracer's image is stored
+the same way, reduced, and is a case of its own (`reference_only`: run once,
+only when named; refreshed only when the tracer or the scene changes).
+Full-resolution frames are never stored: a run keeps each image's mean at full
+resolution and the reduced difference against the reference in its output
+folder for the reviewer's eyes, and deletes the captures.
+
+### As built
+
+Pulsar-Native `render/r4-regression` with Helio's, GI's and the voxel
+plugin's of the same name, on an RTX 3060 (one GPU shared with other
+sessions through the machine's GPU lock).
+
+**The tool** (`tools/render_regress`, about 2,000 lines with its unit tests):
+`list`, `exes` (the `cargo build` the selected cases need), `run [cases]`,
+`bless <cases> [--runs n]`, `measure <dir>` (a burst's temporal measures,
+voxel_craft's `shot_PP_*.png` grouped by pose: what `flicker.py` was). A run
+without names runs the gate cases: every case that is neither a reference nor
+marked `gate = false`. Options: `--lock <script> --who <name>` (one hold a
+run, `timeout` inside it; on Windows the script runs in Git for Windows'
+bash, since a bare `bash` there may be WSL's), `--target-dir`, `--exe-dir`
+(kept executables: a baseline), `--env KEY=VALUE` (every case: an A/B, or a
+shader edited on disk with `HELIO_SHADER_FROM_DISK=1`), `--keep-frames`,
+`--retakes`. A run's time is from its first output to its exit, not the
+lock's wait. Exit code 0 when every case passed, 1 when one failed, 2 when
+the tool failed. The report (`<target>/render_regress/run-<time>/report.md`)
+is the file a coordinator pastes into a pull request; each case's folder keeps
+its log, each image's full-resolution mean and the reduced difference against
+the stored image (times 16).
+
+**What the examples gained** (example switches and the editor harness's
+steps, no engine code): the GI examples' captures render at a fixed step,
+count frames from the first one with no pipeline compile in flight
+(`helio_core::compile::in_flight`: without it the cathedral's runs read
+0.97-1.05 of the reference with 64 frames averaged, the frame count started
+before GI's kernels existed), and take every `HELIO_CAPTURE_EVERY`-th frame;
+voxel_craft's tour renders at a fixed step; voxel_flight's engine hold takes
+`HELIO_VOXEL_FLIGHT_HOLD_FRAMES` and `HELIO_VOXEL_FLIGHT_BURST`; the editor
+harness takes `still`.
+
+**The cases** (`plugins/vendor/gi/regression/cases.toml`,
+`plugins/vendor/voxel/regression/cases.toml`), blessed from three runs each:
+
+| case (gate) | checked values: reference, noise, tolerance | wall s |
+|---|---|---|
+| gi_outdoor_default | lit `mad` <= 0.0010 (noise 0.00007), `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0039; speckles 0 ± 1; pixels' hits a cell lit 0.924 ± 0.019 | 24 |
+| voxel_craft_pose0 | lit `mad` <= 0.0012, `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0039; speckles 2.9 ± 8.9 (noise 3.0); new cells a frame 936 ± 210; hits lit 0.940 ± 0.019 | 131 |
+| voxel_craft_pose12 | speckles 10.07 ± 1.29 (noise 0.43; max 20); lit `mad` <= 0.0012, `lum_ratio` 1 ± 0.0028, `tile_max` <= 0.0074; new cells 662 ± 207; hits lit 0.947 ± 0.019 | 229 |
+| voxel_editor_planet | lit `mad` <= 0.0010, `tile_max` <= 0.0097; indirect `mad` <= 0.0010, `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0124 (one run set aside) | 21 |
+| voxel_flight_earth | lit `mad` <= 0.0010, `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0097; speckles 0 ± 1; hits lit 0.919 ± 0.018 | 98 |
+| voxel_flight_moon | lit `mad` <= 0.0010, `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0060; speckles 1.5 ± 8.3 | 72 |
+| *gi_cathedral_default* (by name) | ratio to the path tracer 1.025 ± 0.033 (noise 0.011), mean relative error 0.091 ± 0.010; indirect `lum_ratio` 1 ± 0.033; cells 11,812 ± 275 | 55 |
+| *gi_cathedral_probes* (by name) | ratio 0.856 ± 0.111 (noise 0.037), error 0.156 ± 0.085; cells 51,015 ± 1,020 | 53 |
+| *gi_cathedral_path_traced* (reference) | view 63 at 4800 frames, one run: bit-identical to r3's corrected reference | 84 |
+
+Every case also reports GPU times (this machine's) and the continuous
+temporal measures. voxel_craft's pose 12 reads r3's numbers again (10.07
+speckle pixels a frame against r3's 10.0, the frame 21.9 ms against 21.1).
+
+The two cathedral cases are not in the gate. On a quiet machine their
+spread is usable at the default quality (ratio to the path tracer
+1.018-1.030 over three runs, a tolerance of 0.033) but not at `probes`
+(0.831-0.877), and a later run of the same build under load read 1.086 and
+1.046. The most likely cause is GI's probe schedule: the probes it holds for a
+retry come back by an asynchronous read-back used the frame its map completes
+(`integrate.rs`), so which probes update at a frame follows the machine's
+timing. A schedule that reads back at a fixed frame latency (or holds its
+retries on the GPU) would make the cathedral a gate case; that is GI's to
+decide (r6, the cache's working set, is where the probes' claims are bounded
+next). The cases stay runnable by name, with their references.
+
+The continuous temporal measures (`temporal_sd`, its 99th percentile,
+`mean_dl`, `changing_share`) are reported, not checked: on voxel_flight's
+holds they moved 5-8% between quiet bless runs and a run under load, while
+three quiet runs measured under 1%. The speckles and the event frames are
+checked.
+
+**A fault on today's build: the editor's discs are not gone.** r3 fixed
+the reservoir's receiver and its editor view showed no discs in the runs it
+took. The suite's editor case found them again: of the 35 runs this
+phase took of `voxel_editor_planet` on the unchanged build, 14 showed glowing
+discs on the ground in indirect diffuse (and faintly lit), from one to about
+ten, a metre or a few across, where the other runs show none; two runs with
+discs can show them at the same places. The first bless took a run with a
+faint disc into the stored image and its noise floor (an indirect
+`tile_max` tolerance of 0.106, under which a run with ten discs passed at
+0.049): that is why a bless now sets aside a run the others disagree with,
+and the case was blessed again from three runs that agree (one set aside;
+the tolerance 0.012). With it the case fails on a run with discs and passes
+on one without. The cause is GI's (the gather's estimate at some receivers
+past tens of metres, as r3's, but not its packing: the shader is r3's fixed
+one); r3's "faint warm patch at about 400 m" was likely the same fault seen
+once. It is the first item of the next phase that touches GI (r5, direct
+light at a hit, owns the gather's hits); until it is fixed the gate's editor
+case fails in about 40% of runs, which is its verdict on main.
+
+**Faults put back, and the suite's verdict** (the built executables, the
+shader from disk, `--env HELIO_SHADER_FROM_DISK=1`, the file restored after):
+
+| fault | case | value: fault (reference ± tolerance) | verdict |
+|---|---|---|---|
+| The gather's reservoir receiver at 16:16 bits (GI 7546cb2's parent) | voxel_editor_planet | lit `lum_ratio` 1.330 (1 ± 0.002), `tile_max` 0.347 (<= 0.0097); indirect `lum_ratio` 2.82 (1 ± 0.002) | FAIL |
+| | voxel_craft_pose12 | `speckle_px` 17.4 (10.1 ± 1.3), lit `tile_max` 0.019 (<= 0.0074) | FAIL |
+| | gi_cathedral_default (by name) | ratio 1.023, 1.063, 1.040, 1.053 in four runs (1.025 ± 0.033): two of four | FAIL in two runs |
+| The denoiser's history length scaled by the footprint's share (Helio 06bf0304's parent) | voxel_craft_pose12 | lit `mad` 0.0018 (<= 0.0012), `tile_max` 0.013 (<= 0.0074); `speckle_px` 10.9 (pass) | FAIL |
+| | gi_outdoor_default | `temporal_sd` 0.00047 against 0.00040 (now reported, not checked) | pass |
+| | gi_cathedral_default (by name) | `mre` 0.102 (0.091 ± 0.010) | FAIL |
+
+The receiver fault is the editor's discs: the case fails by two orders of
+magnitude past its tolerance, and voxel_craft's canopy pose fails on its
+speckles as at r3 (17.2 then). The length fault no longer shows in the
+canopy's speckles (10.9 against 10.1: the young pixel's prior, r3's second
+fix, now holds them) but in the canopy's lit image, which is brighter in the
+crowns.
+
+**Wall time** (the gate run, one run a case, from first output to exit):
+6 gate cases in 9.6 min (full run 3: all passed), the two cathedral cases about 1 min each by name. A bless is three times that, the path tracer's reference about 1.5 min
+more.
+
+**What is in git**: GI 0.9 MB (four references, the path tracer's among them),
+voxel 1.7 MB (six), each a 16-bit PNG of 0.16-0.32 MB and an `expect.toml`.
+Re-blessing every voxel case adds about 1.7 MB to that repository's history.
+
+**Deleted.** voxel_craft's `tools/flicker.py` (its measures are
+`render_regress measure`, its README points there); the r3 scratch scripts'
+roles (`speck.sh`, `cath.sh`, `flight.sh`, `craft.sh`, `out.sh`, `cmp.py`,
+`stats.py`, `cost.py`, `imgdiff2.py`, the editor's `run.sh`), which lived
+outside the repositories, are the cases and the metrics.
+
+**Not verified.** Any GPU but this RTX 3060 (the references are this
+machine's: another vendor or driver re-blesses on its machine, and the
+tolerances say nothing across machines); the plugins linked directly instead
+of as libraries (the tool runs whatever executables the build made, so it
+should not care); Linux and macOS (the library path variables are there, not
+run); a reviewer's diff of a re-bless in a pull request.
+
+### The gate
+
+Every later phase's gate runs, after building the executables
+(`render_regress exes` prints the command):
+
+```
+just render-regress run --lock <the machine's GPU lock script> --who <phase>
+```
+
+and pastes `report.md` into its pull requests. A failure is either a fault,
+fixed in the phase, or an intended change: then `just render-regress bless
+<cases> --lock ... --who ...` makes new references from three runs, and the
+plugin's `regression/refs/` diff (`expect.toml`, the PNGs) goes into the same
+pull request with the reason in its description. A tolerance is never
+widened by hand. A phase that adds a technique adds the case that would catch
+its fault (Pulsar `.agents/RENDER_REGRESSION.md`, "Add a case").
