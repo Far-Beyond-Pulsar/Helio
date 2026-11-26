@@ -132,6 +132,9 @@ pub struct Renderer {
     pub(crate) pending_resize: Option<(u32, u32)>,
     /// A configuration change asks for a graph rebuild before the next frame.
     pub(crate) pending_rebuild: bool,
+    /// A rebuild holds the frame until it is built (see
+    /// [`Renderer::set_blocking_builds`]).
+    pub(crate) blocking_builds: bool,
     /// CPU time of the last resize, in milliseconds.
     pub(crate) last_resize_ms: f64,
     pub(crate) clear_target_next_frame: bool,
@@ -145,6 +148,9 @@ pub struct Renderer {
     /// A pipeline change waiting for the next frame boundary
     /// ([`Renderer::set_pipeline`]).
     pub(crate) pending_pipeline: Option<PendingPipeline>,
+    /// The pipeline being built off the frame thread, until a frame boundary
+    /// finds it done.
+    pub(crate) pipeline_build: Option<super::pipeline_control::PipelineBuild>,
     /// How a host says a pipeline is assigned, shown on the status screen.
     pub(crate) status_hint: String,
     /// What the host published for the next frames' features to read
@@ -474,6 +480,16 @@ impl Renderer {
         }
     }
 
+    /// Show or hide the editor's ground grid and its world-space line layers
+    /// (curves, volume bounds) without leaving editor mode. A capture hides
+    /// them for its frames and shows them again after.
+    pub fn set_editor_overlay_visibility(&mut self, grid: bool, overlays: bool) {
+        if let Ok(mut s) = self.debug_state.lock() {
+            s.editor_grid_visible = grid;
+            s.editor_overlays_visible = overlays;
+        }
+    }
+
     /// Hands every pass its own latest GPU time (passes whose output shows
     /// their cost use it). Returns whether any output changes, so a host that
     /// idles between frames knows to draw one.
@@ -647,7 +663,7 @@ impl Renderer {
     /// Whether a pass needs more frames to finish what it shows: a host
     /// that renders on demand keeps rendering while this holds.
     pub fn needs_frame(&self) -> bool {
-        self.graph.needs_frame()
+        self.graph.needs_frame() || self.pipeline_build.is_some()
     }
 
     /// The passes' diagnostics lines, for a host's log.
