@@ -3740,7 +3740,7 @@ test checks each derivation):
 | ray width | the block's footprint | the patch one ray's estimate stands for |
 | `OCCLUSION_START` | 2 mm | `gi_ray_offset`'s constant part |
 | `NEAR_SLICES` | 4 (8 azimuths) | every pixel within the block's side along them: 8 x side taps, deterministic, no history of its own |
-| `RESERVOIR_BYTES` | 36 | the layout above (the receiver as three f32 since "Bright discs in the editor") |
+| `RESERVOIR_BYTES` | 48 | the layout above (the receiver as three f32 since "Bright discs in the editor"; the sample's point as three f32, its normal at 16:16 and the geometry term W was taken against since "The editor's discs", section 6) |
 
 **The visibility decision** (measured, `pixel_gather`'s two occluder
 tests: a room halved by a wall to half its height, a glowing panel on one
@@ -6224,9 +6224,105 @@ the tolerance 0.012). With it the case fails on a run with discs and passes
 on one without. The cause is GI's (the gather's estimate at some receivers
 past tens of metres, as r3's, but not its packing: the shader is r3's fixed
 one); r3's "faint warm patch at about 400 m" was likely the same fault seen
-once. It is the first item of the next phase that touches GI (r5, direct
-light at a hit, owns the gather's hits); until it is fixed the gate's editor
-case fails in about 40% of runs, which is its verdict on main.
+once. Found and fixed in this phase: "The editor's discs" below.
+
+#### The editor's discs
+
+**Not start-up order.** Runs of one executable were compared before any
+code changed: the pipeline compiles finish in the same order and times in
+every run (`helio::compile` logs: the voxel ray kernels 0.1 s, the draw
+pipelines 1.0-1.3 s), the start's frame count does not decide it (three
+runs that idled after the same 644 frames: two clean, one with discs), and
+one run captured eight times after small camera moves (the case's view,
+then a degree up or down, 10 degrees to either side, back) shows discs in
+some captures of the same pose and none in others (disc, clean, clean;
+clean, clean, disc). Discs follow camera moves, not runs: 22 of 48 such
+captures (6 runs) showed them.
+
+**What a disc is.** The harness, built with a diagnostic read-back of the
+gather's buffers at each capture (not kept), showed a disc's centre to be one
+traced texel whose signal is 130 to 4,000 times the median (the denoiser
+spreads it over its kernel), and its reservoir's sample a grazing hit: the
+cosine at the hit 1e-4 to 5e-4, a few millimetres away on a voxel step's
+riser or up to 0.6 m away on the receiver's own plane (the ray left under
+the voxel face's plane: the G-buffer's shading normal is tilted 5 to 13
+degrees from it), with W 40 to 3e6 against the 1 to 200 that pi over its
+geometry term gives. Turning off the spatial reuse (from disk) left 2 of 24
+captures with near discs, the temporal reuse 7 of 24; the hits' cache light
+or their own direct light off, discs still.
+
+**The cause.** A reservoir's W was taken against the geometry term of the
+values before packing (the hit's point and the stream's face normal, the
+G-buffer's normal) and read against the packed ones (the sample rebuilt
+from a 16:16 direction and a distance, its normal at 12:12, 3e-4 off an
+axis even for a voxel face; the receiver's normal at 8:8). At a grazing hit
+the geometry term is set by those last bits, so the two differ by orders of
+magnitude, and the reuse multiplies by their ratio: the temporal step
+gives a kept sample up to M times the previous estimate times that ratio a
+frame, the spatial step a neighbour's sample the same. r3's receiver fix was
+the same fault on the receiver's point; the sample and the normals kept it.
+
+**The fix** (GI's `gi_gather.wgsl`). A reservoir keeps the sample's point
+from the eye in three f32 as it keeps the receiver, the sample's normal at
+the stream's 16:16, and the geometry term its W was taken against (48
+bytes, was 36). Every reader weighs a reservoir's own sample with that kept
+term (the temporal step's previous domain, the spatial step's own), and a
+sample moved to another receiver keeps its point and takes its term there
+once (`moved`): that term is both the domain's weight at the new receiver
+and the target the result's W is taken against. The resampling's own bound
+then holds (a reused sample is worth at most its M over the receiver's
+times its reservoir's estimate), and a sample passed around a block's
+receivers comes back to the estimate it had. The temporal resampling is a
+function (`temporal_resample`) the shader and its test share. This is
+RTXDI's practice (its reservoirs keep their target PDF) and ReSTIR GI's
+reconnection vertex (Ouyang et al. 2021) kept at the precision of the hits
+it reconnects to; RTXDI's GI resampling also rejects reuse whose
+reconnection Jacobian is outside [1/10, 10], which hides the same
+fireflies with a bias. Nothing here clamps: a grazing sample keeps its
+exact share. Memory: 24 bytes more a traced texel (two reservoirs).
+
+**The test.** GI's lib `a_reservoir_keeps_its_estimate_at_any_distance_and_angle_as_it_moves`
+(the gather's functions on the GPU, replacing r3's packed-receiver test,
+whose cases it keeps): hits on a riser at a third and a thirtieth and under
+the receiver's plane at 1e-3 and 1e-4, 2.5 m to 2.5 km from the eye, kept,
+then passed around four receivers a pixel apart for 64 frames with no new
+sample and with dark new samples. Fixed: kept 1.000000 in every case, back
+at the first receiver 0.999997-1.000000 (or 0 where a move put the sample
+past what f32 resolves there: a reservoir dropped), never above its
+estimate with the dark samples. On the old code (its functions under the
+test's names): kept 0, 0.41, 0.50 or 0.58 for the grazing hits and 1.010
+and 1.033 for the risers, drifting as they move.
+
+**Measured** (release, RTX 3060, the shared machine). The eight-capture
+runs: 22 of 48 captures with discs before (6 runs), 0 of 24 after (3 runs;
+0 of 32 with the change from disk before it was built); the brightest
+texel's signal 130 to 4,000 times the median before, 11 to 85 after. The
+case: 32 consecutive runs after, every one passing and none with a disc
+(each also under 0.0043 `tile_max` against the old stored image, whose
+disc threshold was 0.0124); at the 40% rate before, 32 clean runs had odds
+of 8e-8, and 32 of 32 bound the rate after below 9% at 95% confidence (0 of
+24 eight-capture captures on top). The stored image was re-blessed: the old
+one held faint discs (the three runs it was made of all had them at the
+lower left, 0.011 of a tile brighter than a fixed run there); the new lit
+noise (0.0050 `tile_max` over three runs, 0.0032 before) widened that
+value's tolerance by the bless rule to 0.0149. The ground's indirect light
+outside the discs: -1.5% (the fireflies' energy). The gate: 6 of 6 cases
+pass in 8.6 min; voxel_craft's canopy 10.14 speckle pixels a frame (10.07
+stored), frame GPU times within each case's band (22.7 / 21.1 / 22.8 /
+17.7 ms against 22.2 / 21.9 / 22.6 / 17.5), the outdoor gather 0.206 ms
+(0.211). The cathedral by name, two runs each: the default's ratio to the
+path tracer 1.016 and 1.032 (stored 1.025 ± 0.033), `probes` 0.826 and
+0.908; neither run was under deliberate load, so whether their spread
+under load changed is not measured. The suspected cause of that spread,
+the probes' schedule acting on a read-back the frame it completes
+(above), is untouched here.
+
+**Open.** A ray that leaves a pixel under its voxel face's plane (the
+G-buffer's shading normal tilted from the face) meets that face a little
+further along: its light is the ground's own, a small bias toward the
+ground's colour where the shading normal leans. Its weight is now exact;
+whether the gather samples about the geometric normal there is the next GI
+phase's decision.
 
 **Faults put back, and the suite's verdict** (the built executables, the
 shader from disk, `--env HELIO_SHADER_FROM_DISK=1`, the file restored after):
