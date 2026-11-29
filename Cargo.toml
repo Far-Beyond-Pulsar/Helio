@@ -58,8 +58,8 @@ helio-core = { path = "crates/helio-core" }
 helio-scene-join = { path = "crates/helio-scene-join" }
 helio-settings = { path = "crates/helio-settings" }
 helio-tasks = { path = "crates/helio-tasks" }
-pulsar_scenedb = { package = "scenedb_api", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "4ffb52383f6f964a2bd8e4bf41f8d21189d6aae7", features = ["gpu"] }
-pulsar_scenedb_derive = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "4ffb52383f6f964a2bd8e4bf41f8d21189d6aae7" }
+pulsar_scenedb = { package = "scenedb_api", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "abd571190210a5e91bd94be1aa392039e4a70e9e", features = ["gpu"] }
+pulsar_scenedb_derive = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "abd571190210a5e91bd94be1aa392039e4a70e9e" }
 # Must stay pinned to the exact rev pulsar_scenedb's own Cargo.toml pins --
 # a different rev is a different SourceId and thus a second,
 # type-incompatible copy of this crate in the build (see helio-wasm's
@@ -67,7 +67,7 @@ pulsar_scenedb_derive = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", 
 # that needs the Reflectable derive should depend on this workspace entry,
 # never its own direct git pin -- same reasoning as pulsar_scenedb's fleet
 # of stale per-crate pins fixed in the same session.
-pulsar_reflection = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection", rev = "0c4970b14fa01bd73e65b7e14281f473bad02bca" }
+pulsar_reflection = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection", rev = "ae2b40d9b1859a61ce0914baed82f91c9ad1622f" }
 helio-presets = { path = "crates/helio-presets" }
 helio-scene-derivations = { path = "crates/helio-scene-derivations" }
 helio-components = { path = "crates/helio-components" }

@@ -12,7 +12,7 @@ crate-type = ["dylib"]
 # One copy of each, from their own libraries.
 wgpui_dylib = { git = "https://github.com/Far-Beyond-Pulsar/WGPUI" }
 profiling_api = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling" }
-scenedb_api = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "4ffb52383f6f964a2bd8e4bf41f8d21189d6aae7", features = ["gpu"] }
+scenedb_api = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "abd571190210a5e91bd94be1aa392039e4a70e9e", features = ["gpu"] }
 helio = { path = "../helio" }
 helio-core = { path = "../helio-core" }
 helio-tasks = { path = "../helio-tasks" }
