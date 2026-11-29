@@ -242,6 +242,7 @@ impl Renderer {
             stats,
             graph_rebuilder: None,
             graph_rebuild_hook: None,
+            graph_revision: 0,
             pipeline_status: PipelineStatus::None,
             pipeline_id: None,
             pending_pipeline: None,

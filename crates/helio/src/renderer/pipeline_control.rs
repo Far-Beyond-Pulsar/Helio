@@ -575,6 +575,7 @@ impl Renderer {
         // The old graph, the pipeline's persistent state and host passes with
         // it, is dropped here.
         self.graph = graph;
+        self.graph_revision += 1;
         self.graph_rebuilder = rebuilder;
         self.enable_jitter = false;
         self.clear_target_next_frame = true;

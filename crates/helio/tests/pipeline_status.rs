@@ -101,6 +101,28 @@ fn a_renderer_with_no_pipeline_builds_and_says_so() {
 }
 
 #[test]
+fn the_graph_revision_moves_when_the_graph_changes_and_only_then() {
+    let _serial = gpu_serial();
+    let gpu = gpu_or_skip!("graph revision");
+    let mut renderer = gpu.renderer([640, 360], None);
+    gpu.frame(&mut renderer);
+    let screen = renderer.graph_revision();
+
+    // Asking changes nothing until a frame boundary installs the pipeline.
+    renderer.set_pipeline(Some(text_pipeline("text", "pipeline").0));
+    assert_eq!(renderer.graph_revision(), screen);
+    gpu.frame(&mut renderer);
+    let installed = renderer.graph_revision();
+    assert!(installed > screen);
+    gpu.frame(&mut renderer);
+    assert_eq!(renderer.graph_revision(), installed);
+
+    renderer.set_pipeline(None);
+    gpu.frame(&mut renderer);
+    assert!(renderer.graph_revision() > installed);
+}
+
+#[test]
 fn the_hint_the_host_gives_is_on_the_screen_text() {
     let _serial = gpu_serial();
     let gpu = gpu_or_skip!("status hint");

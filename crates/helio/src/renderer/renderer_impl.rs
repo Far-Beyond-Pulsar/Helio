@@ -140,6 +140,9 @@ pub struct Renderer {
     pub(crate) clear_target_next_frame: bool,
     pub(crate) graph_rebuilder: Option<GraphRebuilder>,
     pub(crate) graph_rebuild_hook: Option<GraphRebuildHook>,
+    /// Advances whenever the graph's passes change
+    /// ([`Renderer::graph_revision`]).
+    pub(crate) graph_revision: u64,
     /// Whether the graph is a pipeline's, or the status screen's
     /// ([`Renderer::pipeline_status`]).
     pub(crate) pipeline_status: PipelineStatus,
@@ -451,6 +454,15 @@ impl Renderer {
         }
     }
 
+    /// Advances whenever the graph's passes change: a pipeline or the status
+    /// screen taking its place, a rebuild, a shader reload, a pass added or
+    /// replaced. A host that keeps something read from the passes (their debug
+    /// views) reads it again when this moves: a pipeline is installed at a
+    /// frame boundary after the host asked for it.
+    pub fn graph_revision(&self) -> u64 {
+        self.graph_revision
+    }
+
     /// Set the renderer-wide debug visualization mode.
     pub fn set_debug_mode(&mut self, mode: u32) {
         self.debug_mode = mode;
@@ -605,6 +617,7 @@ impl Renderer {
 
     pub fn add_pass(&mut self, pass: Box<dyn helio_core::RenderPass>) {
         self.graph.add_pass(pass);
+        self.graph_revision += 1;
     }
 
     pub fn find_pass_mut<T: RenderPass + 'static>(&mut self) -> Option<&mut T> {
@@ -617,6 +630,7 @@ impl Renderer {
 
     pub fn replace_graph_pass(&mut self, index: usize, pass: Box<dyn RenderPass>) {
         self.graph.replace_pass_at(index, pass);
+        self.graph_revision += 1;
     }
 
     /// Scene buffers of geometry this renderer draws that the scene's ray
@@ -742,6 +756,7 @@ impl Renderer {
         graph.set_view_budget(self.graph_config.views);
         let derivations = graph.take_scene_derivations();
         self.graph = graph;
+        self.graph_revision += 1;
         self.adopt_scene_derivations(derivations);
     }
 

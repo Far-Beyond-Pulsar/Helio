@@ -274,6 +274,7 @@ impl Renderer {
         // before they are moved, so they match the passes around them.
         self.apply_post_build_settings(replacement);
         self.graph.swap_passes_from(replacement, &plan.picks)?;
+        self.graph_revision += 1;
         Ok(plan.pass_names)
     }
 
