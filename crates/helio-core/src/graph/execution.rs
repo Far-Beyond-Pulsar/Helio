@@ -914,6 +914,15 @@ impl RenderGraph {
             .chain(self.dormant.iter_mut().map(|(_, pass)| pass))
     }
 
+    /// The most frames any pass keeps improving after a change
+    /// ([`RenderPass::settling_frames`]).
+    pub fn settling_frames(&self) -> u32 {
+        self.all_passes()
+            .map(|(_, pass)| pass.settling_frames())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Whether any pass needs more frames ([`RenderPass::needs_frame`]).
     pub fn needs_frame(&self) -> bool {
         self.all_passes().any(|(_, pass)| pass.needs_frame())

@@ -1,4 +1,5 @@
-//! Helio's denoiser: the frame's `helio_frame_api::denoise` contract,
+//! Helio's denoiser: the frame's `helio_frame_api::denoise` contract (its
+//! irradiance signals here, its radiance signals in [`radiance`]),
 //! implemented over frame contracts alone (the signal's inputs, the frame's
 //! history, the G-buffer's depth and normals), so it serves any producer of
 //! any kind and lives below every plugin.
@@ -92,6 +93,10 @@
 //! records 24 bytes a block in two or three sets.
 //! Nothing scales with the scene.
 
+pub mod radiance;
+
+pub use radiance::RadianceDenoisePass;
+
 use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
@@ -177,7 +182,9 @@ impl Feature for DenoiseFeature {
 pub fn denoiser() -> Denoiser {
     Denoiser {
         name: "helio",
-        supports: Arc::new(|_, signal| signal.kind == SignalKind::Irradiance),
+        supports: Arc::new(|_, signal| {
+            matches!(signal.kind, SignalKind::Irradiance | SignalKind::Radiance)
+        }),
         filter: Arc::new(filter),
     }
 }
@@ -194,13 +201,15 @@ fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal) -> Result<(), String> 
     if !history::request(build, Need::Pixels)? {
         return Err("the denoiser reads the frame's history, which no publisher offers".into());
     }
-    let pass = DenoisePass::new(
-        build.env.device,
-        build.env.queue,
-        *signal,
-        settings(build.env),
-    );
-    build.graph.add_pass(Box::new(pass));
+    let (device, queue, settings) = (build.env.device, build.env.queue, settings(build.env));
+    match signal.kind {
+        SignalKind::Irradiance => build
+            .graph
+            .add_pass(Box::new(DenoisePass::new(device, queue, *signal, settings))),
+        SignalKind::Radiance => build.graph.add_pass(Box::new(RadianceDenoisePass::new(
+            device, queue, *signal, settings,
+        ))),
+    }
     Ok(())
 }
 
@@ -230,6 +239,38 @@ struct Params {
 }
 
 const PARAMS_BYTES: u64 = std::mem::size_of::<Params>() as u64;
+
+impl Params {
+    /// The frame's parameters for `signal` in the view `ctx` prepares
+    /// (`primed`: its history is there).
+    fn of(ctx: &PrepareContext, signal: &Signal, settings: &DenoiseSettings, primed: bool) -> Self {
+        let camera = ctx.camera_data;
+        let size = [ctx.width.max(1), ctx.height.max(1)];
+        let proj = glam::DMat4::from_cols_array(&camera.proj.map(f64::from));
+        let p = camera.proj;
+        // The view matrix's rotation alone (frame space to view space).
+        let v = camera.view;
+        Self {
+            inv_proj: proj.inverse().to_cols_array().map(|v| v as f32),
+            view_rotation: [
+                v[0], v[1], v[2], 0.0, v[4], v[5], v[6], 0.0, v[8], v[9], v[10], 0.0, 0.0, 0.0,
+                0.0, 1.0,
+            ],
+            // P[2][2], P[2][3], P[3][2], P[3][3] (column-major).
+            proj_zw: [p[10], p[11], p[14], p[15]],
+            size,
+            traced: signal.traced_size(size),
+            side: signal.block.side(),
+            frame: ctx.frame_num as u32,
+            flags: u32::from(signal.confidence) | (u32::from(primed) << 1),
+            max_history: settings.max_history,
+            // A pixel's width a metre of view depth (the projection's
+            // vertical scale: 2 / (P[1][1] h)).
+            pixel_scale: 2.0 / (p[5].abs().max(1e-12) * size[1] as f32),
+            _pad: [0; 7],
+        }
+    }
+}
 
 /// Iterations of the spatial stage (steps of s and 2s blocks).
 const SPATIAL_ITERATIONS: usize = 2;
@@ -575,6 +616,12 @@ fn buffer_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_>
 }
 
 impl RenderPass for DenoisePass {
+    /// A history fills in `max_history` frames, and a pixel's own sample
+    /// comes once a block's side squared: three histories settle it.
+    fn settling_frames(&self) -> u32 {
+        3 * self.settings.max_history.ceil() as u32
+    }
+
     fn name(&self) -> &'static str {
         "Denoise"
     }
@@ -594,8 +641,7 @@ impl RenderPass for DenoisePass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        let camera = ctx.camera_data;
-        let id = camera.jitter_frame[3].to_bits();
+        let id = ctx.camera_data.jitter_frame[3].to_bits();
         let size = [ctx.width.max(1), ctx.height.max(1)];
         let side = self.signal.block.side();
         let traced = self.signal.traced_size(size);
@@ -620,33 +666,8 @@ impl RenderPass for DenoisePass {
             views[index].targets = Some(Targets::new(ctx.device, size, traced, side));
         }
         self.active = Some(index);
-        let proj = glam::DMat4::from_cols_array(&camera.proj.map(f64::from));
-        let inv_proj = proj.inverse().to_cols_array().map(|v| v as f32);
-        let p = camera.proj;
-        // A pixel's width a metre of view depth (the projection's vertical
-        // scale: 2 / (P[1][1] h)).
-        let pixel_scale = 2.0 / (p[5].abs().max(1e-12) * size[1] as f32);
         let primed = views[index].targets.as_ref().unwrap().primed;
-        // The view matrix's rotation alone (frame space to view space).
-        let v = camera.view;
-        let view_rotation = [
-            v[0], v[1], v[2], 0.0, v[4], v[5], v[6], 0.0, v[8], v[9], v[10], 0.0, 0.0, 0.0, 0.0,
-            1.0,
-        ];
-        let params = Params {
-            inv_proj,
-            view_rotation,
-            // P[2][2], P[2][3], P[3][2], P[3][3] (column-major).
-            proj_zw: [p[10], p[11], p[14], p[15]],
-            size,
-            traced,
-            side,
-            frame: ctx.frame_num as u32,
-            flags: u32::from(self.signal.confidence) | (u32::from(primed) << 1),
-            max_history: self.settings.max_history,
-            pixel_scale,
-            _pad: [0; 7],
-        };
+        let params = Params::of(ctx, &self.signal, &self.settings, primed);
         ctx.write_buffer(&self.kernels.params, 0, bytemuck::bytes_of(&params));
         Ok(())
     }
@@ -872,6 +893,30 @@ mod tests {
         .validate(&module)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
         module
+    }
+
+    #[test]
+    fn the_radiance_shader_validates_over_the_same_params() {
+        let text = helio_core::shader::resolve_with(
+            include_str!("../shaders/radiance.wgsl"),
+            &radiance::SNIPPETS,
+        );
+        let module = wgpu::naga::front::wgsl::parse_str(&text)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
+        let mut layouter = wgpu::naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).unwrap();
+        let (handle, _) = module
+            .types
+            .iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some("DenoiseParams"))
+            .unwrap();
+        assert_eq!(u64::from(layouter[handle].size), PARAMS_BYTES);
     }
 
     #[test]

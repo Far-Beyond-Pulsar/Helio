@@ -535,6 +535,59 @@ fn radiance_cache_read(p: vec3<f32>, n: vec3<f32>, space: u32, footprint: f32) -
     return radiance_cache_walk_from(p, n, space, surface, false);
 }
 
+// `found` (a read that found light at frame point `p`, side `n`) blended
+// across the surface: the four cells of its level nearest `p` along the two
+// axes across its side, bilinearly by where `p` lies among their centres.
+// A reader that shows single hits (a mirror's reflection) would otherwise
+// draw the grid: each cell is one flat value, and neighbours differ by their
+// own noise. A neighbour counts only where its light holds at `p` itself
+// (`radiance_cache_light_at`, the test the read passed), so nothing crosses
+// an occluder or a turn of the surface that a plain read would not. Reads
+// only: it marks and claims nothing.
+fn radiance_cache_filtered(p: vec3<f32>, n: vec3<f32>, space: u32, found: RadianceCacheIrradiance) -> RadianceCacheIrradiance {
+    if !found.found { return found; }
+    let a = radiance_cache_side(n) / 2u;
+    let b = (a + 1u) % 3u;
+    let c = (a + 2u) % 3u;
+    let size = radiance_cache_size(found.level);
+    let q = radiance_cache_cells(p, found.level);
+    // `p` among the centres of the cells around it.
+    let at = vec2<f32>(q[b], q[c]) - 0.5;
+    let first = floor(at);
+    let f = at - first;
+    var direct = vec3<f32>(0.0);
+    var indirect = vec3<f32>(0.0);
+    var weights = 0.0;
+    for (var k = 0u; k < 4u; k++) {
+        let o = vec2<f32>(f32(k & 1u), f32(k >> 1u));
+        let w = mix(1.0 - f.x, f.x, o.x) * mix(1.0 - f.y, f.y, o.y);
+        if w <= 0.0 { continue; }
+        // That cell's centre across the side, on the surface's plane (`a`
+        // is the normal's largest axis, so the division is safe).
+        let shift = (first + o - at) * size;
+        var there = p;
+        there[b] += shift.x;
+        there[c] += shift.y;
+        there[a] -= (n[b] * shift.x + n[c] * shift.y) / n[a];
+        let key = radiance_cache_key(there, n, found.level, space);
+        let s = radiance_cache_find(key);
+        if s == RADIANCE_CACHE_NONE { continue; }
+        let e = radiance_cache_entries[s];
+        if !radiance_cache_same(e.key, key) || !radiance_cache_has_value(e) { continue; }
+        if radiance_cache_light_at(e, p, n) != RADIANCE_CACHE_HOLDS { continue; }
+        direct += w * vec3<f32>(e.direct[0], e.direct[1], e.direct[2]);
+        indirect += w * vec3<f32>(e.indirect[0] + e.bounced[0], e.indirect[1] + e.bounced[1], e.indirect[2] + e.bounced[2]);
+        weights += w;
+    }
+    // Little of the footprint holds: the read's own cell fills the rest, so
+    // the result stays continuous as neighbours drop out.
+    var out = found;
+    let own = max(0.25 - weights, 0.0);
+    out.direct = (direct + own * found.direct) / (weights + own);
+    out.indirect = (indirect + own * found.indirect) / (weights + own);
+    return out;
+}
+
 // Marks the cells a read of frame point `p` (side of unit `n`, coordinate
 // space `space`, a reader `footprint` wide) goes to as used this frame
 // (`radiance_cache_walk`): the read's level's and, where a cell's light is

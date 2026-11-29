@@ -391,6 +391,66 @@ fn changing_blas_opacity_rebuilds_and_changes_hardware_candidate_handling() {
 /// An indexed grid of `cells`^2 quads in the plane z = 0 over
 /// [x - 0.75, x + 0.75] x [-0.75, 0.75]: many triangles over ray 0's footprint
 /// (at x = 0), for compaction to have something to save.
+/// A sectioned mesh in pools that cannot feed a build directly: every section
+/// indexes the mesh's whole vertex range. The range is copied once for the
+/// build, not once per section (a 124-section mesh of 272 MB of vertices
+/// asked for 34 GB).
+#[test]
+#[ignore = "requires Vulkan hardware ray queries"]
+fn sections_sharing_a_pooled_vertex_range_copy_it_once() {
+    let gpu = Gpu::new();
+    let positions: Vec<f32> = (0..4).flat_map(|i| triangle(i as f32 * 2.0)).collect();
+    let indices: Vec<u32> = (0..12).collect();
+    let pool = |contents: &[u8]| {
+        gpu.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("geometry pool"),
+                contents,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            })
+    };
+    let vertices = pool(bytemuck::cast_slice(&positions));
+    let index_pool = pool(bytemuck::cast_slice(&indices));
+    let segments = (0..4)
+        .map(|section| BlasSegment {
+            geometry: BlasGeometry {
+                vertex_count: 12,
+                indices: Some(&index_pool),
+                first_index: section * 3,
+                index_count: 3,
+                ..geometry(&vertices, 0)
+            },
+            opaque: true,
+        })
+        .collect();
+    let mut blas = BlasManager::new(gpu.device.clone());
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    blas.build(7, &mut encoder, segments, Movability::Static)
+        .unwrap();
+
+    let report = gpu
+        .device
+        .generate_allocator_report()
+        .expect("the Vulkan backend reports its allocations");
+    let copied: Vec<u64> = report
+        .allocations
+        .iter()
+        .filter(|a| a.name.contains("BLAS pooled geometry build input"))
+        .map(|a| a.size)
+        .collect();
+    assert_eq!(
+        copied.len(),
+        5,
+        "one vertex range and four index ranges: {copied:?}"
+    );
+
+    let mut tlas = TlasManager::new(gpu.device.clone(), 4);
+    tlas.build(&mut encoder, &[instance(7, 0.0)], &blas)
+        .unwrap();
+    let readback = gpu.trace(&mut encoder, tlas.tlas().unwrap());
+    assert_eq!(gpu.read(encoder, &readback), [1, 1, 1, 1]);
+}
+
 fn grid(cells: u32, x: f32) -> (Vec<f32>, Vec<u32>) {
     let side = cells + 1;
     let mut vertices = Vec::with_capacity((side * side * 3) as usize);

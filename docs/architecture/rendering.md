@@ -5968,3 +5968,104 @@ frames above are with 36); a faint warm patch a few metres across at about
   shadow denoisers onto the frame's history and denoiser, with their priors.
 - The probes test `a_roof_shadows_the_sun`'s early statement only catches a
   leak of 45% of the value.
+
+## 6. r4: traced reflections
+
+### The problem
+
+Nothing gave a surface the light it reflects from off screen. The
+environment probes the lighting reads (reflection captures) have no baker,
+and the screen-space trace, run at the lighting inputs, samples `pre_aa`
+before lighting has drawn it: in the deferred model it reads the background
+pass's clear, so its hits carry no light (not fixed here; it needs the
+previous frame's lit colour through the frame's history). A metal, which has
+no diffuse term, was black. A scene lit by glowing surfaces showed them in
+nothing.
+
+### How others do it
+
+- **Lumen reflections** (UE5): rays from a GGX lobe below a roughness limit,
+  hits lit from the surface cache or at the hit, a spatial reuse and a
+  temporal resolve; rougher surfaces reuse the diffuse gather. Its cost is
+  the trace and the hit's material; its limit the cache's resolution.
+- **Stochastic SSR** (Stachowiak, SIGGRAPH 2015): neighbours' rays taken into
+  a pixel's own lobe by BRDF weighting. Screen space only.
+- **NRD ReBLUR / ReLAX specular** (NVIDIA): history reprojected by the
+  virtual (mirrored) point, lengths by roughness, anti-lag clamping, a
+  roughness- and hit-distance-sized spatial filter.
+
+### As built
+
+Owners: the GI plugin traces and lights (it lights hits with what GI holds,
+as Lumen's reflections are Lumen's); the frame's denoiser filters
+(`denoise::SignalKind::Radiance`); the deferred lighting composites the
+frame's indirect-specular layer as it did before. No kind is named: rays are
+a stream (`gi_reflections`, `SurfaceDetail::Full`, so a hit runs its own
+material, emission included), hits are lit by `gi_hit_light` from the
+radiance cache.
+
+- **Rays** (`gi_reflect.wgsl`): one a traced pixel (half: a 2x2 block;
+  full), a visible normal of the pixel's GGX lobe; none for surfaces rougher
+  than the limit (default 0.5), sky or remapped pixels.
+- **Hits**: the cache's direct and indirect light on the side the ray met,
+  times the hit's albedo, plus its emission. A mirror's hit therefore has
+  its direct light at the cache's resolution; tracing its own light sample
+  (r3's note) is not built. A single read is one cell's flat value, which a
+  sharp reflection drew as a grid of squares (seen in the editor), so
+  reflection hits blend the four cells around the hit across the surface
+  (`radiance_cache_filtered`; a neighbour only where its light holds at the
+  hit). Four finds a hit more. What differs between neighbouring cells'
+  light is still there as soft variation.
+- **Denoiser** (`helio-pass-denoise`, `radiance.wgsl`): a pixel's estimate is
+  the 3x3 blocks' samples, each weighed by the pixel's lobe toward the
+  sample's hit over the lobe it was drawn from; history at the reflected
+  image's previous position for smooth surfaces, the surface's for rough
+  ones; two a-trous steps sized by the lobe on screen at the hit's
+  distance; `max_history` frames. Only where history moved on screen (more
+  than a pixel, full from three) is it held to the samples' spread (tighter
+  the narrower the lobe) and a smooth surface's kept to 8 frames. The clamp
+  is the one step that depends on radiance. Applied to still pixels too, as
+  first built, a lamp-lit room's reflections moved by 16.4% of their mean a
+  frame at roughness 0.1 and came out about 6% darker, a frame's few samples
+  mostly missing the lamp; with the gate, 4.1% (5.2% at 0.3, indirect
+  diffuse 3.3% in the same frames; `reflection_flicker`). What it costs: what
+  moves in a reflection seen by a still eye lags by up to `max_history`
+  frames (not measured). A fast history to clamp against, as NRD's anti-lag,
+  would see that and is not built.
+- **Layer**: the filtered rays below the limit, blending from three quarters
+  of it to the probes' light along the lobe's dominant direction, which
+  rougher surfaces take alone.
+- **Compositing**: the deferred lighting now applies the split sum
+  (`F0 * a + b`) to every layer, as it did to the probes (it applied the
+  roughness Fresnel to layers, too bright on rough surfaces).
+
+Cost scales with traced pixels (a ray, a material evaluation, a cache read
+each) and, in the denoiser, with internal pixels (48 bytes a pixel a view).
+Nothing scales with the scene.
+
+**Found measuring an emitter-lit scene in the editor** (a still view, the
+reflections on):
+
+- A viewport rested as soon as its camera stopped unless TSR was in the
+  graph, so GI, the cache and both denoisers froze half built. Passes now
+  say how many frames after a change their picture keeps improving
+  (`RenderPass::settling_frames`), and the host draws that many.
+- A re-traced reservoir scaled its sample by the ratio of the cache's light
+  at its hit now to then; a cell sampled while still nearly dark multiplied
+  it without bound. It now adds the difference, which cannot exceed what
+  the cache holds. How much of the flashing this was is not measured.
+- Flashes (round, soft, some larger than a cache cell) come from the
+  pixels' gather: alternating `quality` with equal warm-up, nine bursts
+  each, pixels flashing by more than 30 of 255 were 0.91% at `pixels_16`
+  (0.16 to 1.72) and 0.011% at `probes` (0.005 to 0.025), at the same mean
+  brightness. One ray a 4x4 block toward small bright emitters is a heavy
+  tail the reuse and the denoiser spread rather than remove; sampling the
+  emitters as lights (`.agents/EMISSIVE_LIGHTING_PLAN.md`, phases 1b to 4)
+  is the cure, not built. Single bursts vary several times over and a view
+  just rebuilt reads far calmer than a settled one, so only alternated,
+  averaged bursts compare builds.
+
+**Open.** Secondary and forward views and HLFS have no traced reflections; the
+screen-space trace's input (above); a mirror hit's own direct light sample; a
+blue-noise sampling texture; reflections of glass (rays pass through thin
+sheets without their tint); GPU cost not measured on a reference scene.

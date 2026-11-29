@@ -1105,6 +1105,14 @@ fn draw_fullscreen(
 // ── RenderPass impl ───────────────────────────────────────────────────────────
 
 impl RenderPass for TsrPass {
+    /// TSR accumulates history at about 4% a frame: three time constants
+    /// (about 75 frames) bring a moving view's softer history to its still
+    /// sharpness; after 32 frames the editor held a half-converged, blurred
+    /// frame.
+    fn settling_frames(&self) -> u32 {
+        90
+    }
+
     fn set_frame_inputs(&mut self, inputs: &helio_core::RenderFrameInputs<'_>) {
         self.xr_mode = inputs.xr_mode;
     }

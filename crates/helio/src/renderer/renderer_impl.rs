@@ -674,6 +674,12 @@ impl Renderer {
         self.scene_payloads.insert(contract, value);
     }
 
+    /// How many frames after the last change the graph's picture keeps
+    /// improving ([`helio_core::RenderPass::settling_frames`]).
+    pub fn settling_frames(&self) -> u32 {
+        self.graph.settling_frames()
+    }
+
     /// Whether a pass needs more frames to finish what it shows: a host
     /// that renders on demand keeps rendering while this holds.
     pub fn needs_frame(&self) -> bool {

@@ -755,8 +755,10 @@ fn size_descriptor(
 }
 
 /// Record a build of `blas` from `segments`. Pools without BLAS_INPUT are
-/// copied on the GPU into build inputs; `kept_indices` are earlier index
-/// copies to build from instead (a refit must keep its index buffer).
+/// copied on the GPU into build inputs, each distinct range once: a sectioned
+/// mesh's segments all index its whole vertex range, so a copy per segment
+/// would cost the mesh's vertices once per section. `kept_indices` are earlier
+/// index copies to build from instead (a refit must keep its index buffer).
 /// Returns the index copies, for a deforming BLAS to keep.
 fn record(
     device: &wgpu::Device,
@@ -765,18 +767,24 @@ fn record(
     segments: &[BlasSegment<'_>],
     kept_indices: Option<&[Option<wgpu::Buffer>]>,
 ) -> Vec<Option<wgpu::Buffer>> {
+    let mut copies: HashMap<(wgpu::Buffer, u64, u64), wgpu::Buffer> = HashMap::new();
     let mut copy_input = |source: &wgpu::Buffer, offset: u64, size: u64| {
         if source.usage().contains(wgpu::BufferUsages::BLAS_INPUT) {
             return None;
         }
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("BLAS pooled geometry build input"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::BLAS_INPUT,
-            mapped_at_creation: false,
-        });
-        encoder.copy_buffer_to_buffer(source, offset, &buffer, 0, size);
-        Some(buffer)
+        let copy = copies
+            .entry((source.clone(), offset, size))
+            .or_insert_with(|| {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("BLAS pooled geometry build input"),
+                    size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::BLAS_INPUT,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_buffer_to_buffer(source, offset, &buffer, 0, size);
+                buffer
+            });
+        Some(copy.clone())
     };
     let vertex_copies: Vec<_> = segments
         .iter()

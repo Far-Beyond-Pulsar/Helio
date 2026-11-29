@@ -1,0 +1,391 @@
+//!use helio_prelude
+//!use frame_history
+//!use frame_surface_stops
+//!use frame_surface
+//!use frame_bsdf
+//!use frame_denoise_irradiance
+// The denoiser's stages for a radiance signal (a specular lobe's sampled
+// directions; `helio_frame_api::denoise`, "Radiance"). Used for traced
+// reflections.
+//
+// 1. `temporal` (a pixel): this frame's estimate is the traced samples of the
+//    nearest 3x3 blocks, each taken into the pixel's own lobe: the weight is
+//    the pixel's lobe toward the sample's hit over the lobe it was drawn from
+//    (BRDF-weighted reuse), times the surface stops. It is folded into the
+//    pixel's history, read where the reflected image was: the virtual point
+//    behind the surface (the hit distance along the view ray, a planar
+//    reflector's mirror image) for smooth surfaces, the surface's own motion
+//    for rough ones. Where that history moved on screen it is held to the
+//    spread of this frame's samples (tightly where the lobe is narrow,
+//    loosely where it is wide) and a smooth surface's is kept short, so a
+//    reflection does not trail. Where it stands still neither happens: a
+//    frame's few samples of a small bright source mostly miss it and now and
+//    then hit, so a history held to them follows them (it flickered by 16% of
+//    the image a frame in a lamp-lit room, and came out darker).
+// 2. `spatial`, twice (a pixel): an a-trous 3x3 whose steps follow the lobe's
+//    width on screen at the hit's distance (none for a mirror), wider while
+//    the history is short, stopped by the surface, the roughness and the hit
+//    distance. Its second result is the output and the next frame's history.
+//
+// No weight depends on the radiance a sample carries.
+//
+// State: A Rgba16Float (radiance, history length; below 0: none), B
+// Rgba16Float (hit distance, 0, 0, 0).
+
+struct DenoiseParams {
+    inv_proj: mat4x4<f32>,
+    view_rotation: mat4x4<f32>,
+    proj_zw: vec4<f32>,
+    size: vec2<u32>,
+    traced: vec2<u32>,
+    side: u32,
+    frame: u32,
+    // Bit 1: the view has history from the previous frame.
+    flags: u32,
+    max_history: f32,
+    pixel_scale: f32,
+    _pad: vec3<u32>,
+}
+
+@group(0) @binding(0) var guide_depth: texture_2d<f32>;
+@group(0) @binding(1) var guide_normal: texture_2d<f32>;
+@group(0) @binding(2) var history_pixels: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> params: DenoiseParams;
+
+// temporal
+@group(1) @binding(0) var signal0: texture_2d<f32>;
+@group(1) @binding(1) var signal1: texture_2d<f32>;
+@group(1) @binding(2) var hist_a_in: texture_2d<f32>;
+@group(1) @binding(3) var hist_b_in: texture_2d<f32>;
+@group(1) @binding(4) var previous_depth: texture_2d<f32>;
+@group(1) @binding(5) var previous_normal: texture_2d<f32>;
+@group(1) @binding(6) var<uniform> reprojection: HistoryReprojection;
+@group(1) @binding(7) var temp_a_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(8) var temp_b_out: texture_storage_2d<rgba16float, write>;
+// spatial
+@group(1) @binding(9) var in_a: texture_2d<f32>;
+@group(1) @binding(10) var in_b: texture_2d<f32>;
+@group(1) @binding(11) var out_a: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(12) var out_b: texture_storage_2d<rgba16float, write>;
+// x: the iteration.
+@group(1) @binding(13) var<uniform> iteration: vec4<u32>;
+
+// A hit distance a half float cannot hold is a miss.
+const MISS: f32 = 65504.0;
+// The narrowest lobe neighbours' samples are weighed with: about a pixel's
+// own spread at half resolution, so a mirror takes its neighbours' rays too
+// instead of waiting for its own traced pixel.
+const REUSE_MIN_ALPHA: f32 = 0.02;
+// A neighbour's sample counts at most this many times one drawn from the
+// pixel's own lobe.
+const RATIO_LIMIT: f32 = 4.0;
+// A smooth surface's history while its reflection moves on screen: what it
+// reflects changes with every step of the eye, so it is kept short.
+const SMOOTH_MOVING_HISTORY: f32 = 8.0;
+// How far (pixels) history comes from before it counts as moving: under
+// MOVING_FROM it stands still (a camera's sub-pixel jitter), from MOVING_FULL
+// on it moves.
+const MOVING_FROM: f32 = 1.0;
+const MOVING_FULL: f32 = 3.0;
+// The spatial stage's widest step, in pixels.
+const MAX_STEP: f32 = 8.0;
+
+struct Guide {
+    // View-space position (the eye at the origin), view-space normal,
+    // frame-space normal, view depth, roughness.
+    x: vec3<f32>,
+    nv: vec3<f32>,
+    n: vec3<f32>,
+    depth: f32,
+    roughness: f32,
+    sky: bool,
+}
+
+fn view_point(q: vec2<i32>, vd: f32) -> vec3<f32> {
+    let z = params.proj_zw;
+    let d = (z.z - vd * z.x) / (z.w - vd * z.y);
+    let uv = (vec2<f32>(q) + 0.5) / vec2<f32>(params.size);
+    let v = params.inv_proj * vec4<f32>(helio_uv_to_ndc(uv), d, 1.0);
+    return v.xyz / v.w;
+}
+
+fn guide(p: vec2<i32>) -> Guide {
+    let q = clamp(p, vec2<i32>(0), vec2<i32>(params.size) - 1);
+    let vd = textureLoad(guide_depth, q, 0).r;
+    var g: Guide;
+    g.sky = vd <= 0.0;
+    if g.sky { return g; }
+    let guides = textureLoad(guide_normal, q, 0);
+    g.x = view_point(q, vd);
+    g.depth = vd;
+    g.n = normalize(guides.xyz);
+    g.nv = (params.view_rotation * vec4<f32>(g.n, 0.0)).xyz;
+    g.roughness = guides.w;
+    return g;
+}
+
+fn footprint(g: Guide) -> f32 {
+    return params.pixel_scale * g.depth;
+}
+
+fn finite4(v: vec4<f32>) -> vec4<f32> {
+    let exponent = bitcast<vec4<u32>>(v) & vec4<u32>(0x7f800000u);
+    return select(v, vec4<f32>(0.0), exponent == vec4<u32>(0x7f800000u));
+}
+
+fn lobe_alpha(roughness: f32) -> f32 {
+    return max(roughness * roughness, REUSE_MIN_ALPHA);
+}
+
+// The density `bsdf_sample`'s specular lobe at `g` gives view-space
+// direction `wi` (the visible normals' reflected directions).
+fn lobe_density(g: Guide, wi: vec3<f32>) -> f32 {
+    let v = -normalize(g.x);
+    let cos_v = clamp(dot(g.nv, v), 1e-4, 1.0);
+    let h = normalize(v + wi);
+    let cos_h = clamp(dot(g.nv, h), 0.0, 1.0);
+    if dot(g.nv, wi) <= 0.0 { return 0.0; }
+    let alpha = vec2<f32>(lobe_alpha(g.roughness));
+    let d = bsdf_ggx_d(vec3<f32>(sqrt(1.0 - cos_h * cos_h), 0.0, cos_h), alpha);
+    let g1 = 1.0 / (1.0 + bsdf_smith_lambda(vec3<f32>(sqrt(1.0 - cos_v * cos_v), 0.0, cos_v), alpha));
+    return g1 * d / (4.0 * cos_v);
+}
+
+// How alike two surfaces' lobes are, by roughness.
+fn roughness_weight(a: f32, b: f32) -> f32 {
+    return saturate(1.0 - abs(a - b) / (0.08 + 0.25 * min(a, b)));
+}
+
+struct Previous {
+    value: vec4<f32>,
+    hit: f32,
+    weight: f32,
+    // How far on screen (pixels) it came from.
+    travelled: f32,
+}
+
+// The history at previous-raster position `at` (pixels), from the bilinear
+// taps whose surface is `g`'s kind (normal, roughness): a reflection's
+// virtual image lands elsewhere on the same reflector.
+fn history_at(at: vec2<f32>, g: Guide) -> Previous {
+    let base = vec2<i32>(floor(at - 0.5));
+    let f = at - 0.5 - floor(at - 0.5);
+    var out = Previous(vec4<f32>(0.0), 0.0, 0.0, 0.0);
+    for (var k = 0u; k < 4u; k++) {
+        let o = vec2<i32>(i32(k & 1u), i32(k >> 1u));
+        let q = base + o;
+        if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.size)) { continue; }
+        let bilinear = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        let depth = textureLoad(previous_depth, q, 0).r;
+        let guides = textureLoad(previous_normal, q, 0);
+        if depth <= 0.0 || abs(depth - g.depth) > 0.5 * g.depth { continue; }
+        let alike = saturate((dot(normalize(guides.xyz), g.n) - 0.9) * 20.0) * roughness_weight(g.roughness, guides.w);
+        let a = finite4(textureLoad(hist_a_in, q, 0));
+        let w = bilinear * alike * select(0.0, 1.0, a.w > 0.0);
+        out.value += a * w;
+        out.hit += finite4(textureLoad(hist_b_in, q, 0)).x * w;
+        out.weight += w;
+    }
+    if out.weight > 1e-4 {
+        out.value /= out.weight;
+        out.hit /= out.weight;
+    }
+    return out;
+}
+
+// The history the surface's own motion finds: the frame's validated taps.
+fn surface_history(p: vec2<i32>) -> Previous {
+    let was = history_pixel(textureLoad(history_pixels, p, 0), vec2<u32>(p));
+    var out = Previous(vec4<f32>(0.0), 0.0, 0.0, length(was.previous - (vec2<f32>(p) + 0.5)));
+    if (was.flags & HISTORY_PIXEL_HAS_PREVIOUS) == 0u { return out; }
+    let taps = history_taps(was);
+    for (var k = 0u; k < 4u; k++) {
+        let w = taps.weights[k];
+        let q = history_tap(taps, k);
+        if w <= 0.0 || any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.size)) { continue; }
+        let a = finite4(textureLoad(hist_a_in, q, 0));
+        if a.w <= 0.0 { continue; }
+        out.value += a * w;
+        out.hit += finite4(textureLoad(hist_b_in, q, 0)).x * w;
+        out.weight += w;
+    }
+    if out.weight > 1e-4 {
+        out.value /= out.weight;
+        out.hit /= out.weight;
+    }
+    return out;
+}
+
+@compute @workgroup_size(8, 8)
+fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = vec2<i32>(id.xy);
+    if any(id.xy >= params.size) { return; }
+    let g = guide(p);
+    if g.sky {
+        textureStore(temp_a_out, p, vec4<f32>(0.0, 0.0, 0.0, -1.0));
+        textureStore(temp_b_out, p, vec4<f32>(0.0));
+        return;
+    }
+    // This frame's estimate.
+    let side = params.side;
+    let block = p / i32(side);
+    var sum = vec3<f32>(0.0);
+    var square = vec3<f32>(0.0);
+    var weights = 0.0;
+    var count = 0u;
+    var hit = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let b = block + vec2<i32>(x, y);
+            if any(b < vec2<i32>(0)) || any(b >= vec2<i32>(params.traced)) { continue; }
+            let sample = finite4(textureLoad(signal0, b, 0));
+            if sample.w < 0.0 { continue; }
+            let q = vec2<i32>(denoise_traced_pixel(vec2<u32>(b), params.frame, side, params.size));
+            let theirs = guide(q);
+            if theirs.sky { continue; }
+            let direction = (params.view_rotation * vec4<f32>(finite4(textureLoad(signal1, b, 0)).xyz, 0.0)).xyz;
+            // What the sample met, seen from this pixel (a miss: the same
+            // direction from anywhere).
+            var toward = direction;
+            if sample.w < MISS { toward = normalize(theirs.x + direction * sample.w - g.x); }
+            let drawn = lobe_density(theirs, direction);
+            if drawn <= 0.0 { continue; }
+            let ratio = min(lobe_density(g, toward) / drawn, RATIO_LIMIT);
+            let w = ratio * surface_stops_weight(g.x, g.nv, theirs.x, theirs.nv, footprint(g))
+                * roughness_weight(g.roughness, theirs.roughness);
+            if w <= 0.0 { continue; }
+            sum += sample.rgb * w;
+            square += sample.rgb * sample.rgb * w;
+            hit += min(sample.w, MISS) * w;
+            weights += w;
+            count += 1u;
+        }
+    }
+    let fresh = weights > 1e-3;
+    let current = sum / max(weights, 1e-6);
+    let current_hit = hit / max(weights, 1e-6);
+
+    var previous = Previous(vec4<f32>(0.0), 0.0, 0.0, 0.0);
+    if (params.flags & 2u) != 0u {
+        let surface = surface_history(p);
+        var image = Previous(vec4<f32>(0.0), 0.0, 0.0, 0.0);
+        let smooth_share = 1.0 - smoothstep(0.2, 0.5, g.roughness);
+        let reflected_at = select(surface.hit, current_hit, fresh);
+        if smooth_share > 0.0 && reflected_at > 0.0 && reprojection.info.x != 0u {
+            // The reflected image: the hit's distance further along the
+            // view ray.
+            let virtual_point = g.x * (1.0 + reflected_at / max(length(g.x), 1e-4));
+            let z = params.proj_zw;
+            let vd = -virtual_point.z;
+            let depth = (z.z - vd * z.x) / (z.w - vd * z.y);
+            let uv = (vec2<f32>(p) + 0.5) / vec2<f32>(params.size);
+            let was = history_reproject(reprojection, uv, depth);
+            if was.z > 0.0 {
+                image = history_at(was.xy * vec2<f32>(params.size), g);
+                image.travelled = length((was.xy - uv) * vec2<f32>(params.size));
+            }
+        }
+        let image_share = smooth_share * saturate(image.weight * 4.0);
+        let surface_share = (1.0 - image_share) * saturate(surface.weight * 4.0);
+        let shares = image_share + surface_share;
+        if shares > 1e-4 {
+            previous.value = (image.value * image_share + surface.value * surface_share) / shares;
+            previous.hit = (image.hit * image_share + surface.hit * surface_share) / shares;
+            previous.weight = saturate(shares);
+            previous.travelled = (image.travelled * image_share + surface.travelled * surface_share) / shares;
+        }
+    }
+
+    var radiance = previous.value.rgb;
+    let had = previous.weight > 0.0;
+    var length_before = select(0.0, previous.value.w, had);
+    let moving = smoothstep(MOVING_FROM, MOVING_FULL, previous.travelled);
+    if had && fresh && count >= 3u && moving > 0.0 {
+        // Held to this frame's spread.
+        let variance = max(square / weights - current * current, vec3<f32>(0.0));
+        let gamma = mix(1.0, 6.0, smoothstep(0.05, 0.4, g.roughness));
+        let reach = gamma * sqrt(variance) + 0.02 * current;
+        let held = clamp(radiance, current - reach, current + reach);
+        // A history that had to move keeps less of its length.
+        let pulled = moving * length(held - radiance) / (length(radiance) + length(current) + 1e-4);
+        radiance = mix(radiance, held, moving);
+        length_before *= 1.0 - saturate(pulled);
+    }
+    let smooth_longest = mix(params.max_history, min(SMOOTH_MOVING_HISTORY, params.max_history), moving);
+    let longest = mix(smooth_longest, params.max_history, smoothstep(0.05, 0.35, g.roughness));
+    var accumulated = min(length_before, longest);
+    var hit_kept = previous.hit;
+    if fresh {
+        accumulated = min(length_before + 1.0, longest);
+        let blend = 1.0 / max(accumulated, 1.0);
+        radiance = mix(radiance, current, blend);
+        hit_kept = select(current_hit, mix(previous.hit, current_hit, max(blend, 0.25)), had);
+    }
+    textureStore(temp_a_out, p, vec4<f32>(radiance, select(-1.0, max(accumulated, 1.0), had || fresh)));
+    textureStore(temp_b_out, p, vec4<f32>(min(hit_kept, MISS), 0.0, 0.0, 0.0));
+}
+
+@compute @workgroup_size(8, 8)
+fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = vec2<i32>(id.xy);
+    if any(id.xy >= params.size) { return; }
+    let a = textureLoad(in_a, p, 0);
+    let b = textureLoad(in_b, p, 0);
+    let g = guide(p);
+    if g.sky {
+        textureStore(out_a, p, a);
+        textureStore(out_b, p, b);
+        return;
+    }
+    // The lobe's width on screen: its spread over the hit's distance, seen
+    // at the reflected image's.
+    let hit = min(max(b.x, 0.0), 1.0e4);
+    let alpha = g.roughness * g.roughness;
+    var radius = hit * alpha / (params.pixel_scale * (g.depth + hit) + 1e-6);
+    // Short histories reach further, in proportion to how rough the lobe is.
+    let young = sqrt(DENOISE_SETTLED_SAMPLES / max(a.w, 1.0)) - 1.0;
+    radius = max(radius, 2.0 * young * saturate(g.roughness * 5.0));
+    // A pixel with no light yet takes its neighbours'.
+    if a.w <= 0.0 { radius = MAX_STEP; }
+    radius = min(radius, 2.0 * MAX_STEP);
+    // The first iteration steps half as far as the second.
+    let step = i32(round(radius * select(0.5, 0.25, iteration.x == 0u)));
+    if step < 1 {
+        textureStore(out_a, p, a);
+        textureStore(out_b, p, b);
+        return;
+    }
+    let own = select(0.0, 1.0, a.w > 0.0);
+    var sum = a.rgb * own;
+    var lengths = max(a.w, 0.0) * own;
+    var weights = own;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            if x == 0 && y == 0 { continue; }
+            let q = p + vec2<i32>(x, y) * step;
+            if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.size)) { continue; }
+            let other = textureLoad(in_a, q, 0);
+            if other.w <= 0.0 { continue; }
+            let there = guide(q);
+            if there.sky { continue; }
+            let other_hit = textureLoad(in_b, q, 0).x;
+            // 1/2 a step of the B-spline a ring.
+            let ring = (2.0 - f32(abs(x))) * (2.0 - f32(abs(y))) / 4.0;
+            let w = ring * surface_stops_weight(g.x, g.nv, there.x, there.nv, footprint(g))
+                * roughness_weight(g.roughness, there.roughness)
+                * saturate(1.0 - abs(other_hit - b.x) / (0.5 * b.x + 4.0 * footprint(g) + select(0.0, 1.0e6, a.w <= 0.0)));
+            sum += other.rgb * w;
+            lengths += other.w * w;
+            weights += w;
+        }
+    }
+    if weights <= 1e-5 {
+        textureStore(out_a, p, a);
+        textureStore(out_b, p, b);
+        return;
+    }
+    // The pixel keeps its own length; one without light takes the mean.
+    let samples = select(lengths / weights, a.w, a.w > 0.0);
+    textureStore(out_a, p, vec4<f32>(sum / weights, samples));
+    textureStore(out_b, p, b);
+}

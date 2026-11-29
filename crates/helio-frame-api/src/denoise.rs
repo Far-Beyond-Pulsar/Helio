@@ -1,5 +1,5 @@
 //! The frame's denoiser contract: one way for every noisy signal (the
-//! pixels' indirect diffuse now; reflections in r4, visibility in r5) to be
+//! pixels' indirect diffuse and traced reflections; visibility in r5) to be
 //! filtered, by whichever denoiser the frame has (`docs/architecture/
 //! rendering.md`, section 5).
 //!
@@ -13,7 +13,7 @@
 //! signal passes through: [`Filtered`] names the producer's own inputs, at
 //! their traced resolution, so a producer needs no denoiser to build.
 //!
-//! **Irradiance** ([`SignalKind::Irradiance`], the only kind built): the
+//! **Irradiance** ([`SignalKind::Irradiance`]): the
 //! light arriving at a surface from its hemisphere, as first-order harmonics
 //! of its luminance and two chroma terms. A sample of incident light gives
 //! `c = L cos / pdf` (an unbiased irradiance estimate at the traced normal
@@ -70,6 +70,30 @@
 //! [`traced_offset`] / `denoise_traced_offset(block, frame, side)`, frame
 //! being the frame number (`PassContext::frame_num`, truncated).
 //!
+//! **Radiance** ([`SignalKind::Radiance`]): the light arriving along one
+//! sampled direction of a surface's specular lobe (a reflection ray), before
+//! Fresnel. The producer draws the direction from the GGX visible normals of
+//! the pixel's roughness (`bsdf_sample_visible_normal`) and writes, a traced
+//! pixel:
+//!
+//! | input | format | x | y | z | w |
+//! |---|---|---|---|---|---|
+//! | 0 | `Rgba16Float` | radiance r | g | b | hit distance (m; [`RADIANCE_MISS`]: nothing met; below 0: no sample) |
+//! | 1 | `Rgba16Float` | direction x (frame space, unit) | y | z | 0 |
+//!
+//! The direction lets the denoiser take a neighbour's sample into a pixel's
+//! own lobe (BRDF-weighted reuse, as Stachowiak's "Stochastic Screen-Space
+//! Reflections", SIGGRAPH 2015): the weight is the pixel's lobe toward that
+//! sample over the lobe it was drawn from, which holds nothing of the light.
+//! Its output, at the internal resolution:
+//!
+//! | output | format | x | y | z | w |
+//! |---|---|---|---|---|---|
+//! | 0 | `Rgba16Float` | radiance r | g | b | the samples' worth behind it (below 0: no light yet) |
+//! | 1 | `Rgba16Float` | hit distance (m) | 0 | 0 | 0 |
+//!
+//! A pass-through signal's radiance is input 0 at the pixel's block.
+//!
 //! What a later kind adds: a [`SignalKind`] variant with its two tables and
 //! its snippet; [`Signal`], [`filter`] and the registration stay.
 
@@ -106,7 +130,14 @@ pub enum SignalKind {
     /// Irradiance as first-order harmonics of luminance and two chroma terms
     /// (module docs).
     Irradiance,
+    /// The radiance along a sampled direction of a specular lobe (module
+    /// docs).
+    Radiance,
 }
+
+/// A radiance sample's hit distance where its ray met nothing: the largest a
+/// half float holds.
+pub const RADIANCE_MISS: f32 = 65504.0;
 
 /// How many internal pixels one traced sample stands for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -218,6 +249,14 @@ impl Signal {
         }
     }
 
+    /// A radiance signal `name` traced at one pixel of each `block`.
+    pub fn radiance(name: &'static str, block: TraceBlock) -> Self {
+        Self {
+            kind: SignalKind::Radiance,
+            ..Self::irradiance(name, block)
+        }
+    }
+
     /// The signal with a producer's confidence ([`Self::confidence`]).
     pub fn with_confidence(mut self) -> Self {
         self.confidence = true;
@@ -234,7 +273,7 @@ impl Signal {
     /// The format of input `i` and output `i`.
     pub fn format(&self, _i: usize) -> ResourceFormat {
         match self.kind {
-            SignalKind::Irradiance => ResourceFormat::Rgba16Float,
+            SignalKind::Irradiance | SignalKind::Radiance => ResourceFormat::Rgba16Float,
         }
     }
 }

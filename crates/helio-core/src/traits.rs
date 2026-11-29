@@ -740,6 +740,15 @@ pub trait RenderPass: AsAny + MaybeSend + MaybeSync {
         false
     }
 
+    /// How many frames after the last change (the camera, the scene, a
+    /// setting) the pass's picture keeps improving: a temporal accumulation's
+    /// history, a cache lit a budget a frame. A host that renders on demand
+    /// draws at least this many after activity stops, the largest any pass
+    /// asks. 0 (the default): a frame's picture is already final.
+    fn settling_frames(&self) -> u32 {
+        0
+    }
+
     /// One line on the pass's state for a host's diagnostics log, if it
     /// keeps any (residency, timings).
     fn diagnostics(&self) -> Option<String> {
