@@ -4,15 +4,15 @@
 //! library holds. A binary or plugin library that links it (`use helio_dylib as _;`) gets those
 //! crates from this library, so Helio's process-wide state (`helio_core::runtime::Shared`, the
 //! shader registry, the pipeline caches, the task host) exists once per process. `wgpu` comes
-//! from `wgpui_dylib`, SceneDB from `scenedb_dylib`, the profiler from `profiling_dylib`.
+//! from `wgpui_dylib`, SceneDB from `scenedb_api`, the profiler from `profiling_api`.
 //!
 //! Plugin-owned render features and passes (`plugins/vendor/*/feature`) stay in their plugin's
 //! library: Helio knows no object kind.
 
 // Linked, not just depended on: a crate this library shares with another shared library must
 // come from that library, or it would be in both (rustc: "only shows up once").
-use profiling_dylib as _;
-use scenedb_dylib as _;
+use profiling_api as _;
+use scenedb_api as _;
 use wgpui_dylib as _;
 
 pub use helio;
