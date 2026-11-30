@@ -7997,9 +7997,9 @@ using every new function.
 
 **Verified** (release, RTX 3060, the machine shared with steps 0 and 2):
 frame-api unit 43 and layout 8, Helio's WGSL validation sweep, the
-reference's GPU tests 3, the meshes' tracer 16 (`a_hit_s_surface...` among
-them) and lib 6, GI lib 23, `probes` 16, `radiance_cache` 10, `pixel_gather`
-7, `reflections` 3, `reflection_flicker` 1, `mesh_gi_graph` 2,
+reference's GPU tests 3, the meshes' tracer 16 and its lib 6, GI lib
+23, `probes` 16, `radiance_cache` 10, `pixel_gather` 7, `reflections` 3,
+`reflection_flicker` 1, `mesh_gi_graph` 2,
 `vg_ray_proxies` 4, the voxel plugin's lib 45, `voxel_pass_graph` 14,
 `volumes` 9, `clouds` 6, `presets`, `foliage_on_voxels`, `wide_products`,
 `wgsl`, `chunks` 58 of 59 (the failure, `edited_chunks_come_back_by_copy`,
