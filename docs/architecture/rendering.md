@@ -7918,3 +7918,22 @@ wind phase and placement unit, the object batch's sort and membership
 hashes, the voxel world's noise (CPU/GPU parity), the debug colours, the
 corona's and the lens's dither, the deferred lighting's PCF rotation (its
 closed form is step 10's).
+
+**Verified** (release, RTX 3060, the machine shared with step 0's session):
+the regression gate passes, 6 of 6 cases, every image within its stored
+noise (no sequence changed): `gi_outdoor_default` lit `tile_max` 0.0011
+(<= 0.0039), voxel_craft pose 0 0.0021 (<= 0.0039), pose 12 10.0 speckle
+pixels a frame (9.86 stored, max 20) and `tile_max` 0.0022 (<= 0.0063), the
+editor planet lit / indirect `tile_max` 0.0046 / 0.0036 (<= 0.012), the
+Earth flight 0.00085, the Moon flight 0.0038 (<= 0.0039; its difference
+image is unstructured noise). The frame-api layout and WGSL tests, Helio's
+WGSL validation sweep, the frame-api GPU suites (BSDF, surface, radiance
+cache), the reference's and the denoiser's GPU tests, the sampling GPU
+test, GI's suites (lib 23, `probes` 16, `radiance_cache` 10, `pixel_gather`
+7, `reflections` 3, `reflection_flicker` 1, `mesh_gi_graph` 2,
+`vg_ray_proxies` 4), the sampler's, the meshes' tracer's, foliage's,
+water's and the sky's tests, `one_owner`, the layer gate. Helio's own
+workspace does not resolve on this machine (its SceneDB and profiler git
+pins need crates only Pulsar's patches provide), and Pulsar resolves no dev
+dependency of the Helio crates, so their integration tests ran from a
+scratch Pulsar member that includes the test files unchanged (not kept).
