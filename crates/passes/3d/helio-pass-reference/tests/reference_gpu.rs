@@ -139,6 +139,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 const SAMPLER: &str = r#"//!use frame_ray_stream
+//!use frame_hash
 //!use frame_light_samples
 struct Scene { lo: vec4<f32>, hi: vec4<f32>, albedo: vec4<f32>, emission: vec4<f32>, point: vec4<f32>, range: vec4<f32>, sun: vec4<f32> }
 @group(0) @binding(0) var<storage, read> header: RayStreamHeader;
@@ -203,6 +204,7 @@ impl TestPass {
             name,
             source,
             &[
+                helio_frame_api::sampling::HASH_SNIPPET,
                 stream::SNIPPET,
                 stream::SURFACE_SNIPPET,
                 helio_frame_api::gbuffer::SURFACE_SNIPPET,

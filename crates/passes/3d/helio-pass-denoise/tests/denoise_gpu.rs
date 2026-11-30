@@ -11,6 +11,7 @@ mod support;
 use glam::{DVec2, DVec3};
 use helio_frame_api::denoise::{self, Signal, TraceBlock};
 use helio_frame_api::history;
+use helio_frame_api::sampling::hash;
 use helio_pass_denoise::{DenoisePass, DenoiseSettings};
 use support::{Fixture, Quad, Scene, View};
 
@@ -131,15 +132,13 @@ fn factors(noise: Noise, traced: [u32; 2], frame: u32) -> Vec<f64> {
     out
 }
 
-/// A uniform in [0, 1) from `a` and `b` (PCG).
+/// A uniform in [0, 1) from `a` and `b`: the frame's hash of a mix of both.
 fn random(a: u32, b: u32) -> f64 {
-    let mut s = a
+    let mix = a
         .wrapping_mul(747_796_405)
         .wrapping_add(b.wrapping_mul(2_891_336_453))
         ^ 0x9e37_79b9;
-    s = s.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
-    let word = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277_803_737);
-    f64::from((word >> 22) ^ word) / 4_294_967_296.0
+    f64::from(hash(mix)) / 4_294_967_296.0
 }
 
 impl Producer {

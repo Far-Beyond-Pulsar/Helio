@@ -3,6 +3,7 @@
 //!use frame_surface_stops
 //!use frame_surface_seen
 //!use frame_denoise_irradiance
+//!use frame_hash
 // The denoiser's stages for an irradiance signal (lib.rs documents them and
 // where each constant comes from). Light is spread where the information is,
 // per traced sample; only what needs a pixel's own geometry runs per pixel:
@@ -223,13 +224,6 @@ fn finite4(v: vec4<f32>) -> vec4<f32> {
     return select(v, vec4<f32>(0.0), exponent == vec4<u32>(0x7f800000u));
 }
 
-// A hash of `v` (PCG).
-fn pcg(v: u32) -> u32 {
-    let s = v * 747796405u + 2891336453u;
-    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
-    return (w >> 22u) ^ w;
-}
-
 // `v` as a half float, rounded up with probability `u` of its distance from
 // the half below: the stored value's mean is `v` whatever rounding the
 // hardware's conversion uses (it receives a value a half holds exactly).
@@ -257,7 +251,7 @@ fn half_unbiased(v: f32, u: f32) -> f32 {
 // (a rounding probability resolved to 1/256 of a step: a bias under 2^-19
 // of the value).
 fn half4(v: vec4<f32>, p: vec2<i32>, stream: u32) -> vec4<f32> {
-    let h = pcg((u32(p.y) * params.size.x + u32(p.x)) ^ pcg(params.frame * 4u + stream));
+    let h = frame_hash((u32(p.y) * params.size.x + u32(p.x)) ^ frame_hash(params.frame * 4u + stream));
     let u = (vec4<f32>(vec4<u32>(h, h >> 8u, h >> 16u, h >> 24u) & vec4<u32>(255u)) + 0.5) / 256.0;
     return vec4<f32>(half_unbiased(v.x, u.x), half_unbiased(v.y, u.y), half_unbiased(v.z, u.z),
         half_unbiased(v.w, u.w));

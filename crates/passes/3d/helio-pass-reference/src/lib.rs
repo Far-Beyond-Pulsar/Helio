@@ -170,7 +170,8 @@ impl ReferenceSettings {
 }
 
 /// The snippets `reference.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
+    helio_frame_api::sampling::HASH_SNIPPET,
     stream::SNIPPET,
     stream::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::SURFACE_SNIPPET,

@@ -26,6 +26,7 @@
 //! standard errors of each estimate, from the samples' spread.
 
 use helio_frame_api::gbuffer::{BSDF_SNIPPET, SURFACE_SNIPPET};
+use helio_frame_api::sampling::HASH_SNIPPET;
 
 const THREADS: u32 = 64 * 64;
 const SAMPLES: u32 = 512;
@@ -38,14 +39,13 @@ const VIEWS: u32 = 4;
 /// uniform estimate, and `bsdf_diffuse_reflectance` (luminance).
 const STATS: usize = 10;
 
-const KERNEL: &str = r#"//!use frame_surface
+const KERNEL: &str = r#"//!use frame_hash
+//!use frame_surface
 //!use frame_bsdf
 @group(0) @binding(0) var<storage, read_write> out: array<f32>;
 
 fn h(x: u32) -> f32 {
-    var v = x * 747796405u + 2891336453u;
-    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
-    return f32(((v >> 22u) ^ v) >> 8u) / 16777216.0;
+    return frame_unit(frame_hash(x));
 }
 
 fn luminance(c: vec3<f32>) -> f32 {
@@ -151,7 +151,8 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
 }
 
 fn run(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<f32> {
-    let source = helio_core::shader::resolve_with(KERNEL, &[SURFACE_SNIPPET, BSDF_SNIPPET]);
+    let source =
+        helio_core::shader::resolve_with(KERNEL, &[HASH_SNIPPET, SURFACE_SNIPPET, BSDF_SNIPPET]);
     #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,

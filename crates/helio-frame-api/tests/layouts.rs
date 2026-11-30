@@ -167,6 +167,7 @@ fn the_light_sample_rows_have_their_contract_sizes() {
     use helio_frame_api::rays::stream::SNIPPET as STREAM;
     let source = helio_core::shader::resolve_with(
         "//!use frame_ray_stream
+         //!use frame_hash
          //!use frame_light_samples
          @group(0) @binding(0) var<storage, read> header: RayStreamHeader;
          @group(0) @binding(1) var<storage, read> queries: array<LightQuery>;
@@ -200,7 +201,7 @@ fn the_light_sample_rows_have_their_contract_sizes() {
              samples[id.x] = out;
          }
 ",
-        &[STREAM, SNIPPET],
+        &[STREAM, helio_frame_api::sampling::HASH_SNIPPET, SNIPPET],
     );
     assert_eq!(struct_size(&source, "LightQuery"), LightQuery::BYTES);
     assert_eq!(struct_size(&source, "LightSample"), LightSample::BYTES);
@@ -294,4 +295,50 @@ fn the_history_and_denoise_contracts_have_their_sizes() {
         struct_size(&source, "HistoryReprojection"),
         HistoryReprojection::BYTES
     );
+}
+
+/// The sampling snippets' constants are the contract's, and a shader that
+/// binds the masks under the snippet's names validates with every function
+/// of both.
+#[test]
+fn the_sampling_masks_have_their_contract_sizes() {
+    use helio_frame_api::sampling::{FRAMES, HASH_SNIPPET, SIZE, SNIPPET, VERSION};
+    let constant = |name: &str| -> u32 {
+        let line = SNIPPET
+            .source
+            .lines()
+            .find(|l| l.starts_with(&format!("const {name}: u32 = ")))
+            .unwrap_or_else(|| panic!("no `{name}`"));
+        line.split('=')
+            .nth(1)
+            .unwrap()
+            .trim()
+            .trim_end_matches(';')
+            .trim_end_matches('u')
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(constant("FRAME_SAMPLING_SIZE"), SIZE);
+    assert_eq!(constant("FRAME_SAMPLING_FRAMES"), FRAMES);
+    assert_eq!(constant("FRAME_SAMPLING_VERSION"), VERSION);
+    validate(&helio_core::shader::resolve_with(
+        "//!use frame_hash\n//!use frame_sampling\n\
+         @group(0) @binding(0) var frame_sampling_scalar: texture_2d_array<u32>;\n\
+         @group(0) @binding(1) var frame_sampling_vec2: texture_2d_array<u32>;\n\
+         @group(0) @binding(2) var<storage, read_write> out: array<vec4<f32>>;\n\
+         @compute @workgroup_size(64)\n\
+         fn main(@builtin(global_invocation_id) id: vec3<u32>) {\n\
+             let h = frame_hash(id.x) ^ frame_hash2(id.xy).x ^ frame_hash3(id).y ^ frame_hash4(id.xyzx).w;\n\
+             out[id.x] = vec4<f32>(frame_sample1(id.xy, id.z, 0u), frame_sample2(id.xy, id.z, 1u), frame_unit(h));\n\
+         }\n",
+        &[HASH_SNIPPET, SNIPPET],
+    ));
+    // The hash alone needs no binding.
+    validate(&helio_core::shader::resolve_with(
+        "//!use frame_hash\n\
+         @group(0) @binding(0) var<storage, read_write> out: array<u32>;\n\
+         @compute @workgroup_size(64)\n\
+         fn main(@builtin(global_invocation_id) id: vec3<u32>) { out[id.x] = frame_hash(id.x); }\n",
+        &[HASH_SNIPPET],
+    ));
 }

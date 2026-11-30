@@ -7801,7 +7801,9 @@ closed form's composite (10 after 6).
 - **STBN's license**: NVIDIA's masks are published with their SDK; whether
   their license allows committing them to a public repository is not
   settled here. Generating ours (void-and-cluster over space and time) is a
-  day's tool and avoids the question.
+  day's tool and avoids the question. Settled in step 1: the masks are
+  ours (`helio-sampling-gen`, "As built: step 1" below); no third party's
+  mask is in the repositories.
 - **Media and probes' readers losing sampled emitters** (part 4). Settle
   with the volumes track's owner in step 7: drop or keep by whether a
   media reader of probes is in the graph.
@@ -7817,3 +7819,102 @@ closed form's composite (10 after 6).
   r6. They gain the terrain's sun shadow in step 10: the closed form reads
   the lights' sun occlusion contract (the terrain's pages), which the
   forward function does not read today.
+
+### As built: step 1, the sampling contract
+
+Pulsar-Native, Helio and the GI, meshes, foliage, lights, water and sky
+plugins on `render/r6-s1`.
+
+**The contract** (`helio_frame_api::sampling`, the frame's, so no plugin is
+needed for it):
+
+- `//!use frame_hash` (`HASH_SNIPPET`, `shaders/frame_hash.wgsl`):
+  `frame_hash`, the PCG output permutation every pass used, and its 2-, 3-
+  and 4-dimensional forms `frame_hash2`, `frame_hash3`, `frame_hash4`
+  (pcg2d/3d/4d, Jarzynski and Olano, JCGT 2020), and `frame_unit` (a hash's
+  top 24 bits in [0, 1)). The multi-dimensional forms are the frame's
+  because two plugins (water's spectrum, the clouds' noise and weather) used
+  them: one owner for the family, the same values. CPU mirrors `hash`,
+  `hash2`, `hash3`, `hash4`, `unit`. The hash needs no binding, so a shader
+  that only hashes includes nothing else.
+- `//!use frame_sampling` (`SNIPPET`, `shaders/frame_sampling.wgsl`, with
+  `frame_hash`): `frame_sample1(pixel, frame, dimension)` (scalar mask) and
+  `frame_sample2(...)` (vec2 mask, its two numbers stratified together),
+  values `(b + 0.5) / 256`, never 0 or 1. A dimension reads the masks at a
+  toroidal offset in x, y and the frame (`frame_sampling_texel`: the offset
+  is `frame_hash3(dimension, frame / 64, VERSION)`), so the offsets also move
+  every 64 frames and no pixel repeats its sequence. Keys `SCALAR`
+  (`frame_sampling_scalar`, `R8Uint`) and `VECTOR` (`frame_sampling_vec2`,
+  `Rg8Uint`), 2D arrays of 64 layers of 128 x 128; `SIZE`, `FRAMES`,
+  `VERSION` (1), byte counts and layout (layer-major, x fastest) in Rust,
+  the same constants in the snippet, checked by `tests/layouts.rs`.
+- Publishing: `sampling::request(build)` while a reader's graph builds (the
+  first reader adds the publisher's pass, as `history::request` does);
+  `sampling::bound(registry)` at execution returns both views or names the
+  missing one. No stand-in: a mask of constants would sample one number
+  everywhere, so a graph without the spine fails to build (`request` errors)
+  and a shader that uses the snippet without binding the masks does not
+  compile. The spine registers the publisher (`helio-spine` `sampling`): the
+  two textures are made once a device and shared by every graph on it (each
+  view, each capture); a frame costs two bindings. No reader binds them yet
+  (the direct pass, step 6), so no pass list changed.
+
+**The masks are ours.** `helio-sampling-gen` (a host-layer Helio tool, std
+only) generates them from a fixed seed: the scalar mask by void-and-cluster
+with Wolfe et al.'s spatiotemporal energy (a Gaussian of 1.9 texels over the
+set texels of a frame plus one of 1.9 frames over the same texel's other
+frames, cut at 6), every frame taking one rank a step so each frame is
+exactly uniform (64 texels a level); the vec2 mask, which has no rank order,
+by Georgiev and Fajardo's swap optimisation over the same neighbourhoods
+(energy `w exp(-|dv|)`), each frame one jittered point of every cell of a
+128 x 128 grid, so each frame is exactly stratified. The committed asset is
+the form the spine uploads (`helio-spine/assets/frame_sampling_scalar.bin`,
+1 MiB, and `frame_sampling_vec2.bin`, 2 MiB: 3 MiB, not the 2 MiB part 7
+estimated, which counted one byte a texel for both). Committed rather than
+generated at start-up: the vec2 optimisation takes about 4 minutes in a
+release build (the scalar about 1), which no renderer start can pay, and a
+committed mask makes every build sample the same numbers.
+
+Measured low-band power (frequencies up to an eighth of the sampling rate,
+white noise 1): scalar 0.0013 in space, 0.039 in time; vec2 0.044 and 0.216
+in space and time, each channel. The vec2 mask's temporal figure is the
+weakest: the swap optimiser converges slowly in time (0.30 at 24 swaps a
+texel on a small mask, 0.21 at 96); raising the temporal weight trades space
+for time (at three times, 0.07 / 0.17), so the equal weights stay.
+
+**Checked so it cannot rot**: `helio-spine` `tests/sampling_gpu.rs`: the
+committed masks' frames are uniform (scalar) and stratified (vec2), and
+their low-band power is under 0.01 / 0.1 (scalar, space / time) and 0.1 /
+0.3 (vec2); `the_committed_masks_are_the_generators` (ignored: minutes)
+regenerates both and compares the bytes; the generator's own tests generate
+a small mask twice (deterministic), check uniformity, stratification and the
+spectra.
+
+**Every copy of the hash** is gone, each replaced by the frame's function
+with the same values (no reader changed its sequence): the lights'
+`light_hash` (`light_samples.wgsl`, the frame's own snippet), the reference
+tracer's `hash` (white noise, now `frame_hash`), the denoiser's `pcg`, GI's
+`gi_hash` (`gi_rays.wgsl`; GI keeps its R2 sequence), the meshes' tracer's
+`hash` (`mesh_rays.wgsl`), foliage's `foliage_hash` and `foliage_unit`
+(`foliage_common.wgsl`) and the CPU `foliage_hash` (place `reference.rs`)
+with its gbuffer wrapper, water's `pcg2d` (`ocean_init.wgsl`), the clouds'
+`pcg3d` (`cloud_noise.wgsl`) and the weather's pcg4d (`cloud_planet_weather.wgsl`
+`hash4`), and the tests' private copies (frame-api `bsdf_gpu`, `surface_gpu`,
+`radiance_cache_gpu`, the sampler's and the denoiser's GPU tests).
+
+`one_owner` did not catch these (it matched names, and its `exceptions.txt`
+held no hash line): it now also reports a WGSL function holding every large
+constant (at least 2^16) of another owner's snippet function that has three
+or more, which is how a hash is told apart whatever its name or spelling
+(PCG's three multipliers), and it leaves out the libraries a plugin vendors
+as their own workspaces (`plugins/vendor/<kind>/vendor/`: the bake plugin's
+Nebula, which links no frame and keeps its own PCG).
+
+**Not the PCG, so not replaced**: HLFS's `hash_u32` (`lights/feature/hlfs`
+`common.wgsl`) is lowbias32, not the PCG; replacing it would change HLFS's
+sequence, and it goes with HLFS in step 6. Other integer hashes with other
+purposes stay theirs: the radiance cache's key mix (the frame's), foliage's
+wind phase and placement unit, the object batch's sort and membership
+hashes, the voxel world's noise (CPU/GPU parity), the debug colours, the
+corona's and the lens's dither, the deferred lighting's PCF rotation (its
+closed form is step 10's).

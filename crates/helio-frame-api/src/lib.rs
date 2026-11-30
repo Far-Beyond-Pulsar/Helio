@@ -30,6 +30,9 @@
 //!   kind of light's sampler answers; and [`rays::radiance_cache`], the
 //!   irradiance arriving at surface cells, read by every ray that needs a lit
 //!   hit.
+//! - [`sampling`]: how a pass draws random numbers: the one hash
+//!   (`frame_hash`) and the spatiotemporal blue-noise masks the spine
+//!   publishes for every view (`frame_sample1`, `frame_sample2`).
 //! - [`static_names`]: the read lists of a pass whose reads are what a
 //!   publisher named (media, the sun's transmittance).
 //! - [`host_input`]: resources a host supplies every frame, declared by the
@@ -48,6 +51,7 @@ pub mod lighting;
 pub mod media;
 mod phase;
 pub mod rays;
+pub mod sampling;
 pub mod selection;
 pub mod view;
 
