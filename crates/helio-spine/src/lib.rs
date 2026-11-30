@@ -231,13 +231,18 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
                 .setting::<helio_pass_postprocess::UserEffects>()
                 .map(|effects| effects.0);
             build.graph.add_pass(Box::new(
-                PostProcessPass::new_with_user_effects(
+                PostProcessPass::new_configured(
                     build.env.device,
                     build.env.queue,
                     frame.width,
                     frame.height,
                     frame.surface_format,
                     effects,
+                    build
+                        .env
+                        .setting::<helio_pass_postprocess::MotionBlurQuality>()
+                        .copied()
+                        .unwrap_or_default(),
                 )
                 .with_color_input(input)
                 .with_color_alias(alias)

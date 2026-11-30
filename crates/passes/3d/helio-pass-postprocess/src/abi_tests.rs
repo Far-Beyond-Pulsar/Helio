@@ -27,3 +27,20 @@ fn the_uber_pipeline_builds_against_the_layout() {
         None,
     );
 }
+
+/// Every quality the host offers builds the uber pipeline.
+#[test]
+fn every_motion_blur_quality_builds_the_uber_pipeline() {
+    let (device, queue) = gpu();
+    for max_samples in [0, 6, 10, 16, 32] {
+        let _pass = PostProcessPass::new_configured(
+            &device,
+            &queue,
+            64,
+            64,
+            wgpu::TextureFormat::Rgba8Unorm,
+            None,
+            MotionBlurQuality { max_samples },
+        );
+    }
+}

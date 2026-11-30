@@ -21,6 +21,7 @@
 //   fs_uber                  — fragment: effects chain (see INJECTION_POINT markers)
 //
 // Effect order (uber pass):
+//   0. Motion blur, of the scene-linear input
 //   INJECTION_POINT_0  — user effects (pre-blend)
 //   1. Exposure scale (global, then local)
 //   2. Bloom composite
@@ -31,7 +32,6 @@
 //   6. Vignette
 //   7. Film grain
 //   INJECTION_POINT_2  — user effects (post-grain)
-//   8. Motion blur
 //   INJECTION_POINT_3  — user effects (final)
 
 // ── Constants ───────────────────────────────────────────────────────────────────
@@ -44,6 +44,10 @@ const WG_EXPOSURE_Y: u32 = 16u;
 // A renderer debug view is on: show the scene colour as the view wrote it
 // (no exposure, bloom, grade or tone curve). Set per pipeline.
 override DEBUG_VIEW: bool = false;
+
+// The most taps motion blur takes per pixel (0: no motion blur). The host's
+// quality setting, per pipeline (`MotionBlurQuality`).
+override MOTION_BLUR_MAX_SAMPLES: i32 = 16;
 
 
 // ── Group 0: main bindings ─────────────────────────────────────────────────────
@@ -782,24 +786,26 @@ fn apply_grain(color: vec3<f32>, uv: vec2<f32>, dims: vec2<f32>) -> vec3<f32> {
 // ── Motion blur ────────────────────────────────────────────────────────────────
 
 fn apply_motion_blur(color: vec3<f32>, uv: vec2<f32>, dims: vec2<f32>) -> vec3<f32> {
-    if postprocess.motion_blur_enabled == 0u { return color; }
+    if MOTION_BLUR_MAX_SAMPLES <= 0 || postprocess.motion_blur_enabled == 0u { return color; }
 
-    let velocity = textureLoad(velocity_tex, vec2<i32>(i32(uv.x * dims.x), i32(uv.y * dims.y)), 0).rg;
+    // Velocity is at the internal resolution, which the colour input may not
+    // be (temporal upscaling), and in its own pixels.
+    let velocity_dims = vec2<f32>(textureDimensions(velocity_tex));
+    let velocity = textureLoad(velocity_tex, vec2<i32>(uv * velocity_dims), 0).rg
+        * (dims / velocity_dims);
     let vel_len = length(velocity);
     if vel_len < 0.5 { return color; }
 
-    let max_len = postprocess.motion_blur_max;
-    let clamped_vel = normalize(velocity) * min(vel_len, max_len);
-    let samples = min(i32(vel_len / 2.0 + 2.0), 16);
+    let clamped_vel = normalize(velocity) * min(vel_len, postprocess.motion_blur_max);
+    let samples = min(i32(vel_len / 2.0 + 2.0), MOTION_BLUR_MAX_SAMPLES);
     let step = clamped_vel / f32(samples) / dims;
 
     var blurred = vec3<f32>(0.0);
     for (var i = 0; i < samples; i++) {
-        let t = f32(i) / f32(samples);
         let sample_uv = uv - step * f32(i);
         blurred += textureSampleLevel(hdr_input, linear_samp, sample_uv, 0.0).rgb;
     }
-    return blurred / f32(samples + 1);
+    return blurred / f32(samples);
 }
 
 // Cubic B-spline reconstruction of a reduced-resolution image in 4 bilinear
@@ -840,10 +846,12 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     // surface's depth before transparency and AA, so metering, bloom and glare
     // extraction below all see scattered light.
     let source = textureSampleLevel(hdr_input, linear_samp, uv, 0.0);
-    var color = source.rgb;
     if DEBUG_VIEW {
         return source;
     }
+    // 0. Motion blur gathers scene radiance, so everything after it (exposure,
+    // grade, tone curve) applies to the blurred image.
+    var color = apply_motion_blur(source.rgb, uv, dims);
 
     //%P0
 
@@ -891,12 +899,9 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
 
     //%P2
 
-    // 8. Motion blur
-    color = apply_motion_blur(color, uv, dims);
-
     //%P3
 
-    // 9. HDR display encoding
+    // 8. HDR display encoding
     //
     // Scene values are in arbitrary linear units. The uniform fields
     // hdr_max_nits and hdr_ui_brightness map them to cd/m²:

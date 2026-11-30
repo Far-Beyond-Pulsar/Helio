@@ -340,6 +340,21 @@ pub static RENDERER: Group = Group {
             "deferred",
             "Renderer path",
         ),
+        pick(
+            "motion_blur_quality",
+            "Motion Blur Quality",
+            "Quality",
+            &[
+                choice("off", "Off"),
+                choice("low", "Low"),
+                choice("medium", "Medium"),
+                choice("high", "High"),
+                choice("ultra", "Ultra"),
+            ],
+            "high",
+            "Samples along each pixel's motion where a camera has motion blur on: up to 6, 10, 
+             16 or 32. Off removes it for every camera",
+        ),
         toggle(
             "environment_reflections",
             "Environment Reflections",
