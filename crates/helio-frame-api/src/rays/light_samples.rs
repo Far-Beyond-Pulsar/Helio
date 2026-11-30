@@ -47,7 +47,8 @@ use helio_feature_api::{BuildEnv, FeatureRegistrar, NodeBuild};
 use super::stream::StreamHeader;
 
 /// Marker opting a shader into [`SNIPPET`] (with `frame_ray_stream`, whose
-/// packings it uses).
+/// packings it uses, and `frame_hash`, its choices' hash:
+/// [`crate::sampling::HASH_SNIPPET`]).
 pub const MARKER: &str = "//!use frame_light_samples";
 /// The rows' WGSL (`shaders/light_samples.wgsl`): `LightQuery`,
 /// `LightSample`, the queries' helpers (`light_query_point`,

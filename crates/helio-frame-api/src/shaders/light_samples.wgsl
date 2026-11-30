@@ -1,11 +1,11 @@
 // Direct light at a point (`helio_frame_api::rays::light_samples`,
 // `//!use frame_light_samples`, with `//!use frame_ray_stream` for its
-// packings): a consumer writes a batch of points (`LightQuery`), each kind
-// of light that registered a sampler offers one sample of its lights at each
-// point, and the row ends with one sample (`LightSample`) a point, chosen
-// among the samplers' offers in proportion to what they bring. The consumer
-// turns a sample into an occlusion ray toward the light and weights it by its
-// own BSDF.
+// packings and `//!use frame_hash` for its choices): a consumer writes a
+// batch of points (`LightQuery`), each kind of light that registered a
+// sampler offers one sample of its lights at each point, and the row ends
+// with one sample (`LightSample`) a point, chosen among the samplers' offers
+// in proportion to what they bring. The consumer turns a sample into an
+// occlusion ray toward the light and weights it by its own BSDF.
 //
 // The estimate of the direct light a point gets from every light:
 //   bsdf(wo, light_sample_dir(s)) * cos(n, dir) * light_sample_radiance(s) * visibility
@@ -81,16 +81,10 @@ fn light_luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-fn light_hash(x: u32) -> u32 {
-    var h = x * 747796405u + 2891336453u;
-    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
-    return (h >> 22u) ^ h;
-}
-
 // Uniform number `k` of query `q` in [0, 1) for a choice (`k`: a sampler's
 // number, then its own choices), from its `pick`.
 fn light_query_uniform(q: LightQuery, k: u32) -> f32 {
-    let bits = select(q.pick, light_hash(q.pick ^ (k * 0x9e3779b9u)), k != 0u);
+    let bits = select(q.pick, frame_hash(q.pick ^ (k * 0x9e3779b9u)), k != 0u);
     return f32(bits >> 8u) / 16777216.0;
 }
 

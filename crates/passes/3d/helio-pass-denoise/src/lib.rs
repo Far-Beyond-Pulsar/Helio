@@ -214,11 +214,12 @@ fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal) -> Result<(), String> 
 }
 
 /// The snippets `irradiance.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 4] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
     history::SNIPPET,
     history::SURFACE_STOPS_SNIPPET,
     history::SURFACE_SEEN_SNIPPET,
     denoise::IRRADIANCE_SNIPPET,
+    helio_frame_api::sampling::HASH_SNIPPET,
 ];
 
 /// `DenoiseParams` (irradiance.wgsl).

@@ -2,6 +2,7 @@
 //!use frame_ray_surface
 //!use frame_surface
 //!use frame_bsdf
+//!use frame_hash
 //!use frame_light_samples
 //!use frame_sky
 //!use sky_radiance
@@ -111,17 +112,11 @@ override REFERENCE_STAT: u32 = 0u;
 var<workgroup> w_count: array<atomic<u32>, 2>;
 var<workgroup> w_base: array<u32, 2>;
 
-fn hash(x: u32) -> u32 {
-    var h = x * 747796405u + 2891336453u;
-    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
-    return (h >> 22u) ^ h;
-}
-
 // Uniform number `dim` of pixel `pixel`'s path this frame at depth `depth`,
-// in [0, 1).
+// in [0, 1): white noise from the frame's hash (an unbiased reference must
+// not lean on a mask's correlation).
 fn random(pixel: u32, depth: u32, dim: u32) -> f32 {
-    let h = hash(hash(hash(pixel) ^ frame.info.y) ^ (depth * 16u + dim));
-    return f32(h >> 8u) / 16777216.0;
+    return frame_unit(frame_hash(frame_hash(frame_hash(pixel) ^ frame.info.y) ^ (depth * 16u + dim)));
 }
 
 fn luminance(c: vec3<f32>) -> f32 {
@@ -248,7 +243,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             let two_sided = (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u;
             let pixel = path.pixel;
             let u = vec2<f32>(random(pixel, depth, 2u), random(pixel, depth, 3u));
-            query = light_query_point(at, footprint, s.normal, two_sided, u, hash(hash(pixel ^ frame.info.y) ^ (depth * 0x9e3779b9u)), scene_ray_space(ray));
+            query = light_query_point(at, footprint, s.normal, two_sided, u, frame_hash(frame_hash(pixel ^ frame.info.y) ^ (depth * 0x9e3779b9u)), scene_ray_space(ray));
             owner = Owner(path.throughput, p, r, path.cone, 0u, 0u);
             want_query = true;
             if depth < frame.info.w {
