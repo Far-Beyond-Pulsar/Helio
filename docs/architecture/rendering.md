@@ -6271,19 +6271,22 @@ count frames from the first one with no pipeline compile in flight
 before GI's kernels existed), and take every `HELIO_CAPTURE_EVERY`-th frame;
 voxel_craft's tour renders at a fixed step; voxel_flight's engine hold takes
 `HELIO_VOXEL_FLIGHT_HOLD_FRAMES` and `HELIO_VOXEL_FLIGHT_BURST`; the editor
-harness takes `still`.
+harness takes `still`. A harness whose `still` view has not gone idle at its
+frame limit, and a hold in frames whose view does not settle, end the run
+with exit code 3 and no capture.
 
 **The cases** (`plugins/vendor/gi/regression/cases.toml`,
-`plugins/vendor/voxel/regression/cases.toml`), blessed from three runs each:
+`plugins/vendor/voxel/regression/cases.toml`), blessed from three runs each
+(the six gate cases' values are those recorded on `main`'s head, below):
 
 | case (gate) | checked values: reference, noise, tolerance | wall s |
 |---|---|---|
-| gi_outdoor_default | lit `mad` <= 0.0010 (noise 0.00007), `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0039; speckles 0 ± 1; pixels' hits a cell lit 0.924 ± 0.019 | 24 |
-| voxel_craft_pose0 | lit `mad` <= 0.0012, `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0039; speckles 2.9 ± 8.9 (noise 3.0); new cells a frame 936 ± 210; hits lit 0.940 ± 0.019 | 131 |
-| voxel_craft_pose12 | speckles 10.07 ± 1.29 (noise 0.43; max 20); lit `mad` <= 0.0012, `lum_ratio` 1 ± 0.0028, `tile_max` <= 0.0074; new cells 662 ± 207; hits lit 0.947 ± 0.019 | 229 |
-| voxel_editor_planet | lit `mad` <= 0.0010, `tile_max` <= 0.0097; indirect `mad` <= 0.0010, `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0124 (one run set aside) | 21 |
-| voxel_flight_earth | lit `mad` <= 0.0010, `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0097; speckles 0 ± 1; hits lit 0.919 ± 0.018 | 98 |
-| voxel_flight_moon | lit `mad` <= 0.0010, `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0060; speckles 1.5 ± 8.3 | 72 |
+| gi_outdoor_default | lit `mad` <= 0.0010 (noise 0.00011), `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0039; speckles 0 ± 1; pixels' hits a cell lit 0.926 ± 0.019 | 22 |
+| voxel_craft_pose0 | lit `mad` <= 0.0010, `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0039; speckles 1.6 ± 1.0; new cells a frame 984 ± 59; hits lit 0.938 ± 0.019 | 134 |
+| voxel_craft_pose12 | speckles 9.86 ± 1.0 (noise 0.21; max 20); lit `mad` <= 0.0012, `lum_ratio` 1 ± 0.0023, `tile_max` <= 0.0063; new cells 636 ± 230; hits lit 0.946 ± 0.019 | 240 |
+| voxel_editor_planet | lit `mad` <= 0.0010, `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0120; indirect `mad` <= 0.0010, `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0120 | 77 |
+| voxel_flight_earth | lit `mad` <= 0.0010, `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0039; speckles 0 ± 1; hits lit 0.919 ± 0.018 (4500 frames held) | 141 |
+| voxel_flight_moon | lit `mad` <= 0.0010, `lum_ratio` 1 ± 0.002, `tile_max` <= 0.0039; speckles 1.7 ± 7.8 (noise 2.6) (4500 frames held) | 111 |
 | *gi_cathedral_default* (by name) | ratio to the path tracer 1.025 ± 0.033 (noise 0.011), mean relative error 0.091 ± 0.010; indirect `lum_ratio` 1 ± 0.033; cells 11,812 ± 275 | 55 |
 | *gi_cathedral_probes* (by name) | ratio 0.856 ± 0.111 (noise 0.037), error 0.156 ± 0.085; cells 51,015 ± 1,020 | 53 |
 | *gi_cathedral_path_traced* (reference) | view 63 at 4800 frames, one run: bit-identical to r3's corrected reference | 84 |
@@ -6445,7 +6448,7 @@ fix, now holds them) but in the canopy's lit image, which is brighter in the
 crowns.
 
 **Wall time** (the gate run, one run a case, from first output to exit):
-6 gate cases in 9.6 min (full run 3: all passed), the two cathedral cases about 1 min each by name. A bless is three times that, the path tracer's reference about 1.5 min
+6 gate cases in 12.1 min on `main`'s head (9.6 min before the flights held 4500 frames), the two cathedral cases about 1 min each by name. A bless is three times that, the path tracer's reference about 1.5 min
 more.
 
 **What is in git**: GI 0.9 MB (four references, the path tracer's among them),
@@ -6465,6 +6468,109 @@ of as libraries (the tool runs whatever executables the build made, so it
 should not care); Linux and macOS (the library path variables are there, not
 run); a reviewer's diff of a re-bless in a pull request.
 
+**On main's head** (the integration: Pulsar-Native `main` af294d6ed with
+Helio's, GI's and the voxel plugin's mains merged into their branches).
+Between the branch's last gate and its merge, `main` gained traced
+reflections (r4), a large voxel change (micro-voxel scale, several planets,
+capture views) and the engine's native modules. The first gate there failed
+every case, for five different reasons, and separating them is this
+section's second result: a gate that fails has to say why.
+
+*What `main` changed, and how it was attributed.* Reflections brighten the
+example cases' lit images by 0.5 to 1.6% (the ratio of the new stored image's
+mean to the old: outdoor 1.005, voxel_craft's poses 1.016 and 1.014, the
+Earth flight 1.010), over the 0.2% a `lum_ratio` allows. With
+`HELIO_GI_REFLECTIONS=off` the three voxel example cases passed against the
+references recorded before reflections, so the shift is reflections alone.
+The voxel change then moved every voxel case again (small shifts: lit `mad`
+0.0036 to 0.0045, `lum_ratio` 0.992 to 1.004); the images were looked at,
+and the references were recorded once, on that `main`.
+
+*A run's choices over a host's settings.* The attribution needed a switch
+no example had, and the two plugins' examples each read their own list of
+`HELIO_GI_*` variables into `GiSettings`. The list is now the settings' own
+description: `helio_settings::Group::choices` turns a run's choices (text by
+setting key, from an environment or a command line) into the values the
+settings hold and refuses a text a setting does not take;
+`GiSettings::with_choices` applies them over a host's values through the one
+function that maps a setting's key to its field (`GiSettings::set`, which
+`from_settings` uses too). Every GI setting is `HELIO_GI_<KEY>` in the GI and
+voxel examples; none is listed twice.
+
+*The suite's own faults, found by its failures.*
+
+- **A capture of a view that never settled.** On a cold run the editor
+  harness reached its frame limit with no chunk resident and captured anyway:
+  the case compared an empty planet (`lum_ratio` 0.814) and called it a
+  renderer failure. Under the `still` step the harness now ends the run with
+  exit code 3 and no capture when the view has not gone idle at its limit,
+  and the case no longer shortens the limit. voxel_flight's hold in frames
+  does the same when its view does not settle.
+- **A case that moves with the machine's load.** `gi_outdoor_default` (16
+  frames just after a look around: young histories) read a lit `tile_max` of
+  0.0083 to 0.0101 against 0.0008 to 0.0012 alone and a tolerance of 0.0039,
+  in three runs: the first after each of two builds, and one beside four
+  busy cores (same executables, same reference, passing again the next run).
+  The band it moves in is the one the look around revealed. The cause is not
+  established (the suspect is the one named for the cathedral: GI's probe
+  schedule uses a read-back the frame its map completes, so the machine's
+  timing decides the frame); a capture that renders no frame while a
+  pipeline compile is in flight did not explain it (a kernel edited on disk
+  compiled cold and the case passed) and was not kept. voxel_craft's canopy
+  pose, also young histories, passed beside the same four busy cores. Until
+  GI's read-backs are consumed at a fixed delay (GI's next phase), a gate and
+  a bless run with no build beside them: on a machine whose sessions share a
+  build lock, the tool runs holding it. A failure of only that value on a
+  busy machine is run again on a quiet one, and is never a reason to bless.
+- **A hold shorter than the view's steady state.** On the new `main` the
+  Earth flight, blessed from three agreeing runs, failed against its own
+  reference: over nine runs of one build its lit image was in one of two
+  states (five and four), 0.004 to 0.007 of a tile apart in the far tree
+  line's shading and under 0.003 within a state; the Moon flight's speckles
+  spread from 0.29 to 2.64 a frame (2.60 ± 1.0 stored) with one run 0.028 of
+  a tile off. The terrain's `settled` and its sun occlusion pages were
+  complete at the settle in every run (missing, stale and coarse pages all
+  0), and waiting for the pages without `settled`'s 180-frame limit changed
+  nothing (two of five runs still in the other state), so that signal was
+  not added. With 4500 frames held instead of 1500 the runs agree
+  (seven runs of each: the Earth's lit `tile_max` 0.0005 to 0.0008 against a
+  tolerance of 0.0039, the Moon's 0.0008 to 0.0013 and 1.7 to 2.7 speckle
+  pixels a frame). What changes once between
+  frame 1500 and 4500 of a still view is not known and is reported to the
+  voxel work's owner; the cases hold 4500 frames, which the suite's rule
+  allows (more frames, never a wider tolerance), at 75 s more a run.
+- **One outlier, not reproduced.** voxel_craft's canopy pose read 2522 new
+  radiance-cache cells a frame (662 ± 207 stored) and 0.736 of its pixels'
+  hits lit by a cell (0.947) in the first run after the first merge. Every
+  later run read 650 to 687 and 0.946 to 0.948: with reflections on or off,
+  with the pipeline caches deleted, beside four busy cores, and in the first
+  run after the second merge.
+
+*The build.* `main`'s programs load `scenedb_impl` and `profiling_impl` at
+run time, built with the features their APIs resolve to for the package
+selection, and the shared libraries are rebuilt when the selection changes.
+`plugin_builder` became a library that owns the list and the mirroring rule
+(`implementation_arguments`); `render_regress exes [cases]` prints the one
+`cargo build` of the tool, the cases and those libraries. Tests that open a
+scene need the same: plain `cargo test -p <package>` on `main` builds no
+implementation library, and GI's GPU suites failed at load until they were
+built by one `cargo build --lib --tests` with the libraries and their
+mirrored features.
+
+*Measured there* (release, RTX 3060, each run holding the build slot):
+the gate passes, 6 of 6 cases in 12.1 min of runs, and passed twice more
+on its four cases without a flight with the pipeline caches warm and
+deleted. GI's suites, built with the implementation libraries: the lib's 23
+tests, `mesh_gi_graph` 2, `pixel_gather` 7, `probes` 16, `radiance_cache` 10,
+`reflections` 3, `reflection_flicker` 1, `vg_ray_proxies` 4 (1 ignored).
+`render_regress`, `one_owner`, `plugin_builder` and `helio-settings`: their
+tests pass. The cathedral by name: both cases pass. The stored values are
+the table's above, re-recorded there.
+
+Not verified there: the `just` recipes (no `just` on this machine: their
+commands were run by hand); the cause of the outdoor case's load
+sensitivity; what the flights' view changes between frames 1500 and 4500.
+
 ### The gate
 
 Every later phase's gate runs, after one build of the tool, the cases'
@@ -6475,7 +6581,9 @@ executables and the libraries they load at run time
 just render-regress run --lock <the machine's GPU lock script> --who <phase>
 ```
 
-and pastes `report.md` into its pull requests. A failure is either a fault,
+on a machine with no build running beside it (where sessions share a build
+lock, holding it: "On main's head"), and pastes `report.md` into its pull
+requests. A failure is either a fault,
 fixed in the phase, or an intended change: then `just render-regress bless
 <cases> --lock ... --who ...` makes new references from three runs, and the
 plugin's `regression/refs/` diff (`expect.toml`, the PNGs) goes into the same
