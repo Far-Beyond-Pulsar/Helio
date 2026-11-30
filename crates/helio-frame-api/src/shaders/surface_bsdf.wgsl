@@ -26,16 +26,20 @@
 // (the G-buffer's drawers by `front_facing`, a ray's consumer by the hit's
 // face: `bsdf_facing`).
 //
-// The model is the engine's lighting model as it was before this contract
-// (the deleted `pbr_eval.wgsl` and the deferred lighting's
-// `pbr_direct_light`), term for term, so moving it here changed no image:
+// The model:
 //
-// - **Specular**: GGX with alpha = roughness^2 and `+1e-4` in the
-//   distribution's denominator, Smith-Schlick masking with Karis's analytic
-//   remapping `k = (roughness + 1)^2 / 8`, `D G F / (4 n.wo n.wi + 1e-4)`;
-//   `SURFACE_FLAG_ANISOTROPIC`: the anisotropic GGX of
-//   `roughness_aniso_x/_y` along a tangent turned by `aniso_rotation`, with
-//   its own masking. Schlick's Fresnel from `specular_f0` at `wo.h`.
+// - **Specular**: GGX (Walter et al. 2007) of widths `bsdf_alphas` (alpha =
+//   roughness^2, or `roughness_aniso_x/_y` along a tangent turned by
+//   `aniso_rotation` for `SURFACE_FLAG_ANISOTROPIC`), never below
+//   `BSDF_MIN_ALPHA`: `F D V cos_i` with `V = G2 / (4 n.wo n.wi)`, G2 Smith's
+//   height-correlated masking-shadowing (Heitz 2014), the same Smith Lambda
+//   the sampler's visible normals assume (`bsdf_smith_lambda`), so the
+//   evaluation, the density and a sample's weight describe one lobe.
+//   Schlick's Fresnel from `specular_f0` at `wo.h`. No term carries an
+//   additive constant: the distribution is evaluated in the form that keeps
+//   f32 precision at the peak (`bsdf_ggx_d`), the visibility without a
+//   division by a cosine (`bsdf_ggx_v`), and the view is held just above
+//   the horizon (`bsdf_local_view`) as the sampler holds it.
 // - **Diffuse**: Lambert, `albedo (1 - metallic) (1 - F(wo.h)) / pi`;
 //   `SURFACE_FLAG_SUBSURFACE` wraps it (`w = 0.2 + 0.4 (1 - roughness)`)
 //   and mixes in `subsurface_color / pi`.
@@ -69,9 +73,15 @@
 // they receive.
 
 const BSDF_PI: f32 = 3.14159265358979;
-// The smoothest surface sampled: a delta lobe would make the visible normals
-// a single direction (the evaluation takes roughness as it is).
-const BSDF_MIN_ROUGHNESS: f32 = 0.045;
+// The narrowest lobe the surface contract has (alpha, GGX's width): every
+// alpha the BSDF evaluates, samples or answers a density for is at least
+// this (`bsdf_alphas`). Perceptual roughness 0.045 squared, Filament's floor
+// (`MIN_PERCEPTUAL_ROUGHNESS`): a delta light's highlight on a mirror peaks
+// at `E F / (4 pi alpha^2 n.wo)`, so a light of 3.4 lux seen head-on stays
+// inside half-float scene colour (65504) and a smoother lobe could not be
+// sampled (its visible normals one direction). A shaped light bounds a
+// highlight by its own size; this floor serves delta lights and the range.
+const BSDF_MIN_ALPHA: f32 = 0.002025;
 
 // `bsdf_sample`'s lobes.
 const BSDF_LOBE_NONE: u32 = 0u;
@@ -138,15 +148,14 @@ fn bsdf_facing(s: SurfaceData, face: vec3<f32>, wo: vec3<f32>) -> SurfaceData {
     return out;
 }
 
-// The alphas `bsdf_sample` draws visible normals with (along the tangent,
-// along the bitangent); also a ray cone's spread for a specular bounce.
+// The specular lobe's widths (along the tangent, along the bitangent): what
+// the evaluation, the density and `bsdf_sample` all use; also a ray cone's
+// spread for a specular bounce. At least `BSDF_MIN_ALPHA`.
 fn bsdf_alphas(s: SurfaceData) -> vec2<f32> {
-    let least = BSDF_MIN_ROUGHNESS * BSDF_MIN_ROUGHNESS;
     if (s.flags & SURFACE_FLAG_ANISOTROPIC) != 0u {
-        return max(vec2<f32>(s.roughness_aniso_x, s.roughness_aniso_y), vec2<f32>(least));
+        return max(vec2<f32>(s.roughness_aniso_x, s.roughness_aniso_y), vec2<f32>(BSDF_MIN_ALPHA));
     }
-    let r = max(s.roughness, BSDF_MIN_ROUGHNESS);
-    return vec2<f32>(r * r);
+    return vec2<f32>(max(s.roughness * s.roughness, BSDF_MIN_ALPHA));
 }
 
 fn bsdf_luminance(c: vec3<f32>) -> f32 {
@@ -217,35 +226,23 @@ fn bsdf_prepare(s: SurfaceData) -> BsdfPrepared {
     return BsdfPrepared(s, bsdf_frame(s));
 }
 
-// GGX's specular lobe times the cosine, `F` given, the half vector `h`.
-fn bsdf_specular(p: BsdfPrepared, cos_o: f32, cos_i: f32, h: vec3<f32>, f: vec3<f32>) -> vec3<f32> {
-    let s = p.s;
-    let n = s.normal;
-    let cos_h = max(dot(n, h), 0.0);
-    var d: f32;
-    var g: f32;
-    if (s.flags & SURFACE_FLAG_ANISOTROPIC) != 0u {
-        // `c^2 + (1 - c^2)(cos^2 phi / ax^2 + sin^2 phi / ay^2)` with phi the
-        // half vector's angle about the normal: its tangent and bitangent
-        // components carry `sin theta cos phi` and `sin theta sin phi`.
-        let ht = dot(h, p.frame.t);
-        let hb = dot(h, p.frame.b);
-        let ax = s.roughness_aniso_x;
-        let ay = s.roughness_aniso_y;
-        let e = cos_h * cos_h + ht * ht / (ax * ax) + hb * hb / (ay * ay);
-        d = 1.0 / (BSDF_PI * ax * ay * e * e + 0.0001);
-        g = cos_o / (cos_o + sqrt(ax * ax + (1.0 - ax * ax) * cos_o * cos_o) + 0.0001)
-            * (cos_i / (cos_i + sqrt(ay * ay + (1.0 - ay * ay) * cos_i * cos_i) + 0.0001));
-    } else {
-        let a = s.roughness * s.roughness;
-        let a2 = a * a;
-        let e = cos_h * cos_h * (a2 - 1.0) + 1.0;
-        d = a2 / (BSDF_PI * e * e + 0.0001);
-        let r = s.roughness + 1.0;
-        let k = r * r / 8.0;
-        g = cos_o / (cos_o * (1.0 - k) + k + 0.0001) * (cos_i / (cos_i * (1.0 - k) + k + 0.0001));
-    }
-    return f * (d * g / (4.0 * cos_o * cos_i + 0.0001) * cos_i);
+// GGX's specular lobe times the cosine, `F D V cos_i`, from local `lo` (the
+// view, above the horizon: `bsdf_local_view`) and local `li` (the light,
+// above it), Fresnel `f` given.
+fn bsdf_specular(alpha: vec2<f32>, lo: vec3<f32>, li: vec3<f32>, f: vec3<f32>) -> vec3<f32> {
+    let h = normalize(lo + li);
+    return f * (bsdf_ggx_d(h, alpha) * bsdf_ggx_v(lo, li, alpha) * li.z);
+}
+
+// Smith's height-correlated masking-shadowing over `4 n.wo n.wi` for GGX
+// (Heitz 2014): `G2 = 1 / (1 + Lambda(wo) + Lambda(wi))`, and with
+// `1 + Lambda(w) = |(ax w.x, ay w.y, w.z)| / (2 w.z) + 1/2` the cosines
+// cancel: `V = 1 / (2 (n.wi |A wo| + n.wo |A wi|))` (Filament's
+// `V_SmithGGXCorrelated`, anisotropic). Both local vectors above the
+// horizon.
+fn bsdf_ggx_v(lo: vec3<f32>, li: vec3<f32>, alpha: vec2<f32>) -> f32 {
+    let a = vec3<f32>(alpha, 1.0);
+    return 0.5 / (li.z * length(lo * a) + lo.z * length(li * a));
 }
 
 // The wrap of a subsurface surface's diffuse lobe.
@@ -260,7 +257,8 @@ fn bsdf_eval(s: SurfaceData, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
 fn bsdf_eval_prepared(p: BsdfPrepared, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
     let s = p.s;
     let n = s.normal;
-    let cos_i = dot(n, wi);
+    let li = bsdf_to_local(p.frame, wi);
+    let cos_i = li.z;
     if cos_i <= 0.0 {
         // From behind: only what a thin two-sided surface lets through.
         if (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u && cos_i < -1e-4 {
@@ -269,9 +267,10 @@ fn bsdf_eval_prepared(p: BsdfPrepared, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32
         return vec3<f32>(0.0);
     }
     let cos_o = max(dot(n, wo), 0.0);
-    let h = normalize(wo + wi);
-    let f = bsdf_fresnel(max(dot(h, wo), 0.0), s.specular_f0);
-    let specular = bsdf_specular(p, cos_o, cos_i, h, f);
+    let lo = bsdf_local_view(p.frame, wo);
+    let h = normalize(lo + li);
+    let f = bsdf_fresnel(max(dot(h, lo), 0.0), s.specular_f0);
+    let specular = bsdf_specular(bsdf_alphas(s), lo, li, f);
     let left = (1.0 - f) * (1.0 - s.metallic) * (1.0 - bsdf_diffuse_loss(s, cos_o));
     if (s.flags & SURFACE_FLAG_SUBSURFACE) != 0u {
         // Fix 3: the wrapped lobe normalised over the hemisphere it lights,
@@ -302,12 +301,18 @@ fn bsdf_sample_visible_normal(wo: vec3<f32>, alpha: vec2<f32>, u: vec2<f32>) -> 
     return normalize(vec3<f32>(h.x * alpha.x, h.y * alpha.y, max(h.z, 0.0)));
 }
 
-// GGX's distribution of normals at local half vector `h` (unit), for the
-// visible normals' density.
+// GGX's distribution of normals at local half vector `h` (unit):
+// `1 / (pi ax ay (hx^2/ax^2 + hy^2/ay^2 + hz^2)^2)`, multiplied through by
+// `(ax ay)^2` so that near the peak (`hz` near 1, small alphas) nothing is
+// taken from 1: `h.x` and `h.y` come from the frame's own dot products
+// (Filament's `D_GGX_Anisotropic`; its isotropic `D_GGX` takes
+// `1 - n.h^2` from `cross(n, h)` for the same reason). The evaluation and
+// the visible normals' density both read it.
 fn bsdf_ggx_d(h: vec3<f32>, alpha: vec2<f32>) -> f32 {
-    let e = vec3<f32>(h.x / alpha.x, h.y / alpha.y, h.z);
-    let d = dot(e, e);
-    return 1.0 / (BSDF_PI * alpha.x * alpha.y * d * d);
+    let a2 = alpha.x * alpha.y;
+    let v = vec3<f32>(alpha.y * h.x, alpha.x * h.y, a2 * h.z);
+    let w2 = a2 / dot(v, v);
+    return a2 * w2 * w2 / BSDF_PI;
 }
 
 // Smith's Lambda for GGX along local direction `w`.

@@ -21,6 +21,15 @@
 //!   irradiance by) against the integral over the hemisphere above of
 //!   `bsdf_eval` less its specular lobe (the same surface with no albedo).
 //!
+//! - **The specular lobe is GGX** (`the_specular_lobe_is_ggx`): for a white
+//!   metal at roughness 0.05, 0.1, 0.3, 0.6 and 1.0 and four views, the mean
+//!   of `bsdf_sample`'s weights (each `eval / pdf`, checked per sample) is
+//!   the lobe's directional albedo by quadrature here of Walter's GGX with
+//!   Smith's height-correlated masking (f64, over the half vector, where the
+//!   distribution cancels), at most 1; and `bsdf_pdf` integrates to 1, drawn
+//!   from an even mixture of the sampler and uniform directions (a density the
+//!   sampler does not draw by would not integrate to 1 under it).
+//!
 //! The integral is estimated with uniformly distributed directions over the
 //! sphere (independent of the BSDF's own sampling). Tolerances: five
 //! standard errors of each estimate, from the samples' spread.
@@ -305,6 +314,201 @@ fn the_bsdf_conserves_energy_and_its_sampler_matches_it() {
             if (2..=5).contains(&config) {
                 assert!(most <= 1.0 + 1e-3, "{label}: a specular weight of {most}");
             }
+        }
+    }
+}
+
+const LOBE_KERNEL: &str = r#"//!use frame_hash
+//!use frame_surface
+//!use frame_bsdf
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+
+fn h(x: u32) -> f32 {
+    return frame_unit(frame_hash(x));
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let roughness = array<f32, 5>(0.05, 0.1, 0.3, 0.6, 1.0);
+    for (var config = 0u; config < 5u; config++) {
+        // A white metal: reflectance 0.999, no diffuse lobe.
+        let s = surface_data(vec3<f32>(1.0), vec3<f32>(0.0, 0.0, 1.0), roughness[config], 1.0, vec3<f32>(0.0));
+        for (var view = 0u; view < 4u; view++) {
+            let c = array<f32, 4>(1.0, 0.5, 0.2, 0.05)[view];
+            let wo = vec3<f32>(sqrt(1.0 - c * c), 0.0, c);
+            var stats = array<f32, 5>(0.0, 0.0, 0.0, 0.0, 0.0);
+            for (var k = 0u; k < 256u; k++) {
+                let r = ((id.x * 256u + k) * 8u + config) * 4u + view;
+                let sample = bsdf_sample(s, wo, vec3<f32>(h(r * 8u), h(r * 8u + 1u), h(r * 8u + 2u)));
+                let w = sample.weight.g;
+                stats[0] += w;
+                stats[1] += w * w;
+                // The weight is the evaluation over the density.
+                if sample.pdf > 0.0 {
+                    let expected = bsdf_eval(s, wo, sample.wi).g / bsdf_pdf(s, wo, sample.wi);
+                    stats[4] = max(stats[4], abs(w - expected) / max(expected, 1e-6));
+                }
+                // The density's integral under an even mixture of the
+                // sampler and uniform directions.
+                var wi: vec3<f32>;
+                if h(r * 8u + 3u) < 0.5 {
+                    wi = bsdf_sample(s, wo, vec3<f32>(h(r * 8u + 4u), h(r * 8u + 5u), h(r * 8u + 6u))).wi;
+                } else {
+                    let z = h(r * 8u + 4u) * 2.0 - 1.0;
+                    let phi = h(r * 8u + 5u) * 6.2831853;
+                    wi = vec3<f32>(sqrt(max(1.0 - z * z, 0.0)) * cos(phi), sqrt(max(1.0 - z * z, 0.0)) * sin(phi), z);
+                }
+                let p = bsdf_pdf(s, wo, wi);
+                let mass = p / (0.5 * p + 0.5 / 12.566371);
+                stats[2] += mass;
+                stats[3] += mass * mass;
+            }
+            let at = ((id.x * 5u + config) * 4u + view) * 5u;
+            for (var j = 0u; j < 5u; j++) { out[at + j] = stats[j]; }
+        }
+    }
+}
+"#;
+
+/// The directional albedo of a white metal's lobe (`F` with reflectance
+/// 0.999 and Schlick's grazing 1, GGX of width `roughness^2` floored at the
+/// contract's 0.002025, Smith's height-correlated masking) seen from
+/// `cos_o`, by quadrature over the half vector: with `t` uniform in [0, 1)
+/// for `tan^2 theta_h = alpha^2 t / (1 - t)` and `phi` uniform,
+/// `D cos theta_h d omega_h = dt dphi / 2 pi`, so the distribution cancels
+/// and `int f cos_i d omega_i = int F V cos_i 4 (wo.h) / cos theta_h dt dphi
+/// / 2 pi`.
+fn ggx_albedo(roughness: f64, cos_o: f64) -> f64 {
+    let alpha = (roughness * roughness).max(0.002025);
+    let wo = [(1.0 - cos_o * cos_o).sqrt(), 0.0, cos_o];
+    let n = 2000;
+    let a = |w: [f64; 3]| (alpha * alpha * (w[0] * w[0] + w[1] * w[1]) + w[2] * w[2]).sqrt();
+    let mut sum = 0.0;
+    for i in 0..n {
+        // `t = 1 - u^2`: the integrand's `1 / cos theta_h` grows as
+        // `1 / sqrt(1 - t)` toward the horizon, which this takes out.
+        let u = (i as f64 + 0.5) / n as f64;
+        let t = 1.0 - u * u;
+        let tan2 = alpha * alpha * t / (1.0 - t);
+        let cos_h = 1.0 / (1.0 + tan2).sqrt();
+        let sin_h = (1.0 - cos_h * cos_h).max(0.0).sqrt();
+        for j in 0..n {
+            let phi = (j as f64 + 0.5) / n as f64 * std::f64::consts::TAU;
+            let h = [sin_h * phi.cos(), sin_h * phi.sin(), cos_h];
+            let oh = wo[0] * h[0] + wo[1] * h[1] + wo[2] * h[2];
+            if oh <= 0.0 {
+                continue;
+            }
+            let wi = [
+                2.0 * oh * h[0] - wo[0],
+                2.0 * oh * h[1] - wo[1],
+                2.0 * oh * h[2] - wo[2],
+            ];
+            if wi[2] <= 0.0 {
+                continue;
+            }
+            let v = 0.5 / (wi[2] * a(wo) + wo[2] * a(wi));
+            let f = 0.999 + 0.001 * (1.0 - oh).powi(5);
+            sum += f * v * wi[2] * 4.0 * oh / cos_h * 2.0 * u;
+        }
+    }
+    sum / (n * n) as f64
+}
+
+#[test]
+fn the_specular_lobe_is_ggx() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU: skipped");
+        return;
+    };
+    let source = helio_core::shader::resolve_with(
+        LOBE_KERNEL,
+        &[HASH_SNIPPET, SURFACE_SNIPPET, BSDF_SNIPPET],
+    );
+    #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(source),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let size = u64::from(THREADS * 5 * VIEWS) * 5 * 4;
+    let out = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let read = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: out.as_entire_binding(),
+        }],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(THREADS / 64, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
+    queue.submit([encoder.finish()]);
+    read.slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let values: Vec<f32> =
+        bytemuck::cast_slice::<u8, f32>(&read.slice(..).get_mapped_range().expect("mapped"))
+            .to_vec();
+    let n = f64::from(THREADS * 256);
+    for (config, roughness) in [0.05, 0.1, 0.3, 0.6, 1.0].into_iter().enumerate() {
+        for (view, cos_o) in [1.0, 0.5, 0.2, 0.05].into_iter().enumerate() {
+            let mut sums = [0.0f64; 4];
+            let mut worst = 0.0f64;
+            for thread in 0..THREADS as usize {
+                let at = ((thread * 5 + config) * 4 + view) * 5;
+                for (k, sum) in sums.iter_mut().enumerate() {
+                    *sum += f64::from(values[at + k]);
+                }
+                worst = worst.max(f64::from(values[at + 4]));
+            }
+            let stat = |sum: f64, squares: f64| {
+                let mean = sum / n;
+                (mean, ((squares / n - mean * mean).max(0.0) / n).sqrt())
+            };
+            let (albedo, albedo_se) = stat(sums[0], sums[1]);
+            let (mass, mass_se) = stat(sums[2], sums[3]);
+            let expected = ggx_albedo(roughness, cos_o);
+            println!(
+                "roughness {roughness}, n.wo {cos_o}: albedo {albedo:.5} (+-{albedo_se:.5}) against {expected:.5}, density mass {mass:.5} (+-{mass_se:.5}), weight against eval/pdf {worst:.2e}"
+            );
+            assert!(
+                (albedo - expected).abs() <= 5.0 * albedo_se + 1e-4,
+                "roughness {roughness}, n.wo {cos_o}: sampled albedo {albedo} against GGX's {expected}"
+            );
+            assert!(expected <= 1.0 && albedo <= 1.0 + 5.0 * albedo_se + 1e-4);
+            assert!(
+                (mass - 1.0).abs() <= 5.0 * mass_se + 1e-4,
+                "roughness {roughness}, n.wo {cos_o}: the density integrates to {mass} (+-{mass_se})"
+            );
+            assert!(
+                worst <= 1e-4,
+                "a sample's weight is not eval / pdf: {worst}"
+            );
         }
     }
 }
