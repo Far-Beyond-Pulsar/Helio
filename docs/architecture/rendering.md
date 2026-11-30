@@ -5191,7 +5191,7 @@ with no cell that has light: probes 82.7 and 82.3%, cache rays 90.0 and
 88.9%, pixels 76.7 and 74.3%.)
 
 The working set did not move. Six diagnostic builds (pose 12, the speckle
-gate's burst, `HELIO_GI_CELL_ANGLE` the example's A/B switch), one change
+gate's burst, `HELIO_GI_RADIANCE_CACHE_CELL_ANGLE` the example's A/B switch), one change
 each:
 
 | build | change | angle | cells in use | new a frame | claims a frame: probes, cache rays, pixels (finer) | finer reads: probes, cache, pixels | speckle px |
@@ -6161,7 +6161,7 @@ the build's `deps` folder and the toolchain's runtime libraries on the library
 path itself.
 
 **A case** names its executable (a binary or an example of a package:
-`render_regress exes` prints the build), arguments and environment (`{out}`,
+`render_regress exes` prints the one build of the tool and the cases), arguments and environment (`{out}`,
 `{cache}`, `{repo}`, `{plugin}`), folders copied fresh before the run (the
 editor's level), a time limit, the frames the run writes, and its metrics.
 Each case is one process and, given `--lock`, one hold of the machine's GPU
@@ -6467,8 +6467,9 @@ run); a reviewer's diff of a re-bless in a pull request.
 
 ### The gate
 
-Every later phase's gate runs, after building the executables
-(`render_regress exes` prints the command):
+Every later phase's gate runs, after one build of the tool, the cases'
+executables and the libraries they load at run time
+(`just render-regress-build`):
 
 ```
 just render-regress run --lock <the machine's GPU lock script> --who <phase>
