@@ -921,7 +921,7 @@ the Helio repo keeps no voxel crate.
   (`FeatureSet::extended`). Since p23 Helio registers no pipeline: the
   engine's shipped pipelines are Pulsar's `pulsar.default_pipelines` plugin's
   `.rendergraph` files, made with `graphs::graph_asset` over that registry. The voxel settings
-  group is `helio_pass_voxel_planet::settings::VOXEL_RESIDENCY`;
+  group is `helio_pass_voxel_planet::settings::VOXELS`;
   `helio_settings::GROUPS` is the renderer's alone.
 - **Layer gate**: Helio's workspace has no voxel crate, so the gate has no
   voxel entry and no sealed groups (a kind's crates leave the repository
