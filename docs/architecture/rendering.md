@@ -8124,3 +8124,119 @@ the same reading.
 Not verified: the editor with a rect light placed (no GUI run), the HLFS
 lighting model with shaped lights (it treats an area light as a point until
 step 6 deletes it), GPU cost (no shaped light in any case).
+
+### As built: step 2b, the specular lobe
+
+Helio and the lights plugin on `render/r6-s2b` (cut from `render/r6-s2`):
+the frame's specular lobe is GGX, and what that exposes in the diffuse
+lobe's share is a decision this note leaves open (below).
+
+**What was wrong.** `bsdf_specular` computed `a2 / (pi e^2 + 1e-4)`, Smith
+masking by Schlick's form with Karis's `k = (roughness + 1)^2 / 8`, and
+`/ (4 n.wo n.wi + 1e-4)`. At the peak `e = a2 = roughness^4`: the constant
+took a third of the highlight at roughness 0.3 and all but 1/3000 of it at
+0.1. The sampler (`bsdf_sample`, `bsdf_pdf`) drew GGX's visible normals of
+the clamped `bsdf_alphas` with the exact Smith Lambda, while the evaluation
+used unclamped roughness, the damped distribution and Schlick-Karis masking:
+two lobes, one estimator (weights `eval / pdf` stayed unbiased for the
+evaluated function, but its variance and every consumer's highlight were
+the damped lobe's). The anisotropic branch masked the view with `alpha_x`
+and the light with `alpha_y`.
+
+**The lobe now** (`surface_bsdf.wgsl`):
+
+- `bsdf_ggx_d`: Walter et al.'s GGX, anisotropic, in Filament's
+  `D_GGX_Anisotropic` form (multiplied through by `(ax ay)^2`, `h.x`, `h.y`
+  from the frame's dot products: nothing is taken from 1 near the peak). The
+  evaluation and the visible normals' density read the same function.
+- `bsdf_ggx_v`: Smith's height-correlated masking-shadowing over
+  `4 n.wo n.wi` (Heitz 2014), `0.5 / (n.wi |A wo| + n.wo |A wi|)` with
+  `A = diag(ax, ay, 1)` (Filament's `V_SmithGGXCorrelated`, anisotropic):
+  the same Lambda the visible normals assume, so a sample's weight is
+  `F G2 / G1 <= F`; no cosine is divided by and no constant added.
+- `bsdf_alphas` is the one source of the widths for evaluation, density,
+  sampling, the reference, GI's reflections and the LTC fit: `roughness^2`
+  (or the anisotropic alphas) never below `BSDF_MIN_ALPHA` = 0.002025
+  (perceptual 0.045, Filament's floor). A delta light's highlight on a
+  mirror peaks at `E F / (4 pi alpha^2 n.wo)`, inside half-float scene
+  colour (65504) for a light of up to 3.4 lux seen head-on; shaped lights
+  bound a highlight by their own size.
+- The view is held above the horizon for the evaluation as the sampler
+  holds it (`bsdf_local_view`).
+
+**The LTC table** was regenerated for this lobe (`lights_ltc_gen`'s `lobe`,
+`MIN_ALPHA`, `alpha_of`): L1 error mean 0.073 (was 0.102), largest 0.80 at
+the last, degenerate row (`n.wo` 0.001); smooth lobes now fit almost
+exactly (0.000-0.006 at roughness under 0.13 for `n.wo` above 0.6, where
+the damped lobe's flattened peak left 0.18).
+
+**Found: the diffuse lobe's share is not energy-consistent with a correct
+specular lobe.** The diffuse lobe takes `1 - F(wo.h)` (Fresnel at the half
+vector between the eye and each light direction) less the fitted
+`bsdf_diffuse_loss`. Its cosine-weighted mean barely moves with the view,
+while the specular lobe's albedo `E_s` at grazing views of smooth and
+mid-rough dielectrics is large. By quadrature of this lobe (F0 0.04):
+
+| roughness, n.wo | `E_s` | ideal share `1 - E_s` | `1 - F(wo.h)` mean | `1 - F(n.wo)` |
+|---|---|---|---|---|
+| 0.3, 0.05 | 0.390 | 0.610 | 0.937 | 0.217 |
+| 0.3, 0.2 | 0.253 | 0.747 | 0.945 | 0.645 |
+| 0.3, 0.5 | 0.070 | 0.930 | 0.955 | 0.930 |
+| 0.8, 0.05 | 0.089 | 0.911 | 0.937 | 0.217 |
+| 0.8, 0.2 | 0.057 | 0.943 | 0.945 | 0.645 |
+| 0.8, 1.0 | 0.022 | 0.978 | 0.960 | 0.960 |
+
+So with the coupling kept, a white dielectric seen at grazing returns more
+than it receives (about 1.3 at roughness 0.3, n.wo 0.05; up to 1.85 at
+roughness 0.05, n.wo 0.02): the old lobe hid this by losing most of its
+own energy. The obvious closed form, `1 - F(n.wo)` (the specular albedo is
+at most `F(n.wo)` + 0.001 over F0, roughness and view), conserves energy
+but takes up to 70% of a rough surface's diffuse light at grazing views
+(0.217 against the ideal 0.911 at roughness 0.8): the common material
+darkened to fix the uncommon one. Neither is right; the right share is
+`1 - E_s(n.wo)` from the lobe's own directional albedo (Unreal's energy
+conservation and Kulla-Conty use a table of it; a reciprocal form is
+Kelemen's `(1 - E_s(wo)) (1 - E_s(wi)) / (1 - E_avg)`). `E_s` has no
+closed form, analytic fits of the published kind are 15-25% off this lobe
+(Lazarov's), and a low-order polynomial fit of the table misses by 2-6%.
+The table (`A`, `B`: `E_s = f0 (A - B) + f90 B`) already exists, but in the
+lights' LTC asset; it belongs to the BSDF's owner, the frame, and every
+reader of `frame_bsdf` would bind it (the deferred lighting, GI's hit,
+cache and reflection kernels, the reference, the meshes' forward and
+transparent drawers, the materials' probe). That is a contract change
+across plugins other steps are editing, so it is left for a decision: this
+branch keeps the old coupling, and the white furnace test fails at grazing
+views of white dielectrics, which is that decision's gate.
+
+**Other evaluations of a GGX lobe** (not on the frame's BSDF):
+
+- HLFS, `lights/feature/hlfs/shaders/lighting.wgsl:88-95`: the old lobe
+  copied, `+0.0001` in the distribution, Schlick-Karis masking,
+  `4 ndv ndl + 0.0001`. Deleted with HLFS in step 6.
+- Water, `water/feature/shaders/surface.wgsl:351-357` and
+  `water/feature/shaders/water_lights.wgsl:52-58`: its own GGX with
+  height-correlated visibility, `n.h^2 (a2 - 1) + 1` (loses precision at
+  small alpha), alpha floored at 0.015, `+1e-5` in the visibility, Fresnel
+  0.02 fixed, and its glints. The water's lighting model is its own; moving
+  it onto the frame's BSDF is the integration step's.
+
+**Verified** (RTX 3060; Helio's tests from a scratch Pulsar member that
+includes the test files unchanged, not kept): `the_specular_lobe_is_ggx`
+passes at all 20 points: the sampled albedo of a white metal against the
+f64 quadrature (for example roughness 0.05 at n.wo 1: 0.99899 against
+0.99899; 0.1 at 0.05: 0.97580 against 0.97595; 1.0 at 1: 0.30673 against
+0.30655), the density integrating to 1 within 5 standard errors (0.99843 to
+1.00195, standard error 0.001), every weight exactly `eval / pdf`. The
+quadrature integrates over the half vector with `t = 1 - u^2`, which takes
+out the `1 / cos theta_h` singularity a plain midpoint rule converged to
+only as `n^-1/2` (its first run read 0.97517 for 0.97597). The reference's
+GPU tests (3), the lights' shapes and LTC test against the new table (the
+diffuse closed form within 1e-6 of its quadrature, the specular within the
+new fit's bound), the lights' layouts and `lights_ltc_gen`'s tests pass.
+`the_bsdf_conserves_energy_and_its_sampler_matches_it` fails, as the
+finding above says: the first failure a white rough dielectric (roughness
+0.8, F0 0.04) at n.wo 0.2 returning 1.0026; quadrature puts the larger
+gains at grazing views of smoother dielectrics. Not run: the regression
+gate, and no case blessed: every case's image moves with the specular lobe
+and moves again with whichever diffuse share is chosen, so blessing now
+would be undone by that decision.
