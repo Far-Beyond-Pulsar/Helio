@@ -251,7 +251,9 @@ fn half_value(bits: u16) -> f32 {
     }
 }
 
-/// `SceneHit` (see the WGSL).
+/// `SceneHit` (see the WGSL). Of an occlusion stream, `t` and `b` are the
+/// tracers' answer and `a` and `c` the consumer's question, which every
+/// tracer keeps ([`Self::ask`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct SceneHit {
@@ -284,6 +286,34 @@ impl SceneHit {
     /// What an occlusion stream's row lets through, per channel.
     pub fn through(&self) -> [f32; 3] {
         [0, 10, 20].map(|shift| 1.0 - ((self.b >> shift) & 1023) as f32 / 1023.0)
+    }
+
+    /// `scene_hit_origin`: the origin word naming the surface at this
+    /// nearest hit (its tracer and payload, without [`Self::INSIDE`]), what
+    /// an occlusion ray leaving that surface carries ([`Self::ask`]).
+    pub fn origin(&self) -> u32 {
+        self.a & !Self::INSIDE
+    }
+
+    /// `scene_occlusion_ask`: an occlusion row before the tracers run,
+    /// nothing stopped yet, asking about light `light`
+    /// (`LightSample::light`, 0: none) for a ray leaving surface `origin`
+    /// ([`Self::origin`] of the hit it leaves, 0: none). The tracers keep
+    /// both words: the row's [`Self::light`], and its [`Self::tracer`] and
+    /// [`Self::payload`] naming the origin.
+    pub fn ask(light: u32, origin: u32) -> Self {
+        Self {
+            t: 0.0,
+            a: origin & !Self::INSIDE,
+            b: 0,
+            c: light,
+        }
+    }
+
+    /// `scene_occlusion_light`: the light an occlusion row asks about (0:
+    /// none said).
+    pub fn light(&self) -> u32 {
+        self.c
     }
 }
 
@@ -655,7 +685,9 @@ pub struct Tracer {
     /// the ray's origin itself (a consumer whose rays leave a surface starts
     /// them off it: a tracer adds no offset of its own); for
     /// [`RayClass::Occlusion`], what the row lets through times what this
-    /// kind's geometry does (`scene_occlusion`). One indirect dispatch over
+    /// kind's geometry does (`scene_occlusion`), keeping the row's light and
+    /// origin words as the consumer seeded them ([`SceneHit::ask`]: a tracer
+    /// may read them, never writes them). One indirect dispatch over
     /// the header's groups ([`GROUP`] invocations each). On a frame where
     /// the kind has nothing to trace the pass does nothing; on one where it
     /// knows geometry it cannot trace yet, it marks the stream's
@@ -880,6 +912,29 @@ mod tests {
             c: 0,
         };
         assert_eq!(blocked.through(), [0.0; 3]);
+    }
+
+    /// An occlusion row's question: the light in `c`, the surface it leaves
+    /// in `a` as a nearest hit names it (tracer and payload, never the
+    /// inside bit), and nothing stopped.
+    #[test]
+    fn an_occlusion_row_names_its_light_and_origin() {
+        let leaving = SceneHit {
+            t: 2.5,
+            a: (5 << 28) | SceneHit::INSIDE | 0x0123_4567,
+            b: 7,
+            c: 9,
+        };
+        let row = SceneHit::ask(0x3000_0042, leaving.origin());
+        assert_eq!(row.light(), 0x3000_0042);
+        assert_eq!(row.tracer(), TracerId(5));
+        assert_eq!(row.payload(), 0x0123_4567);
+        assert!(!row.inside());
+        assert_eq!(row.through(), [1.0; 3]);
+        assert_eq!(row.t, 0.0);
+        // A cleared row says neither.
+        assert_eq!(SceneHit::ask(0, 0), SceneHit::default());
+        assert_eq!(SceneHit::default().tracer(), TracerId(0));
     }
 
     #[test]

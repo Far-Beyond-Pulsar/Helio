@@ -127,7 +127,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if t <= 0.0 || t >= scene_hit_reach(ray, hits[id.x]) { return; }
     if info.y == 1u {
-        hits[id.x] = scene_occlusion(vec3<f32>(0.0));
+        hits[id.x] = scene_occlusion(hits[id.x], vec3<f32>(0.0));
         return;
     }
     hits[id.x] = scene_nearest(info.x, t, false, 0u, 0u, 0u);

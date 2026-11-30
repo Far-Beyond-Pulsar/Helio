@@ -115,7 +115,16 @@ fn scene_ray_mask(ray: SceneRay) -> u32 {
 // tracer's own (what it needs to find the surface again: a triangle and its
 // barycentrics, a voxel and its face). Of an occlusion stream: `t` above 0
 // once nothing gets through, and in `b` the share of light stopped so far
-// (`scene_occlusion_through`).
+// (`scene_occlusion_through`); `a` and `c` are the consumer's, which the
+// tracers keep as they are (`scene_occlusion`). In `c` the light the ray
+// asks about (`LightSample::light`; 0 names no light, a light's id holding
+// its sampler's number from 1 in bits 28..32), in `a` the surface the ray
+// leaves as a nearest hit names it (`scene_hit_origin`: its tracer in bits
+// 28..32 and that tracer's payload, read back with `scene_hit_tracer` and
+// `scene_hit_payload`; 0: not said), so one stream's rays can serve many
+// lights and many askers and a tracer can tell a ray leaving its own
+// surface. A consumer seeds them as it writes the row
+// (`scene_occlusion_ask`); a cleared row says neither.
 struct SceneHit {
     t: f32,
     a: u32,
@@ -157,13 +166,33 @@ fn scene_occlusion_through(hit: SceneHit) -> vec3<f32> {
     return 1.0 - stopped;
 }
 
-// The row of an occlusion stream that lets `through` pass: a tracer
-// multiplies what the row let through by what its own geometry does and
-// writes this.
-fn scene_occlusion(through: vec3<f32>) -> SceneHit {
-    let stopped = vec3<u32>(clamp(1.0 - through, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0 + 0.5);
+// Occlusion row `row` once a tracer's geometry let `through` pass of what
+// got by so far: what the row let through times `through`, its light and
+// origin (`a`, `c`) kept. Every tracer writes its answer with this.
+fn scene_occlusion(row: SceneHit, through: vec3<f32>) -> SceneHit {
+    let left = scene_occlusion_through(row) * through;
+    let stopped = vec3<u32>(clamp(1.0 - left, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0 + 0.5);
     let blocked = all(stopped == vec3<u32>(1023u));
-    return SceneHit(select(0.0, 1.0, blocked), 0u, stopped.x | (stopped.y << 10u) | (stopped.z << 20u), 0u);
+    return SceneHit(select(0.0, 1.0, blocked), row.a, stopped.x | (stopped.y << 10u) | (stopped.z << 20u), row.c);
+}
+
+// The origin word of the surface at nearest hit `hit` (its tracer and
+// payload, without `SCENE_HIT_INSIDE`): what an occlusion ray leaving that
+// surface carries in `a` (`scene_occlusion_ask`).
+fn scene_hit_origin(hit: SceneHit) -> u32 {
+    return hit.a & ~SCENE_HIT_INSIDE;
+}
+
+// An occlusion row before the tracers run: nothing stopped yet, asking about
+// light `light` (`LightSample::light`, 0: none) for a ray leaving surface
+// `origin` (`scene_hit_origin`, 0: none).
+fn scene_occlusion_ask(light: u32, origin: u32) -> SceneHit {
+    return SceneHit(0.0, origin & ~SCENE_HIT_INSIDE, 0u, light);
+}
+
+// The light occlusion row `row` asks about (0: none said).
+fn scene_occlusion_light(row: SceneHit) -> u32 {
+    return row.c;
 }
 
 // The surface at a nearest hit is a `SceneSurface` row

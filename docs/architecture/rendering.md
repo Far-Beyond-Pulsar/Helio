@@ -155,7 +155,9 @@ and then sees no other kind.
   bits, `MAX_TRACERS` = 15), `INSIDE` (the origin is inside something
   solid), and 27 + 32 + 32 bits that are the tracer's own (it reads them
   back in its surface pass). **An occlusion row** (`scene_occlusion`): what
-  gets through, as a colour, so cut-outs and tinted glass share one row.
+  gets through, as a colour, so cut-outs and tinted glass share one row; its
+  `a` and `c` are the consumer's question, kept by every tracer (r6 step 3:
+  the light asked about and the surface the ray leaves).
 - **A surface** has what a consumer may light without knowing the kind:
   shading and face normals (octahedral), base colour, metalness, roughness,
   transmission, emission (RGB9E5).
@@ -7937,3 +7939,81 @@ workspace does not resolve on this machine (its SceneDB and profiler git
 pins need crates only Pulsar's patches provide), and Pulsar resolves no dev
 dependency of the Helio crates, so their integration tests ran from a
 scratch Pulsar member that includes the test files unchanged (not kept).
+
+### As built: step 3, occlusion rows name their light and origin
+
+Pulsar-Native, Helio and the GI, meshes and voxel plugins on
+`render/r6-s3`.
+
+**What every tracer did with `a` and `c`.** Read whole: the meshes' tracer
+(`meshes/feature/rays/shaders/mesh_rays.wgsl`, `mesh_rays_occlusion`) and the
+voxel tracer (`voxel/feature/shaders/chunk_draw.wgsl`, `ray_occlusion`: its
+walk's block and the pages' partial answer) are the only tracers registered
+(`RegisterRayTracer`: meshes and voxel; the GI and reference tests carry two
+test tracers). Neither read `a` or `c` of an occlusion row (they read `t`,
+and through `scene_occlusion_through`, `b`), but both wrote their answer
+with the contract's own `scene_occlusion(through)`, which returned `a` and
+`c` as 0: the words were unused, not kept. Every consumer cleared them
+(`SceneHit(0, 0, 0, 0)`), so nothing noticed.
+
+**The contract** (`helio_frame_api::rays::stream`, `//!use
+frame_ray_stream`): `scene_occlusion(row, through)` takes the row and
+returns what it let through times `through` with the row's `a` and `c`
+kept; it is the only way a tracer writes an occlusion answer, so the
+preservation is the contract's, not each tracer's care. Both tracers and
+both test tracers moved onto it; their `t` and `b` are bit for bit what they
+were (the same product, the same packing). A consumer seeds the question
+with `scene_occlusion_ask(light, origin)` (Rust `SceneHit::ask`): `c` the
+light sample's `LightSample::light` (0 names no light: a light's id holds
+its sampler's number from 1 in bits 28..32), `a` the surface the ray leaves
+in a nearest hit's layout, `scene_hit_origin(hit)` (`SceneHit::origin`: the
+hit's tracer and payload without `SCENE_HIT_INSIDE`), read back with
+`scene_hit_tracer`, `scene_hit_payload` and `scene_occlusion_light`. A
+cleared row says neither. GI's shadow rows (the gather's hits, the probes'
+and cache rays' hits; a cache cell's ray leaves no surface, origin 0) and the
+reference's now ask about their sample's light and name the hit they leave;
+GI's reservoir visibility stream (`gi_pixels_visibility`) asks about no light
+and stays cleared.
+
+**A pixel's origin**: the G-buffer cannot name its drawer's tracer. Its
+surface channel holds a kind tag (`GBUFFER_TAG_PLAIN`, `_OWN_OCCLUSION`,
+`_TRACED`, prelude) or one feature's payload, and a tracer's id is a graph's
+registration order, not a drawer's; no G-buffer target is free (eight, the
+WebGPU limit). So a pixel's ray says origin 0 and a tracer that must know
+its own surface recognises it by the origin's distance to a solid face, as
+Risks foresaw (`stream_enter` detects a start on a face); step 8a's steps'
+share does that for pixels and reads `a` for hits.
+
+**Checked**: `mesh_rays_gpu` `occlusion_rows_keep_the_light_and_origin_they_ask_about`
+(the seven rows of the occlusion test, seeded with a light and an origin
+using every bit: `a` and `c` as seeded, `t` and `b` equal to the unseeded
+rows', whether stopped, tinted, let by or blocked already) and the voxel
+`chunks` test of the same name (6,513 forest ground points toward a sun 50
+degrees up, rows cleared, half let through and blocked; walked at width 0,
+1,397 stopped; at 1 m through the sun's pages, 1,025 stopped and 955 let
+partly through, so the pages' write is the one checked); the frame-api unit
+test `an_occlusion_row_names_its_light_and_origin` and the WGSL layout test
+using every new function.
+
+**Verified** (release, RTX 3060, the machine shared with steps 0 and 2):
+frame-api unit 43 and layout 8, Helio's WGSL validation sweep, the
+reference's GPU tests 3, the meshes' tracer 16 (`a_hit_s_surface...` among
+them) and lib 6, GI lib 23, `probes` 16, `radiance_cache` 10, `pixel_gather`
+7, `reflections` 3, `reflection_flicker` 1, `mesh_gi_graph` 2,
+`vg_ray_proxies` 4, the voxel plugin's lib 45, `voxel_pass_graph` 14,
+`volumes` 9, `clouds` 6, `presets`, `foliage_on_voxels`, `wide_products`,
+`wgsl`, `chunks` 58 of 59 (the failure, `edited_chunks_come_back_by_copy`,
+counts chunks restored from read-back packs against regenerated ones, a
+residency path no ray stream reaches; it failed and passed in isolation),
+`one_owner`, the layer gate. The regression gate: 5 of 6 on the first run;
+`voxel_craft_pose0` failed on `lit.lum_ratio` 0.99718 (± 0.002), speckles
+4.64 (1.64 ± 1) and `cache_new_cells` 896 (984 ± 58.5), and passed on its one
+confirming run (1.000, 2.29, 1010). The change cannot reach any image: no
+shader reads an occlusion row's `a` or `c`, and every tracer's `t` and `b`
+are computed as before. The case's own clock follows real time
+(voxel_craft `game.rs`: `dt` from `Instant::now`, the weather and the
+renderer's `time` from it), so its burst depends on the run's frame times.
+Earth's flight passed with `lit.lum_ratio` 0.99896 and `tile_max` 0.00368
+(step 1: 0.99991, 0.00085), the Moon's 0.99875 and 0.00382; the reading
+above holds for them too, and their move against step 1 is not explained
+here.
