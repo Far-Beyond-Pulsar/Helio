@@ -25,6 +25,41 @@ pub enum Value {
     Color([f32; 4]),
 }
 
+impl Value {
+    pub fn bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn number(&self) -> Option<f64> {
+        match self {
+            Value::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// A number where 0 means "the engine's choice" (`None`).
+    pub fn optional(&self) -> Option<Option<f64>> {
+        self.number().map(|n| Some(n).filter(|n| *n > 0.0))
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Value::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub fn color(&self) -> Option<[f32; 4]> {
+        match self {
+            Value::Color(c) => Some(*c),
+            _ => None,
+        }
+    }
+}
+
 /// One option of a [`Kind::Choice`].
 #[derive(Clone, Copy, Debug)]
 pub struct Choice {
@@ -112,6 +147,28 @@ impl Group {
     pub fn defaults(&'static self) -> Resolved {
         self.resolve(|_| None)
     }
+
+    /// A run's choices for this group's settings, given as text (an
+    /// environment variable, a command line): `(key, value)` for every
+    /// setting `choice` names, the value as the setting holds it. A text the
+    /// setting does not take panics: a run that names a choice gets that
+    /// choice or does not start. The owner of the settings applies them over
+    /// a host's values.
+    pub fn choices(
+        &'static self,
+        choice: impl Fn(&str) -> Option<String>,
+    ) -> Vec<(&'static str, Value)> {
+        self.settings
+            .iter()
+            .filter_map(|s| {
+                let text = choice(s.key)?;
+                let value = s
+                    .accept(Value::Text(Cow::Owned(text.clone())))
+                    .unwrap_or_else(|| panic!("{}.{}: no choice `{text}`", self.key, s.key));
+                Some((s.key, value))
+            })
+            .collect()
+    }
 }
 
 impl Setting {
@@ -121,6 +178,12 @@ impl Setting {
             (Kind::Toggle, Value::Bool(b)) => Some(Value::Bool(b)),
             // Hosts that store toggles as numbers (0 off, anything else on).
             (Kind::Toggle, Value::Number(n)) if n.is_finite() => Some(Value::Bool(n != 0.0)),
+            // And as text: `true`, `false`, or such a number.
+            (Kind::Toggle, Value::Text(t)) => match t.trim() {
+                "true" => Some(Value::Bool(true)),
+                "false" => Some(Value::Bool(false)),
+                number => self.accept(Value::Number(number.parse().ok()?)),
+            },
             (Kind::Number { min, max, .. }, Value::Number(n)) if n.is_finite() => {
                 Some(Value::Number(n.clamp(min, max)))
             }
@@ -172,36 +235,39 @@ impl Resolved {
     }
 
     pub fn bool(&self, key: &str) -> bool {
-        match self.get(key) {
-            Value::Bool(b) => *b,
-            other => panic!("`{key}` is {other:?}, not a toggle"),
-        }
+        let value = self.get(key);
+        value
+            .bool()
+            .unwrap_or_else(|| panic!("`{key}` is {value:?}, not a toggle"))
     }
 
     pub fn number(&self, key: &str) -> f64 {
-        match self.get(key) {
-            Value::Number(n) => *n,
-            other => panic!("`{key}` is {other:?}, not a number"),
-        }
+        let value = self.get(key);
+        value
+            .number()
+            .unwrap_or_else(|| panic!("`{key}` is {value:?}, not a number"))
     }
 
     /// A number where 0 means "the engine's choice".
     pub fn optional(&self, key: &str) -> Option<f64> {
-        Some(self.number(key)).filter(|n| *n > 0.0)
+        let value = self.get(key);
+        value
+            .optional()
+            .unwrap_or_else(|| panic!("`{key}` is {value:?}, not a number"))
     }
 
     pub fn text(&self, key: &str) -> &str {
-        match self.get(key) {
-            Value::Text(t) => t,
-            other => panic!("`{key}` is {other:?}, not a choice"),
-        }
+        let value = self.get(key);
+        value
+            .text()
+            .unwrap_or_else(|| panic!("`{key}` is {value:?}, not a choice"))
     }
 
     pub fn color(&self, key: &str) -> [f32; 4] {
-        match self.get(key) {
-            Value::Color(c) => *c,
-            other => panic!("`{key}` is {other:?}, not a color"),
-        }
+        let value = self.get(key);
+        value
+            .color()
+            .unwrap_or_else(|| panic!("`{key}` is {value:?}, not a color"))
     }
 
     /// Whether the values a rebuild reads are the same in both: if not, the
@@ -421,6 +487,66 @@ pub static RENDERER: Group = Group {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_runs_choices_are_text_the_settings_take() {
+        static GROUP: Group = Group {
+            key: "test",
+            title: "",
+            description: "",
+            settings: &[
+                Setting {
+                    key: "on",
+                    label: "",
+                    description: "",
+                    page: "",
+                    kind: Kind::Toggle,
+                    default: Value::Bool(true),
+                    applies: Applies::Live,
+                },
+                Setting {
+                    key: "count",
+                    label: "",
+                    description: "",
+                    page: "",
+                    kind: Kind::Integer { min: 0, max: 100 },
+                    default: Value::Number(4.0),
+                    applies: Applies::Live,
+                },
+                Setting {
+                    key: "mode",
+                    label: "",
+                    description: "",
+                    page: "",
+                    kind: Kind::Choice(&[choice("a", "A"), choice("b", "B")]),
+                    default: Value::Text(Cow::Borrowed("a")),
+                    applies: Applies::Live,
+                },
+            ],
+        };
+        let chosen = GROUP.choices(|key| match key {
+            "on" => Some("false".into()),
+            "count" => Some("250".into()),
+            "mode" => Some("b".into()),
+            _ => None,
+        });
+        assert_eq!(
+            chosen,
+            vec![
+                ("on", Value::Bool(false)),
+                ("count", Value::Number(100.0)),
+                ("mode", Value::Text(Cow::Borrowed("b"))),
+            ]
+        );
+        assert_eq!(
+            GROUP.choices(|key| (key == "on").then(|| "1".into())),
+            vec![("on", Value::Bool(true))]
+        );
+        assert!(GROUP.choices(|_| None).is_empty());
+        let refused =
+            std::panic::catch_unwind(|| GROUP.choices(|key| (key == "mode").then(|| "c".into())));
+        assert!(refused.is_err());
+    }
 
     #[test]
     fn defaults_are_accepted_by_their_settings() {
