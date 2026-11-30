@@ -7918,8 +7918,8 @@ lights, and its example does take the setting. Read from the code, the two
 sides differ there in the reference's shadow rays (which make it the darker,
 not the brighter) and in the tiled loop's cap of 64 lights a tile over tiles
 that have no depth bound (`LIGHT_MAX_PER_TILE`, `light_cull.wgsl`: a tile
-down a street holds every light along it), which drops lights where they are
-densest on screen. Step 4 replaces the sampler and step 6 deletes the loop;
+down a street holds every light along it), which drops lights wherever more
+than 64 reach a tile. Which of the two carries the figure was not measured. Step 4 replaces the sampler and step 6 deletes the loop;
 both gate on these cases, so the figure is the old loop's baseline.
 
 **The gather hits' variance, split** (carried 1). The cathedral at the
