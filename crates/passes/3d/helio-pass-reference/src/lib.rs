@@ -144,18 +144,37 @@ pub static REFERENCE: Group = Group {
 impl ReferenceSettings {
     /// The settings `settings` (of [`REFERENCE`]) hold.
     pub fn from_settings(settings: &Resolved) -> Self {
-        let default = Self::default();
-        Self {
-            resolution_scale: settings
-                .optional("resolution_scale")
-                .map_or(default.resolution_scale, |v| v as f32),
-            paths_per_frame: settings
-                .optional("paths_per_frame")
-                .map_or(default.paths_per_frame, |v| v as u32),
-            max_depth: settings
-                .optional("max_depth")
-                .map_or(default.max_depth, |v| v as u32),
-            roulette_depth: default.roulette_depth,
+        let mut out = Self::default();
+        for setting in REFERENCE.settings {
+            if let Some(value) = settings.optional(setting.key) {
+                out.set(setting.key, value);
+            }
+        }
+        out
+    }
+
+    /// `self` with a run's choices of [`REFERENCE`]'s settings over it (text
+    /// by setting key, from an environment or a command line:
+    /// `helio_settings::Group::choices`), as a host's measurement asks for a
+    /// direct-light-only reference (`max_depth` 1).
+    pub fn with_choices(mut self, choice: impl Fn(&str) -> Option<String>) -> Self {
+        for (key, value) in REFERENCE.choices(choice) {
+            let number = value
+                .number()
+                .unwrap_or_else(|| panic!("reference.{key} does not hold {value:?}"));
+            self.set(key, number);
+        }
+        self
+    }
+
+    /// Sets the field [`REFERENCE`]'s setting `key` holds to `value`: the one
+    /// place a key meets its field.
+    fn set(&mut self, key: &str, value: f64) {
+        match key {
+            "resolution_scale" => self.resolution_scale = value as f32,
+            "paths_per_frame" => self.paths_per_frame = value as u32,
+            "max_depth" => self.max_depth = value as u32,
+            _ => panic!("reference.{key} is not a setting"),
         }
     }
 
@@ -990,6 +1009,21 @@ mod tests {
                 .unwrap();
             assert_eq!(u64::from(layouter[handle].size), bytes, "{name}");
         }
+    }
+
+    #[test]
+    fn a_run_chooses_the_settings_by_key() {
+        let chosen = ReferenceSettings::default().with_choices(|key| match key {
+            "max_depth" => Some("1".into()),
+            "paths_per_frame" => Some("65536".into()),
+            _ => None,
+        });
+        assert_eq!(chosen.max_depth, 1);
+        assert_eq!(chosen.paths_per_frame, 65536);
+        assert_eq!(
+            chosen.resolution_scale,
+            ReferenceSettings::default().resolution_scale
+        );
     }
 
     #[test]

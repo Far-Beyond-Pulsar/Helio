@@ -7817,3 +7817,238 @@ closed form's composite (10 after 6).
   r6. They gain the terrain's sun shadow in step 10: the closed form reads
   the lights' sun occlusion contract (the terrain's pages), which the
   forward function does not read today.
+
+### As built: step 0, the baseline
+
+Pulsar-Native `render/r6-direct-light` with Helio's, the lights', meshes',
+GI and voxel plugins' branches of the same name, on the RTX 3060 of section 7
+(one GPU shared with other sessions through the machine's GPU lock; every
+bless and gate run held the build slot). No renderer behaviour changed.
+
+**What was built** (hosts and the suite only):
+
+- `helio-capture` (Helio, host layer): the frame capture every plugin's
+  examples share (`SurfaceCapture`: a fixed 1/60 s step, frames counted from
+  the first with no pipeline compile in flight, bursts, pass timings and frame
+  statistics), moved from GI's examples, whose copy was the complete one; the
+  lights' and meshes' examples' simpler copies are deleted and all three use
+  it (the particles', portals' and water's examples keep their own simpler
+  copies: not built in this step, they move to it when next touched). With it `reference_settings`: a run's choices of the reference path
+  tracer's settings, `HELIO_REFERENCE_<KEY>`, through the settings group's own
+  `Group::choices` (`ReferenceSettings::with_choices`, through the one place a
+  key meets its field, which `from_settings` now uses too). `MAX_DEPTH=1` is a
+  direct-light reference: a hit's light sample and its shadow ray, nothing
+  bounced.
+- The regression tool's `path_traced` metric measures regions of the image
+  (`regions`): masks another case stores, by a channel's level or excess
+  (Pulsar `.agents/RENDER_REGRESSION.md`).
+- The lights' `light_benchmark`, rewritten: a city 2 km across at night,
+  `HELIO_LIGHT_COUNT` street lights (half point, half spot, a fixed seed), the
+  lights' total power fixed (each fainter as there are more), the city's
+  meshes traced for the reference, the rows written once, no sun and no sky
+  light. Rect lights join its `KINDS` when step 2 gives them a shape.
+- The meshes' `emissive_scenes` (`HELIO_EMISSIVE_SCENE=tunnel|box`): a closed
+  tunnel lit by twelve panels (six ceiling panels, four small bright ones low
+  on the walls, two textured signs: a stripe and a colour checker), and one
+  ceiling panel in a closed room with a cube. Meshes, materials, lights and GI;
+  no light rows at all.
+- The voxel examples' sun-ray measurement (`sun_rays.rs`, `HELIO_SUN_RAYS=1|4`):
+  a node at `Slot::LightingInputs` that writes one occlusion ray toward the
+  sun from every visible pixel (or one of each 2x2 block, in turn over four
+  frames) into a stream, lets every tracer answer it (`stream::trace`: the
+  voxel tracer's `VoxelRays sun_rays`, the meshes' `MeshRays sun_rays`), and
+  compares the answers with `DIRECTIONAL_VISIBILITY` at the same pixel. Rays
+  leave the G-buffer's point along its normal by the reference's offset
+  (`0.002 + 4e-6 |p| + 0.01 width`), as wide as the pixels they stand for, no
+  spread, toward the direction the terrain's visibility holds. Nothing the
+  frame reads is written. voxel_craft and voxel_flight add it when the
+  environment asks.
+
+**The cases** (each blessed from three agreeing runs, none set aside):
+
+| case | plugin | stored values: reference (tolerance) | what it catches |
+|---|---|---|---|
+| `lights_many_1k` (gate) | lights | against the direct reference: ratio 0.633, error 0.419 (± 0.002); the image bit-identical run to run; DeferredLight 0.20 ms, the frame 1.16 ms (report) | lights dropped, cut or evaluated differently as their number grows; the light passes' cost |
+| `lights_many_10k` (gate) | lights | ratio 0.812, error 0.563; DeferredLight 1.05-1.07 ms (2.5 in one run under load) | |
+| `lights_many_50k` (gate) | lights | ratio 0.866, error 0.544; DeferredLight 3.8-5.0 ms, the frame 4.6-6.0 ms | |
+| `lights_many_path_traced_{1k,10k,50k}` | lights | references: 2400 frames at one bounce | |
+| `emitter_box` (gate) | meshes | against the path tracer: ratio 0.939 (± 0.039), error 0.110 (± 0.0044); speckles 0; temporal sd 0.0021 (report) | energy kept in a closed room |
+| `emitters_tunnel` (by name) | meshes | ratio 1.161 (± 0.021), error 0.245 (± 0.030); speckle pixels 1.28 a frame (± 1), events 0; temporal sd 0.0034 (report) | flashes from small bright emitters, emission lost or doubled, textured emitters |
+| `emitters_path_traced_tunnel`, `emitter_path_traced_box` | meshes | references: 4800 frames, 12 bounces | |
+| `gi_cathedral_direct` (gate) | GI | view 22 against the direct reference: ratio 0.241, error 0.772 (± 0.002); bit-identical run to run; DeferredLight 0.32 ms | the direct part beside `gi_cathedral_default`'s indirect |
+| `gi_cathedral_reference_direct` | GI | reference: 4800 frames at one bounce | |
+| `voxel_craft_pose0_direct` (gate) | voxel | view 22 against the direct reference: all 1.039, **ground 1.054, canopy 1.023** (± 0.002); errors 0.220 / 0.279 / 0.272; speckles 7.1 (± 8.8) | the terrain's shadows against the reference |
+| `voxel_craft_pose0_reference`, `voxel_craft_pose0_surfaces` | voxel | the direct reference (6000 settled frames, one bounce); the regions' masks (view 15: canopy where green, 26% of the image; ground where black, 53%) | |
+| `voxel_sun_rays_{pose0,pose11,earth}_{every_pixel,quarter}` (by name) | voxel | the rays' visibility against the terrain's, checked (table below); the passes' times, reported | the tracer's or the terrain's shadows moving; step 8's cost |
+
+`emitters_tunnel` is out of the gate: its three bless runs agreed (the
+image's luminance within 0.3% of their mean, the ratio 1.158-1.166), but five
+later runs of the same build read 1.027-1.072 and 1.181-1.208, the speckles
+steady (1.1-1.6 a frame). Its light reaches the scene only through what GI's rays meet, and GI's
+probes and cache follow asynchronous read-backs (section 7: the cathedral's
+spread); the rule says leave it out with its spread, not widen it.
+
+The voxel direct ratios are measured as the suite measures every image: the
+tone-mapped output decoded to linear, reduced to 320 pixels across, over the
+masks above. r3's 1.085 (ground) and 1.107 (canopy) were taken by hand in
+linear radiance with the reference's albedo as the mask, so the two do not
+compare digit for digit; the gate values are now these, and step 8's "within
+2% / 3% of the reference" reads against them.
+
+**Direct light against the reference: a gap this step found and did not
+close.** The deferred lighting's view 22 reads 0.24 of the one-bounce
+reference in the cathedral and 0.63 / 0.81 / 0.87 of it in the city at 1k /
+10k / 50k lights, while GI's indirect diffuse there matches the reference
+(section 7: 1.025). Both paths take a light's light through
+`light_incidence` (the sampler at a hit, the deferred loop at a pixel), so the
+evaluation is not plainly the cause. Ruled out by editing the deferred shader
+from disk on the cathedral case: the 0.002 faint-light cut (0.2411 without
+it), the tiled lists (every live light at every pixel: bit-identical) and the
+shadow factor (forced to 1: bit-identical; these lights have no map). Not
+ruled out: the sampler's estimate at the reference's hits
+(`light_sample_radiance`'s `total / weight` over the grid's candidates) and
+the reference's one-bounce accounting. Step 4 replaces the sampler and step 6
+the deferred loop, and both gate on these cases, so the side that is wrong
+shows there; until then the stored ratios are a baseline, not a verdict.
+
+**The gather hits' variance, split** (carried 1). The cathedral at the
+default quality: a 32-frame consecutive burst of view 23 from frame 2000 for
+the per-frame deviation (`render_regress measure`), the case's 64-frame mean
+for the ratio, GI's shaders edited from disk and restored after:
+
+| the gather's hits | temporal sd | indirect against the path tracer | luminance against the stored image |
+|---|---|---|---|
+| as today | 0.00319 | 1.067 (stored 1.025 ± 0.033; this run outside it, the case's known spread) | 1.040 |
+| their shadow rays answered "lit" | 0.00295 | 1.210 | 1.178 |
+
+Visibility is 14% of the per-frame variance (33% once scaled by the 18% of
+light it adds). The light choice adds none in luminance today, by
+construction: the sampler resamples a point's lights with the exact
+unshadowed luminance times cosine as its target, so its one-sample estimate
+of that luminance is exact and only the lights' chroma varies. A run with
+every light's sum at the hits could not be made cleanly from disk: the
+sampler also serves the probes and the cache, whose shadow rays then left
+along the normal (that run read 0.55 and is not used). So the per-frame
+noise is mostly the gather's own directions and reuse. For step 7: with the
+tree's probabilities in place of today's exact choice, selection noise
+appears where the tree's importance differs from the contribution (few,
+near lights: this scene), which this case then measures; RIS over a few tree
+candidates restores today's exact choice there, while a second shadow ray
+buys at most the visibility share above. Whether hits keep the infinite
+lights in their tree choice is not decided by this scene (it has none).
+
+**Pixel-origin occlusion rays through the voxel tracer** (the numbers step 8
+is reviewed on). voxel_craft at 1080p (TSR balanced: 0.80 M rays a frame at
+pose 0 from every visible pixel), the last 240-frame window after 5000
+settled frames, pipelined frames, each pass's GPU time from the renderer's
+pass timers, the terrain's stages timed in the same frames (each run times
+both sides, so the A/B is within every frame, not between builds);
+voxel_flight's Earth held on the ground at 1600x900 (1.38 M rays), the
+passes' means over the 4500-frame hold and the terrain's medians. Three runs
+each (the cases' bless), and two more by name; every value below agrees
+within 1% between runs.
+
+| | rays: generator + voxel tracer + meshes' tracer | terrain today: shadow stage (sun samples, sky samples, hits, local) + denoiser | visibility, rays / terrain (pixels facing the sun) | mean abs difference | pixels disagreeing past 0.5 (ray darker / brighter) |
+|---|---|---|---|---|---|
+| pose 0, every pixel | 0.216 + 1.484 + 0.147 = 1.85 ms | 1.386 (0.442, 0.165, 0.496, 0.283) + 0.496 = 1.88 ms | 0.497 / 0.517 | 0.059 | 3.9% (3.1 / 1.2) |
+| pose 0, a quarter | 0.080 + 0.362 + 0.054 = 0.50 ms | 1.385 + 0.496 | 0.496 / 0.517 | 0.057 | 3.7% (3.2 / 1.1) |
+| pose 11, every pixel | 0.182 + 1.119 + 0.128 = 1.43 ms | 1.151 (0.339, 0.159, 0.383, 0.270) + 0.514 = 1.66 ms | 0.677 / 0.713 | 0.051 | 4.4% (4.2 / 0.3) |
+| pose 11, a quarter | 0.074 + 0.268 + 0.049 = 0.39 ms | 1.155 + 0.515 | 0.673 / 0.713 | 0.052 | 4.5% (4.6 / 0.3) |
+| Earth, every pixel | 0.37 + 2.93 = 3.30 ms | 1.21 + 0.55 = 1.76 ms | 0.930 / 0.941 | 0.016 | 1.4% (1.3 / 0.1) |
+| Earth, a quarter | 0.12 + 0.82 = 0.94 ms | 1.22 + 0.55 | 0.930 / 0.941 | 0.016 | 1.3% (1.2 / 0.1) |
+
+(The comparison pass, 0.05-0.13 ms, is the measurement's own and left out.
+The meshes' tracer of the Earth's stream is under the 0.05 ms the flight's
+log lists.)
+
+Against the plan: at pose 11 a ray from every pixel through every tracer
+costs 1.43 ms, under the terrain's 1.66 ms there today (r3 measured
+1.07 + 0.51; the stage is 1.15 now) and under step 8's 1.58 ms; at pose 0 the
+two are level (1.85 against 1.88 ms). But the rays' figure has no denoiser
+and no disc yet, and the terrain's includes what stays (its sky samples,
+0.16 ms) and what one sun ray does not replace (its local lights, 0.27-0.28
+ms). A quarter of the pixels costs 0.39-0.50 ms, which leaves 1.2-1.4 ms of
+today's budget for the visibility signal's denoising and reconstruction. On
+the Earth one ray costs 2.2 times what it costs at pose 0 (2.93 ms for
+1.38 M rays against 1.48 ms for 0.80 M) and every-pixel rays cost 1.9 times
+the terrain's whole sun path: the walk at planet scale is where step 8a's
+review starts (the plan's named risk), and a quarter (0.94 ms) is the only
+form measured under today's cost there.
+
+Quality: over the pixels facing the sun the rays see 2-4% less light than
+the terrain publishes (1% on the Earth) and disagree with it on 1.3-4.5% of
+them, the rays mostly the darker. Where (each run's `sun_rays` folder: the
+two visibilities and their difference): the far tree line and its crowns
+(carried 3: the terrain's far visibility is brighter than what a walk
+finds), the staircase edges of the ground in both directions (carried 2: the
+terrain prefilters the steps, a ray meets the risers), a mesh close to the
+camera at pose 11 that the rays' meshes' tracer shadows and the terrain's
+mesh-pixel walk does not, and the soft rim the terrain's denoiser gives every
+shadow edge against a single ray's hard one (pixels differing by more than a
+tenth: 15% at pose 0, 9% at pose 11, 3% on the Earth). 51% of pose 0's rays
+come back partly blocked (leaves let light through, coarse pages) against
+20% of the terrain's pixels.
+
+Not covered: the rays' visibility denoised (no such signal exists before step
+6), so their cost at equal quality; the sun's disc (rays toward a delta sun,
+as the pages are); the origin word and the steps' share, page requests from
+the rays and a second sun (step 8a); local lights; the canopy under motion
+(pose 12); other GPUs.
+
+**Gate and passes** (each run holding the build slot; the machine shared with
+three other sessions' builds and GPU tests between runs). Every new case
+blessed from three agreeing runs, none set aside. After the bless the gate
+ran three times and the named cases twice:
+
+- The new gate cases passed every gate run: `lights_many_{1k,10k,50k}`,
+  `gi_cathedral_direct` (bit-identical), `emitter_box` (ratio 0.937, stored
+  0.939 ± 0.039), `voxel_craft_pose0_direct` (canopy 1.023, ground 1.054,
+  both on their stored values).
+- `voxel_sun_rays_*` (by name): all six pass in both named runs.
+- `emitters_tunnel` failed its gate run (while still a gate case) and every
+  run by name after: the spread recorded above, and why it is out of the
+  gate.
+- Of section 7's six gate cases, `gi_outdoor_default` (lit `tile_max`
+  0.0014), `voxel_craft_pose12` (9.4 speckle pixels), `voxel_editor_planet`
+  and `voxel_flight_moon` passed every run. `voxel_flight_earth` failed every
+  run (below), and `voxel_craft_pose0` failed two of three on load-sensitive
+  values (speckles 2.9 and 4.1 against 1.64 ± 1.0, three bless runs having
+  agreed exactly; new radiance-cache cells 1062 and 923 against 984 ± 59),
+  its lit image passing every time. The passing run reached the terrain's
+  settle at frame 409, the failing ones at 347 and 355: the same mechanism as
+  the Earth's below. Not re-blessed.
+
+**Found on the way, outside this step.**
+
+- *`voxel_flight_earth` moves with the machine.* From the first gate of this
+  step on, the Earth hold read its lit image 1.0% brighter than its stored
+  reference (`lum_ratio` 1.010, `mad` 0.0024 against a tolerance of 0.0010) in
+  every one of six runs, while another r6 session's gate passed it at
+  0.99991 fourteen minutes before the first of them. It is not this step's
+  code: with the voxel examples' changes of this step taken back (the sun-ray
+  module, its wiring, the dependencies) it read 1.010 again. What differs is
+  the settle: the passing runs settled in 768-786 frames, these in 420-428
+  (the settling frames' GPU time 50% higher: other sessions' work on the
+  machine), and the 4500 frames held after it then end in another state. The
+  hold's clock is still during the settle, but GI and the terrain's caches
+  are not, so the settle's frame count reaches the image. A readiness that
+  makes the frames before the hold identical (a fixed number of settled
+  frames after the terrain's `settled`, or the hold counted from a state that
+  does not depend on how many frames the settle took) is the voxel cases'
+  owner's to choose; this step did not re-bless it.
+- *voxel_craft's tour shoots the status screen* when the render pipeline is
+  invalid: the terrain reports itself settled without a valid graph. A case
+  then fails on its image, not on its readiness.
+- *A host's texture store needs the reserved slot.* `TextureStore::new`
+  without `TEXTURE_TABLE_RESERVED_SLOTS` fails the materials' table at render
+  (`InvalidPassConfig`); the new example uses `with_reserved_slots`, while the
+  meshes' `one_million_cubes` (and the examples copying it) still call
+  `TextureStore::new` (not run here).
+- *Features unified across the suite's one build.* The suite builds every
+  case's program in one cargo invocation (so the shared libraries match);
+  adding the lights' and meshes' examples to it turns on, in every program,
+  the features those packages ask of shared crates: `glam`'s `libm` (from
+  `helio-controls`), `ahash`'s `no-rng`, the lights' `host-rows` modules and
+  others. Measured here: no case's image moved because of it (the lights'
+  cases bit-identical, the Earth hold 1.010 with and without `libm`), so it
+  is noted, not changed.

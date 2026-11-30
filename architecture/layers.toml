@@ -114,6 +114,8 @@ helio-graph-asset = { layer = "preset" }
 # hosts
 examples = { layer = "host", test_host = true }
 helio-controls = { layer = "host" }
+# A standalone host's part in a render regression case: frame capture, the reference's choices.
+helio-capture = { layer = "host" }
 helio-wasm = { layer = "host" }
 helio-components = { layer = "host", test_host = true }  # SceneDB components for Helio's own hosts
 
