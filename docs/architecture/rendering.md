@@ -7937,3 +7937,190 @@ workspace does not resolve on this machine (its SceneDB and profiler git
 pins need crates only Pulsar's patches provide), and Pulsar resolves no dev
 dependency of the Helio crates, so their integration tests ran from a
 scratch Pulsar member that includes the test files unchanged (not kept).
+
+### As built: step 2, light shapes in data and both tiers' evaluation
+
+Pulsar-Native, Helio and the lights, meshes, fog and lens plugins on
+`render/r6-s2`.
+
+**The row** (`helio_light_api::GpuLight`, 160 bytes): `shape` (x the kind,
+`LightShape::{Sphere, Rect, Disk, Tube}` as a number; y the radius, a
+directional light's disc's angular radius in radians; z a tube's length or a
+rect's width; w a rect's height) and `tangent` (a rect's width axis or a
+tube's axis, w 1 for a two-sided rect or disk). A local light's intensity is
+its axial intensity in candela whatever its shape: its radiance is that over
+the shape's area projected along the axis (`light_projected_area`), so far
+from it a shape lights as the point it shrinks to, and a light saved before
+shapes (all zero: a sphere of radius 0) is the point it was. One Rust
+definition: `LightRow`, the SceneDB copy of the same fields, is now an alias
+of `GpuLight` (the struct and its `From` pair are gone); the lights'
+`LightSourceRow` and the standalone hosts' `host_rows::LightComponent` assert
+every offset against it, and `api/tests/layouts.rs` checks every WGSL offset
+(naga's layout) against Rust. Hard-coded strides of 128 bytes went with it:
+the light join's, the shadow residency's, the fog's and their tests read
+`GPU_LIGHT_BYTES`.
+
+**Differs from part 2's text:** the shape's kinds are sphere, rect, disk and
+tube; a spot is `light_type` (a spot of nonzero radius is a sphere under its
+cone), not a fifth shape kind, so no kind is said twice.
+
+**The component**: `LightType::Area` is Helio's `Area` (no longer `Point`);
+the attenuation gains `area_shape` (default `Sphere`, so levels saved before
+shapes render as they did), `source_width`, `source_height`, `two_sided`;
+`source_radius` and `source_length` are uploaded (a point or spot light of
+nonzero length is a tube along the light's tangent, its object's X, which the
+editor's guide now draws). A directional light's emitter disc is its shape
+(`shape.y`), and the directional lights publish the disc's radius from it
+(the flare word that carried it is no longer written). Lumens and nits
+convert by the shape (`physical_intensity`: a flat Lambertian shape `lm = pi
+cd`, `2 pi` two-sided; a tube by its surface; nits times the projected
+area). The editor gains a Create menu "Rect Light" (a one-sided metre
+square, 16 locales), and the selection guides draw rects, disks and tubes;
+every property shows in the light's UI as before (reflection). The meshes'
+importer turns an area light into a rect light instead of a point.
+
+**IES profiles and light functions do not reach the row in Pulsar** (part 2
+says `to_helio_gpu_light` writes their indices): nothing in Pulsar has an
+index to write. The component has no IES property; its light function is a
+material path (`LightFunctionProps::light_function_material`) that nothing
+renders into a texture layer; `IesProfiles` (the texture array the indices
+select) is set only by the lights' `ies_demo` example; the only IES parser
+is the meshes' `asset-compat` (`IesProfile::parse`). Uploading them needs an
+IES asset type, a light-function bake and a profile table owned by the
+lights (the index's producer): a design this step does not have. Stopped
+here; `light_profile` evaluates both wherever a row carries them.
+
+**Sampled evaluation** (`//!use light_shapes`, `light_sample_evaluate(light,
+p, u, eye)` and `light_shape_pdf(light, p, dir)`): a sphere uniform in its
+cone (exact solid-angle density), a rect uniform in its solid angle (Urena,
+Fajardo and King 2013; by area under 1e-3 sr, where f32 cannot resolve the
+spherical rectangle), a disk by area, a tube by area over the strip of its
+cylinder the point sees and each end's sphere cap toward the point (a cap's
+point inside the cylinder is a null sample, so a tube's density integrates to
+its share of non-null samples), a directional light's disc uniform in its
+cone. Range, spot cone and colour shape a light from its centre, as
+`light_arrival` does; the IES profile and light function along the sampled
+direction. `light_arrival` itself now carries a shape's far field
+(`light_shape_emission`: a flat shape's cosine, a tube's projected area), so
+every reader of the one falloff (the forward function, water, the terrain's
+local lights) treats a rect as a rect from afar. The lights' sampler draws
+the chosen light's point with it and writes its density (the choice's chance
+times the solid-angle density; deltas keep 0); its choice bounds a shaped
+light's cosine over the cone of its bounding sphere, so a light whose centre
+is under a point's horizon while its shape rises above it keeps a chance.
+The clouds' transmittance now matches the sun by the light's centre, not
+the drawn direction (a disc sample would have missed the 0.99999 match).
+
+**The reference's light-side MIS weight is removed** (Helio
+`helio-pass-reference`, `reference_shadow`): it weighed a light sample with
+a density by the power heuristic while no tracer answers a ray that meets a
+light, so the BSDF side never counted it and a shaped light lost that share.
+The light sample now counts whole until steps 5 and 6 give both sides.
+
+**The closed form** (`//!use light_ltc`, `light_ltc(light, p, surface,
+wo)`): linearly transformed cosines over the light's outline, the diffuse
+lobe by the outline's cosine form factor (exact) times
+`bsdf_diffuse_reflectance`, the specular lobe through the table's `M^-1`
+times `f0 (A - B) + f90 B`, a thin two-sided surface's light from behind by
+the back hemisphere's form factor. Outlines: a rect's corners (exact); a
+disk's and a sphere's silhouette circle as an octagon of the circle's area
+(within 0.1% of the form factor); a tube's silhouette from the cylinder's two
+silhouette lines (exact: they end on the end spheres' silhouette circles)
+and four chords of each end's outer arc pushed out to the arc's area (within
+2%, 0.5% typical, measured offline against a quadrature of the capsule). One
+streaming clip-and-integrate loop serves every outline. The deferred
+lighting shades shaped local lights with it, shadowed at the centre by the
+atlas (an area light's map is a cube, as a point light's: the casters, the
+matrices, the deferred lighting, fog and the flare take
+`light_shadow_is_cube`), and leaves point, spot and directional lights on
+their delta path (no image of a light without extent moves).
+
+**The table is ours** (`lights/tools/ltc_gen`, `lights_ltc_gen`, committed
+as `api/assets/ltc_ggx.bin`, 128 KiB): Heitz et al.'s fit written from the
+paper, of the frame's own specular lobe (`bsdf_specular` term for term: its
+`1e-4` terms and Smith-Schlick masking, not a textbook GGX), 64 x 64 over
+roughness and `sqrt(1 - cos_o)`, the clamped cosine's four numbers (`K`'s
+three and the angle of its frame) fitted by Nelder-Mead minimising the L1
+distance `int |D - rho / A|`: the bound on any polygon's integral error,
+stored beside `A` and `B` and used as the GPU test's tolerance. Fitting the
+frame's angle instead of fixing it at the lobe's mean direction halved the
+error where it matters (0.104 to 0.045 at roughness 0.5 and 37 degrees, a
+dense quadrature in numpy agreeing with the generator to 1e-4): L1 mean
+0.10, at most 0.60 (grazing views, where the horizon cuts the lobe and no
+clamped cosine follows it); smooth lobes (roughness under 0.13) stay near
+0.18, the frame lobe's flattened peak (below), whose energy there is under
+7%. Integrals by MIS over the fitted cosine, GGX's visible normals and the
+cosine hemisphere on fixed Hammersley points, so every run writes the same
+bytes (about 5 minutes on four cores); `the_committed_table_is_the_generators`
+(ignored) regenerates and compares, `the_first_fit_is_the_committed_tables`
+checks one entry quickly.
+
+**Found**: the frame's specular lobe (`surface_bsdf.wgsl`, `bsdf_specular`)
+puts `+ 0.0001` beside `pi e^2` in GGX's denominator; below a roughness of
+about 0.3 that term dominates the peak (`a2 / (pi a2^2 + 1e-4)` against
+`1 / (pi a2)`: 67% of the peak at roughness 0.3, about 1/3000 at 0.1), so
+smooth surfaces reflect a small light far more dimly than GGX does. The fit
+follows the frame's lobe, so the closed form agrees with the frame; the term
+is the frame BSDF's owner's to settle.
+
+**Verified** (release, RTX 3060, the machine shared with other steps'
+sessions). The lights' layout tests (`api/tests/layouts.rs`: every
+`GpuLight` offset in Rust against naga's WGSL layout, the shapes' and the
+table's numbers, the snippets validate). The shapes' GPU test
+(`api/tests/shapes_gpu.rs`, 65,536 jittered-stratified samples a shape,
+quadratures over the shape's area or cone):
+
+| shape | sampled | quadrature | standard error | density integral |
+|---|---|---|---|---|
+| rect | 2.245148 | 2.245148 | 1.9e-4 | 1.00000 |
+| rect across the horizon | 1.102994 | 1.102984 | 4.3e-3 | 1.00000 |
+| small far rect (by area) | 0.398670 | 0.398670 | 1.4e-6 | 1.00000 |
+| disk | 3.859378 | 3.859395 | 1.6e-3 | 1.00000 |
+| two-sided disk from behind | 7.506010 | 7.506103 | 6.1e-3 | 1.00000 |
+| sphere | 5.461986 | 5.461993 | 1.4e-3 | 1.00000 |
+| tube | 7.032867 | 7.031187 | 2.2e-2 | 0.83642 (0.83302 non-null) |
+| directional disc (5 degrees) | 2.816791 | 2.816793 | 1.7e-4 | 1.00001 |
+
+A sample's density equals `light_shape_pdf` of its direction for every
+sample of the flat shapes and the sphere, for all but 1 of the disc's and
+313 of the tube's (0.5%): those graze the tube's silhouette, where the
+density over the cosine there is set by the f32 direction's rounding (a
+direction 6e-8 off moves a hit whose cosine is 0.007 by 2% of it; a numpy
+float32 emulation of both sides reproduces the rate, and the intersection
+was made stable first: the discriminant from the closest approach, the
+cylinder's cosine from it). The closed form: the diffuse lobe within 1e-6 of
+the quadrature for rects, 3e-4 for the octagons, 0.2% for the tube; the
+specular lobe within the table's L1 bound at three table entries a shape (for
+example disk, roughness 0.51, view cosine 0.85: 1.537 against 1.566, the
+bound 0.36; the largest relative miss, the smooth entries: rect, roughness
+0.25, 0.0287 against 0.0177, bound 0.91). The lights' other suites (the
+sampler's brute-force sum, the component's mapping, the join, the cull, the
+shadow residency, the deferred lighting's layout and globals, the plugin's
+runtime level and icons), fog's, the flare's, the meshes' importer,
+`one_owner` and the layer gate pass. Not passing and not this step's: the
+lights' `graph_node` (`hlfs`: the preset now runs `light_cull` before HLFS,
+a preset change on `main`).
+
+The regression gate (one run): `gi_outdoor_default`, `voxel_craft_pose0`,
+`voxel_craft_pose12` and `voxel_editor_planet` pass; `voxel_flight_earth`
+fails (lit `lum_ratio` 1.010, `tile_max` 0.0045) and `voxel_flight_moon`
+fails on `tile_max` alone (0.00397 against 0.00392). Read from the change to
+those cases: their only light is one directional light of zero shape (a
+delta), whose every path is unchanged (`light_incidence`'s air, the
+sampler's choice of the one light with chance exactly 1, the deferred
+lighting's delta path, the shadow and fog branches that only differ for area
+lights); the directional lights' disc radius (now `shape.y`, 0 here, was the
+row's default `flare_scale` 1.0) is read only for a disc the sky draws
+(`sky_is_celestial`, off here). The base commit's kept executable run once
+on the same case gives the same failure (`lum_ratio` 1.010, `tile_max`
+0.0045), so the Earth flight's image moved from its stored reference
+without this change; not blessed. No `Area` light exists in any gate case,
+and no case's image is expected to move from this step; `lights_many`
+(step 0, not in this tree) moves only where it holds an `Area` light or a
+point or spot light with a source radius or length (the deferred lighting's
+closed form and the sampler's shapes); with deltas only, it is unchanged by
+the same reading.
+
+Not verified: the editor with a rect light placed (no GUI run), the HLFS
+lighting model with shaped lights (it treats an area light as a point until
+step 6 deletes it), GPU cost (no shaped light in any case).
