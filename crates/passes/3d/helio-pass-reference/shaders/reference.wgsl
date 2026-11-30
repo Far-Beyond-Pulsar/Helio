@@ -345,6 +345,8 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
     let q = id.x;
     var want = false;
     var shadow: SceneRay;
+    // The shadow row's question: the light sampled and the surface left.
+    var asked = SceneHit(0.0, 0u, 0u, 0u);
     var light = vec4<u32>(0u);
     if q < atomicLoad(&batch_header[3]) {
         let sample = samples[q];
@@ -375,6 +377,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
                 let reach = select(max(distance - 2.0 * off, 1e-4), REFERENCE_REACH, distance >= LIGHT_SAMPLE_FAR);
                 shadow = SceneRay(at + face * (sign(side_i) * off), reach, dir, exact_cone(scene_ray_space(ray)));
                 light = vec4<u32>(bitcast<vec3<u32>>(c), o.path);
+                asked = scene_occlusion_ask(sample.light, scene_hit_origin(hit));
                 want = true;
             }
         }
@@ -390,7 +393,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
     if want {
         let n = w_base[0] + slot;
         shadow_rays[n] = shadow;
-        shadow_hits[n] = SceneHit(0.0, 0u, 0u, 0u);
+        shadow_hits[n] = asked;
         pending[n] = light;
     }
 }
