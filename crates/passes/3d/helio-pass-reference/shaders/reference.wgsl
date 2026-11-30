@@ -334,10 +334,8 @@ fn reference_shade_headers() {
     atomicAdd(&stats[REFERENCE_STAT], next);
 }
 
-// Each light sample's light off its hit, weighted against the BSDF's
-// sample of the same direction (the power heuristic; a delta light's
-// weight is 1), waiting on a shadow ray toward the light, a workgroup's
-// rows together.
+// Each light sample's light off its hit (weight 1: see below), waiting on a
+// shadow ray toward the light, a workgroup's rows together.
 @compute @workgroup_size(64)
 fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     if li == 0u { atomicStore(&w_count[0], 0u); }
@@ -361,13 +359,12 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
             let side_o = dot(face, wo);
             let side_i = dot(face, dir);
             let crosses = side_o * side_i < 0.0;
-            let light_pdf = light_sample_pdf(sample);
-            var weight = 1.0;
-            if light_pdf > 0.0 {
-                let bsdf_pdf = bsdf_pdf(s, wo, dir);
-                weight = light_pdf * light_pdf / (light_pdf * light_pdf + bsdf_pdf * bsdf_pdf);
-            }
-            let c = o.throughput * bsdf_eval(s, wo, dir) * light_sample_radiance(sample) * weight;
+            // Weight 1: no tracer answers a ray that meets a light yet, so the
+            // BSDF sample never counts a light and the light sample counts it
+            // whole. The power heuristic weighs both sides together once the
+            // lights' tracer answers rays (rendering.md section 8, steps 5
+            // and 6): one side alone would lose a shaped light's share.
+            let c = o.throughput * bsdf_eval(s, wo, dir) * light_sample_radiance(sample);
             if luminance(c) > 0.0 && (!crosses || (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u) {
                 let footprint = scene_ray_footprint(cone_ray(o.cone), hit.t);
                 let off = ray_offset(at, footprint);
