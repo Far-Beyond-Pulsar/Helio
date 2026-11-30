@@ -7879,7 +7879,7 @@ bless and gate run held the build slot). No renderer behaviour changed.
 | `emitter_box` (gate) | meshes | against the path tracer: ratio 0.939 (± 0.039), error 0.110 (± 0.0044); speckles 0; temporal sd 0.0021 (report) | energy kept in a closed room |
 | `emitters_tunnel` (by name) | meshes | ratio 1.161 (± 0.021), error 0.245 (± 0.030); speckle pixels 1.28 a frame (± 1), events 0; temporal sd 0.0034 (report) | flashes from small bright emitters, emission lost or doubled, textured emitters |
 | `emitters_path_traced_tunnel`, `emitter_path_traced_box` | meshes | references: 4800 frames, 12 bounces | |
-| `gi_cathedral_direct` (gate) | GI | view 22 against the direct reference: ratio 0.241, error 0.772 (± 0.002); bit-identical run to run; DeferredLight 0.32 ms | the direct part beside `gi_cathedral_default`'s indirect |
+| `gi_cathedral_direct` (gate) | GI | view 22 against the direct reference: ratio 1.010, error 0.019 (± 0.002); bit-identical run to run; DeferredLight 0.34 ms (recorded again after the fix below: 0.241 and 0.772 were against a six-bounce image) | the direct part beside `gi_cathedral_default`'s indirect |
 | `gi_cathedral_reference_direct` | GI | reference: 4800 frames at one bounce | |
 | `voxel_craft_pose0_direct` (gate) | voxel | view 22 against the direct reference: all 1.039, **ground 1.054, canopy 1.023** (± 0.002); errors 0.220 / 0.279 / 0.272; speckles 7.1 (± 8.8) | the terrain's shadows against the reference |
 | `voxel_craft_pose0_reference`, `voxel_craft_pose0_surfaces` | voxel | the direct reference (6000 settled frames, one bounce); the regions' masks (view 15: canopy where green, 26% of the image; ground where black, 53%) | |
@@ -7899,21 +7899,28 @@ linear radiance with the reference's albedo as the mask, so the two do not
 compare digit for digit; the gate values are now these, and step 8's "within
 2% / 3% of the reference" reads against them.
 
-**Direct light against the reference: a gap this step found and did not
-close.** The deferred lighting's view 22 reads 0.24 of the one-bounce
-reference in the cathedral and 0.63 / 0.81 / 0.87 of it in the city at 1k /
-10k / 50k lights, while GI's indirect diffuse there matches the reference
-(section 7: 1.025). Both paths take a light's light through
-`light_incidence` (the sampler at a hit, the deferred loop at a pixel), so the
-evaluation is not plainly the cause. Ruled out by editing the deferred shader
-from disk on the cathedral case: the 0.002 faint-light cut (0.2411 without
-it), the tiled lists (every live light at every pixel: bit-identical) and the
-shadow factor (forced to 1: bit-identical; these lights have no map). Not
-ruled out: the sampler's estimate at the reference's hits
-(`light_sample_radiance`'s `total / weight` over the grid's candidates) and
-the reference's one-bounce accounting. Step 4 replaces the sampler and step 6
-the deferred loop, and both gate on these cases, so the side that is wrong
-shows there; until then the stored ratios are a baseline, not a verdict.
+**Direct light against the reference.** As first recorded, the deferred
+lighting's view 22 read 0.24 of the "one-bounce" reference in the cathedral.
+That figure was the harness's, found by reading it: `indoor_cathedral_gi`
+(and `outdoor_gi`) never applied a run's reference settings, so
+`HELIO_REFERENCE_MAX_DEPTH=1` was read by nothing and the "direct" reference
+was the six-bounce image. The stored images said the same once looked at by
+region: reference minus real time was a near-constant warm amount on every
+surface whatever its orientation, the hall's indirect light. Both GI examples
+now take `helio_capture::reference_settings`; recorded again, the cathedral's
+direct light reads **1.010** of the one-bounce reference with a mean relative
+error of 0.019 (these lights have no shadow map, so the real-time image is the
+brighter by what the reference's shadow rays stop). The lesson is the suite's:
+a reference case must show in its log the settings it ran with.
+
+The city (`lights_many`) still reads 0.63 / 0.81 / 0.87 at 1k / 10k / 50k
+lights, and its example does take the setting. Read from the code, the two
+sides differ there in the reference's shadow rays (which make it the darker,
+not the brighter) and in the tiled loop's cap of 64 lights a tile over tiles
+that have no depth bound (`LIGHT_MAX_PER_TILE`, `light_cull.wgsl`: a tile
+down a street holds every light along it), which drops lights where they are
+densest on screen. Step 4 replaces the sampler and step 6 deletes the loop;
+both gate on these cases, so the figure is the old loop's baseline.
 
 **The gather hits' variance, split** (carried 1). The cathedral at the
 default quality: a 32-frame consecutive burst of view 23 from frame 2000 for
@@ -8024,22 +8031,42 @@ ran three times and the named cases twice:
 
 **Found on the way, outside this step.**
 
-- *`voxel_flight_earth` moves with the machine.* From the first gate of this
-  step on, the Earth hold read its lit image 1.0% brighter than its stored
-  reference (`lum_ratio` 1.010, `mad` 0.0024 against a tolerance of 0.0010) in
-  every one of six runs, while another r6 session's gate passed it at
-  0.99991 fourteen minutes before the first of them. It is not this step's
-  code: with the voxel examples' changes of this step taken back (the sun-ray
-  module, its wiring, the dependencies) it read 1.010 again. What differs is
-  the settle: the passing runs settled in 768-786 frames, these in 420-428
-  (the settling frames' GPU time 50% higher: other sessions' work on the
-  machine), and the 4500 frames held after it then end in another state. The
-  hold's clock is still during the settle, but GI and the terrain's caches
-  are not, so the settle's frame count reaches the image. A readiness that
-  makes the frames before the hold identical (a fixed number of settled
-  frames after the terrain's `settled`, or the hold counted from a state that
-  does not depend on how many frames the settle took) is the voxel cases'
-  owner's to choose; this step did not re-bless it.
+- *`voxel_flight_earth` differs between builds, not with the machine.* From
+  the first gate of this step on, the Earth hold read its lit image 1.0%
+  brighter than its stored reference in every run of this tree's build
+  (`lum_ratio` 1.010, the runs agreeing to 0.0001), while the builds of steps
+  1 and 3 read 0.9999 and 0.9990. This step first put it down to the machine
+  (the settle's frame count); that was wrong: a passing build settles in the
+  same 413 frames, and the passing build's program run from this tree's
+  directory still passes. What reading and one run a named term established:
+  the difference follows the binary; it is on the meadow's blades only (about
+  3% brighter, a warm white added term; the ground between them, the bushes,
+  the far trees and the sky equal); the two binaries' passes and their order
+  are the same; the source difference that reaches the program is inert (an
+  empty feature set, an equivalent settings loop); of the cargo features the
+  one build unifies, `ahash`'s `no-rng` does nothing beside `runtime-rng` and
+  `glam`'s `libm` (from `helio-controls`, which used nothing of it: removed)
+  did not change the image; and each term of the blades' lighting viewed
+  alone is equal between the binaries (albedo, indirect diffuse, sun
+  visibility, the specular layer, direct light, ambient, emission and
+  subsurface: views 1, 28, 26, 31, 22, 23, 25). The builds that read 1.011
+  are those whose crate graph changed (new crates or dependencies), the
+  others changed sources inside existing crates: a lead, not a cause. The
+  cause is not found. The case is out of the gate (`gate = false`, its
+  evidence in its `guards`) until the blades' image is a function of the
+  sources; the search stopped there, by the phase's rule that a cause comes
+  from reading the code and a run only confirms it.
+  Found on the way, in the foliage's host rows: a standalone host's wind row
+  is written at its entity's index while the blade draw reads element 0 of
+  that buffer (`foliage_gbuffer.wgsl`, binding 2), so the voxel examples'
+  meadows get no wind; the engine's scene-rows join, which chooses the one
+  wind row, is not registered in those hosts. Not fixed here: it moves every
+  voxel case's blades, and is the foliage's to wire.
+  `voxel_craft_pose0` (the other view full of blades) failed four of about
+  eight gate runs across this phase's builds by small amounts (`lum_ratio`
+  0.9972 to 0.9975 against ± 0.002, speckles 2.9 to 4.6 against 1.64 ± 1.0):
+  three bless runs understate its spread. It is recorded again from more runs
+  when the cases are next recorded (step 2b moves every image).
 - *voxel_craft's tour shoots the status screen* when the render pipeline is
   invalid: the terrain reports itself settled without a valid graph. A case
   then fails on its image, not on its readiness.
@@ -8054,8 +8081,10 @@ ran three times and the named cases twice:
   the features those packages ask of shared crates: `glam`'s `libm` (from
   `helio-controls`), `ahash`'s `no-rng`, the lights' `host-rows` modules and
   others. Measured here: no case's image moved because of it (the lights'
-  cases bit-identical, the Earth hold 1.010 with and without `libm`), so it
-  is noted, not changed.
+  cases bit-identical, the Earth hold 1.010 with and without `libm`).
+  `helio-controls` no longer asks for `libm` (it used none of it); the
+  general fact stands: a program's shared crates take the features of
+  everything built with it.
 
 ### As built: step 1, the sampling contract
 
