@@ -53,6 +53,15 @@ impl RendererConfig {
             "forward_only" => RenderMode::ForwardOnly,
             _ => RenderMode::Deferred,
         };
+        self.motion_blur = helio_pass_postprocess::MotionBlurQuality {
+            max_samples: match settings.text("motion_blur_quality") {
+                "off" => 0,
+                "low" => 6,
+                "medium" => 10,
+                "ultra" => 32,
+                _ => 16,
+            },
+        };
         self.enable_environment_reflections = settings.bool("environment_reflections");
         self.enable_ssr = settings.bool("screen_space_reflections");
         self.enable_planar_reflections = settings.bool("planar_reflections");

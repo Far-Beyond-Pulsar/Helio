@@ -348,6 +348,10 @@ pub struct RendererConfig {
     /// `None` (default) keeps the existing FXAA-only path.
     pub tsr_quality: Option<helio_pass_tsr::TsrQuality>,
 
+    /// How finely cameras with motion blur sample it (the host's
+    /// `motion_blur_quality`). Default 16 taps.
+    pub motion_blur: helio_pass_postprocess::MotionBlurQuality,
+
     pub render_mode: RenderMode,
     /// Enable the experimental multiview render-graph path. This is a low-level
     /// graph setting and does not discover or start OpenXR. For application
@@ -373,6 +377,7 @@ impl RendererConfig {
             views: helio_core::ViewBudget::default(),
             enable_environment_reflections: true,
             tsr_quality: None,
+            motion_blur: Default::default(),
             render_mode: RenderMode::Deferred,
             enable_xr: false,
         }

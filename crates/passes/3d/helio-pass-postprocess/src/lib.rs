@@ -40,6 +40,8 @@ mod exposure_tests;
 #[cfg(test)]
 mod local_exposure_tests;
 #[cfg(test)]
+mod motion_blur_tests;
+#[cfg(test)]
 mod tonemap_tests;
 
 const BLOOM_MIPS: u32 = 5;
@@ -214,13 +216,28 @@ pub fn with_post_settings(source: &str) -> String {
 #[derive(Clone, Copy, Debug)]
 pub struct UserEffects(pub &'static str);
 
+/// How finely the tone map's motion blur samples, as a feature setting: a
+/// graph's post-process node builds with it. The post settings still say
+/// whether a camera blurs at all and how far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MotionBlurQuality {
+    /// The most taps along a pixel's motion (0: no motion blur).
+    pub max_samples: u32,
+}
+
+impl Default for MotionBlurQuality {
+    fn default() -> Self {
+        Self { max_samples: 16 }
+    }
+}
+
 /// Position in the uber-shader effect chain where a user effect is injected.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserEffectPosition {
     PreBlend = 0,    // before exposure / bloom / color grade
     PostTonemap = 1, // after tonemap, before vignette / grain
-    PostGrain = 2,   // after grain, before motion blur
+    PostGrain = 2,   // after grain
     Final = 3,       // after all built-in effects
 }
 
@@ -337,6 +354,7 @@ pub struct PostProcessPass {
     user_effect_entries: Vec<UserEffectEntry>,
     // Cached built shader source to avoid rebuilding identical configs.
     cached_shader_source: Option<String>,
+    motion_blur: MotionBlurQuality,
 }
 
 /// The uber pipeline for `format`, and its debug-view variant: a renderer
@@ -347,6 +365,7 @@ fn uber_pipelines(
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
+    motion_blur: MotionBlurQuality,
 ) -> [wgpu::RenderPipeline; 2] {
     [false, true].map(|debug_view| {
         helio_core::shader::create_render_pipeline(
@@ -368,7 +387,10 @@ fn uber_pipelines(
                     module,
                     entry_point: Some("fs_uber"),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &[("DEBUG_VIEW", f64::from(u8::from(debug_view)))],
+                        constants: &[
+                            ("DEBUG_VIEW", f64::from(u8::from(debug_view))),
+                            ("MOTION_BLUR_MAX_SAMPLES", f64::from(motion_blur.max_samples)),
+                        ],
                         ..Default::default()
                     },
                     targets: &[Some(wgpu::ColorTargetState {
@@ -472,6 +494,28 @@ impl PostProcessPass {
         height: u32,
         format: wgpu::TextureFormat,
         user_effects_fn: Option<&str>,
+    ) -> Self {
+        Self::new_configured(
+            device,
+            queue,
+            width,
+            height,
+            format,
+            user_effects_fn,
+            MotionBlurQuality::default(),
+        )
+    }
+
+    /// [`new_with_user_effects`](Self::new_with_user_effects), with the
+    /// host's motion blur quality.
+    pub fn new_configured(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        user_effects_fn: Option<&str>,
+        motion_blur: MotionBlurQuality,
     ) -> Self {
         let initial_entries = user_effects_fn
             .map(|body| {
@@ -818,7 +862,7 @@ impl PostProcessPass {
             &bloom_upsample_pl,
         );
 
-        let uber_pipelines = uber_pipelines(&device, &render_pl, &shader, format);
+        let uber_pipelines = uber_pipelines(&device, &render_pl, &shader, format, motion_blur);
 
         // ── Noise texture ──────────────────────────────────────────────────
         let noise_size = 64u32;
@@ -997,6 +1041,7 @@ impl PostProcessPass {
         );
 
         Self {
+            motion_blur,
             color_input: helio_frame_api::color::SCENE_COLOR,
             color_alias: None,
             glare: None,
@@ -1132,7 +1177,13 @@ impl PostProcessPass {
             return; // identical — skip rebuild
         }
         let shader_mod = helio_core::shader::module(device, "PostProcess Shader", &source);
-        self.uber_pipelines = uber_pipelines(device, &self.uber_pl, &shader_mod, self.format);
+        self.uber_pipelines = uber_pipelines(
+            device,
+            &self.uber_pl,
+            &shader_mod,
+            self.format,
+            self.motion_blur,
+        );
         self.cached_shader_source = Some(source);
     }
 

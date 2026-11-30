@@ -563,6 +563,48 @@ impl RowJoin {
         }
     }
 
+    /// Allocate the pool ranges of table `key` ([`RowTable::pool`]) from
+    /// `pool` units from the next derivation on: for a pool whose size a host
+    /// sets while the scene lives. Its rows are placed again then.
+    pub fn set_pool(&mut self, key: BufferKey, pool: u32) {
+        for table in &mut self.tables {
+            if table.spec.key != key || table.spec.pool == pool {
+                continue;
+            }
+            table.spec.pool = pool;
+            for (layer, _) in &mut table.layers {
+                layer.pool = pool;
+            }
+            table.epoch += 1;
+        }
+    }
+
+    /// Pack table `key` ([`RowTable::packed`]) into `capacity` rows from the
+    /// next derivation on: for a limit a host sets while the scene lives.
+    /// The rows get a buffer of that size and are placed again; readers
+    /// size themselves from it.
+    pub fn set_capacity(&mut self, device: &wgpu::Device, key: BufferKey, capacity: u32) {
+        let capacity = capacity.max(1);
+        for table in &mut self.tables {
+            let packed_into = table.spec.capacity;
+            if table.spec.key != key || packed_into.is_none_or(|rows| rows == capacity) {
+                continue;
+            }
+            table.spec.capacity = Some(capacity);
+            for (layer, _) in &mut table.layers {
+                layer.capacity = Some(capacity);
+            }
+            table.rows = capacity;
+            table.buffer = allocate(
+                device,
+                table.spec.label,
+                table.spec.output_row_bytes(),
+                capacity,
+            );
+            table.epoch += 1;
+        }
+    }
+
     fn input<'a>(
         reported: &mut Vec<BufferKey>,
         name: &str,

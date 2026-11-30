@@ -191,6 +191,7 @@ impl Feature for RendererNodes {
                 enabled: config.enable_planar_reflections,
             });
             env.insert_setting(crate::convert_perf_mode(config.perf_overlay_mode));
+            env.insert_setting(config.motion_blur);
         }));
 
         registrar.node(antialiasing_node());
