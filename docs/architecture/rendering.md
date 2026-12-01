@@ -9810,5 +9810,58 @@ private streamed RIS) a copy of the frame's: it is, and HLFS's deletion
   `y`): the question the density answer (`LightPdfQuery`) and the lights'
   tracer's `light_seen` already answer for a BSDF ray's hit on a light,
   asked by a point instead of a ray. Changing the step-4/5 contract this way
-  is the decision piece 3 needs before it starts; the reservoir above then
-  keeps `y` from the eye (12 bytes) where part 5 planned 4.
+  was proposed as the decision piece 3 needs (the reservoir keeping `y`
+  from the eye, 12 bytes).
+
+  **Decided (review of this note): the point in the light's own
+  coordinates, not in space.** A point from the eye is a place, not a place
+  on the light: a light that moves, turns or deforms leaves it behind, so
+  every moving light would lose its history or need a tolerance, at three
+  times the room. A reservoir holds "this point of this light", as RTXDI's
+  light index and uv on the light. The contract piece 3 builds first
+  (`helio_frame_api::rays::light_samples`, the samplers following):
+  1. `LightSample::point` is the point on the light in the light's own
+     coordinates, the sampler's encoding, opaque to consumers, the same
+     whatever point asks, following the light as it moves or deforms. The
+     draw stays receiver-dependent (spherical rectangle, cone, spherical
+     triangle); after drawing, the sampler encodes the point in the light's
+     coordinates and evaluates at the decoded point, so the stored word is
+     exactly what was evaluated. Rect and disc: (u, v) over the shape, 16
+     bits each; sphere: the direction from its centre (octahedral, 16 + 16);
+     tube: along and around; a directional light's disc: the offset within
+     the disc; point and spot without a source size: unused. An emitter:
+     the triangle within the emitter and its barycentrics in the same 32
+     bits, the split set by the emitter's triangle count (the index's bits
+     as the count needs, the rest halved for the barycentrics); whether the
+     emitter's record holds the count, and what a count too large for a few
+     bits of barycentrics needs (the word's growth, not a clamp), is read
+     in the code first.
+  2. A second kind of query, "at": evaluate light `id` at `point` for this
+     receiver, no tree descent (`pick` and `random` carry the id and the
+     point, a bit of `space` marks it; the row stays 32 bytes). The owning
+     sampler answers; a light gone, or a point its encoding no longer fits,
+     answers a cleared row and the reservoir is dropped.
+  3. An "at" answer is in the light's own measure (area for a surface, the
+     disc's solid angle for an infinite light, the point for a delta
+     light): the incident radiance a unit of that measure sends the
+     receiver, no probability divided out. A reservoir's target is then
+     `luminance(bsdf * cos * that)`, a function on the light's own domain,
+     the same at every receiver, and `W` is kept in that measure: reuse
+     needs no Jacobian. Fresh candidates are resampled at one receiver from
+     the draw's answers; the kept candidate's weight goes to the light's
+     measure by the factor an "at" answer gives. The answer also states the
+     density, in the light's measure, with which the frame's draw from this
+     receiver gives that point (`light_tree_probability` times the point's
+     density on the light), and what a consumer needs to get the
+     solid-angle density back for MIS against a BSDF ray.
+  4. The exact-emission resolve stays for the kept sample at final shading
+     only. GI and the reference keep using the draw; only the meaning of
+     `point` changes for them.
+  The direct pass's reservoir then keeps the 4-byte point and is 32 bytes
+  (light id, point, `W`, target, M and the sample's luminance, the receiver
+  from the eye with its normal and flags), not 44.
+
+  Order decided with it: piece 6 (HLFS deleted, its pipeline ids migrated)
+  before piece 3, so `one_owner` is clean at every piece; then pieces 3 to
+  5 and 7. The cathedral's `mre` past its stored value (the base's alike)
+  is left to step 5b's re-record, which this branch merges before its gate.
