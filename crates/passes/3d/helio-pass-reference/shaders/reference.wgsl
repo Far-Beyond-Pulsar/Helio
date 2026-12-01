@@ -58,9 +58,13 @@ struct Path {
     diffuse: vec3<f32>,
     pdf: f32,
     // The path's own ray cone (`scene_ray_cone`'s encoding): the footprint
-    // its hits stand for, which sets how far a ray leaving one starts off it
-    // and the light query's footprint (`cone_ray`). Its rays are sent
-    // with no width (`exact_cone`).
+    // its hits stand for, the light query's footprint (`cone_ray`). Its
+    // rays are sent with no width (`exact_cone`), so a ray leaving a hit
+    // starts the contract's offset of no width off it
+    // (`scene_surface_offset(at, 0.0)`), not one of the footprint: a ray
+    // started a share of a wide cone off its point (6 to 15 cm after a
+    // diffuse bounce) measures another point than the light sample taken at
+    // it.
     cone: u32,
 }
 
@@ -316,7 +320,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
                     let alpha = bsdf_alphas(s);
                     let lobe = select(2.0, 2.0 * sqrt(alpha.x * alpha.y), b.lobe == BSDF_LOBE_SPECULAR);
                     path.cone = scene_ray_cone(footprint, scene_ray_spread(cone_ray(path.cone)) + lobe, RAY_MASK_ALL);
-                    next = SceneRay(at + face * (sign(side_i) * scene_surface_offset(at, footprint)), REFERENCE_REACH, b.wi, exact_cone(scene_ray_space(ray)));
+                    next = SceneRay(at + face * (sign(side_i) * scene_surface_offset(at, 0.0)), REFERENCE_REACH, b.wi, exact_cone(scene_ray_space(ray)));
                     want_next = true;
                 }
             }
@@ -402,8 +406,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
             }
             let c = o.throughput * bsdf_eval(s, wo, dir) * light_sample_radiance(sample) * w;
             if luminance(c) > 0.0 && (!crosses || (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u) {
-                let footprint = scene_ray_footprint(cone_ray(o.cone), hit.t);
-                let off = scene_surface_offset(at, footprint);
+                let off = scene_surface_offset(at, 0.0);
                 let distance = light_sample_distance(sample);
                 let reach = select(max(distance - 2.0 * off, 1e-4), REFERENCE_REACH, distance >= LIGHT_SAMPLE_FAR);
                 shadow = SceneRay(at + face * (sign(side_i) * off), reach, dir, exact_cone(scene_ray_space(ray)));
