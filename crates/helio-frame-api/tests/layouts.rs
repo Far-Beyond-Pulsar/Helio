@@ -158,39 +158,53 @@ fn the_gbuffer_encodes_and_decodes_a_surface() {
     validate(&source);
 }
 
-/// The light samples' rows are the sizes their Rust mirrors are, and a
-/// sampler and a consumer written against the snippet validate: a test
-/// sampler of one point light and one directional light, merging its offer
-/// into the row as every sampler does.
+/// The light contract's rows are the sizes their Rust mirrors are, and a
+/// sampler, a consumer and a reader of the tree written against the
+/// snippets validate: a test sampler's record and its evaluation of the row
+/// the tree chose, a consumer's read, the tree's choice and probability.
 #[test]
 fn the_light_sample_rows_have_their_contract_sizes() {
-    use helio_frame_api::rays::light_samples::{LightQuery, LightSample, SNIPPET};
+    use helio_frame_api::rays::light_samples::{
+        LightPdfQuery, LightQuery, LightRecord, LightSample, LightTreeInfo, LightTreeNode,
+        RECORDS_SNIPPET, SNIPPET, TREE_SNIPPET,
+    };
     use helio_frame_api::rays::stream::SNIPPET as STREAM;
     let source = helio_core::shader::resolve_with(
         "//!use frame_ray_stream
          //!use frame_hash
          //!use frame_light_samples
+         //!use frame_light_records
+         //!use frame_light_tree
          @group(0) @binding(0) var<storage, read> header: RayStreamHeader;
          @group(0) @binding(1) var<storage, read> queries: array<LightQuery>;
          @group(0) @binding(2) var<storage, read_write> samples: array<LightSample>;
+         @group(0) @binding(3) var<storage, read_write> records: array<LightRecord>;
+         @group(0) @binding(4) var<storage, read> pdf_queries: array<LightPdfQuery>;
+         @group(0) @binding(5) var<storage, read_write> densities: array<f32>;
+         @group(1) @binding(0) var<storage, read> light_tree_nodes: array<LightTreeNode>;
+         @group(1) @binding(1) var<storage, read> light_tree_leaves: array<u32>;
+         @group(1) @binding(2) var<storage, read> light_tree_info: LightTreeInfo;
+         // A point light's record: at (0, 4, 0), omnidirectional.
          @compute @workgroup_size(RAY_STREAM_GROUP)
-         fn sample(@builtin(global_invocation_id) id: vec3<u32>) {
+         fn publish(@builtin(global_invocation_id) id: vec3<u32>) {
+             let at = vec3<f32>(0.0, 4.0, 0.0);
+             records[0] = LightRecord(at, 100.0, at, 10.0, scene_pack_unit(vec3<f32>(0.0, -1.0, 0.0)), light_record_cones(-1.0, 0.0), light_id(1u, 0u), light_record_info(LIGHT_RECORD_DELTA, 0u));
+         }
+         @compute @workgroup_size(RAY_STREAM_GROUP)
+         fn choose(@builtin(global_invocation_id) id: vec3<u32>) {
+             if id.x >= header.count { return; }
+             let c = light_tree_choose(queries[id.x]);
+             samples[id.x] = LightSample(vec3<f32>(0.0), 0.0, 0u, c.probability, c.record, c.light);
+         }
+         @compute @workgroup_size(RAY_STREAM_GROUP)
+         fn evaluate(@builtin(global_invocation_id) id: vec3<u32>) {
              if id.x >= header.count { return; }
              let q = queries[id.x];
-             // Uniformly one of two lights: a point at (0, 4, 0) and the sun.
-             let pick = light_query_uniform(q, 0u) < 0.5;
-             var offer: LightSample;
-             if pick {
-                 let to = vec3<f32>(0.0, 4.0, 0.0) - q.position;
-                 let d = length(to);
-                 if !light_query_faces(q, to / d) || !light_query_sees_space(q, 0u) { return; }
-                 offer = light_sample_of(vec3<f32>(100.0) / (d * d) * 2.0, to / d, d, 0.0, 1u, 0u);
-             } else {
-                 let sun = normalize(vec3<f32>(0.3, 1.0, 0.2));
-                 if !light_query_faces(q, sun) { return; }
-                 offer = light_sample_of(vec3<f32>(3.0) * 2.0, sun, LIGHT_SAMPLE_FAR, 0.0, 1u, 1u);
-             }
-             samples[id.x] = light_sample_offer(samples[id.x], offer, q, 1u);
+             let row = samples[id.x];
+             if light_id_sampler(row.light) != 1u { return; }
+             let to = vec3<f32>(0.0, 4.0, 0.0) - q.position;
+             let d = length(to);
+             samples[id.x] = light_sample_of(q, row.light, row.pdf, vec3<f32>(100.0) / (d * d), to / d, d, 0.0);
          }
          @compute @workgroup_size(RAY_STREAM_GROUP)
          fn consume(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -201,11 +215,26 @@ fn the_light_sample_rows_have_their_contract_sizes() {
              out.radiance = light_sample_radiance(s) * light_sample_pdf(s) * light_sample_distance(s) * f32(q.space);
              samples[id.x] = out;
          }
+         @compute @workgroup_size(RAY_STREAM_GROUP)
+         fn density(@builtin(global_invocation_id) id: vec3<u32>) {
+             let q = light_pdf_query_point(pdf_queries[id.x]);
+             densities[id.x] = light_tree_probability(q, light_tree_record(1u, 0u));
+         }
 ",
-        &[STREAM, helio_frame_api::sampling::HASH_SNIPPET, SNIPPET],
+        &[
+            STREAM,
+            helio_frame_api::sampling::HASH_SNIPPET,
+            SNIPPET,
+            RECORDS_SNIPPET,
+            TREE_SNIPPET,
+        ],
     );
     assert_eq!(struct_size(&source, "LightQuery"), LightQuery::BYTES);
     assert_eq!(struct_size(&source, "LightSample"), LightSample::BYTES);
+    assert_eq!(struct_size(&source, "LightRecord"), LightRecord::BYTES);
+    assert_eq!(struct_size(&source, "LightTreeNode"), LightTreeNode::BYTES);
+    assert_eq!(struct_size(&source, "LightTreeInfo"), LightTreeInfo::BYTES);
+    assert_eq!(struct_size(&source, "LightPdfQuery"), LightPdfQuery::BYTES);
     validate(&source);
 }
 

@@ -26,8 +26,9 @@
 //! - [`rays`]: the frame's TLAS and the buffers that follow it, published by
 //!   whatever builds it; [`rays::stream`], the ray streams every kind's
 //!   tracer answers, so a consumer traces the whole scene knowing no kind;
-//!   [`rays::light_samples`], the direct light at a batch of points every
-//!   kind of light's sampler answers; and [`rays::radiance_cache`], the
+//!   [`rays::light_samples`], the direct light at a batch of points: every
+//!   kind of light publishes records, the frame's light tree chooses one a
+//!   point and the kind evaluates it; and [`rays::radiance_cache`], the
 //!   irradiance arriving at surface cells, read by every ray that needs a lit
 //!   hit.
 //! - [`sampling`]: how a pass draws random numbers: the one hash
