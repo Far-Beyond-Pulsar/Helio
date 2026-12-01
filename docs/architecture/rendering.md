@@ -9083,6 +9083,32 @@ a light a ray can meet (`Hittable`, read back without waiting); the lights'
   `probes` quality) counts an emitter's light twice there, and dropping it
   now would take the emitters' light from `probes` quality pixels, which
   take none from the deferred lighting before step 6.
+- *`emitter_box`'s energy is not the emitters' to close.* The case reads
+  `lit_pt.ratio` 0.895 against the reference since step 2b (0.939 before),
+  and nothing of this step moves it but the cache's emitter term, which
+  keeps its expectation (the balance heuristic's two weights sum to 1). Read
+  from both sides, every surface in the room a rough dielectric (roughness
+  0.7 to 0.9, F0 0.04): the reference reflects at each vertex by the frame's
+  whole BSDF (`reference.wgsl`, `Shade` and `Shadow`: `bsdf_eval`, the
+  diffuse lobe's share `1 - E(n.wo)` plus the compensated specular lobe,
+  whose albedo 2b gave back: 0.02 to 0.06 at roughness 0.8). The frame
+  takes, at the pixel, the diffuse lobe's reflectance of the gather's
+  irradiance (the emitter's diffuse direct light among it, met at weight 1:
+  unbiased) and a specular term only from captures, the screen or traced
+  reflections, the last limited to roughness 0.5 (`reflection_roughness`)
+  and the box has no capture: the pixel's specular, the panel's direct
+  highlight with it, is missing (2 to 6% of what the pixel receives, more
+  where seen at grazing). At every GI hit it takes the full albedo times
+  the cell's irradiance over pi (`gi_hit.wgsl`, `gi_hit_light` and
+  `gi_hit_direct`: Lambertian), where the reference's bounce reflects
+  `a (1 - E) + E`: about `E (1 - a)` more a bounce, carried through every
+  bounce of a closed room. The panel's specular at the pixel is step 6's
+  (its direct pass samples emitters for both lobes); the hits' BSDF is
+  GI's, and no step of this section names it (step 7 holds the hits'
+  rules, so it is the place to decide: the frame's diffuse share and the
+  specular albedo at a hit, `a (1 - E) + E` for light the cell averages);
+  the specular beyond the traced reflections' roughness limit is the
+  frame's standing gap. The gate's 1% cannot be met by this step.
 - *A sun's disc and `SceneSurface`*: the surface's emission is RGB9E5, at
   most 65,408; a disc of a physical sun (1e5 lux over 6.8e-5 sr) exceeds it.
   The reference's BSDF side then underestimates the disc (its light side is
