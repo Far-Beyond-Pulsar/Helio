@@ -8650,7 +8650,8 @@ from what its item claims):
 
 | item | test | result |
 |---|---|---|
-| 1 | `surface_rays_take_the_share_of_their_steps`: the desert's stepped ground seen from 3 m, a sun 15 degrees up along the cell rows, against them and across; pixel rays 0.2 m wide (`ORIGIN_SURFACE`) against zero-width walks from the same seen points; a counting build counts the rays found on their face | 8,872 of 8,879 found on their face under each sun (the bound twice the offset; with the offset alone, the first build's, nearly none were: its "44-46 in fractions" was that, not gentle slopes), 8,212-8,437 partly through. **The means do not agree**: surface rays 0.4592 / 0.6237 / 0.3514 against exact walks 0.5363 / 0.6524 / 0.4150, darker by 0.029-0.077 (the claim was 0.03). Open, below |
+| 1 | `surface_rays_pass_the_steps_their_normal_stands_for`: the desert's stepped ground seen from 3 m, suns 15 degrees up along the cell rows, against them and across; pixel rays 0.2 m wide (`ORIGIN_SURFACE`) and zero-width rays naming their hit (the reference's form); each against a zero-width ray naming nothing, started where its walk did (the skip read from a counting build, 32 rays a stream) | under every sun and both askers: 3,942 of 3,947 found on their face (the rest a corner's other face in a Solid node), all 3,942 past their steps, 0 differ from the walk started there |
+| 1 | `surface_rays_are_stopped_past_their_steps`: ground under a solid roof 20 m up toward the sun, the ray within 4 m of its centre | 0 of 292 pixel rays (0.2 m wide, and zero-wide) let anything through |
 | 2 | `a_walk_out_of_boxes_answers_from_the_pages_past_it`: zero-width rays walked one box at most under a roof 20 m up | 1,145 of 1,146 covered points stopped, 183 of 183 open ones lit |
 | 3, 5 | `pages_answer_rays_within_the_suns_disc_and_walk_another_suns`: rays 0.25 m wide, a disc of 0.02 rad, 0.016 rad off its centre; then with no disc; then a sun 30 degrees away | 322 partly through toward the centre and 322 off it, 6,459 of 6,513 within a tenth of the centre's; with no disc none partly through; another sun's rays equal the zero-width walks ray for ray |
 | 4 | `surface_rays_ask_for_the_pages_they_read`: metre-wide pixel rays | pages of level 4 marked only (the level `paged_occlusion` reads); none by rays saying no surface or toward another sun; after the frames, 6,513 of 6,513 points read at level 4 |
@@ -8682,78 +8683,79 @@ ms every pixel and 0.30-0.45 a quarter; voxel_craft pose 0 0.7-1.0 and pose
 
 Measured (the voxel tracer's pass, `VoxelRays sun_rays`, last 240 frames; the
 base is this tree before the step, its kept executable run before and after
-this build, interleaved; the base runs that the machine's other sessions
-loaded are left out and step 0's figures stand in):
+the first build, interleaved; base runs the machine's other sessions loaded
+are left out and step 0's figures stand in). "First build" had the share and
+recognised hardly any terrain pixel (the bound was the offset itself, so
+most terrain pixels read the mesh pixels' pages); "8a" is the surface rule,
+every terrain pixel found on its face and walked past its steps:
 
-| case | base | 8a | terrain (shadow stage + denoiser, same frames) |
-|---|---|---|---|
-| pose 0, every pixel | 1.48-1.56 ms | 1.30 ms | 1.40 + 0.50 |
-| pose 0, a quarter | 0.36-0.38 | 0.42 | 1.40 + 0.50 |
-| pose 11, every pixel | 1.12-1.20 | 0.86 | 1.14 + 0.51 |
-| pose 11, a quarter | 0.27-0.28 | 0.28 | 1.15 + 0.52 |
-| Earth, every pixel | 2.93-3.23 | 1.69 | 1.21 + 0.55 |
-| Earth, a quarter | 0.82-1.16 | 0.50 | 1.21 + 0.55 |
+| case | base | first build | 8a | terrain (shadow stage + denoiser, same frames) |
+|---|---|---|---|---|
+| pose 0, every pixel | 1.48-1.56 ms | 1.30 | 1.65 | 1.38 + 0.50 |
+| pose 0, a quarter | 0.36-0.38 | 0.42 | 0.52 | 1.38 + 0.50 |
+| pose 11, every pixel | 1.12-1.20 | 0.86 | 1.20 | 1.15 + 0.51 |
+| pose 11, a quarter | 0.27-0.28 | 0.28 | 0.39 | 1.15 + 0.52 |
+| Earth, every pixel | 2.93-3.23 | 1.69 | 1.98 | 1.21 + 0.55 |
+| Earth, a quarter | 0.82-1.16 | 0.50 | 0.58 | 1.21 + 0.55 |
 
-The Earth fell by 42-48% (predicted 55-65%), every pixel now under the
-terrain's whole path; at a quarter (the terrain's own rate, a walk a 2x2
-block) 0.50 ms against 1.76, which leaves about 1.2 ms of today's budget for
-step 6's denoising. voxel_craft fell less than predicted (pose 0 by 12-17%),
-and its quarter-rate rays did not fall (pose 0 up 10-15%). Read from the
-kernel: a quarter ray is two pixels wide, so the level it reads
-(`paged_occlusion`: texels at most half its width) is the level of one
-pixel's footprint, which the pixels' own shading already asks for where it
-reads pages (`shadow`: sub-pixel cells and meshes, `sun_by_pages` at the
-footprint). Before this step the quarter rays past about 10 m were already
-paged; an every-pixel ray wants the level one finer, which nobody asked for,
-and walked. So the every-pixel rays gained from the requests and the mesh
-pixels' pages, the quarter rays gained only on near meshes, and both now pay
-the recognition (`on_solid_face` within the bound, the face rule, a page
-request one in four). At the terrain's
-rate the rays cost under its sun path in every case (pose 0: 0.42 ms
-against the sun samples 0.45 + the hits' kernel 0.50 + the denoiser 0.50),
-so the walk itself (r7's subject) is not brought forward further here.
+The Earth fell by 32-39% every pixel (predicted 55-65%, before recognition
+was fixed) and its quarter to 0.58 ms against the terrain's 1.76, about 1.2
+ms of today's budget left for step 6's denoising. voxel_craft got dearer:
+its terrain pixels, which the first build's rounding sent to the pages, now
+walk from past their steps as their own shading's walks do (cells over a
+pixel and a half), and every one pays the face rule; the quarter rays did
+not gain from the requests at all, read from the kernel: a quarter ray is
+two pixels wide, so the level it reads (`paged_occlusion`: texels at most
+half its width) is the level of one pixel's footprint, which the pixels' own
+shading already asks for where it reads pages (`shadow`: sub-pixel cells
+and meshes, `sun_by_pages`); before this step the quarter rays past about
+10 m were already paged, while an every-pixel ray wants the level one
+finer, which nobody asked for. At the terrain's own rate (a quarter) the
+rays still cost under its sun path in every case (pose 0: 0.52 ms against
+the sun samples 0.44 + the hits' kernel 0.50 + the denoiser 0.50; the
+Earth 0.58 against 1.76), so r7's walk is not brought forward further here.
 
 Quality against the terrain's published visibility (pixels facing the sun;
-base / 8a): mean absolute difference pose 0 0.0593 / 0.0511, pose 11 0.0504
-/ 0.0427, Earth 0.0163 / 0.0141; pixels disagreeing past a half 3.9% /
-3.2%, 4.4% / 3.2%, 1.35% / 0.95%; the rays' mean visibility 0.497 / 0.495,
-0.677 / 0.682, 0.930 / 0.932 (the terrain's 0.517, 0.713, 0.941, brighter by
-the steps' share it does not take). The meadow's ground and grass now agree;
-what differs is the far tree line and its crowns (the canopies' cut against
-the rays' walks) and silhouettes.
+base / 8a): mean absolute difference pose 0 0.0593 / 0.0506, pose 11 0.0504
+/ 0.0339, Earth 0.0163 / 0.0101; pixels disagreeing past a half 3.9% /
+3.1%, 4.4% / 2.5%, 1.35% / 0.71%; the rays' mean visibility 0.497 / 0.497,
+0.677 / 0.694, 0.930 / 0.936 (the terrain's 0.517, 0.713, 0.941). What
+differs is the far tree line and its crowns (the canopies' cut against the
+rays' walks) and silhouettes.
 
 **Re-blessed**: the six `voxel_sun_rays_*` cases (by name, the step's own
-measurement), from three runs of this build: their checked values are the
-rays' answers, which this step changes by design (the share, the mesh-pixel
-pages, the page requests); before / after in the table above.
+measurement), from three runs of the surface rule's build: their checked
+values are the rays' answers, which this step changes by design; before /
+after in the tables above.
 
-**Verified** (release, RTX 3060, the machine shared with other steps'
-sessions). The voxel plugin's suites: `chunks` 64 passed (7 ignored), lib
-45, `voxel_pass_graph` 14 (one, `appearance_edit_is_visible_in_one_frame_without_rebuilding_residency`,
-hit its 300 s wall-clock settle limit while the suite ran beside clippy and
-other sessions' work, and passed alone in 6 s: the change does not reach
-residency), `volumes` 9, `clouds` 6, `presets`, `foliage_on_voxels`,
-`wide_products`, `wgsl` 2 (the composed draw shader validates); the
-frame-api layout tests 8 and the new origin/offset checks (run from a scratch
-member, as Pulsar resolves no dev dependency of the Helio crates; not kept);
-`one_owner`; clippy on the touched packages with no warning in the changed
-lines; rustfmt on the changed files. The regression gate, once: every case
-passes but `voxel_flight_moon` (lit `tile_max` 0.00432 against <= 0.00392,
-`lum_ratio` 0.99992); the base's kept executable run once on the same case
-fails the same way (0.00427, 0.99877), and steps 1-3 read it at 0.0038-0.0040,
-so it is not this step's and is not blessed. Values: `gi_outdoor_default`
-lit `tile_max` 0.00076, voxel_craft pose 0 `lum_ratio` 0.99992 and speckles
-1.64, pose 12 speckles 9.1, the editor planet lit / indirect `tile_max`
-0.0042 / 0.0019, `voxel_craft_pose0_direct` ground 1.054 and canopy 1.023 (on
-their stored values: the terrain's published visibility is unchanged),
-`lights_many_*`, `emitter_box` and `gi_cathedral_direct` pass. Predicted from
-the code before the run: no gate image moves (no gate case sends a pixel's
-ray; GI's rays change only where a walk runs out of boxes or a ray is off its
-epoch's sun, neither seen).
+**The reference against real time, once.** In this tree (before steps 2b
+and 4; not committed: recorded again on the merged tree)
+`voxel_craft_pose0_reference` was re-recorded under the surface rule and
+`voxel_craft_pose0_direct` run once against it. Predicted from the rule:
+the ground's ratio moves from 1.054 toward 1, the canopy's less. Measured:
+ground 1.051 (stored 1.054), canopy 1.023 (1.023), the image 1.037 (1.039);
+mean relative errors 0.271 (0.279), 0.270 (0.272), 0.216 (0.220). The ground
+did not move toward 1: the reference's exact walk of the steps was a small
+part of the 1.054, not most of it. Read from the code, the reference's
+surfaces at zero width take the slope's normal only by the steps' softness
+(`detail.w`), so its shading stays mostly the faces' own and so does its
+skip; and its shadow rays are recognised only where a hundredth of the
+path's footprint (their offset's term) stays within the contract's bound at
+zero width. Which of the two holds the rest of 1.054 is not measured here.
 
-Not verified: the reference's shaders with the moved offset (a rename of
-the same expression; no reference case run); a second sun in a frame (no
-host has one; the test traces its rays only); the share under smoothed
-surfaces (`shape.x`); the far answer on a real frame (no case's GI rays were
-shown to run out of boxes); quarter-rate cost on voxel_craft not separated
-into its parts.
+**Verified** (release, RTX 3060, the machine shared with the integration
+re-record). The rule's tests and the changed chunks tests (the surface
+rule's two, the pages' disc and second sun, the requests, the walk out of
+boxes, the mesh pixels, `occlusion_rows_keep_the_light_and_origin_they_ask_about`,
+`wide_occlusion_rays_leave_the_ground`, `rays_pass_coarse_cells_that_let_light_through`,
+`terrain_traces_occlusion_streams`); the voxel WGSL check (the composed draw
+shader with the contract's snippet validates); the frame-api layout tests 8
+(from a scratch member, not kept). The whole chunks suite (64 passed) and
+the regression gate ran on the first build, before the review: the gate
+passed but `voxel_flight_moon` (lit `tile_max` 0.00432 against <= 0.00392,
+the base's kept executable 0.00427: not this step's). Not run on the
+surface rule's build: the full chunks suite, the regression gate (GI's hit
+shadow rays now pass their steps, so the GI voxel cases are expected to
+move; they are recorded on the merged tree). Not verified: a second sun in a
+frame; the far answer on a real frame; the far bit with more than one
+volume.
