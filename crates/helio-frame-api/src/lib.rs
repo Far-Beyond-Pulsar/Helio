@@ -31,6 +31,9 @@
 //!   point and the kind evaluates it; and [`rays::radiance_cache`], the
 //!   irradiance arriving at surface cells, read by every ray that needs a lit
 //!   hit.
+//! - [`reservoir`]: how reservoirs of samples are combined across frames
+//!   and neighbours (pairwise MIS, M and its cap, the receiver kept at the
+//!   frame's precision), for every resampling consumer.
 //! - [`sampling`]: how a pass draws random numbers: the one hash
 //!   (`frame_hash`) and the spatiotemporal blue-noise masks the spine
 //!   publishes for every view (`frame_sample1`, `frame_sample2`).
@@ -52,6 +55,7 @@ pub mod lighting;
 pub mod media;
 mod phase;
 pub mod rays;
+pub mod reservoir;
 pub mod sampling;
 pub mod selection;
 pub mod view;

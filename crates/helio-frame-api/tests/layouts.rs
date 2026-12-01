@@ -426,3 +426,30 @@ fn the_sampling_masks_have_their_contract_sizes() {
         &[HASH_SNIPPET],
     ));
 }
+
+/// A resampling consumer written against the frame's reservoir snippet
+/// validates: a receiver kept from the eye, a temporal pair and a combine.
+#[test]
+fn a_resampling_consumer_validates() {
+    use helio_frame_api::rays::stream::SNIPPET as STREAM;
+    use helio_frame_api::reservoir::SNIPPET;
+    validate(&helio_core::shader::resolve_with(
+        "//!use frame_ray_stream
+         //!use frame_reservoir
+         @group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
+         @compute @workgroup_size(64)
+         fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+             let eye = vec3<f32>(1.0, 2.0, 3.0);
+             let kept = reservoir_from_eye(vec3<f32>(f32(id.x)), eye);
+             let word = reservoir_normal_word(vec3<f32>(0.0, 1.0, 0.0)) | (7u << 16u);
+             let share = reservoir_pair_share(1.0, 4.0, 1.0, 5.0);
+             var c = reservoir_combine();
+             c = reservoir_add(c, 0u, reservoir_pairwise(1.0, 2.0, 4.0, 3.0, share) * 2.0, 2.0, 1.0, 0.0);
+             c = reservoir_add(c, 1u, reservoir_pairwise(4.0, 3.0, 1.0, 2.0, share) * 2.5, 2.5, 4.0, 0.5);
+             let m = reservoir_m_of(reservoir_m_bits(reservoir_m(c, 8.0)));
+             out[id.x] = vec4<f32>(kept + reservoir_normal(word), reservoir_weight(c) * m + f32(c.chosen));
+         }
+",
+        &[STREAM, SNIPPET],
+    ));
+}

@@ -9654,3 +9654,144 @@ cell (`ON_FACE`), wider than the contract's offset on a coarse cell (a ray
 footprint term was covering. Step 5b (under Steps) does both and records
 every reference again. The exact levels' placement error at planet scale
 (8a's note) stays step 7's.
+
+### As built: step 6, the direct pass (in progress)
+
+Pulsar-Native, Helio and the GI plugin on `render/r6-s6`, from the
+integration commit 450bfc084 (steps 0-5 and 8a). Built so far: the design
+note below (piece 1) and the frame's reservoir snippet with GI's gather on it
+(piece 2). Not built: the direct pass, the infinite lights, the composite,
+HLFS's deletion, the reference's additions (pieces 3-7); the first of them
+stops on a contract the code does not meet (Found).
+
+#### The design note, from the code
+
+**The infinite lights' visibility is a third `SignalKind`, `Visibility`.**
+Read in `helio-pass-denoise` (`irradiance.wgsl`) and the contract
+(`denoise.rs`): an irradiance signal is a hemisphere's light as first-order
+harmonics (YCoCg plus the luminance-weighted direction), turned by the
+denoiser into `a + b . n` so a pixel takes it by its own normal; its records
+hold over the harmonic mean hit distance (`record_radius`: one over the
+pooled inverse hit, at least a few pixels' footprint), irradiance caching's
+error bound. Neither fits a light's visibility. The ratio estimator (Heitz et
+al. 2018) needs two scalars filtered with the same weights (the disc
+sample's shadowed and unshadowed contributions, luminance), not a colour and
+a direction; a visibility has no normal dependence for `b . n` to
+reconstruct (packed as irradiance, a shadow's value would tilt with the
+receiver's normal); and the radius a shadow sample holds over is its
+penumbra's width, the blocker's distance times the disc's tangent (NRD
+SIGMA's estimate), about 0.009 of the distance for the sun, where the
+irradiance radius is the distance itself: a hundred times wider, which would
+blur every contact shadow away. A radiance signal is one direction's light
+and a lobe's reuse weight: no better. So the kind is new, with its tables:
+input 0 `Rgba16Float` (shadowed `S`, unshadowed `U`, the blocker's distance,
+past `f16::MAX` none; the producer's confidence); output 0 (`S` and `U`
+filtered alike, the samples' worth, the mean penumbra radius), read as
+`S / U` where `U > 0` (1 where nothing reached it). The stages are the
+irradiance kind's (temporal through the frame's history, records, the
+a-trous spatial steps sized by history length, reconstruction), with the
+same weights independent of the light (the mean is kept), the record radius
+the penumbra's (twice `d tan(alpha)`, at least a footprint; `alpha` the
+light's angular radius, a per-signal parameter) and no normal
+reconstruction: one shader of `helio-pass-denoise` specialised by kind, not
+a copy. One signal a budgeted infinite light.
+
+**`DIRECTIONAL_VISIBILITY` for several infinite lights.** Read today: one
+`Rgba16Float` texture, `x` the visibility, `yzw` the sun's direction it holds
+for (`lighting.rs:377-384`); the terrain publishes it (voxel
+`chunks/pass.rs`), the clouds read it and keep it only if `yzw` matches
+their sun within a dot of 0.99999 (`cloud_trace.wgsl:455`), and the deferred
+lighting matches it the same way. The clouds' sun is `sky_frame.sun`, which
+the atmosphere takes from `DIRECTIONAL_LIGHTS.lights[0]`
+(`atmosphere_luts.wgsl:115`): "the first directional light", the pattern the
+design forbids. And `DirectionalLight` carries no id
+(`lights/api/src/light.rs:37-45`), so no reader can name a light. The form:
+a `texture_2d_array` of `Rgba16Float`, a layer a budgeted infinite light
+(`x` the denoised ratio, `yzw` its direction as today, so a layer is
+self-describing), published with a small buffer naming each layer's light
+(count, then light ids in `LightSample::light`'s form, which occlusion rows
+already carry). The budget orders the infinite lights by irradiance bound,
+largest first, so layer 0 is the brightest budgeted light by contract, not
+by list order. `DirectionalLight` gains its light-list row (the lights'
+stable id: `sampler_records.wgsl` makes `light_id(sampler, row)` of it).
+The sky's `SUN_VISIBILITY` follows the light its atmosphere names (an
+atmosphere field naming a light by id; a reader finds its layer by id); an
+atmosphere that names none follows layer 0, the brightest, and its angular
+tables take that same light, replacing `lights[0]`. No reader matches a
+direction.
+
+**The reservoir and what the frame owns.** GI's reservoir (48 bytes,
+`gi_gather.wgsl`) keeps a receiver at the frame's precision (f32 from the
+eye, normal 8:8), a sample point (f32 from the eye) and its normal, M in
+16ths, the radiance, `W` and the target it was taken against. Its spatial
+combine is generalised RIS with the generalised balance heuristic over every
+domain ((k+1)^2 target evaluations); its temporal combine of two domains is
+the balance heuristic. What is the same for any resampling consumer, and so
+the frame's (`//!use frame_reservoir`, `helio_frame_api::reservoir`): the
+streamed combine, pairwise MIS with the domains' M as confidence weights,
+`W`, M's packing and cap, the receiver's precision and its normal's packing.
+What stays the consumer's: what a sample is and its target function (GI: a
+hit point and luminance times the geometry term, and its re-trace's cache
+comparison).
+
+The direct pass's reservoir, a traced pixel (planned; Found changes what
+its sample holds): the light id (4 bytes), the kept point on the light (f32
+from the eye, 12: see Found), `W` (4), the target it was taken against (4),
+M in 16ths and the sample's luminance as a half (4: the confidence's
+comparison), the receiver from the eye and its normal 8:8 with flags in the
+word's other half (16): 44 bytes, two a traced pixel a view. At 4K every
+pixel that is 730 MB; at the 2x2 block 183 MB. Measured with the pass
+(piece 3), against its cost, before the trace block's default is set.
+
+#### Piece 2: the frame's reservoir snippet, GI's gather on it
+
+`helio_frame_api::reservoir` (`shaders/frame_reservoir.wgsl`): the combine
+(`reservoir_combine`, `reservoir_add`, `reservoir_weight`, `reservoir_m`),
+pairwise MIS (`reservoir_pair_share`, `reservoir_pairwise`: the canonical
+domain's worth split over k pairs, each pair's share of the total worth, the
+balance heuristic within a pair; the weights partition unity wherever the
+receiver's target is nonzero, and with one other domain they are the
+two-domain balance heuristic exactly), M in 16ths (`reservoir_m_bits`,
+`reservoir_m_of`), the receiver kept from the eye (`reservoir_from_eye`) and
+its normal 8:8 (`reservoir_normal_word`, `reservoir_normal`). GI's gather
+uses them; its own `pack_unit8`, `unpack_unit8`, `m_bits` and its two
+combines' arithmetic are deleted.
+
+*Predicted before running.* The temporal combine is the two-domain case,
+which the snippet computes with the same products and sums as before (the
+pair's share is `(mp + mf) / (mf + mp)`, exactly 1 in f32): the same
+reservoirs bit for bit. The spatial combine changes from the generalised
+balance heuristic over all domains to pairwise MIS: both are unbiased, so
+the gather's mean is unchanged; the weights differ, so its noise moves a
+little either way (pairwise is not the variance-optimal balance heuristic;
+it is what ReSTIR DI and GI ship); the image within the GI cases' noise.
+Cost: 2k target evaluations a spatial combine instead of (k+1)^2 (k = 4: 8
+geometry terms against 25).
+
+#### Found
+
+- **A light sample's "point" names no point on the light at another
+  receiver.** Part 1 says `evaluate` writes "the point on the light as two
+  16-bit numbers, so a reservoir can re-evaluate it next frame". As built
+  those numbers are the query's position uniforms (`light_samples.wgsl:129`:
+  the sample's `point` is `q.random`), and the samplers map them through
+  receiver-dependent sampling: a rect by spherical-rectangle sampling from
+  the receiver (`light_shapes.wgsl`, `light_sample_evaluate`:
+  `light_rect_spherical(f, p)`), a sphere by its cone of directions from the
+  receiver, an emitter's triangle chosen by the bottom tree with the query's
+  `pick` and its point by spherical-triangle sampling from the query's
+  position (`emitter_evaluate.wgsl:268-283`). At another receiver the same
+  numbers give another point (a shift in primary sample space, whose
+  Jacobian is not 1), so a reservoir reused across frames or neighbours with
+  them is biased, and pairwise MIS's targets at a neighbour's sample are of
+  another sample. Only directional lights (a direction, the same from every
+  receiver) and deltas are safe. ReSTIR DI keeps the point on the light
+  (area measure) and evaluates its target there at each receiver. The
+  contract this needs: a consumer asks a sampler what light `id` sends from
+  point `y` toward `x`, and with which solid-angle density the frame's
+  choice would draw `y` from `x` (radiance, density, the light's cosine at
+  `y`): the question the density answer (`LightPdfQuery`) and the lights'
+  tracer's `light_seen` already answer for a BSDF ray's hit on a light,
+  asked by a point instead of a ray. Changing the step-4/5 contract this way
+  is the decision piece 3 needs before it starts; the reservoir above then
+  keeps `y` from the eye (12 bytes) where part 5 planned 4.
