@@ -138,7 +138,7 @@ scene_store_derives = 0
 # directional lights are lighting inputs), "sky" (the sky lighting input),
 # "shadow" (the shadow-caster phase), "reflection" (indirect specular).
 meshes = ["mesh", "meshes", "meshlet", "meshopt", "vg", "virtual geometry", "skinned", "skinning", "skeletal"]
-lights = ["ies", "hlfs", "light field", "reflection capture", "reflection captures"]
+lights = ["ies", "reflection capture", "reflection captures"]
 materials = ["material", "materials"]
 sky = ["atmosphere", "cloud", "clouds"]
 fog = ["fog", "fogged"]

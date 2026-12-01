@@ -64,7 +64,8 @@ Local exposure scales all three colour channels by the same factor, so it never 
 These are GPU timestamps on an RTX 3060, measured 2026-10-21 before the object kinds left Helio
 (`indoor_cathedral_hlfs --capture` with
 `HLFS_POSTPROCESS_COMPUTE_TIMINGS`, `HLFS_POSTPROCESS_TIMINGS`, `HLFS_RESOLUTION`, and
-`HLFS_NO_LOCAL_EXPOSURE` for the off case).
+`HLFS_NO_LOCAL_EXPOSURE` for the off case; that example and its capture
+harness were deleted with HLFS in r6).
 
 | | 1080p | 4K |
 |---|---|---|

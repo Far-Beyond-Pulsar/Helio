@@ -9659,10 +9659,10 @@ every reference again. The exact levels' placement error at planet scale
 
 Pulsar-Native, Helio and the GI plugin on `render/r6-s6`, from the
 integration commit 450bfc084 (steps 0-5 and 8a). Built so far: the design
-note below (piece 1) and the frame's reservoir snippet with GI's gather on it
-(piece 2). Not built: the direct pass, the infinite lights, the composite,
-HLFS's deletion, the reference's additions (pieces 3-7); the first of them
-stops on a contract the code does not meet (Found).
+note below (piece 1), the frame's reservoir snippet with GI's gather on it
+(piece 2) and HLFS's deletion (piece 6). Not built: the light-point
+contract, the direct pass, the infinite lights, the composite, the
+reference's additions (pieces 3-5, 7).
 
 #### The design note, from the code
 
@@ -9866,3 +9866,119 @@ private streamed RIS) a copy of the frame's: it is, and HLFS's deletion
   before piece 3, so `one_owner` is clean at every piece; then pieces 3 to
   5 and 7. The cathedral's `mre` past its stored value (the base's alike)
   is left to step 5b's re-record, which this branch merges before its gate.
+
+#### Piece 6: HLFS deleted whole
+
+Pulsar-Native, Helio and the lights, meshes, default pipelines, voxel, post
+and fog plugins on `render/r6-s6`.
+
+- **Deleted**: `lights/feature/hlfs` (`helio-pass-hlfs`: its light copies,
+  BRDF, decode, shadows, contact trace, history, denoisers, private
+  `reservoir_add`, STBN asset, the `many_lights` settings group, its GPU tests
+  and fixture), `LIGHT_FIELD_MODEL` (the lights' api `models.rs`, which held
+  nothing else) and the light-field model's pipelines `helio.hlfs` and
+  `helio.fxaa_hlfs`; the light binning's "nothing under light-field" branch;
+  the HLFS-only meshes examples (`indoor_cathedral_hlfs`,
+  `indoor_cathedral_fxaa_hlfs`, `monumental_arch_hlfs`,
+  `technology_gallery_hlfs`, `hlfs_viewer`, the capture harness
+  `hlfs_capture` with its `HLFS_*` switches, the wasm `hlfs_benchmark`), the
+  meshes host's `presets::hlfs{,_fxaa}`, Helio's `compare_hlfs_rt_audits.py`,
+  and every `HLFS_*` environment switch left in the cathedral modules (glass
+  alpha, clear glass, no stone textures or normals).
+- **Migrated**: `default_pipelines`' `Shipped` gains `replaces_files` (stems
+  of deleted files); `Deferred` replaces `helio.hlfs` and the file `HLFS`,
+  `DeferredFxaa` replaces `helio.fxaa_hlfs` and `HLFS_FXAA`, each file by its
+  old root path and its last asset path (`plugins/Default
+  Pipelines/default/HLFS.rendergraph`), so a level that named either runs the
+  deferred file with the same anti-aliasing. No lighting model registers a
+  pipeline now; the shipped list still takes any that one brings.
+- **Moved**: the cathedral examples' materials (`architectural_materials`)
+  are the examples library's own module; `drone_flight` and
+  `move_benchmark` run the deferred preset (`move_benchmark` loses its
+  `--graph` flag; its baseline document says its `hlfs` rows are history);
+  the post example's cathedral runs `DeferredFxaa`; the lights' host test of
+  the reactive mask runs the deferred preset with TSR.
+- **Kept, generic**: the frame's `SpecularLayers::CompositedAfter` and SSR's
+  composite-after node (a frame contract any lighting model may take; tested
+  by the presets' own test model), the ray transmission rows (SSR reads them).
+- **Lost coverage, not replaced**: the meshes host's
+  `projection_through_hlfs` (two `#[ignore]`d ray-query tests observing the
+  ray-tracing projection's edits, moves, removal, stale frames and BLAS reuse
+  through HLFS's reference shading, on HLFS's fixture) went with the fixture.
+  The projection is exercised by every GI test that builds through it, but
+  those behaviours have no direct test now; a projection test on the meshes
+  tracer's own fixture (`mesh_rays_gpu`) is the meshes plugin's to add.
+
+No regression case runs HLFS: every case's program builds the deferred preset
+or file (`light_benchmark`, `emissive_scenes`, the GI examples'
+`presets::with(Preset::Deferred)`, voxel_craft and the editor harness through
+`Deferred.rendergraph`, voxel_flight's deferred model with or without
+anti-aliasing).
+
+*Verified* (release, RTX 3060, the machine shared): `one_owner` passes (HLFS's
+`reservoir_add` was its last finding); Helio's layer gate clean; Pulsar's
+reports one new kind name, in `ui_level_editor/src/ai/screenshot_tool.rs`
+(splines), a file this piece does not touch. `absent_plugins` 1,
+`plugin_pass_lists` 1, `default_pipelines` 8 (the shipped count is three
+files now; the migration of both old ids and both old files checked),
+`default_pipelines_plugin` lib 2 and `files` 3, the lights' `graph_node` 4,
+lib 4, `runtime_level` 9, `lights_in_presets` 3, the shadow matrix's suites
+(23, 1, 7), the cull's 1, the lights api's lib 4 and `layouts` 3. A check of
+every touched package with its tests (meshes examples and host, the wasm
+demos, the editor, the inventory, voxel's, post's and fog's) compiles; fmt
+clean on every touched file. Clippy with `--no-deps` reports nothing on a
+line this piece changed; it stops on `disallowed_methods` in
+`installed_plugins`' `level_editor`, `ray_tier_acceptance` and `languages`
+tests and, without `--no-deps`, in `plugin_manager`, all untouched here.
+
+The regression gate, one run holding the build slot: 8 of 11 pass.
+`gi_outdoor_default` lit `mad` 0.00100 and `tile_max` 0.0090: section 7's
+busy-machine reading. `emitter_box` `lit_pt.mre` 0.1147 against 0.1226 +-
+0.0070 (its ratio 0.908 against 0.895, passing; `gather_ms` 0.35 against
+0.48) and `voxel_editor_planet` `indirect.lum_ratio` 1.002 against 1.000 +-
+0.002. No graph of any case holds HLFS, and what this piece removed from the
+lights' feature set acted only under the light-field model, so none of the
+three moved by it. The two that moved are GI's: piece 2's spatial combine
+(pairwise MIS, 8 target evaluations a combine against 25) is the only change
+of this branch on their path, and piece 2 measured it on the GI cases only.
+Its prediction (the mean unchanged) is not what `emitter_box` shows (1.5%
+brighter, toward the reference); the next piece that runs the gate reads
+whether the two combines' expectations really agree, before step 5b's
+re-record makes the comparison harder. Nothing re-blessed.
+
+#### For the light-point contract (read, not built)
+
+What the next piece needs, read from the code after the decision above:
+
+- No consumer reads `LightSample::point` today (GI's gather, the probes,
+  the cache, the reference: none); the choice pass writes the record slot
+  into it (`light_tree_choose.wgsl`) and the two samplers overwrite it with
+  the query's `random` (`light_sample_of`). So its new meaning moves no
+  image; `light_sample_of` takes the sampler's encoded point instead of
+  `q.random`.
+- An "at" query needs no new lookup in the tree: a light id's local part is
+  its record's index within its sampler for both samplers (the lights' row,
+  the emitters' slot), so the choice pass answers it with
+  `light_tree_probability(q, light_tree_record(sampler, local))` and writes
+  the id; the samplers then evaluate at the decoded point instead of drawing.
+- The answer row is one word short of the decision's wording. A reservoir in
+  the light's measure needs, per "at" answer, the radiance a unit of that
+  measure sends (`L dω/dμ`: `L cos_l / d²` for an area, `L` for a disc's
+  cone, `I / d²` for a delta) and, for multiple importance sampling against a
+  BSDF ray, the solid-angle density of the frame's draw; `distance` and
+  `dir` stay for the occlusion ray, and `point` and `light` echo the
+  question. That fills the 32 bytes, so the density *in the light's
+  measure* the decision also names does not fit beside them. Read from the
+  estimator, nothing in ReSTIR needs it: a fresh candidate's RIS weight is
+  the same ratio in either measure (`lum(f L) / p_ω` = `lum(f L J) / (p_ω
+  J)`), so `W` goes to the light's measure through the kept candidate's
+  target in that measure alone, which an "at" answer at its own receiver
+  gives; a BSDF candidate (the optional one) gets `J` as its "at" radiance
+  over the radiance its ray met. The proposal for the piece: an "at" answer
+  is a `LightSample` whose `radiance` is in the light's measure and whose
+  `pdf` keeps the draw's solid-angle meaning, both stated in the snippet;
+  this narrows the decision's item 3 and needs its owner's word before it
+  is built.
+- Deltas: a draw's `pdf` is 0, so a delta's choice probability is lost in a
+  draw answer; the kept candidate's "at" answer (`I / d²` per point) is what
+  turns its `W` into the point measure, the same rule as above.

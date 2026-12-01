@@ -1744,7 +1744,7 @@ impl PostProcessPass {
         let compute_bg = self.compute_main_bg.as_ref().unwrap();
         let render_bg = self.render_main_bg.as_ref().unwrap();
         let extract_bg = &self.bloom_extract_bg.as_ref().unwrap().1;
-        // Exposure and bloom read this frame's HDR input. GBuffer, HLFS and
+        // Exposure and bloom read this frame's HDR input. The lighting and
         // TSR record to the graphics encoder, so these dependent dispatches
         // must follow them on that same encoder.
         let mut cmds = ctx.graphics_cmds();

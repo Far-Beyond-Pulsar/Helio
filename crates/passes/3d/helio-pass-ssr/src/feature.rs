@@ -1,7 +1,7 @@
 //! Screen-space reflections as a feature: the trace publishes an
 //! indirect-specular layer of the frame. Where the lighting model composites
 //! the layers itself (deferred) the trace is a lighting input; where it does
-//! not (HLFS) the trace runs after lighting, over the lit colour, and its
+//! not (`SpecularLayers::CompositedAfter`) the trace runs after lighting, over the lit colour, and its
 //! composite adds the layer. Builds nothing while [`SsrSettings::enabled`]
 //! is off.
 
@@ -82,7 +82,7 @@ impl Feature for SsrFeature {
                 "ssr_composite",
                 "Reflections: Screen-Space over the Lit Colour",
                 CATEGORY,
-                "Traces screen-space reflections of the lit colour and adds them to it, for lighting that does not composite specular layers itself (HLFS).",
+                "Traces screen-space reflections of the lit colour and adds them to it, for lighting that does not composite specular layers itself.",
                 |build| {
                     if !enabled(build.env)
                         || specular_layers(build.env) != SpecularLayers::CompositedAfter
