@@ -7355,10 +7355,11 @@ which tracer answers for meshes, not the path.
      views, not visibility; not built. One rule for every asker that names
      its surface (the occlusion row's origin word, below). An earlier form
      of this item multiplied by the staircase's V-cavity share and called
-     the reference's exact walk of the steps the truth: both double count;
-     the reference, lit by the steps' softness (`detail.w`) and walking them
-     exactly, was too dark on natural ground, so r3's "ground 1.085 of the
-     reference" was mostly the reference's error.
+     the reference's exact walk of the steps the truth: both take the
+     steps' shadows away a second time. Where it was measured the amount is
+     small (step 8a's one run: the ground's ratio on voxel_craft went from
+     1.054 to 1.051), so r3's "ground 1.085 of the reference" has another
+     cause (As built: step 8a).
   2. *Far visibility* (carried 3): a walk that reaches its box limit
      answers from the pages past it, never "lit".
   3. *The sun's disc*: the pages answer rays within the disc's cone of the
@@ -8734,14 +8735,25 @@ and 4; not committed: recorded again on the merged tree)
 `voxel_craft_pose0_direct` run once against it. Predicted from the rule:
 the ground's ratio moves from 1.054 toward 1, the canopy's less. Measured:
 ground 1.051 (stored 1.054), canopy 1.023 (1.023), the image 1.037 (1.039);
-mean relative errors 0.271 (0.279), 0.270 (0.272), 0.216 (0.220). The ground
-did not move toward 1: the reference's exact walk of the steps was a small
-part of the 1.054, not most of it. Read from the code, the reference's
-surfaces at zero width take the slope's normal only by the steps' softness
-(`detail.w`), so its shading stays mostly the faces' own and so does its
-skip; and its shadow rays are recognised only where a hundredth of the
-path's footprint (their offset's term) stays within the contract's bound at
-zero width. Which of the two holds the rest of 1.054 is not measured here.
+mean relative errors 0.271 (0.279), 0.270 (0.272), 0.216 (0.220). The
+prediction's size was wrong: the reference's walk of the steps held 0.3% of
+the ground's light at this pose. The rule stands by its derivation; the 5%
+has another cause. Read from the code, it is not the reference missing the
+rule: voxel_craft's step softness is 0.75 (`palette.rs`), so at zero width a
+natural step is lit mostly by its slope and its ray starts a cell and a half
+along; and the reference's shadow offset stays within the contract's bound
+wherever a hundredth of the path's footprint is under the offset at zero
+width (footprints under about 0.2 m: all of the near ground). What this
+step's own measurement shows: at this pose the terrain's published
+visibility reads 0.517 against 0.497 for the tracer's rays of the same
+footprint (the sun rays' table above), 4% over, where the image's ratio is
+1.037; their difference image places it at the far tree line, the crowns and
+silhouettes (whether the ground's region holds the far tree line depends on
+the leaves' mask there: not checked). So the rest is read as the terrain's
+private sun path against its own tracer, the path step 8b deletes. Step 8b's
+gate (the ground's direct light within 2% of the reference with the pixels
+on rays) is the one run that confirms or refutes that; nothing is adjusted
+before it.
 
 **Verified** (release, RTX 3060, the machine shared with the integration
 re-record). The rule's tests and the changed chunks tests (the surface
