@@ -885,6 +885,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "helio-bsdf-fit"
+version = "0.1.0"
+
+[[package]]
 name = "helio-components"
 version = "0.1.0"
 dependencies = [

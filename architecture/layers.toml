@@ -120,6 +120,8 @@ helio-wasm = { layer = "host" }
 helio-components = { layer = "host", test_host = true }  # SceneDB components for Helio's own hosts
 # Generates the frame's sampling masks (helio_frame_api::sampling) the spine embeds.
 helio-sampling-gen = { layer = "host" }
+# Fits the frame's specular albedo (frame_bsdf's bsdf_albedo_fit) into surface_bsdf.wgsl.
+helio-bsdf-fit = { layer = "host" }
 
 [budgets]
 # `#[derive(SceneStore)]` structs below the host layer. Components belong to
