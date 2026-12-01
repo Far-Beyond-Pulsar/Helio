@@ -7643,6 +7643,19 @@ it names, from three runs, with the reason.
    a frame of point and spot lights with no visible sun disc: no pass of the
    lights' tracer (`plugin_pass_lists`); the lights' tracer's cost a ray
    batch measured and reported; meshes absent: `absent_plugins`. *Needs 4.*
+   **5b, the reference leaves its surfaces at the contract's offset** (found
+   by step 5, "As built: the integration after steps 5 and 8a"): the
+   reference starts every ray `scene_surface_offset(at, 0.0)` off its hit,
+   the width it sends them with, not a hundredth of the path's footprint
+   (6 to 15 cm after a diffuse bounce: its BSDF rays saw a light from nearer
+   than the point its light samples were taken at); the voxel tracer takes
+   an origin that names no surface as on a solid face only within half that
+   offset (today a thousandth of the cell, `ON_FACE`, which a coarse cell
+   makes wider than the contract's offset). Every path-traced reference and
+   the cases measured against it recorded again. Gate: `emitter_mis_box` at
+   1 within its standard error; a zero-width nearest ray started at the
+   contract's offset off a coarse cell's face walks, one started on the face
+   is a hit from inside. *After 5; before 6's gate.*
 6. **The direct pass** (lights `feature/direct`, frame `reservoir` snippet,
    GI's gather onto it, the deferred lighting's composite; the infinite
    lights on their own samples with the analytic term in the composite and
@@ -7679,7 +7692,21 @@ it names, from three runs, with the reason.
    recognised origin placed in its face's cell from the face found, so the
    reference's shadow rays can be offset at their zero width without an
    exact level's `exact_cell` error (about 0.4 m on an Earth) putting them
-   inside their own cell. *Needs 4; collides with 6 on GI files: run after 6.*
+   inside their own cell. From step 5 (the room's energy): **a hit reflects
+   by the frame's BSDF, not as Lambert**. `gi_hit_light` and `gi_hit_direct`
+   return albedo x irradiance / pi; the reference reflects the whole BSDF a
+   bounce, which since step 2b keeps the specular lobe's energy, and in a
+   closed room the difference compounds (`emitter_box` 0.90 of the
+   reference, the cathedral's indirect 0.96 where it read 1.025 before 2b).
+   A hit lit by irradiance (the cache's, a light sample's) reflects it
+   toward the ray by the BSDF's directional albedo at the ray's direction:
+   the diffuse share plus the specular lobe's split-sum albedo, both the
+   frame's (`surface_bsdf`'s fit), which is what a rough lobe gives under
+   light from the whole hemisphere and what Lumen's surface cache and every
+   irradiance-lit hit use; a smooth hit's mirror light is the reflections'
+   to trace. Gate: `emitter_box` energy within 1% of the reference with step
+   6's specular at the pixel. *Needs 4; collides with 6 on GI files: run
+   after 6.*
 8. **The terrain on the one path**, in two parts.
    **8a, before step 6** (voxel files only): the five tracer items in the
    voxel tracer; nothing deleted, nothing reads them yet but step 0's
@@ -9530,3 +9557,100 @@ the solid-angle rule: `mesh_rays_gpu` 18 (the culled panel 10.763, se
 cannot cross the panel's shared diagonal: 4,086, 8 on it), the reference's
 3, the frame-api layouts 9 (the merge's auto-merged file compiled first
 here, unchanged).
+
+### As built: the integration after steps 5 and 8a
+
+Pulsar-Native `render/r6-direct-light` with steps 0-5 and 8a merged. What the
+merges themselves found and changed, beside the steps' own notes.
+
+**Every case recorded again after steps 2b and 4.** Step 2b's specular lobe
+and diffuse term change every lit image, so every reference and case was
+recorded on the merged tree (one gate run before, to see what moved: every
+lit case 1-3% brighter against its old stored image). Against their
+references, recorded on the same build:
+
+| case | before 2b and 4 | after |
+|---|---|---|
+| `lights_many` 1k / 10k / 50k, lit against the reference | 0.633 / 0.812 / 0.866 | 0.631 / 0.805 / 0.856 |
+| `gi_cathedral_direct` | 1.010 | 1.011 |
+| `gi_cathedral_default`, indirect | 1.025 (runs within 0.011) | 0.964 (runs within 0.043) |
+| `gi_cathedral_probes`, indirect | 0.856 | 0.760 |
+| `emitter_box` | 0.939 | 0.895 |
+| `emitters_tunnel` | 1.161 | 1.132 |
+| `voxel_craft_pose0_direct`, ground / canopy | 1.054 / 1.023 | 1.054 / 1.023 |
+
+Direct light against the reference did not move; GI's indirect fell against
+it by 6 to 10%. Step 5 read why from both sides (its note on the room's
+energy): the reference reflects the frame's BSDF a bounce, with the lobe's
+energy 2b gave back, where GI's hits reflect as Lambert. Step 7 owns it (the
+hits' BSDF, in its entry under Steps). The cathedral's wider spread run to
+run is recorded, not read: the choice of light at a hit is the tree's since
+step 4 (part 5, "the gather hits' noise"), which step 7's gate measures.
+
+The loop step 6 deletes got dearer with 2b: `deferred_light_ms` on the
+cathedral 0.34 -> 0.59, on `lights_many` at 50k lights 4.45 -> 6.34 (the
+albedo fit is evaluated a light).
+
+**Step 8a on the merged tree.** The voxel suites pass (chunks 65). The gate
+against the values just recorded moved what the rule predicted and nothing
+else: GI's shadow rays from terrain hits pass the steps their normal stands
+for, so the lit images are brighter by 0.3% (voxel_craft pose 0 and 12) to
+0.9% (the editor planet, its indirect 3.7%; the Moon 0.8%), recorded again.
+`voxel_craft_pose0_direct` with the reference under the rule: ground 1.044
+(1.054), canopy 1.022, the image 1.033. In step 8a's own tree (before 2b and
+4) the same pair read 1.051; why the two trees differ by 0.7% is not read.
+What remains is still read as the terrain's private sun path against its own
+tracer (8a's note); step 8b's gate is its one confirming run.
+
+**A measured shot is taken at a fixed frame.** `voxel_craft_pose0` left its
+tolerance in about half its gate runs across this phase, and failed its
+speckle count (3.2 against 1.6 +- 1.2) right after being recorded from eight
+runs. Read from the tour's code and the runs' logs: a pose was shot 5000
+frames after its view settled; the frame it settles at follows the workers'
+and the pipeline compiles' wall clock (355 in that gate run, 409 in all
+eight bless runs, 404 in others; 3,660 once in an older run); the frame's
+sampling follows the frame index; so each run's burst covered different
+frames, and bless runs that happen to share a settle frame do not show it.
+The tour now shoots at a fixed frame of the pose's wait
+(`VOXEL_CRAFT_SHOT_AT`, 6000 in the cases, 7000 for the reference) and
+refuses a view not settled for the asked frames by then (exit code 3, the
+suite's rule that an unsettled view is not a measure); a tour's time
+follows its frames, not the wall clock. Validated once: every run shot at
+frame 6000 with the settle at 355, 404 and 409, and the gate passed whole.
+The lesson for the suite: a still's capture is a function of the frame
+index, so a harness fixes the frame it shoots at; "N frames after ready" is
+not a fixed frame.
+
+Two things this left open, neither read yet:
+
+- `voxel_craft_pose12` never reports settled in its 10,000-frame wait
+  (every run logs "settled false for 0 frames"), so it has always been shot
+  when the long wait ran out: at a fixed frame, which is why it is steady,
+  but unsettled by the view's own signal. Which term of the settle signal
+  stays false at that pose is the terrain's to read (step 8b); the case
+  keeps the long wait until then.
+- `voxel_flight_moon` read 2.0 speckles against 0.14 +- 1.29 in step 5's
+  gate run and passed in the integration's. voxel_flight holds its frames
+  after its own settle; whether its hold has the form the tour's had is not
+  read.
+
+**A test that counted frames.** `appearance_edit_is_visible_in_one_frame_without_rebuilding_residency`
+(voxel `voxel_pass_graph`) waited at most 2,000 frames for the pass to
+settle; its frames are 128 x 72, and beside a build the workers that settle
+the residency are outrun. It waits on the signal with the wall-clock limit
+its neighbours use; the suite passes (14, 73 s).
+
+**The reference's offsets (step 5's finding).** The reference offsets each
+ray by `scene_surface_offset(at, footprint)` with the path's footprint, a
+wide cone after a diffuse bounce, while it sends rays of no width: 6 to 15
+cm off the surface, so its BSDF rays measure another point than its light
+samples (2.7% too bright in `emitter_box`; `emitter_mis_box` reads 0.960
+where the two techniques must agree). Decided: the contract's relation holds
+for the reference as for everyone (a ray is started the offset of the width
+it is sent with), and a tracer honours that offset: the voxel tracer's
+"on a face" bound for an origin that names no surface is a thousandth of a
+cell (`ON_FACE`), wider than the contract's offset on a coarse cell (a ray
+2 mm off a 4 m cell is taken as starting inside it), which is what the
+footprint term was covering. Step 5b (under Steps) does both and records
+every reference again. The exact levels' placement error at planet scale
+(8a's note) stays step 7's.
