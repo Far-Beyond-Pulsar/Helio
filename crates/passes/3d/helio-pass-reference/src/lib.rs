@@ -708,24 +708,18 @@ fn build_stages(
     build.graph.add_pass(Box::new(ReferenceBegin {
         shared: shared.clone(),
     }));
+    // The samplers whose lights each stage's rays can meet (the density
+    // answers of its hits; the camera's need none).
+    let mut met = vec![0u32; settings.max_depth as usize + 1];
     for d in 0..settings.max_depth {
         let d_usize = d as usize;
         stream::trace(build, &streams.nearest[d_usize])?;
-        // The samplers whose lights this stage's rays can meet (the density
-        // answers of every depth's hits; the camera's need none).
-        let mut met = 0;
         if d > 0 {
             build
                 .graph
                 .add_pass(Box::new(ReferenceStage::new(shared.clone(), d, Step::Ask)));
-            met = light_samples::pdf(build, &streams.pdfs[d_usize])?;
+            met[d_usize] = light_samples::pdf(build, &streams.pdfs[d_usize])?;
         }
-        helio_core::upload::write_buffer(
-            build.env.queue,
-            &shared.kernels.stages[d_usize],
-            0,
-            bytemuck::cast_slice(&[d, met, 0, 0]),
-        );
         build.graph.add_pass(Box::new(ReferenceStage::new(
             shared.clone(),
             d,
@@ -743,6 +737,20 @@ fn build_stages(
             d,
             Step::Resolve,
         )));
+    }
+    // A stage's uniform: its depth, the samplers its rays meet (its hits'
+    // emission is weighed against them) and those the next stage's rays
+    // meet (its light samples are weighed against the BSDF ray it sends
+    // there; the camera's stage too).
+    for d in 0..settings.max_depth {
+        let d_usize = d as usize;
+        let next = met[d_usize + 1];
+        helio_core::upload::write_buffer(
+            build.env.queue,
+            &shared.kernels.stages[d_usize],
+            0,
+            bytemuck::cast_slice(&[d, met[d_usize], next, 0]),
+        );
     }
     build.graph.add_pass(Box::new(ReferenceAccumulate {
         shared: shared.clone(),

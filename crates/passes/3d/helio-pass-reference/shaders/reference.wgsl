@@ -106,9 +106,9 @@ const REFERENCE_REACH: f32 = 1e9;
 @group(0) @binding(21) var<uniform> sky_frame: SkyFrame;
 @group(0) @binding(22) var sky_radiance: texture_3d<f32>;
 @group(0) @binding(23) var<storage, read_write> stats: array<atomic<u32>>;
-// x: this stage's depth.
 // x: this stage's depth; y: the samplers whose lights the stage's rays can
-// meet (`light_samples::pdf`'s answer, a bit a sampler).
+// meet (`light_samples::pdf`'s answer, a bit a sampler); z: those the next
+// stage's rays can meet (the BSDF rays this stage sends).
 @group(0) @binding(24) var<uniform> stage: vec4<u32>;
 @group(0) @binding(25) var sky_radiance_sampler: sampler;
 // Each path's last light query (where its last BSDF ray left), the density
@@ -393,10 +393,11 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
             // The power heuristic against the BSDF's density of the
             // direction, where the path draws a BSDF sample here (not at
             // the last depth) whose ray can meet this light (its sampler's
-            // lights are met by the stage's rays); else weight 1, and 1 for
-            // a delta light (density 0).
+            // lights are met by the next stage's rays, the ones this stage's
+            // BSDF samples send); else weight 1, and 1 for a delta light
+            // (density 0).
             var w = 1.0;
-            if stage.x < frame.info.w && light_sample_met(sample, stage.y) {
+            if stage.x < frame.info.w && light_sample_met(sample, stage.z) {
                 w = light_mis_power(light_sample_pdf(sample), bsdf_pdf(s, wo, dir));
             }
             let c = o.throughput * bsdf_eval(s, wo, dir) * light_sample_radiance(sample) * w;

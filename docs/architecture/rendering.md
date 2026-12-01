@@ -9320,7 +9320,18 @@ only with ray queries: without them an emitter has no occluders):
   space; compared with the slot's held record (moved by an origin move) and
   listed when it changed, as the lights do.
 - *Evaluation* (`EmitterEvaluatePass`): the bottom tree picks a triangle,
-  a point uniform by area, and the point's emission is the material's
+  a point on it uniform in the solid angle it subtends at the query (Arvo
+  1995, in pbrt-v4's form) where that solid angle is between pbrt-v4's
+  bounds (3e-4 sr, under which the spherical construction is left to f32's
+  rounding, and 6.22 sr, a receiver almost on the triangle's plane), else
+  uniform by area; the density answer takes the same rule
+  (`point_density`). By area the density `d^2 / (cos area)` grows without
+  bound beside a triangle, and an unweighted sample there (a hit lit by its
+  own sample) flashes: `emitter_box`'s first gate run read lit `tile_max`
+  0.0349 against 0.0086 with area sampling alone, soft bright spots where
+  the gather's hits on the ceiling beside the panel's 4 cm sides took it;
+  with this rule 0.0061 and the burst's temporal measures back at their
+  stored values. The point's emission is the material's
   **at the point**: the ray from the query to it, as a hit of a private
   stream, shaded by the same hit programs (mip 0); the sample is that
   emission over the point's solid-angle density and the top and bottom
@@ -9351,8 +9362,11 @@ a light a ray can meet (`Hittable`, read back without waiting); the lights'
   the density of each hit at the point its ray left (the path's last light
   query, `prev`), and `Shade` weighs emission by the power heuristic against
   it; `Shadow` weighs each light sample against `bsdf_pdf` of its direction
-  where the path draws a BSDF sample there (not at the last depth) and its
-  rays meet that sampler's lights; deltas keep 1.
+  where the path draws a BSDF sample there (not at the last depth) and the
+  rays it sends (the next stage's) meet that sampler's lights; deltas keep
+  1. (The first build asked the stage's own rays, so the camera's stage,
+  whose rays answer no density, kept its light samples at weight 1 while
+  the next stage weighed the same light's hits: counted a little twice.)
 - *GI's cache*: a cache ray's hit on a sampled emitter and the cell's light
   sample are weighed by the balance heuristic (one sample of each a ray),
   and the emitter's share of the ray is the cell's **direct** light
@@ -9371,7 +9385,8 @@ a light a ray can meet (`Hittable`, read back without waiting); the lights'
   the resolve runs for every sample the sampler evaluates (a hit's sample, a
   reservoir's candidate later), not only a "kept" one: there is no
   resampling consumer yet (step 6 decides its candidates' targets).
-- Spherical-triangle sampling (Arvo) is not built: area sampling only.
+- The switch between solid-angle and area sampling is pbrt-v4's (its
+  published bounds), not measured here.
 - `LightPdfQuery` lost its stream number (the batch names the stream).
 - The probes keep sampled emission (step 7's rule); see Found.
 
@@ -9411,7 +9426,27 @@ a light a ray can meet (`Hittable`, read back without waiting); the lights'
   rules, so it is the place to decide: the frame's diffuse share and the
   specular albedo at a hit, `a (1 - E) + E` for light the cell averages);
   the specular beyond the traced reflections' roughness limit is the
-  frame's standing gap. The gate's 1% cannot be met by this step.
+  frame's standing gap. The gate's 1% cannot be met by this step; on the
+  merged tree it reads 0.902 (stored 0.895).
+- *The reference's ray offsets bias it bright.* Its rays are exact (no
+  width, `exact_cone`), but a ray leaving a hit starts
+  `scene_surface_offset(at, footprint)` off it, where `footprint` is the
+  path's cone at the hit, grown by 2 (a diffuse lobe's spread) at every
+  diffuse bounce: after one bounce across the box a ray starts about 6 cm
+  into the room, after two 15 cm, so a BSDF ray sees the panel from nearer
+  than its point does. The light technique asks from the point itself, so
+  the two techniques integrate different things and the panel's image with
+  multiple importance sampling (`emitter_mis_box`) read 0.960 against the
+  stored image made by BSDF sampling alone. Run once with the offset's
+  width 0 in both of the reference's offsets (the shader from disk, not
+  kept): BSDF sampling alone reads 0.9735 against that stored image, the
+  panel sampled as well 0.9744; the two images agree within 0.16% over the
+  frame (0.23% at its top, 0.09% at its bottom). So multiple importance
+  sampling keeps the energy, and every stored path-traced image carries
+  the offset's bias (2.7% in this box; `emitter_box` against an exact
+  reference would read about 0.93). The fix is the reference's (its rays
+  carry no width, so their offset should not either: `scene_surface_offset(at,
+  0.0)`); it moves every path-traced reference, so it is not made here.
 - *A sun's disc and `SceneSurface`*: the surface's emission is RGB9E5, at
   most 65,408; a disc of a physical sun (1e5 lux over 6.8e-5 sr) exceeds it.
   The reference's BSDF side then underestimates the disc (its light side is
@@ -9470,3 +9505,28 @@ kept):
   bottom snippet's reader among them), the meshes api's rows (`RayEmitter`,
   `RayEmitterShape` against naga) and its emitter table's unit test, every
   touched crate's shader validation; the layer gate.
+
+**The gate on the merged tree** (render/r6-direct-light at "every case
+recorded again", steps 2b, 4 and 8a; release, RTX 3060, run once holding
+the build slot): 8 of 11 cases pass. `emitter_box` failed its lit
+`tile_max` (0.0349 against at most 0.0086; its burst's `temporal_sd_p99`
+0.0144 against 0.0061): the area sampling above; with solid-angle sampling
+it passes, `lit_pt.ratio` 0.902 (stored 0.895), `tile_max` 0.0061, the
+temporal measures at their stored values. `gi_outdoor_default` read lit
+`mad` 0.00100 (at most 0.00098) and `tile_max` 0.0089 (at most 0.0046), the
+busy machine's reading of section 7 (it has no emitter, and its GI streams
+do not meet lights, so nothing of this step reaches its image).
+`voxel_flight_moon` read `temporal.speckle_px` 2.0 against 0.14 +- 1.29:
+nothing of this step reaches a frame without emitters and without a stream
+that meets lights (its pass timings list none of the emitters' or the
+lights' tracer's passes; GI's density answers there are 0, so every weight
+is 1); not blessed. `voxel_craft_pose0` passed. By name: `emitters_tunnel`
+`temporal.speckle_px` 3.03 against 1.18 (the rest within tolerance), the
+gather's hits now taking a light sample of the panels at weight 1 (step
+7's hits' rules weigh them): blessed (1.18 to 2.86, `lit_pt.ratio` 1.132 to
+1.134). `emitter_mis_box`: 0.960, not blessed (Found above). Tests after
+the solid-angle rule: `mesh_rays_gpu` 18 (the culled panel 10.763, se
+0.035, against 10.718; the densities compared where a packed direction
+cannot cross the panel's shared diagonal: 4,086, 8 on it), the reference's
+3, the frame-api layouts 9 (the merge's auto-merged file compiled first
+here, unchanged).
