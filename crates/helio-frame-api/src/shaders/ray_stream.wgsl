@@ -121,7 +121,8 @@ fn scene_ray_mask(ray: SceneRay) -> u32 {
 // its sampler's number from 1 in bits 28..32), in `a` the surface the ray
 // leaves as a nearest hit names it (`scene_hit_origin`: its tracer in bits
 // 28..32 and that tracer's payload, read back with `scene_hit_tracer` and
-// `scene_hit_payload`; 0: not said), so one stream's rays can serve many
+// `scene_hit_payload`; `SCENE_ORIGIN_SURFACE`: a surface the consumer
+// cannot name, a pixel's; 0: not said), so one stream's rays can serve many
 // lights and many askers and a tracer can tell a ray leaving its own
 // surface. A consumer seeds them as it writes the row
 // (`scene_occlusion_ask`); a cleared row says neither.
@@ -193,6 +194,23 @@ fn scene_occlusion_ask(light: u32, origin: u32) -> SceneHit {
 // The light occlusion row `row` asks about (0: none said).
 fn scene_occlusion_light(row: SceneHit) -> u32 {
     return row.c;
+}
+
+// The origin word (`scene_occlusion_ask`) of a ray leaving a surface its
+// consumer cannot name by a tracer: a G-buffer pixel's (the G-buffer holds a
+// kind tag, never the tracer that drew it). Tracer 0 (no tracer is 0) and
+// payload 1, so no tracer takes it for one of its own hits' words; 0 says no
+// surface (a radiance cache cell's point, a probe). The consumer starts the
+// ray `scene_surface_offset` off the surface, and a tracer recognises its
+// own surface under such a ray by the origin's distance to it.
+const SCENE_ORIGIN_SURFACE: u32 = 1u;
+
+// How far off the surface it leaves, at frame point `p`, a ray as wide as
+// `width` starts: 2 mm, a few ulps of f32 at the point, and a hundredth of
+// the footprint (a tracer resolves geometry about as fine as the footprint;
+// a terrain then a level of cells about that wide).
+fn scene_surface_offset(p: vec3<f32>, width: f32) -> f32 {
+    return 0.002 + 4e-6 * max(abs(p.x), max(abs(p.y), abs(p.z))) + 0.01 * width;
 }
 
 // The surface at a nearest hit is a `SceneSurface` row

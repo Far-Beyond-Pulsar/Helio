@@ -123,15 +123,6 @@ fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-// How far a ray leaving frame point `p` starts off the surface a ray of
-// footprint `width` found there: a few ulps of f32 at the point, 2 mm, and a
-// hundredth of the footprint (a tracer resolves geometry about as fine as
-// the footprint, a terrain at a level of cells about that wide, and takes an
-// origin within a thousandth of a cell of a solid face for an inside).
-fn ray_offset(p: vec3<f32>, width: f32) -> f32 {
-    return 0.002 + 4e-6 * max(abs(p.x), max(abs(p.y), abs(p.z))) + 0.01 * width;
-}
-
 // The cone a reference ray is sent with, in coordinate space `space`: no
 // width and no spread, so every tracer answers with its exact geometry (a
 // tracer may meet coarser geometry where a ray's footprint covers it, as the
@@ -288,7 +279,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
                     let alpha = bsdf_alphas(s);
                     let lobe = select(2.0, 2.0 * sqrt(alpha.x * alpha.y), b.lobe == BSDF_LOBE_SPECULAR);
                     path.cone = scene_ray_cone(footprint, scene_ray_spread(cone_ray(path.cone)) + lobe, RAY_MASK_ALL);
-                    next = SceneRay(at + face * (sign(side_i) * ray_offset(at, footprint)), REFERENCE_REACH, b.wi, exact_cone(scene_ray_space(ray)));
+                    next = SceneRay(at + face * (sign(side_i) * scene_surface_offset(at, footprint)), REFERENCE_REACH, b.wi, exact_cone(scene_ray_space(ray)));
                     want_next = true;
                 }
             }
@@ -369,7 +360,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
             let c = o.throughput * bsdf_eval(s, wo, dir) * light_sample_radiance(sample);
             if luminance(c) > 0.0 && (!crosses || (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u) {
                 let footprint = scene_ray_footprint(cone_ray(o.cone), hit.t);
-                let off = ray_offset(at, footprint);
+                let off = scene_surface_offset(at, footprint);
                 let distance = light_sample_distance(sample);
                 let reach = select(max(distance - 2.0 * off, 1e-4), REFERENCE_REACH, distance >= LIGHT_SAMPLE_FAR);
                 shadow = SceneRay(at + face * (sign(side_i) * off), reach, dir, exact_cone(scene_ray_space(ray)));

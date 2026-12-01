@@ -315,6 +315,19 @@ impl SceneHit {
     pub fn light(&self) -> u32 {
         self.c
     }
+
+    /// `SCENE_ORIGIN_SURFACE`: the origin word of a ray leaving a surface its
+    /// consumer cannot name by a tracer (a G-buffer pixel's), started
+    /// [`surface_offset`] off it; a tracer recognises its own surface under
+    /// it by the origin's distance. Tracer 0 with payload 1: no tracer's.
+    pub const ORIGIN_SURFACE: u32 = 1;
+}
+
+/// `scene_surface_offset`: how far off the surface it leaves, at frame point
+/// `p`, a ray as wide as `width` starts (2 mm, f32's ulps at the point, a
+/// hundredth of the footprint).
+pub fn surface_offset(p: [f32; 3], width: f32) -> f32 {
+    0.002 + 4e-6 * p[0].abs().max(p[1].abs()).max(p[2].abs()) + 0.01 * width
 }
 
 /// `SceneSurface` (see the WGSL): a `SurfaceData` (the frame's surface at a
@@ -935,6 +948,12 @@ mod tests {
         // A cleared row says neither.
         assert_eq!(SceneHit::ask(0, 0), SceneHit::default());
         assert_eq!(SceneHit::default().tracer(), TracerId(0));
+        // A surface its consumer cannot name: no tracer's, and kept.
+        let pixel = SceneHit::ask(7, SceneHit::ORIGIN_SURFACE);
+        assert_eq!(pixel.tracer(), TracerId(0));
+        assert_eq!(pixel.origin(), SceneHit::ORIGIN_SURFACE);
+        assert_eq!(surface_offset([0.0; 3], 0.0), 0.002);
+        assert_eq!(surface_offset([-1e3, 2.0, 0.0], 1.0), 0.002 + 4e-3 + 0.01);
     }
 
     #[test]
