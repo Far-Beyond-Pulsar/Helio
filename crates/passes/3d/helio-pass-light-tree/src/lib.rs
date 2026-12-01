@@ -39,6 +39,16 @@
 //! - **Nothing** on a frame no sampler wrote and the origin stayed: no
 //!   dispatch is recorded.
 //!
+//! **Bottom-level trees.** A sampler whose record stands for many lights (an
+//! emitting mesh instance, `RECORD_INSTANCE`) asks for a tree over them
+//! (`BottomBuild`: records it wrote, in the object's space); this pass builds
+//! each the frame it is asked, with the same kernels as its own build, into
+//! the sampler's buffers (bound at the tree's offsets), so the frame has one
+//! light tree builder and every tree has the frame's nodes, importance and
+//! probability walk. A build costs what the top tree's does over its
+//! records; a sampler asks once a shape (when its lights change), never a
+//! frame.
+//!
 //! **Why here.** The choice is the frame's (any kind's lights compete in
 //! it, and a scene of emitters alone needs it with the lights plugin
 //! absent), so it lives in Helio's feature layer beside the reference and
@@ -59,9 +69,9 @@ use helio_core::radix_sort::{RadixSort, RadixSortBinds, RADIX_SORT_BLOCK};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 use helio_feature_api::{Feature, FeatureRegistrar, NodeBuild};
 use helio_frame_api::rays::light_samples::{
-    self, LightBatch, LightRecord, LightRecords, LightTree, LightTreeInfo, LightTreeNode,
-    RecordsFrame, RegisterLightTree, SamplerId, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES,
-    LIGHT_TREE_NODES, MAX_SAMPLERS,
+    self, BottomBuffers, BottomBuild, LightBatch, LightRecord, LightRecords, LightTree,
+    LightTreeInfo, LightTreeNode, RecordsFrame, RegisterLightTree, SamplerId,
+    BOTTOM_INFO_STRIDE, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES, LIGHT_TREE_NODES, MAX_SAMPLERS,
 };
 use helio_frame_api::rays::stream;
 
@@ -425,6 +435,128 @@ impl Buffers {
     }
 }
 
+/// A build's bind groups (`light_tree_build.wgsl`'s groups 0 to 2).
+struct BuildGroups<'a> {
+    common: &'a wgpu::BindGroup,
+    direct: &'a wgpu::BindGroup,
+    indirect: &'a wgpu::BindGroup,
+    sort: &'a wgpu::BindGroup,
+    level: &'a wgpu::BindGroup,
+}
+
+/// A build's or refit's dispatches after its records are in place (and the
+/// begin's): the refit's plan; with `build` records, the build over them
+/// (bounds, keys, the 64-bit sort, Karras's hierarchy, every node marked);
+/// then the marked nodes refitted level by level from the deepest of
+/// `levels`, and the counts the choice reads. The top tree and every
+/// bottom-level tree are built by this one sequence.
+#[allow(clippy::too_many_arguments)]
+fn record_tail(
+    pass: &mut helio_core::cmd::ComputeCmds<'_>,
+    p: &Pipelines,
+    radix: &RadixSort,
+    g: BuildGroups<'_>,
+    sort_binds: &RadixSortBinds,
+    sort_frame: &wgpu::Buffer,
+    args: &wgpu::Buffer,
+    build: u32,
+    levels: u32,
+) {
+    pass.set_bind_group(0, Some(g.common), &[]);
+    pass.set_bind_group(1, Some(g.direct), &[]);
+    pass.set_pipeline(&p.plan);
+    pass.dispatch_workgroups(1, 1, 1);
+    if build > 0 {
+        pass.set_bind_group(1, Some(g.indirect), &[]);
+        pass.set_pipeline(&p.bounds);
+        pass.dispatch_workgroups(groups(build), 1, 1);
+        pass.set_bind_group(1, Some(g.sort), &[]);
+        pass.set_pipeline(&p.keys);
+        pass.dispatch_workgroups(groups(build), 1, 1);
+        // The low words, then the high words (a stable sort: 64 bits).
+        radix.record(pass, sort_binds, sort_frame, 16);
+        pass.set_bind_group(0, Some(g.common), &[]);
+        pass.set_bind_group(1, Some(g.sort), &[]);
+        pass.set_pipeline(&p.gather);
+        pass.dispatch_workgroups(groups(build), 1, 1);
+        radix.record(pass, sort_binds, sort_frame, 16);
+        pass.set_bind_group(0, Some(g.common), &[]);
+        pass.set_bind_group(1, Some(g.sort), &[]);
+        pass.set_pipeline(&p.leaves);
+        pass.dispatch_workgroups(groups(build), 1, 1);
+        pass.set_pipeline(&p.hierarchy);
+        pass.dispatch_workgroups(groups(build), 1, 1);
+        pass.set_bind_group(1, Some(g.indirect), &[]);
+        pass.set_pipeline(&p.mark_all);
+        pass.dispatch_workgroups(groups(build), 1, 1);
+    }
+    pass.set_bind_group(1, Some(g.indirect), &[]);
+    pass.set_pipeline(&p.apply);
+    pass.dispatch_workgroups_indirect(args, APPLY_ARGS * 4);
+    pass.set_bind_group(1, Some(g.direct), &[]);
+    pass.set_pipeline(&p.prefix);
+    pass.dispatch_workgroups(1, 1, 1);
+    pass.set_bind_group(1, Some(g.indirect), &[]);
+    pass.set_pipeline(&p.scatter);
+    pass.dispatch_workgroups_indirect(args, SCATTER_ARGS * 4);
+    pass.set_pipeline(&p.refit);
+    for d in (0..levels).rev() {
+        let offset = (u64::from(d) * LEVEL_STRIDE) as wgpu::DynamicOffset;
+        pass.set_bind_group(2, Some(g.level), &[offset]);
+        pass.dispatch_workgroups_indirect(args, (LEVEL_ARGS + u64::from(d) * 3) * 4);
+    }
+    pass.set_bind_group(1, Some(g.direct), &[]);
+    pass.set_pipeline(&p.finish);
+    pass.dispatch_workgroups(1, 1, 1);
+}
+
+/// The working buffers of bottom-level builds (shared by every build of a
+/// frame, which run one after another), for trees of up to `capacity`
+/// records.
+struct BottomScratch {
+    capacity: u32,
+    control: wgpu::Buffer,
+    scratch: wgpu::Buffer,
+    args: wgpu::Buffer,
+    keys: [wgpu::Buffer; 2],
+    indices: [wgpu::Buffer; 2],
+}
+
+impl BottomScratch {
+    fn new(device: &wgpu::Device, capacity: u32) -> Self {
+        let c = u64::from(capacity);
+        let words = |label: &str, n: u64| buffer(device, label, n * 4, STORAGE);
+        Self {
+            capacity,
+            control: buffer(device, "Light bottom control", CONTROL_BYTES, STORAGE),
+            scratch: words("Light bottom scratch", SCRATCH_SECTIONS * c),
+            args: buffer(
+                device,
+                "Light bottom dispatches",
+                ARGS_WORDS * 4,
+                STORAGE | wgpu::BufferUsages::INDIRECT,
+            ),
+            keys: [
+                words("Light bottom keys", c),
+                words("Light bottom keys scratch", c),
+            ],
+            indices: [
+                words("Light bottom order", c),
+                words("Light bottom order scratch", c),
+            ],
+        }
+    }
+}
+
+/// One bottom build's own uniforms (a slot a build, in the frame's order):
+/// its params and its sort's count, and the sort's binds over the scratch
+/// of the capacity they were made for.
+struct BottomSlot {
+    params: wgpu::Buffer,
+    sort_frame: wgpu::Buffer,
+    sort: Option<(u32, RadixSortBinds)>,
+}
+
 /// What the tree is built from: each sampler's slots and records buffer's
 /// generation, and the buffers' capacity. A difference: a build.
 type BuiltKey = (Vec<(u32, u64)>, u32);
@@ -476,6 +608,12 @@ pub struct LightTreePass {
     /// Counters changed since the last read-back was recorded.
     unread: bool,
     plan: Plan,
+    /// This frame's bottom-level builds, with the buffers they are built in.
+    bottoms: Vec<(BottomBuffers, BottomBuild)>,
+    bottom_scratch: Option<BottomScratch>,
+    bottom_slots: Vec<BottomSlot>,
+    /// Bottom-level trees built so far.
+    bottom_builds: u64,
     cache: GpuCache,
 }
 
@@ -535,8 +673,241 @@ impl LightTreePass {
             pending: None,
             unread: false,
             plan: Plan::default(),
+            bottoms: Vec::new(),
+            bottom_scratch: None,
+            bottom_slots: Vec::new(),
+            bottom_builds: 0,
             cache: GpuCache::new(),
         }
+    }
+
+    /// Bottom-level trees this pass has built.
+    pub fn bottom_builds(&self) -> u64 {
+        self.bottom_builds
+    }
+
+    /// Takes the samplers' bottom builds for this frame and writes their
+    /// uniforms and the CPU words of their infos.
+    fn prepare_bottoms(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.bottoms.clear();
+        for (_, published) in &self.samplers {
+            let mut asked = published.bottoms.lock().unwrap();
+            let builds = std::mem::take(&mut asked.builds);
+            let Some(buffers) = asked.buffers.clone() else {
+                continue;
+            };
+            for build in builds {
+                if build.count > 0 {
+                    self.bottoms.push((buffers.clone(), build));
+                }
+            }
+        }
+        let Some(largest) = self.bottoms.iter().map(|(_, b)| b.count).max() else {
+            return;
+        };
+        if self
+            .bottom_scratch
+            .as_ref()
+            .is_none_or(|s| s.capacity < largest)
+        {
+            self.bottom_scratch = Some(BottomScratch::new(device, largest.next_power_of_two()));
+        }
+        while self.bottom_slots.len() < self.bottoms.len() {
+            self.bottom_slots.push(BottomSlot {
+                params: buffer(
+                    device,
+                    "Light bottom params",
+                    std::mem::size_of::<Params>() as u64,
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                ),
+                sort_frame: buffer(
+                    device,
+                    "Light bottom sort frame",
+                    32,
+                    STORAGE | wgpu::BufferUsages::INDIRECT,
+                ),
+                sort: None,
+            });
+        }
+        for ((buffers, build), slot) in self.bottoms.iter().zip(&self.bottom_slots) {
+            let params = Params {
+                records: build.count,
+                capacity: build.count,
+                rebuild: 1,
+                _pad: 0,
+                delta: [0.0; 4],
+            };
+            helio_core::upload::write_buffer(queue, &slot.params, 0, bytemuck::bytes_of(&params));
+            let blocks = build.count.div_ceil(RADIX_SORT_BLOCK).max(1);
+            helio_core::upload::write_buffer(
+                queue,
+                &slot.sort_frame,
+                0,
+                bytemuck::cast_slice(&[build.count, blocks, 0, 0, blocks, 1, 1, 0]),
+            );
+            // The info's CPU words: its leaves' first node and its records.
+            helio_core::upload::write_buffer(
+                queue,
+                &buffers.infos,
+                u64::from(build.info) * BOTTOM_INFO_STRIDE + 12,
+                bytemuck::cast_slice(&[build.count, build.count]),
+            );
+        }
+    }
+
+    /// Records this frame's bottom-level builds: each the top tree's build
+    /// sequence over its records, bound at its offsets.
+    fn record_bottoms(
+        &mut self,
+        device: &wgpu::Device,
+        cmds: &mut helio_core::CommandRecorder<'_>,
+    ) {
+        if self.bottoms.is_empty() {
+            return;
+        }
+        let Some(scratch) = &self.bottom_scratch else {
+            return;
+        };
+        for slot in self.bottom_slots.iter_mut().take(self.bottoms.len()) {
+            if slot.sort.as_ref().is_none_or(|(c, _)| *c != scratch.capacity) {
+                let binds = self.sort.bind(
+                    device,
+                    &slot.sort_frame,
+                    [&scratch.keys[0], &scratch.keys[1]],
+                    [&scratch.indices[0], &scratch.indices[1]],
+                    scratch.capacity,
+                );
+                slot.sort = Some((scratch.capacity, binds));
+            }
+        }
+        fn range(buffer: &wgpu::Buffer, offset: u64, size: u64) -> wgpu::BindingResource<'_> {
+            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset,
+                size: wgpu::BufferSize::new(size),
+            })
+        }
+        fn at(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry { binding, resource }
+        }
+        let mut groups = Vec::with_capacity(self.bottoms.len());
+        for (k, (buffers, build)) in self.bottoms.iter().enumerate() {
+            let n = u64::from(build.count);
+            let records = || {
+                range(
+                    &buffers.records,
+                    u64::from(build.record_base) * LightRecord::BYTES,
+                    n * LightRecord::BYTES,
+                )
+            };
+            let leaves = || range(&buffers.leaves, u64::from(build.record_base) * 4, n * 4);
+            let info = range(
+                &buffers.infos,
+                u64::from(build.info) * BOTTOM_INFO_STRIDE,
+                LightTreeInfo::BYTES,
+            );
+            let nodes = range(
+                &buffers.nodes,
+                u64::from(build.node_base) * LightTreeNode::BYTES,
+                2 * n * LightTreeNode::BYTES,
+            );
+            let make = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry<'_>]| {
+                self.cache.bind_group(
+                    device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some("Light bottom tree"),
+                        layout,
+                        entries,
+                    },
+                )
+            };
+            let common = make(
+                &self.layouts.common,
+                &[
+                    entry(0, &self.bottom_slots[k].params),
+                    entry(1, &scratch.control),
+                    at(2, nodes),
+                    entry(3, &scratch.scratch),
+                ],
+            );
+            let direct = make(
+                &self.layouts.direct,
+                &[
+                    at(0, records()),
+                    at(1, leaves()),
+                    at(2, info.clone()),
+                    entry(3, &scratch.args),
+                ],
+            );
+            let indirect = make(
+                &self.layouts.indirect,
+                &[at(0, records()), at(1, leaves()), at(2, info)],
+            );
+            let sort = make(
+                &self.layouts.sort,
+                &[
+                    at(0, records()),
+                    at(1, leaves()),
+                    entry(4, &scratch.keys[0]),
+                    entry(5, &scratch.indices[0]),
+                    entry(6, &scratch.keys[1]),
+                ],
+            );
+            groups.push((build.count, common, direct, indirect, sort));
+        }
+        let level = self.level_group(device);
+        let p = &self.pipelines;
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Light bottom trees"),
+            timestamp_writes: None,
+        });
+        for (k, (n, common, direct, indirect, sort)) in groups.iter().enumerate() {
+            let slot = &self.bottom_slots[k];
+            let binds = &slot.sort.as_ref().expect("bound above").1;
+            pass.set_bind_group(0, Some(common), &[]);
+            pass.set_bind_group(1, Some(direct), &[]);
+            pass.set_pipeline(&p.begin);
+            pass.dispatch_workgroups(1, 1, 1);
+            record_tail(
+                &mut pass,
+                p,
+                &self.sort,
+                BuildGroups {
+                    common,
+                    direct,
+                    indirect,
+                    sort,
+                    level: &level,
+                },
+                binds,
+                &slot.sort_frame,
+                &scratch.args,
+                *n,
+                TREE_LEVELS,
+            );
+        }
+        drop(pass);
+        self.bottom_builds += groups.len() as u64;
+        self.bottoms.clear();
+    }
+
+    /// The refit's level uniforms (a dynamic offset a depth).
+    fn level_group(&self, device: &wgpu::Device) -> wgpu::BindGroup {
+        self.cache.bind_group(
+            device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("Light tree level"),
+                layout: &self.layouts.level,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.levels,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(16),
+                    }),
+                }],
+            },
+        )
     }
 
     /// The read-back of the tree's counters: the deepest level once a build
@@ -602,11 +973,13 @@ impl RenderPass for LightTreePass {
         self.depth = previous.depth;
         self.pending = previous.pending.take();
         self.unread = previous.unread;
+        self.bottom_builds = previous.bottom_builds;
         true
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         self.read_back();
+        self.prepare_bottoms(ctx.device, ctx.queue);
         let mut plan = Plan::default();
         let mut bases = [0u32; MAX_SAMPLERS + 1];
         let mut records = 0u32;
@@ -701,6 +1074,11 @@ impl RenderPass for LightTreePass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.cache.end_frame();
+        if !self.bottoms.is_empty() {
+            let device = ctx.device.clone();
+            let mut cmds = ctx.graphics_cmds();
+            self.record_bottoms(&device, &mut cmds);
+        }
         if !self.plan.work {
             // Counters a busy read-back could not take: read them now.
             if self.unread && self.pending.is_none() {
@@ -780,17 +1158,7 @@ impl RenderPass for LightTreePass {
                 entry(6, &b.keys[1]),
             ],
         );
-        let level = group(
-            &self.layouts.level,
-            &[wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &self.levels,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(16),
-                }),
-            }],
-        );
+        let level = self.level_group(device);
         let per_sampler: Vec<_> = sources
             .iter()
             .map(|(id, frame, _, records, changes)| {
@@ -858,51 +1226,23 @@ impl RenderPass for LightTreePass {
                 );
             }
         }
-        pass.set_bind_group(1, Some(&direct), &[]);
-        pass.set_pipeline(&p.plan);
-        pass.dispatch_workgroups(1, 1, 1);
-        if plan.rebuild && n > 0 {
-            pass.set_bind_group(1, Some(&indirect), &[]);
-            pass.set_pipeline(&p.bounds);
-            pass.dispatch_workgroups(groups(n), 1, 1);
-            pass.set_bind_group(1, Some(&sort), &[]);
-            pass.set_pipeline(&p.keys);
-            pass.dispatch_workgroups(groups(n), 1, 1);
-            // The low words, then the high words (a stable sort: 64 bits).
-            self.sort.record(&mut pass, &b.sort, &b.sort_frame, 16);
-            pass.set_bind_group(0, Some(&common), &[]);
-            pass.set_bind_group(1, Some(&sort), &[]);
-            pass.set_pipeline(&p.gather);
-            pass.dispatch_workgroups(groups(n), 1, 1);
-            self.sort.record(&mut pass, &b.sort, &b.sort_frame, 16);
-            pass.set_bind_group(0, Some(&common), &[]);
-            pass.set_bind_group(1, Some(&sort), &[]);
-            pass.set_pipeline(&p.leaves);
-            pass.dispatch_workgroups(groups(n), 1, 1);
-            pass.set_pipeline(&p.hierarchy);
-            pass.dispatch_workgroups(groups(n), 1, 1);
-            pass.set_bind_group(1, Some(&indirect), &[]);
-            pass.set_pipeline(&p.mark_all);
-            pass.dispatch_workgroups(groups(n), 1, 1);
-        }
-        pass.set_bind_group(1, Some(&indirect), &[]);
-        pass.set_pipeline(&p.apply);
-        pass.dispatch_workgroups_indirect(&b.args, APPLY_ARGS * 4);
-        pass.set_bind_group(1, Some(&direct), &[]);
-        pass.set_pipeline(&p.prefix);
-        pass.dispatch_workgroups(1, 1, 1);
-        pass.set_bind_group(1, Some(&indirect), &[]);
-        pass.set_pipeline(&p.scatter);
-        pass.dispatch_workgroups_indirect(&b.args, SCATTER_ARGS * 4);
-        pass.set_pipeline(&p.refit);
-        for d in (0..plan.levels).rev() {
-            let offset = (u64::from(d) * LEVEL_STRIDE) as wgpu::DynamicOffset;
-            pass.set_bind_group(2, Some(&level), &[offset]);
-            pass.dispatch_workgroups_indirect(&b.args, (LEVEL_ARGS + u64::from(d) * 3) * 4);
-        }
-        pass.set_bind_group(1, Some(&direct), &[]);
-        pass.set_pipeline(&p.finish);
-        pass.dispatch_workgroups(1, 1, 1);
+        record_tail(
+            &mut pass,
+            p,
+            &self.sort,
+            BuildGroups {
+                common: &common,
+                direct: &direct,
+                indirect: &indirect,
+                sort: &sort,
+                level: &level,
+            },
+            &b.sort,
+            &b.sort_frame,
+            &b.args,
+            if plan.rebuild { n } else { 0 },
+            plan.levels,
+        );
         drop(pass);
         if self.pending.is_none() {
             let staging = self.readbacks.get(device, LightTreeInfo::BYTES);

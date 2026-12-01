@@ -160,21 +160,52 @@ fn light_sample_pdf(s: LightSample) -> f32 {
 }
 
 // A density question (`LightPdfQuery`): the point a ray left (frame space,
-// its footprint, the side it is lit from, its space as in `LightQuery`) and
-// the stream row whose nearest hit met a light (`stream`: the stream's
-// number, `row`: the row). The sampler owning the hit's tracer answers the
-// density the frame's choice would have given that direction (the tree's
-// probability times the point's density on the light); none: 0. 32 bytes.
+// its footprint, the side it is lit from, its space as in `LightQuery`: the
+// query the point's light sample was asked with) and the row of the batch's
+// stream (`LightPdfBatch::stream`) whose nearest hit the ray met. The
+// sampler owning the hit's tracer answers the solid-angle density the
+// point's light technique would have drawn the ray's direction with (the
+// tree's probability times the point's density on the light); none: 0.
+// 32 bytes.
 struct LightPdfQuery {
     position: vec3<f32>,
     width: f32,
     normal: u32,
     space: u32,
-    stream: u32,
     row: u32,
+    _pad: u32,
 }
 
 // The light query a density question asks about (no numbers drawn).
 fn light_pdf_query_point(p: LightPdfQuery) -> LightQuery {
     return LightQuery(p.position, p.width, p.normal, 0u, 0u, p.space);
+}
+
+// The density question for the point `q` was asked at, about stream row
+// `row`.
+fn light_pdf_query_of(q: LightQuery, row: u32) -> LightPdfQuery {
+    return LightPdfQuery(q.position, q.width, q.normal, q.space, row, 0u);
+}
+
+// Whether a ray of the consumer's stream can meet the light of sample `s`:
+// `met`, the samplers whose lights it can meet (`light_samples::pdf`'s
+// answer, a bit a sampler number).
+fn light_sample_met(s: LightSample, met: u32) -> bool {
+    return ((met >> light_id_sampler(s.light)) & 1u) != 0u;
+}
+
+// Multiple importance sampling between a technique of density `a` and one of
+// density `b` at the same direction (Veach 1997), the weight of `a`'s
+// sample: the balance heuristic and the power heuristic (exponent 2). `a`
+// with no density (a delta light's sample, which no other technique can
+// produce): 1. Each pair of a sample's weights sums to 1.
+fn light_mis_balance(a: f32, b: f32) -> f32 {
+    if !(a > 0.0) { return 1.0; }
+    return a / (a + max(b, 0.0));
+}
+
+fn light_mis_power(a: f32, b: f32) -> f32 {
+    if !(a > 0.0) { return 1.0; }
+    let b2 = max(b, 0.0) * max(b, 0.0);
+    return a * a / (a * a + b2);
 }

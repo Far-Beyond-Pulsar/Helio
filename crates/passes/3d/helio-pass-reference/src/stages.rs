@@ -10,6 +10,8 @@ use crate::{entry, Shared, IMAGE, PATHS, REFERENCE_DIFFUSE_VIEW};
 /// What a stage does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
+    /// The density questions about the stage's hits (past depth 0).
+    Ask,
     /// Emission or the sky, a light query a hit, the next ray.
     Shade,
     /// The light samples' contributions and their shadow rays.
@@ -35,9 +37,16 @@ impl ReferenceStage {
         let d = depth as usize;
         let (mut reads, mut writes) = (vec![PATHS], vec![PATHS]);
         match step {
+            Step::Ask => {
+                reads.extend([s.nearest[d].header, s.nearest[d].hits]);
+                writes.extend([s.pdfs[d].header, s.pdfs[d].queries, s.pdfs[d].densities]);
+            }
             Step::Shade => {
                 reads.extend([s.nearest[d].header, s.nearest[d].rays, s.nearest[d].hits]);
                 reads.extend(s.nearest[d].surfaces);
+                if d > 0 {
+                    reads.push(s.pdfs[d].densities);
+                }
                 writes.extend([
                     s.batches[d].header,
                     s.batches[d].queries,
@@ -56,6 +65,7 @@ impl ReferenceStage {
             }
         }
         let step_name = match step {
+            Step::Ask => "ReferenceAsk",
             Step::Shade => "ReferenceShade",
             Step::Shadow => "ReferenceShadow",
             Step::Resolve => "ReferenceResolve",
@@ -95,6 +105,7 @@ impl RenderPass for ReferenceStage {
         let cur = (self.depth % 2) as usize;
         let mut cmds = ctx.graphics_cmds();
         match self.step {
+            Step::Ask => b.pdfs.clear(&mut cmds),
             Step::Shade => {
                 cmds.clear_buffer(&b.rays[1 - cur].header, 0, None);
                 cmds.clear_buffer(&b.lights.header, 0, None);
@@ -109,6 +120,7 @@ impl RenderPass for ReferenceStage {
         });
         pass.set_bind_group(0, Some(&group), &[]);
         let (kernel, header) = match self.step {
+            Step::Ask => (&k.ask, None),
             Step::Shade => (&k.shade, Some(&k.shade_headers)),
             Step::Shadow => (&k.shadow, Some(&k.shadow_header)),
             Step::Resolve => (&k.resolve, None),

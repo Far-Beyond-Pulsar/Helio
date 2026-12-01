@@ -23,9 +23,14 @@
 //!    Russian roulette from [`ReferenceSettings::roulette_depth`], live
 //!    paths compacted into the next depth's stream); the frame's light
 //!    choice and the kinds' evaluation of it (`light_samples::sample`);
-//!    `Shadow` (the sample weighted by the BSDF, counted whole until the
-//!    BSDF side of multiple importance sampling lands, a shadow ray toward
-//!    it); the tracers again (occlusion); `Resolve` (what got through).
+//!    `Shadow` (the sample weighted by the BSDF and by the power heuristic
+//!    against the BSDF's density of its direction, a shadow ray toward it);
+//!    the tracers again (occlusion); `Resolve` (what got through). Past the
+//!    camera's depth, before `Shade`, `Ask` asks the samplers the density
+//!    their light technique gave each hit's direction at the point its ray
+//!    left (`light_samples::pdf`), which weighs the emission `Shade` adds: a
+//!    light both techniques find (an emitter, a shaped light, a sun's disc;
+//!    the streams meet lights, `Stream::meeting_lights`) is counted once.
 //! 3. [`ReferenceAccumulate`]: each path's radiance into its pixel's 32-bit
 //!    float sum and count. No cache, no denoiser, no clamp.
 //! 4. [`ReferenceDisplay`]: the mean over the scene colour, where the host
@@ -63,7 +68,9 @@ use helio_frame_api::lighting::sky::{
     sky_radiance_sampler, sky_radiance_stand_in, SKY_FRAME, SKY_FRAME_BYTES, SKY_RADIANCE,
     SKY_RADIANCE_SNIPPET, SKY_SNIPPET,
 };
-use helio_frame_api::rays::light_samples::{self, LightBatch, LightBatchBuffers};
+use helio_frame_api::rays::light_samples::{
+    self, LightBatch, LightBatchBuffers, LightPdfBatch, LightPdfBatchBuffers, LightPdfQuery,
+};
 use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
 use helio_frame_api::{FrameNode, Slot};
 use helio_settings::{number, Group, Resolved};
@@ -222,6 +229,9 @@ struct Streams {
     nearest: Vec<Stream>,
     shadows: Vec<Stream>,
     batches: Vec<LightBatch>,
+    /// The density questions about each depth's hits (none at depth 0: the
+    /// camera takes no light sample).
+    pdfs: Vec<LightPdfBatch>,
 }
 
 impl Streams {
@@ -231,13 +241,22 @@ impl Streams {
         let mut nearest = Vec::new();
         let mut shadows = Vec::new();
         let mut batches = Vec::new();
+        let mut pdfs = Vec::new();
         for d in 0..settings.max_depth {
+            // Its rays meet the lights' own surfaces: it weighs what they
+            // meet against its light samples.
             let mut s = Stream::new(name(format!("reference_d{d}")), RayClass::Nearest, capacity)
-                .with_detail(SurfaceDetail::Full);
+                .with_detail(SurfaceDetail::Full)
+                .meeting_lights();
             if d == 0 {
                 // Every camera ray leaves the eye: one run.
                 s = s.with_run(capacity);
             }
+            pdfs.push(LightPdfBatch::new(
+                name(format!("reference_d{d}")),
+                capacity,
+                s,
+            ));
             nearest.push(s);
             shadows.push(Stream::new(
                 name(format!("reference_shadow_d{d}")),
@@ -250,6 +269,7 @@ impl Streams {
             nearest,
             shadows,
             batches,
+            pdfs,
         }
     }
 }
@@ -263,6 +283,10 @@ struct Buffers {
     rays: [StreamBuffers; 2],
     rows: [wgpu::Buffer; 2],
     lights: LightBatchBuffers,
+    /// Each path's last light query, and the density questions about a
+    /// stage's hits.
+    prev: wgpu::Buffer,
+    pdfs: LightPdfBatchBuffers,
     owners: wgpu::Buffer,
     shadows: StreamBuffers,
     pending: wgpu::Buffer,
@@ -301,6 +325,12 @@ impl Buffers {
                 storage("Reference rows B", rows * 4, wgpu::BufferUsages::empty()),
             ],
             lights: LightBatchBuffers::new(device, &streams.batches[0]),
+            prev: storage(
+                "Reference last queries",
+                rows * LightPdfQuery::BYTES,
+                wgpu::BufferUsages::empty(),
+            ),
+            pdfs: LightPdfBatchBuffers::new(device, &streams.pdfs[0]),
             owners: storage(
                 "Reference owners",
                 rows * OWNER_BYTES,
@@ -358,8 +388,9 @@ struct Kernels {
     shadow_header: wgpu::ComputePipeline,
     resolve: wgpu::ComputePipeline,
     accumulate: wgpu::ComputePipeline,
+    ask: wgpu::ComputePipeline,
     frame: wgpu::Buffer,
-    /// A uniform a stage holding its depth.
+    /// A uniform a stage holding its depth and the samplers its rays meet.
     stages: Vec<wgpu::Buffer>,
     no_sky: wgpu::Buffer,
     no_sky_radiance: wgpu::TextureView,
@@ -414,6 +445,12 @@ impl Kernels {
             entries.push(storage(b, b == 5 || b == 13));
         }
         entries.extend([uniform(21), storage(23, false), uniform(24)]);
+        entries.extend([
+            storage(26, false),
+            storage(27, false),
+            storage(28, false),
+            storage(29, true),
+        ]);
         // The sky a miss takes (`sky_radiance_eval`): the radiance table and
         // its sampler.
         entries.extend([
@@ -482,6 +519,7 @@ impl Kernels {
             shadow_header: pipeline("reference_shadow_header"),
             resolve: pipeline("reference_resolve"),
             accumulate: pipeline("reference_accumulate"),
+            ask: pipeline("reference_ask"),
             layout,
             frame: uniform_buffer("Reference frame", std::mem::size_of::<GpuFrame>() as u64),
             stages: (0..settings.max_depth)
@@ -544,6 +582,10 @@ impl Shared {
                         binding: 25,
                         resource: wgpu::BindingResource::Sampler(&k.sky_radiance_sampler),
                     },
+                    entry(26, &b.prev),
+                    entry(27, &b.pdfs.header),
+                    entry(28, &b.pdfs.queries),
+                    entry(29, &b.pdfs.densities),
                 ],
             },
         )
@@ -637,14 +679,7 @@ fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         }),
         cache: helio_core::gpu_cache::GpuCache::new(),
     });
-    for k in shared.kernels.stages.iter().enumerate() {
-        helio_core::upload::write_buffer(
-            build.env.queue,
-            k.1,
-            0,
-            bytemuck::cast_slice(&[k.0 as u32, 0, 0, 0]),
-        );
-    }
+
     // Every pass from here on, the tracers' and samplers' included, is
     // scheduled only while a view shows the reference (module docs).
     let gate: helio_core::MemberGate = {
@@ -676,6 +711,23 @@ fn build_stages(
     for d in 0..settings.max_depth {
         let d_usize = d as usize;
         stream::trace(build, &streams.nearest[d_usize])?;
+        // The samplers whose lights this stage's rays can meet (the density
+        // answers of every depth's hits; the camera's need none).
+        let mut met = 0;
+        if d > 0 {
+            build.graph.add_pass(Box::new(ReferenceStage::new(
+                shared.clone(),
+                d,
+                Step::Ask,
+            )));
+            met = light_samples::pdf(build, &streams.pdfs[d_usize])?;
+        }
+        helio_core::upload::write_buffer(
+            build.env.queue,
+            &shared.kernels.stages[d_usize],
+            0,
+            bytemuck::cast_slice(&[d, met, 0, 0]),
+        );
         build.graph.add_pass(Box::new(ReferenceStage::new(
             shared.clone(),
             d,
@@ -745,6 +797,7 @@ impl RenderPass for ReferenceBegin {
                 s.batches[d].queries,
                 s.batches[d].samples,
             ]);
+            names.extend([s.pdfs[d].header, s.pdfs[d].queries, s.pdfs[d].densities]);
         }
         helio_frame_api::static_names(&names)
     }
@@ -960,6 +1013,7 @@ impl RenderPass for ReferenceBegin {
             // stream serve every depth.
             b.rays[d % 2].publish(&s.nearest[d], frame, "ReferenceBegin");
             b.lights.publish(&s.batches[d], frame, "ReferenceBegin");
+            b.pdfs.publish(&s.pdfs[d], frame, "ReferenceBegin");
             b.shadows.publish(&s.shadows[d], frame, "ReferenceBegin");
         }
     }

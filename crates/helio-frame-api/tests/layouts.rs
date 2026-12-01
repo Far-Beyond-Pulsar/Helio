@@ -238,6 +238,58 @@ fn the_light_sample_rows_have_their_contract_sizes() {
     validate(&source);
 }
 
+/// A sampler's bottom-level tree reader validates against the snippets: a
+/// descent, a probability walk, a node taken to the frame; and a consumer's
+/// multiple importance sampling (a density question of its query, which
+/// samplers its rays meet, the two heuristics).
+#[test]
+fn a_bottom_tree_reader_and_a_weighing_consumer_validate() {
+    use helio_frame_api::rays::light_samples::{
+        BOTTOM_SNIPPET, RECORDS_SNIPPET, SNIPPET, TREE_SNIPPET,
+    };
+    use helio_frame_api::rays::stream::SNIPPET as STREAM;
+    let source = helio_core::shader::resolve_with(
+        "//!use frame_ray_stream
+         //!use frame_hash
+         //!use frame_light_samples
+         //!use frame_light_records
+         //!use frame_light_tree
+         //!use frame_light_bottom
+         @group(0) @binding(0) var<storage, read> queries: array<LightQuery>;
+         @group(0) @binding(1) var<storage, read_write> samples: array<LightSample>;
+         @group(0) @binding(2) var<storage, read_write> asked: array<LightPdfQuery>;
+         @group(0) @binding(3) var<storage, read_write> out: array<f32>;
+         @group(1) @binding(0) var<storage, read> light_tree_nodes: array<LightTreeNode>;
+         @group(1) @binding(1) var<storage, read> light_tree_leaves: array<u32>;
+         @group(1) @binding(2) var<storage, read> light_tree_info: LightTreeInfo;
+         @group(2) @binding(0) var<storage, read> light_bottom_nodes: array<LightTreeNode>;
+         @group(2) @binding(1) var<storage, read> light_bottom_leaves: array<u32>;
+         @compute @workgroup_size(64)
+         fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+             let q = queries[id.x];
+             let t = LightBottomTree(0u, 0u, 0u, 0u);
+             let x = LightBottomTransform(array<vec4<f32>, 3>(vec4<f32>(2.0, 0.0, 0.0, 1.0), vec4<f32>(0.0, 2.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 2.0, 0.0)));
+             let c = light_bottom_choose(q, t, x);
+             let p = light_bottom_probability(q, t, x, c.record);
+             let n = light_bottom_in_frame(light_bottom_nodes[0], x);
+             asked[id.x] = light_pdf_query_of(q, id.x);
+             let met = light_sample_met(samples[id.x], 6u);
+             out[id.x] = p * c.probability * n.power * light_bottom_area_scale(x)
+                 + light_mis_balance(1.0, 2.0) + light_mis_power(0.0, 1.0) + select(0.0, 1.0, met && light_bottom_keeps_angles(x));
+         }
+",
+        &[
+            STREAM,
+            helio_frame_api::sampling::HASH_SNIPPET,
+            SNIPPET,
+            RECORDS_SNIPPET,
+            TREE_SNIPPET,
+            BOTTOM_SNIPPET,
+        ],
+    );
+    validate(&source);
+}
+
 /// The radiance cache's rows are the sizes their Rust mirrors are, and a
 /// reader's read and mark validate (a probe or a pixel with a hit).
 #[test]

@@ -481,6 +481,10 @@ pub struct Stream {
     /// ([`Self::with_detail`]; [`SurfaceDetail::Full`] unless the
     /// consumer asks for less; occlusion streams write none).
     pub detail: SurfaceDetail,
+    /// Whether its rays may meet lights' own surfaces ([`Self::meeting_lights`]):
+    /// a tracer whose every surface is a sampled light (the lights' shapes
+    /// and a sun's disc) answers only such streams.
+    pub meets_lights: bool,
     /// [`StreamHeader`], one.
     pub header: &'static str,
     /// [`SceneRay`] rows.
@@ -502,6 +506,7 @@ impl Stream {
             capacity,
             run: 1,
             detail: SurfaceDetail::Full,
+            meets_lights: false,
             header: resource("ray_header"),
             rays: resource("rays"),
             hits: resource("hits"),
@@ -527,6 +532,19 @@ impl Stream {
     /// ([`SurfaceDetail`]).
     pub fn with_detail(mut self, detail: SurfaceDetail) -> Self {
         self.detail = detail;
+        self
+    }
+
+    /// A nearest-hit stream whose rays meet the lights' own surfaces too (a
+    /// rect light's face, a sun's disc), for a consumer that counts what
+    /// they emit once: by multiple importance sampling against its light
+    /// samples at the point each ray left (`light_samples::pdf`), or where it
+    /// takes no light sample whose technique covers those lights. A consumer
+    /// whose receiver takes those lights as direct light by other means (a
+    /// pixel's lighting model) leaves them out, so they are not counted
+    /// twice.
+    pub fn meeting_lights(mut self) -> Self {
+        self.meets_lights = true;
         self
     }
 
@@ -747,6 +765,16 @@ fn supported(env: &mut BuildEnv<'_>) -> Vec<(TracerId, Tracer)> {
 /// rays nothing can trace builds nothing.
 pub fn traced(env: &mut BuildEnv<'_>) -> usize {
     supported(env).len()
+}
+
+/// The id the tracer registered as `name` writes into its hits in this
+/// graph (`None`: not registered, or unsupported here): how a kind's light
+/// sampler knows its own tracer's hits.
+pub fn id_of(env: &mut BuildEnv<'_>, name: &str) -> Option<TracerId> {
+    supported(env)
+        .into_iter()
+        .find(|(_, tracer)| tracer.name == name)
+        .map(|(id, _)| id)
 }
 
 /// The names of the tracers that would answer a stream in this graph.
