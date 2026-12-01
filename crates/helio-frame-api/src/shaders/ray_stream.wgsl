@@ -221,11 +221,20 @@ fn scene_occlusion_light(row: SceneHit) -> u32 {
 // consumer cannot name by a tracer: a G-buffer pixel's (the G-buffer holds a
 // kind tag, never the tracer that drew it). Tracer 0 (no tracer is 0) and
 // payload 1, so no tracer takes it for one of its own hits' words; 0 says no
-// surface (a radiance cache cell's point, a probe). The consumer starts the
-// ray `scene_surface_offset` off the surface along the surface's normal, so
-// the origin lies offset x |n . a| from a face of normal a, plus the point's
-// own error, which the offset's ulp term already bounds: a tracer takes an
-// origin within twice `scene_surface_offset` of its surface as on it.
+// surface (a radiance cache cell's point, a probe).
+//
+// A ray that names its surface (this word, or a hit's `scene_hit_origin`)
+// is started `scene_surface_offset(p, w)` off it along the surface's normal,
+// `w` the width it is sent with; so its origin lies offset x |n . a| from a
+// face of normal a, plus the point's own error, which the offset's ulp term
+// already bounds, and a tracer takes an origin within twice that offset of
+// its own surface as on it. What a tracer may then do: a surface it lights
+// by a normal other than its geometry's (a filtered normal: a slope standing
+// for steps) has that geometry's shadowing of itself in its normal, so the
+// tracer answers the ray for everything except that geometry (it passes the
+// steps the normal stands for), judging the normal at the footprint the ray
+// carries, the one the surface was shaded at. A ray that names no surface
+// is answered against all geometry.
 const SCENE_ORIGIN_SURFACE: u32 = 1u;
 
 // How far off the surface it leaves, at frame point `p`, a ray as wide as

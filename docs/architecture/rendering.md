@@ -7334,19 +7334,31 @@ which tracer answers for meshes, not the path.
   have been reviewed (step 8's gate).
 - **What the voxel tracer must answer to replace the pixels' walks** (the
   voxel plugin's step, each with its test):
-  1. *The steps' shadowing* (carried 2): a ray that leaves the terrain's
-     own surface skips its steps (`skip_along`, as the pixels' walks did)
-     and multiplies by the staircase's analytic share of the light (the
-     designed V-cavity share: per cell axis the facets facing the light lit
-     by `(n . l) / sum |n_i l_i|`, weighted by the facets the receiver
-     shows). It needs to know the ray leaves its own surface: the occlusion
-     row's origin word (below). Applied per ray, in the tracer, the share
-     is in every reader's visibility before any denoiser, and the denoiser
-     filters a signal whose history follows the sun at the producer's
-     confidence (the failed placement filtered the share through the
-     terrain's private history, which had none). The reference sends no
-     origin (it traces the steps exactly), so real time and the reference
-     agree in expectation, which is the share's claim.
+  1. *The steps' shadowing* (carried 2), as a rule for every tracer: a
+     surface lit by a normal other than its geometry's (a filtered normal:
+     a slope standing for steps) has that geometry's self-shadowing in its
+     normal. A staircase standing for a plane of normal n receives n . l per
+     unit of the plane whatever its facets shade of each other (every ray
+     crossing the plane lands on a facet), and Lambert facets send out
+     albedo x (n . l): the smooth surface's value. So an occlusion ray that
+     says which surface it leaves is answered for everything except that
+     geometry; walking the steps (or multiplying by their shadowed share)
+     takes the same fraction away a second time. The tracer judges the
+     normal at the footprint the ray carries, the one the surface was
+     shaded at (the voxel tracer: `face_rule`, then `skip_along`). This is
+     every prefiltered-geometry system's rule (LEAN/LEADR and
+     displacement-to-BRDF put microgeometry's shadowing in the BRDF's G term;
+     a normal-mapped or fallback-mesh surface is traced with a bias, never
+     against the detail its normal stands for). What a smooth normal does
+     lose is the view dependence (the facets seen from the eye are not lit
+     as the average): a term of a filtered surface's BSDF with mean 1 over
+     views, not visibility; not built. One rule for every asker that names
+     its surface (the occlusion row's origin word, below). An earlier form
+     of this item multiplied by the staircase's V-cavity share and called
+     the reference's exact walk of the steps the truth: both double count;
+     the reference, lit by the steps' softness (`detail.w`) and walking them
+     exactly, was too dark on natural ground, so r3's "ground 1.085 of the
+     reference" was mostly the reference's error.
   2. *Far visibility* (carried 3): a walk that reaches its box limit
      answers from the pages past it, never "lit".
   3. *The sun's disc*: the pages answer rays within the disc's cone of the
@@ -7658,7 +7670,15 @@ it names, from three runs, with the reason.
    Gate: the cathedral's error at or under 0.08 at no more GI update cost;
    the crown case (voxel_craft pose 12 speckles under the gate, lit
    `tile_max`); a reflection of a small lamp in a mirror against the
-   reference. *Needs 4; collides with 6 on GI files: run after 6.*
+   reference. From 8a (the surface rule, part 6 item 1): GI's hit shadow
+   rays offset by `scene_surface_offset(p, w)` at the width they are sent
+   with (today `gi_ray_offset`, no width term); an origin for nearest rows
+   (the reference's and GI's bounce rays cannot name the surface they leave,
+   so they still meet the steps their hit's normal stands for); a
+   recognised origin placed in its face's cell from the face found, so the
+   reference's shadow rays can be offset at their zero width without an
+   exact level's `exact_cell` error (about 0.4 m on an Earth) putting them
+   inside their own cell. *Needs 4; collides with 6 on GI files: run after 6.*
 8. **The terrain on the one path**, in two parts.
    **8a, before step 6** (voxel files only): the five tracer items in the
    voxel tracer; nothing deleted, nothing reads them yet but step 0's
@@ -8502,26 +8522,56 @@ twice the offset of the ground (a blade's root a few millimetres up), which
 then walks as the ground there. A pixel's ray says the word; the direct
 pass (step 6) sends it.
 
-**Which rays take the steps' share** (item 1), from the code:
+**Item 1, the rule** (part 6 item 1 as rewritten). The voxel tracer
+answers every occlusion row that names the surface it leaves
+(`SCENE_ORIGIN_SURFACE`, or an origin word of this tracer: GI's and the
+reference's hits) and whose origin it finds on the terrain's own face within
+the contract's bound for everything but the steps that face's normal
+stands for: `steps_start` judges the face by `face_rule` at the ray's width
+(zero included: then only step softness and smoothing apply, as such a
+surface was shaded) and starts the walk at `skip_along`. No width test and
+no case per asker. A pixel's ray with a width off the terrain (a mesh's)
+reads the finest pages (below); a zero-width ray stays an exact walk past
+its skip. The share (`steps_share`) of the first build is deleted: it
+double counted, and its test against exact walks of the steps measured the
+two double counts against each other (with recognition fixed, the surface
+rays were 0.03-0.08 darker on the desert under a 15-degree sun).
 
-- *A pixel's ray* (`SCENE_ORIGIN_SURFACE`, wider than 0) found on the
-  terrain's own face: the face rule at the ray's width (`face_rule`,
-  `face_lit`, as `hit_face` lights the pixel), the walk from past the steps
-  (`skip_along`), and the share (`steps_share`, the V-cavity share designed
-  in r3, here per ray in the tracer: facets facing away dark, the plane's
-  light on those facing it, the facets weighted by their area seen from the
-  cut's eye, the camera whose pixels these are). A face lit by its own
-  normal walks from its origin with share 1; a cell that lets light
-  through is passed (`THROUGH`), now also for a pixel's ray off its face.
-- *A hit's ray* (GI's, origin word naming a tracer's hit): walks the steps
-  from its origin, as before. GI lights its terrain hits with the same face
-  rule, and a walk from the hit's own point along the face's offset finds
-  the steps' shadow exactly, which in expectation is what the share stands
-  for; a skip would need the direction the hit was seen from, which the row
-  does not carry. Moving hits onto the share is step 7's (hits' rules).
-- *A zero-width ray* (the reference's `exact_cone`): exact geometry, never
-  the share, so real time and the reference agree in expectation, the
-  share's claim.
+The askers today, read from their sources:
+
+- *Pixels* (step 0's measurement now, step 6's direct pass): started
+  `scene_surface_offset(p, w)` off with the width they are sent with: the
+  contract's relation; found on their face.
+- *GI's hit shadow rays* (`gi_gather.wgsl` `gather_shadow` input,
+  `gi_light.wgsl` the probes' and cache rays' hits): they name the hit
+  (`scene_hit_origin`), are sent with the hit's footprint
+  (`scene_ray_footprint(ray, t)`, the footprint `stream_face` shaded the
+  hit at: `face_rule`'s `pixel_m` is the same on both sides), and start
+  `gi_ray_offset(p)` off it (2 mm and the ulp term, no width term): closer
+  than the contract's offset, so within its bound: recognised now, and the
+  GI voxel cases move once. Their offset leaves the contract's relation
+  (step 7: offset by `scene_surface_offset(p, w)`). The radiance cache
+  cell's own ray names no surface and walks everything.
+- *The reference's shadow rays* name the hit and are sent with zero width
+  but offset by `scene_surface_offset(at, footprint)` with the path's
+  footprint: recognised only where a hundredth of the footprint is under
+  the contract's offset at zero width (near hits); elsewhere they still walk
+  the steps. The decision to offset them at the width they are sent with
+  stopped on one point the code shows: at the exact levels (coarse, far
+  cells) `on_solid_face` and the walk place an origin by `exact_cell`, from
+  planet-centred f32 (`atan2` across the face: off by |q| / 2^24, about 0.4
+  m on an Earth), so on a lateral face (normal across the face, a riser) a
+  2 mm origin can land in its own cell and be answered blocked
+  (`START_FACE`); the footprint term (a hundredth of a far hit's footprint)
+  is what keeps it out today. The offset's ulp term bounds the frame
+  position's error, not that placement's. Step 7: place a recognised origin
+  in its face's cell from the face found (or bound the exact placement's
+  error in the contract), then offset the reference's shadow rays at their
+  width.
+- *The reference's bounce rays* are nearest rows, whose `a` holds the hit,
+  so they cannot name an origin; they keep the footprint term (a zero-width
+  ray within a thousandth of a coarse cell's face is taken as inside it).
+  Step 7: an origin for nearest rows.
 
 **Far visibility** (item 2): a walk that ends short of its reach without a
 hit and not over the ceiling (out of boxes, off the cut) takes the pages at
@@ -8605,21 +8655,6 @@ from what its item claims):
 | 3, 5 | `pages_answer_rays_within_the_suns_disc_and_walk_another_suns`: rays 0.25 m wide, a disc of 0.02 rad, 0.016 rad off its centre; then with no disc; then a sun 30 degrees away | 322 partly through toward the centre and 322 off it, 6,459 of 6,513 within a tenth of the centre's; with no disc none partly through; another sun's rays equal the zero-width walks ray for ray |
 | 4 | `surface_rays_ask_for_the_pages_they_read`: metre-wide pixel rays | pages of level 4 marked only (the level `paged_occlusion` reads); none by rays saying no surface or toward another sun; after the frames, 6,513 of 6,513 points read at level 4 |
 | the fix | `pixels_off_the_terrain_read_the_finest_pages`: centimetre-wide pixel rays from 1 m over a forest's ground | 6,491 of 6,513 agree with zero-width walks, 146 partly through; the same rays saying no surface equal the walks ray for ray |
-
-**Open: the share against exact walks.** Once every pixel ray is found on
-its face, the per-ray share darkens the desert's stepped ground under a
-15-degree sun by 0.03-0.08 more than exact walks from the same points do, so
-the design's claim (real time and the reference agree in expectation) does
-not hold there. Read from the code, two causes can each give it, and the
-run does not separate them: the walk after the skip (`skip_along`, the
-pixels' rule: a cell's rise off the slope, at most 12 cells) can meet the
-same staircase again where the ground curves up or the light is nearly
-parallel to the slope, counting the steps' shade twice (share and hit); and
-the V-cavity share lights every facet facing the light by one fraction,
-while a heightfield under a low sun shades its treads more than its risers.
-Not tuned here. Step 8b's gate (the ground's direct light within 2% of the
-reference on voxel_craft) measures it on real frames before the pixels'
-system is deleted; the test keeps the claim and fails until it holds.
 
 Found on the way: since step 2's 160-byte light row, every chunks test drawing
 without scene lights failed validation (the draw's no-lights stand-in and the

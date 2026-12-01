@@ -317,12 +317,16 @@ impl SceneHit {
     }
 
     /// `SCENE_ORIGIN_SURFACE`: the origin word of a ray leaving a surface its
-    /// consumer cannot name by a tracer (a G-buffer pixel's), started
-    /// [`surface_offset`] off it along the surface's normal; a tracer takes
-    /// an origin within twice that offset of its surface as on it (the
-    /// offset times the normal's cosine to the face, plus the point's error,
-    /// which the offset's ulp term bounds). Tracer 0 with payload 1: no
-    /// tracer's.
+    /// consumer cannot name by a tracer (a G-buffer pixel's). Tracer 0 with
+    /// payload 1: no tracer's. A ray that names its surface (this word or a
+    /// hit's [`Self::origin`]) is started [`surface_offset`]`(p, w)` off it
+    /// along the surface's normal, `w` the width it is sent with, so a
+    /// tracer takes an origin within twice that offset of its own surface as
+    /// on it; a surface the tracer lights by a filtered normal (a slope
+    /// standing for steps) has that geometry's self-shadowing in its normal,
+    /// so the tracer answers the ray for everything but that geometry,
+    /// judged at the footprint the ray carries (the one the surface was
+    /// shaded at). A ray naming no surface is answered against everything.
     pub const ORIGIN_SURFACE: u32 = 1;
 
     /// `SCENE_OCCLUSION_FAR` ([`Self::b`]'s bit 30 of an occlusion row): a
