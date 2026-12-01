@@ -9768,6 +9768,23 @@ it is what ReSTIR DI and GI ship); the image within the GI cases' noise.
 Cost: 2k target evaluations a spatial combine instead of (k+1)^2 (k = 4: 8
 geometry terms against 25).
 
+*Measured, once* (release, RTX 3060, the machine shared; holding the build
+slot): `gi_cathedral_direct` on its stored values to the bit (direct light
+does not reach the gather); `gi_outdoor_default` lit `lum_ratio` 0.99978,
+`mad` 0.00098, its temporal measures on their stored values, `tile_max`
+0.00975 (section 7's busy-machine reading); `gi_cathedral_default` (not a
+gate case) indirect against the reference 0.894, `mre` 0.1163 (stored 0.964,
+0.0988: `mre` over its tolerance), and the base's kept executable run right
+after on the same case 0.899, 0.1163: the case's distance from its stored
+values is the base's too, and the snippet moves it within its run spread.
+Nothing re-blessed. The tests: frame-api 13 (the two GPU tests above among
+them), GI lib 23, `pixel_gather` 7, `probes` 16, `radiance_cache` 10,
+`reflections` 3, `reflection_flicker` 1, `mesh_gi_graph` 2, `vg_ray_proxies`
+4; clippy on the touched crates and the layer gate clean. `one_owner` names
+HLFS's `reservoir_add` (`lights/feature/hlfs/shaders/sample.wgsl`, its
+private streamed RIS) a copy of the frame's: it is, and HLFS's deletion
+(piece 6) removes it; no exception added.
+
 #### Found
 
 - **A light sample's "point" names no point on the light at another
