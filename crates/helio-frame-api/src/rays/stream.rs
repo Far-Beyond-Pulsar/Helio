@@ -315,6 +315,36 @@ impl SceneHit {
     pub fn light(&self) -> u32 {
         self.c
     }
+
+    /// `SCENE_ORIGIN_SURFACE`: the origin word of a ray leaving a surface its
+    /// consumer cannot name by a tracer (a G-buffer pixel's). Tracer 0 with
+    /// payload 1: no tracer's. A ray that names its surface (this word or a
+    /// hit's [`Self::origin`]) is started [`surface_offset`]`(p, w)` off it
+    /// along the surface's normal, `w` the width it is sent with, so a
+    /// tracer takes an origin within twice that offset of its own surface as
+    /// on it; a surface the tracer lights by a filtered normal (a slope
+    /// standing for steps) has that geometry's self-shadowing in its normal,
+    /// so the tracer answers the ray for everything but that geometry,
+    /// judged at the footprint the ray carries (the one the surface was
+    /// shaded at). A ray naming no surface is answered against everything.
+    pub const ORIGIN_SURFACE: u32 = 1;
+
+    /// `SCENE_OCCLUSION_FAR` ([`Self::b`]'s bit 30 of an occlusion row): a
+    /// far field has answered the ray, so a tracer whose far part is one
+    /// shared answer for all its geometry multiplies it in once a ray.
+    pub const FAR: u32 = 0x4000_0000;
+
+    /// `scene_occlusion_far_answered`.
+    pub fn far_answered(&self) -> bool {
+        self.b & Self::FAR != 0
+    }
+}
+
+/// `scene_surface_offset`: how far off the surface it leaves, at frame point
+/// `p`, a ray as wide as `width` starts (2 mm, f32's ulps at the point, a
+/// hundredth of the footprint).
+pub fn surface_offset(p: [f32; 3], width: f32) -> f32 {
+    0.002 + 4e-6 * p[0].abs().max(p[1].abs()).max(p[2].abs()) + 0.01 * width
 }
 
 /// `SceneSurface` (see the WGSL): a `SurfaceData` (the frame's surface at a
@@ -1005,6 +1035,12 @@ mod tests {
         // A cleared row says neither.
         assert_eq!(SceneHit::ask(0, 0), SceneHit::default());
         assert_eq!(SceneHit::default().tracer(), TracerId(0));
+        // A surface its consumer cannot name: no tracer's, and kept.
+        let pixel = SceneHit::ask(7, SceneHit::ORIGIN_SURFACE);
+        assert_eq!(pixel.tracer(), TracerId(0));
+        assert_eq!(pixel.origin(), SceneHit::ORIGIN_SURFACE);
+        assert_eq!(surface_offset([0.0; 3], 0.0), 0.002);
+        assert_eq!(surface_offset([-1e3, 2.0, 0.0], 1.0), 0.002 + 4e-3 + 0.01);
     }
 
     #[test]

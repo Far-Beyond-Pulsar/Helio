@@ -115,8 +115,10 @@ fn the_ray_stream_rows_have_their_contract_sizes() {
              let reach = scene_hit_reach(ray, hits[id.x]);
              let n = scene_unpack_unit(scene_pack_unit(ray.dir));
              hits[id.x] = scene_nearest(1u, reach, false, scene_ray_mask(ray), 0u, 0u);
-             let asked = scene_occlusion_ask(scene_occlusion_light(hits[id.x]), scene_hit_origin(hits[id.x]));
+             var asked = scene_occlusion_ask(scene_occlusion_light(hits[id.x]), scene_hit_origin(hits[id.x]));
+             if scene_hit_origin(asked) == SCENE_ORIGIN_SURFACE { ray.origin += ray.dir * scene_surface_offset(ray.origin, scene_ray_width(ray)); }
              hits[id.x] = scene_occlusion(asked, vec3<f32>(scene_ray_footprint(ray, reach)));
+             if !scene_occlusion_far_answered(hits[id.x]) { hits[id.x] = scene_occlusion_far(hits[id.x], vec3<f32>(0.5)); }
              let s = surface_with_transmission(surface_data(vec3<f32>(0.5), n, 1.0, 0.0, scene_unpack_radiance(scene_pack_radiance(n))), vec3<f32>(0.25));
              surfaces[id.x] = scene_surface_pack(s, n);
              let back = scene_surface_unpack(surfaces[id.x]);
