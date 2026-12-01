@@ -8128,8 +8128,10 @@ step 6 deletes it), GPU cost (no shaped light in any case).
 ### As built: step 2b, the specular lobe
 
 Helio and the lights plugin on `render/r6-s2b` (cut from `render/r6-s2`):
-the frame's specular lobe is GGX, and what that exposes in the diffuse
-lobe's share is a decision this note leaves open (below).
+the frame's specular lobe is GGX; what that exposed in the diffuse lobe's
+share was decided (an analytic fit of the lobe's albedo owned by the frame,
+a reciprocal diffuse coupling, multiple-scattering compensation) and is
+built in the second pass below.
 
 **What was wrong.** `bsdf_specular` computed `a2 / (pi e^2 + 1e-4)`, Smith
 masking by Schlick's form with Karis's `k = (roughness + 1)^2 / 8`, and
@@ -8206,7 +8208,7 @@ cache and reflection kernels, the reference, the meshes' forward and
 transparent drawers, the materials' probe). That is a contract change
 across plugins other steps are editing, so it is left for a decision: this
 branch keeps the old coupling, and the white furnace test fails at grazing
-views of white dielectrics, which is that decision's gate.
+views of white dielectrics, which is that decision's gate (the second pass below resolves it).
 
 **Other evaluations of a GGX lobe** (not on the frame's BSDF):
 
@@ -8240,3 +8242,205 @@ gains at grazing views of smoother dielectrics. Not run: the regression
 gate, and no case blessed: every case's image moves with the specular lobe
 and moves again with whichever diffuse share is chosen, so blessing now
 would be undone by that decision.
+
+**The decision applied: the frame owns the lobe's albedo, the diffuse lobe
+couples to it reciprocally, the specular lobe compensates multiple
+scattering.**
+
+*The albedo, fitted.* `bsdf_albedo_fit(cos_o, alpha)` returns the split
+sum's pair of this lobe, `E` (its albedo with `F = 1`) and `B` (Schlick's
+share, `int rho (1 - wo.h)^5`), so `E_s = f0 (E - B) + f90 B` for any
+reflectance; `bsdf_albedo_average_fit(alpha)` their cosine-weighted means
+and that of `B / E`. Both are written between `// BEGIN helio-bsdf-fit` and
+`// END helio-bsdf-fit` in `surface_bsdf.wgsl` by a new Helio crate,
+`helio-bsdf-fit` (layer host, like `helio-sampling-gen`): quadrature of the
+lobe over the half vector (f64, 400 by 400 points, `t = 1 - u^2`; within
+3e-5 of 800 at the worst points), Lawson's minimax (iteratively reweighted
+least squares, Householder QR, 300 rounds) on a 59 by 40 grid of n.wo (0.02
+to 1) and roughness (the floor's 0.045 to 1), checked on a grid none of
+whose interior points it was fitted on (midpoints, both ends, points just
+inside them), in f32 exactly as the shader evaluates it. Deterministic;
+`cargo run --release -p helio-bsdf-fit` regenerates the region in 17 s.
+
+The form: for each of `E` and `B` the polynomial of total degree 5 (56
+terms) in three variables, each moved onto [-1, 1] over its range:
+
+- `g = 2 / (1 + sqrt(1 + alpha^2 tan^2 theta_o))`, Smith's masking of the
+  view. The albedo's fall toward grazing views at small widths is the
+  masking's: polynomials in `mu`, `sqrt(mu)` and `sqrt(alpha)` alone miss by
+  0.019 to 0.03 at 49 to 81 terms; with `g`, degree 4 (35 terms) reaches
+  0.0041 absolute.
+- `sqrt(mu)` and `r = sqrt(alpha)` (perceptual roughness).
+
+The error is minimised relative to `E`, not absolutely: a white metal's
+compensated albedo is `E / E_fit`, so the furnace bound is the relative
+one. Degree 4 is 0.0051 relative; backward elimination from degree 5
+toward the bound kept all 56 terms. Raw monomials on [0, 1] took
+coefficients past 1500 whose cancellation cost 0.0008 in f32 (0.0055 on the
+check grid against 0.0047 in f64); centred, they stay under 100 and f32 is
+within 1e-5 of f64. The means are degree-6 polynomials in `r` (within
+1.2e-4).
+
+`BSDF_ALBEDO_FIT_ERROR` = 0.0048: `E` within 0.00474 and `B` within 0.00214
+of quadrature relative to `E` on the check grid, so `E_s` is within 0.0048
+absolute at every reflectance (checked at f0 0 to 1 by 0.05 with the BSDF's
+`f90`), the grazing end and the width floor included. Cost: two
+polynomials of 56 terms, about 140 multiply-adds and two square roots and a
+division for the variables; the means 21 more. The always-on test
+(`helio-bsdf-fit`'s `the_committed_fit_is_within_its_bound`: the region
+re-written from its parsed numbers is the region, the errors on the check
+grid within the stated bound, the means within it at eight roughnesses)
+takes 7.6 s in a debug build; `the_committed_fit_is_the_generators`
+(ignored) refits and compares.
+
+*The diffuse lobe* is Kelemen and Szirmay-Kalos's reciprocal coupling
+(2001), in Kulla and Conty's form (2017):
+
+    f_d = albedo (1 - metallic) (1 - E_c(n.wo)) (1 - E_c(n.wi)) / (pi (1 - E_c_avg))
+
+`E_c` what the compensated specular lobe reflects of light from every
+direction (`bsdf_reflected`), `E_c_avg` its cosine-weighted mean, exact in
+the three means: `E_c = (1 - f0) E_s + f0 E_s / E` and `E_s / E = f0 (1 -
+B / E) + f90 B / E`. The diffuse lobe returns exactly what the specular one
+leaves, `albedo (1 - metallic) (1 - E_c(n.wo))`, which is now
+`bsdf_diffuse_reflectance` (its two old fits and `bsdf_diffuse_loss` are
+deleted), and `bsdf_diffuse_light_share(s, cos_i)` is the light side's
+`(1 - E_c(cos_i)) / (1 - E_c_avg)`. `bsdf_prepare(s, wo)` makes the view's
+side once a pixel; each light costs one more albedo fit (the light's
+cosine). What changes for the other lobes:
+
+- **Wrapped diffuse** (`SURFACE_FLAG_SUBSURFACE`): it took `1 - F(wo.h)`;
+  it now takes the view's share `1 - E_c(n.wo)` alone. A wrapped lobe
+  lights from below the horizon, where the specular lobe has no albedo to
+  share, and is not reciprocal to begin with; the view's share keeps it to
+  what the specular lobe leaves (exactly: it is normalised over what it
+  lights).
+- **Through a thin two-sided surface**: it took no share and takes none.
+
+*The specular lobe's multiple scattering* is Fdez-Aguera's (2019)
+compensation as Filament uses it: the single-scattering lobe times
+`1 + f0 (1 / E(n.wo) - 1)` (`bsdf_compensation`). `bsdf_sample`'s density is
+unchanged (the single-scattering lobe's visible normals); its weight,
+`eval / pdf`, carries the factor. A white metal returns all it receives
+(up to the fit's bound: `E / E_fit`); the light added keeps the lobe's
+shape and the reflectance's colour.
+
+Its known errors: the factor is the view's alone, so the BSDF is not
+reciprocal, `f(wo, wi) / f(wi, wo) = c(n.wo) / c(n.wi)` in the specular
+lobe, at most `1 / E` of the lobe's least albedo: 3.26 for a white metal of
+roughness 1 (head-on 0.307 against 0.92 at grazing), 1.03 at roughness 0.3.
+It scales the single-scattering lobe, where the multiply scattered light
+is wider than the lobe (Heitz et al. 2016): for rough metals the added
+light sits too much in the highlight and too little in the tails. For
+coloured metals it adds `f0 (1 - E) / E` where Kulla and Conty's `F_avg`
+term adds `F_avg^2 E_avg / (1 - F_avg (1 - E_avg))` relative, so rough
+coloured metals come out less saturated than a full multiple-scattering
+simulation would make them. Cost to the reference: the path tracer samples
+and evaluates this same BSDF, so it converges to the compensated lobe, not
+to a microfacet random walk; the reference judges the real-time image
+against the same reflectance, as before. Kulla and Conty's reciprocal lobe,
+`f_ms = (1 - E(n.wo)) (1 - E(n.wi)) / (pi (1 - E_avg)) F_ms`, is affordable
+here: the light's `E(n.wi)` is the diffuse coupling's fit already
+evaluated, and `E_avg` is one of the means. What it would cost is its
+shape (a cosine-like lobe for all roughnesses, wrong for the glossy end)
+and a fourth lobe in `bsdf_sample` and `bsdf_pdf`; this pass keeps the
+published form the brief names.
+
+*Anisotropy.* The fit is isotropic; an anisotropic lobe reads the fit of
+`sqrt(ax ay)` (`bsdf_albedo`). That is not its albedo, which depends on the
+view's azimuth: by quadrature over widths 0.002 to 1, views and azimuths,
+the fit is up to 0.09 below the lobe's albedo (widths 0.002 by 0.15) and
+0.47 above it (0.002 by 1); at widths 2:1, 0.03 below and 0.08 above. No
+single width does better (the root-mean-square and the arithmetic mean
+were tried: 0.10 below, 0.43 above). So an anisotropic white surface can
+return up to `0.09 / E` more than it receives (0.03 at 2:1), and a white
+anisotropic metal up to `0.47 / E` less: the furnace bound the brief asks
+of anisotropic lobes (`1 + bound`) does not hold for them. An anisotropic
+albedo needs the view's azimuth and both widths: a fit in four variables,
+or a table, which is a decision for the brief's owner.
+
+*One owner.* The environment's split sum (`bsdf_environment_split_sum`,
+Lazarov's fit for a different lobe, 15-25% off this one) and
+`bsdf_fresnel_roughness` (unused) are deleted; the deferred lighting's
+reflections take `bsdf_specular_reflectance` (the fit, compensated, with
+the BSDF's `f90`). The lights' LTC table kept the lobe's magnitude (`A`,
+`B`) in a second layer; against the frame's fit it agrees within 0.0048
+relative to `A` (the fit's own bound) at every entry from n.wo 0.02, and up
+to 0.11 below it, where the fit holds its 0.02 value. The closed form now
+reads the frame's fit (with the compensation, as the BSDF), the table holds
+`M^-1` only (one layer, `texture_2d`, 64 KiB), and `lights_ltc_gen::measure`
+gives an entry's `A` and L1 error back for the shapes' GPU test. The closed
+form's diffuse lobe takes the frame's light-side share at the light's
+centre.
+
+**What should move in the regression suite** (not run in this pass; the
+step after blesses with these reasons), by quadrature of this lobe:
+
+- **Rough metals: brighter**, by `1 + f0 (1 / E - 1)`: a white metal of
+  roughness 0.6 by 1.21 head-on and 1.28 at n.wo 0.5, of roughness 1.0 by
+  3.26 and 2.22 (gold-like f0 0.8: 1.17 and 2.81); roughness 0.3 by 1-3%.
+  In direct light, the shaped lights' closed form, the environment and
+  screen-space reflections, GI's bounces off metal and the reference alike.
+- **Smooth dielectric highlights**: back from the damped lobe of the first
+  pass of 2b (the GGX peak), barely compensated (F0 0.04: under 1%).
+- **Dielectrics at grazing views: darker diffuse.** The diffuse lobe takes
+  `1 - E_c(n.wo)` where the old coupling took about 0.94: at F0 0.04 and
+  n.wo 0.2, 0.75 (roughness 0.3), 0.87 (0.5), 0.94 (0.8); at n.wo 0.05,
+  0.61, 0.80, 0.91; smooth surfaces most (roughness 0.05: 0.65 at 0.2,
+  0.22 at 0.05). Silhouettes, floors and terrain seen at shallow angles, and
+  the ambient and GI irradiance they reflect (`bsdf_diffuse_reflectance`
+  moves the same way).
+- **Dielectrics lit at grazing angles: darker diffuse; lit head-on:
+  slightly brighter.** The light's side `(1 - E_c(n.wi)) / (1 - E_c_avg)`:
+  1.05 (roughness 0.05) to 0.99 (0.8) for light from above, down to the
+  grazing values above for light along the surface: the terminator of a
+  sunlit sphere and low sun on terrain darken, head-on lighting brightens by
+  up to 5% on smooth dielectrics.
+- **Environment and screen-space reflections of dielectrics**: Lazarov's
+  fit replaced by this lobe's albedo (15-25% apart in places, both
+  directions), with the BSDF's `f90` (no grazing reflection under F0 2%).
+- **Subsurface and foliage**: the view's share `1 - E_c(n.wo)` in place of
+  `1 - F(wo.h)`: darker at grazing views, the same head-on.
+- **Anisotropic surfaces**: compensated through `sqrt(ax ay)`'s albedo:
+  brighter where rough, within the anisotropy's stated error.
+- **Unchanged**: the light through thin two-sided surfaces; the water's
+  own GGX and HLFS (as listed above); emissive, sky, fog and every pass
+  that does not reflect light off a surface.
+
+**Verified** (RTX 3060, under `gpu.sh`; Helio's tests from a scratch
+Pulsar member that includes the test files unchanged, not kept;
+`helio-bsdf-fit` built standalone):
+
+- `helio-bsdf-fit`: `the_committed_fit_is_within_its_bound` (`E` within
+  0.00474, `B` within 0.00214 relative to `E`, `E_s` within 0.00474 over
+  f0 0 to 1; 7.6 s in a debug build) and the ignored
+  `the_committed_fit_is_the_generators` pass.
+- The white furnace, 26 surfaces by 5 views (n.wo 1 to 0.02), the sampled
+  mean (standard error 0.0001-0.0008): white dielectrics (F0 0.04,
+  roughness 0.05 to 1) 0.9971 to 1.0021; white metals 0.9928 to 1.0037
+  (the low end roughness 1 head-on: `E / E_fit` = 0.9945 and reflectance
+  0.999); white Lambertian 1.0000; F0 2% at roughness 0.3 and 0.45 0.9983
+  to 1.0015; subsurface 0.9979 to 1.0002; anisotropic (2:1) dielectrics
+  0.9614 to 1.0020 and metals 0.9008 to 1.0109, within the anisotropy's
+  stated bounds (`1 + (bound + 0.03 / E)` above, `1 - (bound + 0.08 / E)`
+  below for metals), not within the isotropic bound. The evaluated and the
+  sampled integrals agree at every point, `bsdf_pdf` integrates to at most
+  1, the diffuse lobe integrates to `bsdf_diffuse_reflectance`.
+- `the_diffuse_lobe_is_reciprocal`: the diffuse lobe within 2.5e-5
+  relative (the first run read 7.6e-4: the test took the diffuse lobe as
+  the evaluation less the specular lobe, which rounds by the specular
+  lobe's size near the mirror direction, 250 at grazing; that rounding is
+  now allowed for, 4 ulps of the whole); the whole BSDF's asymmetry is the
+  compensation's within 8.7e-5.
+- `the_specular_lobe_is_ggx`: all 20 points, the sampled albedo over the
+  compensation against the f64 quadrature, the density's mass 1, weights
+  exactly `eval / pdf`.
+- The reference's GPU tests (3), the lights' shapes (2: the closed form's
+  specular against the quadrature times the compensation, within the
+  table's measured L1 error and the fit's distance from `A`) and layouts
+  (3), `lights_ltc_gen` (2; the regeneration test, ignored, not run: the
+  table is the old one's first layer, byte for byte), the deferred
+  lighting's unit tests (3, one of which parses and validates the deferred
+  shader with the new snippet).
+
+Not run: the regression gate, and nothing blessed (this pass's brief).
