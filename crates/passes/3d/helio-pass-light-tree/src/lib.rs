@@ -70,8 +70,8 @@ use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult}
 use helio_feature_api::{Feature, FeatureRegistrar, NodeBuild};
 use helio_frame_api::rays::light_samples::{
     self, BottomBuffers, BottomBuild, LightBatch, LightRecord, LightRecords, LightTree,
-    LightTreeInfo, LightTreeNode, RecordsFrame, RegisterLightTree, SamplerId,
-    BOTTOM_INFO_STRIDE, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES, LIGHT_TREE_NODES, MAX_SAMPLERS,
+    LightTreeInfo, LightTreeNode, RecordsFrame, RegisterLightTree, SamplerId, BOTTOM_INFO_STRIDE,
+    LIGHT_TREE_INFO, LIGHT_TREE_LEAVES, LIGHT_TREE_NODES, MAX_SAMPLERS,
 };
 use helio_frame_api::rays::stream;
 
@@ -769,7 +769,11 @@ impl LightTreePass {
             return;
         };
         for slot in self.bottom_slots.iter_mut().take(self.bottoms.len()) {
-            if slot.sort.as_ref().is_none_or(|(c, _)| *c != scratch.capacity) {
+            if slot
+                .sort
+                .as_ref()
+                .is_none_or(|(c, _)| *c != scratch.capacity)
+            {
                 let binds = self.sort.bind(
                     device,
                     &slot.sort_frame,

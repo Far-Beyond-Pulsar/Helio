@@ -715,11 +715,9 @@ fn build_stages(
         // answers of every depth's hits; the camera's need none).
         let mut met = 0;
         if d > 0 {
-            build.graph.add_pass(Box::new(ReferenceStage::new(
-                shared.clone(),
-                d,
-                Step::Ask,
-            )));
+            build
+                .graph
+                .add_pass(Box::new(ReferenceStage::new(shared.clone(), d, Step::Ask)));
             met = light_samples::pdf(build, &streams.pdfs[d_usize])?;
         }
         helio_core::upload::write_buffer(

@@ -582,9 +582,7 @@ pub type SamplerBuild =
 /// answers, `Ok(false)` when no ray of that stream can meet one of its
 /// lights (then it adds nothing).
 pub type PdfBuild = Arc<
-    dyn Fn(&mut NodeBuild<'_, '_>, &LightPdfBatch, SamplerId) -> Result<bool, String>
-        + Send
-        + Sync,
+    dyn Fn(&mut NodeBuild<'_, '_>, &LightPdfBatch, SamplerId) -> Result<bool, String> + Send + Sync,
 >;
 
 /// A kind of light's answer to the frame's light contract (module docs).

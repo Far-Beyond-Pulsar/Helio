@@ -720,18 +720,32 @@ pub struct Tracer {
     pub surface: TracerBuild,
 }
 
+/// The offered tracers in registration order, each marked whether its
+/// every surface is a light's ([`RegisterRayTracer::light_tracer`]).
 #[derive(Default)]
-struct Tracers(Vec<Tracer>);
+struct Tracers(Vec<(Tracer, bool)>);
 
 /// What a feature registers its kind's tracer through.
 pub trait RegisterRayTracer {
     /// Registers `tracer` for every graph built with this feature.
     fn ray_tracer(&mut self, tracer: Tracer);
+
+    /// Registers `tracer`, whose every surface is a sampled light's (a rect
+    /// light's face, a sun's disc), for every graph built with this
+    /// feature: it answers only streams that meet lights
+    /// ([`Stream::meeting_lights`]) and is no geometry: it casts no shadow
+    /// and a consumer whose rays only it could answer builds nothing
+    /// ([`traced`] does not count it).
+    fn light_tracer(&mut self, tracer: Tracer);
 }
 
 impl RegisterRayTracer for FeatureRegistrar<'_> {
     fn ray_tracer(&mut self, tracer: Tracer) {
         self.prepare(Arc::new(move |env| offer(env, tracer.clone())));
+    }
+
+    fn light_tracer(&mut self, tracer: Tracer) {
+        self.prepare(Arc::new(move |env| offer_light_tracer(env, tracer.clone())));
     }
 }
 
@@ -742,27 +756,50 @@ impl RegisterRayTracer for FeatureRegistrar<'_> {
 ///
 /// Past [`MAX_TRACERS`] tracers.
 pub fn offer(env: &mut BuildEnv<'_>, tracer: Tracer) {
+    push(env, tracer, false);
+}
+
+/// Offers a tracer of lights' surfaces ([`RegisterRayTracer::light_tracer`]).
+///
+/// # Panics
+///
+/// Past [`MAX_TRACERS`] tracers.
+pub fn offer_light_tracer(env: &mut BuildEnv<'_>, tracer: Tracer) {
+    push(env, tracer, true);
+}
+
+fn push(env: &mut BuildEnv<'_>, tracer: Tracer, lights: bool) {
     let tracers = &mut env.shared(Tracers::default).0;
     assert!(
         tracers.len() < MAX_TRACERS,
         "a frame holds at most {MAX_TRACERS} ray tracers"
     );
-    tracers.push(tracer);
+    tracers.push((tracer, lights));
 }
 
-/// The tracers that can run in this graph, each with its id.
-fn supported(env: &mut BuildEnv<'_>) -> Vec<(TracerId, Tracer)> {
+/// The tracers that can run in this graph, each with its id and whether
+/// it traces lights' surfaces alone.
+fn supported_all(env: &mut BuildEnv<'_>) -> Vec<(TracerId, Tracer, bool)> {
     let tracers = env.shared(Tracers::default).0.clone();
     tracers
         .into_iter()
         .enumerate()
-        .filter(|(_, tracer)| (tracer.supported)(env))
-        .map(|(index, tracer)| (TracerId(index as u32 + 1), tracer))
+        .filter(|(_, (tracer, _))| (tracer.supported)(env))
+        .map(|(index, (tracer, lights))| (TracerId(index as u32 + 1), tracer, lights))
         .collect()
 }
 
-/// How many tracers would answer a stream in this graph: a consumer whose
-/// rays nothing can trace builds nothing.
+/// The geometry's tracers that can run in this graph, each with its id.
+fn supported(env: &mut BuildEnv<'_>) -> Vec<(TracerId, Tracer)> {
+    supported_all(env)
+        .into_iter()
+        .filter(|(_, _, lights)| !lights)
+        .map(|(id, tracer, _)| (id, tracer))
+        .collect()
+}
+
+/// How many tracers of geometry would answer a stream in this graph: a
+/// consumer whose rays nothing can trace builds nothing.
 pub fn traced(env: &mut BuildEnv<'_>) -> usize {
     supported(env).len()
 }
@@ -771,13 +808,14 @@ pub fn traced(env: &mut BuildEnv<'_>) -> usize {
 /// graph (`None`: not registered, or unsupported here): how a kind's light
 /// sampler knows its own tracer's hits.
 pub fn id_of(env: &mut BuildEnv<'_>, name: &str) -> Option<TracerId> {
-    supported(env)
+    supported_all(env)
         .into_iter()
-        .find(|(_, tracer)| tracer.name == name)
-        .map(|(id, _)| id)
+        .find(|(_, tracer, _)| tracer.name == name)
+        .map(|(id, _, _)| id)
 }
 
-/// The names of the tracers that would answer a stream in this graph.
+/// The names of the geometry's tracers that would answer a stream in this
+/// graph.
 pub fn tracer_names(env: &mut BuildEnv<'_>) -> Vec<&'static str> {
     supported(env)
         .into_iter()
@@ -787,22 +825,26 @@ pub fn tracer_names(env: &mut BuildEnv<'_>) -> Vec<&'static str> {
 
 /// Adds every tracer's passes for `stream`, after the consumer's generator
 /// pass and before whatever reads the hits: each tracer's trace passes in
-/// registration order, then (for [`RayClass::Nearest`]) each one's surface
-/// passes. Returns how many tracers answer.
+/// registration order (the lights' surfaces' only for a stream that meets
+/// lights), then (for [`RayClass::Nearest`]) each one's surface passes.
+/// Returns how many tracers of geometry answer.
 pub fn trace(build: &mut NodeBuild<'_, '_>, stream: &Stream) -> Result<usize, String> {
-    let tracers = supported(build.env);
-    for (id, tracer) in &tracers {
+    let tracers: Vec<(TracerId, Tracer, bool)> = supported_all(build.env)
+        .into_iter()
+        .filter(|(_, _, lights)| !lights || stream.meets_lights)
+        .collect();
+    for (id, tracer, _) in &tracers {
         (tracer.trace)(build, stream, *id)
             .map_err(|error| format!("{}'s tracer of `{}`: {error}", tracer.name, stream.name))?;
     }
     if stream.class == RayClass::Nearest {
-        for (id, tracer) in &tracers {
+        for (id, tracer, _) in &tracers {
             (tracer.surface)(build, stream, *id).map_err(|error| {
                 format!("{}'s surfaces of `{}`: {error}", tracer.name, stream.name)
             })?;
         }
     }
-    Ok(tracers.len())
+    Ok(tracers.iter().filter(|(_, _, lights)| !lights).count())
 }
 
 #[cfg(test)]
