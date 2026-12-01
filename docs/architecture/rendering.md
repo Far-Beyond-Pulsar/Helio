@@ -9857,9 +9857,10 @@ private streamed RIS) a copy of the frame's: it is, and HLFS's deletion
   4. The exact-emission resolve stays for the kept sample at final shading
      only. GI and the reference keep using the draw; only the meaning of
      `point` changes for them.
-  The direct pass's reservoir then keeps the 4-byte point and is 32 bytes
-  (light id, point, `W`, target, M and the sample's luminance, the receiver
-  from the eye with its normal and flags), not 44.
+  The direct pass's reservoir then keeps the 4-byte point and is 36 bytes
+  (light id 4, point 4, `W` 4, target 4, M and the sample's luminance 4,
+  the receiver from the eye with its normal and flags 16), not 44: two a
+  traced pixel a view, 600 MB at 4K every pixel, 150 MB at the 2x2 block.
 
   Order decided with it: piece 6 (HLFS deleted, its pipeline ids migrated)
   before piece 3, so `one_owner` is clean at every piece; then pieces 3 to
