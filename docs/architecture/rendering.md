@@ -8789,3 +8789,152 @@ Earth's flight passed with `lit.lum_ratio` 0.99896 and `tile_max` 0.00368
 above holds for them too, and their move against step 1 is not explained
 here.
 
+### As built: step 4, the light tree and the new sampler contract
+
+Pulsar-Native, Helio and the lights and GI plugins on `render/r6-s4`.
+
+**The contract** (`helio_frame_api::rays::light_samples`). A light kind is a
+`LightSampler { name, supported, records, evaluate, pdf }`:
+
+- `records` adds a pass writing the kind's `LightRecord`s (48 bytes, frame
+  space: the box of the emitting shape, power, range from the centre, the
+  axis and two cones as conservatively rounded f16 cosines, the light id,
+  flags and space slot) into its own buffer under names the frame gives
+  (`LightRecords::of`), with a changes list (how many changed, whether the
+  *set* changed, the changed slots) and a CPU `RecordsFrame` (slots,
+  written this frame, buffer generation). Frames nothing changed it records
+  nothing.
+- the frame's tree chooses one record a query (`//!use frame_light_tree`:
+  `light_tree_choose`, `light_tree_probability`, `light_tree_record`) and
+  writes the light id and the probability into the row; `evaluate` turns
+  every row naming its sampler into the sample (`light_sample_of`: radiance
+  over the whole probability, the density times it, the point's two 16-bit
+  numbers, the id) or a cleared row.
+- `pdf` answers `LightPdfQuery` rows (`light_samples::pdf`); no sampler has
+  one yet: no tracer meets a light until step 5.
+- `//!use frame_light_records` holds the pure parts every tree uses (the
+  record and node rows, `light_tree_importance`, `light_tree_union`), so a
+  bottom-level tree (step 5) descends with the frame's code.
+- `LightSample` is `radiance, distance, dir, pdf, point, light`; a light id
+  keeps its sampler's number from 1 in bits 28..32 (0: no light).
+  `light_sample_offer`, the cross-sampler merge, `weight` and
+  `SAMPLE_NONE` are gone. Consumers (GI's probes, cache and gather hits,
+  the reference) call `light_samples::sample` as before and read the same
+  helpers; their shaders did not change.
+
+**The tree** (`helio-pass-light-tree`, feature layer, registered by the
+presets; the first batch of a graph adds every sampler's records pass and
+the tree under the batches' joined member gate):
+
+- *Importance*: Conty-Kulla's bound in pbrt-v4's form (power over the
+  squared distance to the bounds' centre, no closer than their bounding
+  sphere, plus `light_arrival`'s 1e-4; the emission cone less the normal
+  cone and the subtended angle against the spread; the point's side widened
+  by the subtended angle), and two terms of ours: zero past the farthest
+  range from the box (a street light 1 km away costs nothing at a point it
+  cannot reach), and a 64-bit space mask a node. Every node above a light
+  that brings a point anything gives it nonzero importance, so the choice
+  is unbiased; a node can give importance where neither child does, and
+  the descent then ends with no light (pbrt-v4 alike): the probabilities
+  sum to at most 1.
+- *Infinite records* (directional lights) sit beside the root: the root's
+  choice weighs the finite tree's root and each infinite record by its
+  importance (illuminance times the cosine bound with the disc).
+- *Build* (GPU): 64-bit keys (a 57-bit Morton code of the centre over the
+  live records' bounds and 4 bits of the axis), two passes of Helio's
+  stable radix sort, Karras's hierarchy, then every node's bound computed
+  level by level from the deepest (a node's depth is at most 95: the common
+  prefix of 64 key bits and 31 position bits grows each level). No
+  workgroup reads a bound another is writing. Null slots stay in the tree
+  (sorted after the live ones), so a light appearing in one is a refit.
+- *When*: a change of slots or of a sampler's buffer builds that frame; a
+  light appearing, leaving or turning between local and directional is
+  refitted at once and counted (`set_changes`), and the CPU reads the
+  counters back without waiting and builds a few frames later. A moved
+  light refits its ancestors (marked on the way up, each once, then one
+  dispatch a level, the level count read back from the last build). An
+  origin move shifts every node and record; the lights compare their new
+  records with the shifted old ones (within 2e-6 relative), so an origin
+  move alone lists nothing. A frame with none of these records no dispatch.
+- *Differs from part 1*: nodes are 64 bytes of f32 (not 32 with f16
+  bounds: not measured); a record carries a range and no bottom-tree
+  fields (a kind maps its own stable id to its bottom tree); "power" is the
+  axial intensity's luminance (candela, lux for a directional light), so a
+  leaf's importance is the irradiance it could bring; one record a leaf (no
+  leaf-size setting); the build is the tree pass's, once a graph (not
+  `once_per_frame`: a second view's tree costs memory, not work).
+
+**The lights** (`helio-pass-light-sampler`): the grid (six eye-centred
+levels, globals) is deleted. `LightRecordsPass` writes one record a
+light-list row at its row (a point, sphere or tube emits every way; a spot
+within its outer cone; a rect or disk over its face's hemisphere, both
+faces when two-sided; a directional light infinite from its disc);
+`LightEvaluatePass` evaluates the chosen row with `light_sample_evaluate`
+over the tree's probability (the clouds' transmittance on the sun as
+before).
+
+**Verified** (release, RTX 3060, the machine shared): the lights' sampler
+test, brute force against the mean within five standard errors: 48 lights
+(kept), 10,000 and 100,000 lights over 50 km (eight cities, roads,
+floodlights; points in a city, at its edge, between cities, on a wall 1.5 km
+from one, in a medium, most of them tens of km from the eye), spaces,
+sides, deltas: 5 of 5. The tree's GPU test: at four points (in a town, a
+roof between towns, a medium of every space, a far point of slot 2) among
+3,000 records, `light_tree_probability` is nonzero exactly where the
+record's leaf importance is, equals the choice's written probability, sums
+to 0.95-0.99 (the rest: no light), and 200,000 choices a point match it
+(chi-square 24.0 over 15, 4.5 over 2, 24.7 over 17, 0.8 over 1 degrees of
+freedom); an unchanged frame leaves every counter as it was (no work); a
+light moved 40 m refits (no build, the leaves' order kept, every ancestor
+holding it); an origin move of (2048, 0, -1024) shifts every node within
+1e-6 relative with no refit; a light appearing in a null slot is chosen at
+once and the tree rebuilt within a few frames; 300 more slots build that
+frame. The reference's furnace (depths 1-3 exact, 12 within 1%) and direct
+test (mean relative error 0.00055, worst 0.0023) on a test kind of two
+records. Frame-api layouts (every new row against naga) and units, the
+tree's and the sampler's shader validation, GI lib 23, `probes` 16 (the
+pass list: `LightRecords`, `LightTree`, `LightChoose`, `LightEvaluate`),
+`radiance_cache` 10, `pixel_gather` 7, `one_owner`, the layer gate, clippy
+on the touched crates. Helio's own workspace does not resolve here, so the
+Helio crates' tests ran from a scratch Pulsar member including the test
+files unchanged (not kept); Helio's WGSL validation sweep could not run that
+way (it walks the whole tree from its manifest).
+
+The regression gate, one run: 10 of 12 pass. `lights_many_{1k,10k,50k}`,
+`gi_cathedral_direct` (0.24082: its view 22 is the deferred lighting, which
+no sample reaches; its stored reference is the one being re-recorded) and
+`emitter_box` (no light rows: no records) bit-identical or on their stored
+values; the voxel cases, `gi_outdoor_default` and the editor planet have
+one directional light, which the tree chooses with probability exactly 1
+where the old choice did, so their samples are the old ones (voxel_craft
+pose 0 lit 1.000, speckles 1.57; pose 12 speckles 9.4; direct ground 1.054,
+canopy 1.023). The flights fail as they did before this step (Earth
+`lum_ratio` 1.010, `tile_max` 0.0045; Moon `tile_max` 0.0041), for the
+reason another session is finding; not blessed. Nothing re-blessed.
+
+**Cost.** Unchanged lights cost the timer's floor: `LightRecords` and
+`LightTree` 0.002 ms on `gi_outdoor_default`. The cathedral's lights
+flicker every frame (their power changes): records 0.015 ms, the tree's
+refit 0.087 ms (one dispatch a level), the choice 0.11 ms, the evaluation
+0.05 ms of GI's batches. `lights_many` with the reference on (view 62, one
+bounce, a path a pixel), the base's executable against this step's,
+interleaved:
+
+| lights | grid: `LightSamples` | tree: `LightChoose` + `LightEvaluate` |
+|---|---|---|
+| 1,000 | 7.6 ms | 12.9 + 0.03 ms |
+| 10,000 | 82.0 ms | 25.4 + 0.05 ms |
+| 50,000 | 435.6 ms | 61.9 + 0.06 ms |
+
+The grid weighed every light that could reach a point; the descent reads
+two nodes a level. At 1,000 lights the descent costs more than the grid's
+loop over the few lights a point sees; past that it wins by 3 to 7 times,
+and it has no extent. The descent's cost a pixel is still large (two
+64-byte reads and two importance evaluations a level, each re-deriving the
+query's normal and space bits); step 9 measures it against presampled sets
+for pixels.
+
+**Found.** The meshes plugin's VG BVH (`vg_bvh_build.wgsl`) is a second GPU
+Karras builder with its own Morton spread and ordered floats; the shared
+parts are a core snippet's to own (not moved here: another plugin's code,
+outside this step).

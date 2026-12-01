@@ -6,39 +6,49 @@
 //! reference path tracer's next-event estimation, a reflection's hit)
 //! declares a [`LightBatch`]: a batch of points ([`LightQuery`] rows, 32
 //! bytes: a frame-space position, the footprint width it stands for, its
-//! normal, two uniform numbers for where on a light and one for the choices,
+//! normal, two uniform numbers for where on a light and one for the choice,
 //! its coordinate space) and a [`StreamHeader`](super::stream::StreamHeader)
-//! for their count. A **sampler** is a kind of light's answer: the lights
-//! plugin samples its point, spot and directional lights; an emissive
-//! surface, the sky or an area light kind would register its own. Each
-//! sampler's pass offers one sample of its own lights at each point, and the
-//! row keeps one ([`LightSample`], 32 bytes): the samplers' offers merged by
-//! weighted reservoir sampling (`light_sample_offer`: weight the offer's
-//! luminance), so the row is one unbiased sample of every registered kind's
-//! light, whichever registered.
+//! for their count, and calls [`sample`].
+//!
+//! **The frame chooses the light.** Every kind of light registers a
+//! [`LightSampler`]: it publishes its lights as **records** ([`LightRecord`],
+//! 48 bytes, frame space: bounds, an orientation cone, power, range, its
+//! stable id), the frame keeps **one light tree** over every sampler's
+//! records (the [`LightTree`] a pass crate registers: Helio's
+//! `helio-pass-light-tree`), and for each query the tree chooses one record
+//! by importance with a probability it can state again later
+//! (`light_tree_choose`, `light_tree_probability`, `//!use
+//! frame_light_tree`). The sampler that published the chosen record
+//! **evaluates** it: a point on the light drawn with the query's position
+//! numbers, its radiance over the whole choice's probability
+//! ([`LightSample`], 32 bytes). A sampler also answers **density questions**
+//! ([`LightPdfQuery`]) for rays that met one of its lights: the density the
+//! frame's choice would have given that direction, which a consumer weighs
+//! its BSDF sample against (multiple importance sampling).
 //!
 //! The consumer then turns each sample into an occlusion-stream ray toward
 //! the light (`light_sample_dir`, `light_sample_distance`, from the point in
 //! its space) and weights what gets through by its own BSDF:
-//! `bsdf * cos * light_sample_radiance(s) * visibility`. For multiple
-//! importance sampling against its BSDF sample, `light_sample_pdf(s)` is the
-//! direction's solid-angle density, the choices included; 0 marks a delta
-//! light (point, spot, directional), which a BSDF sample cannot hit (its
-//! light sample's weight is 1).
+//! `bsdf * cos * light_sample_radiance(s) * visibility`.
+//! `light_sample_pdf(s)` is the direction's solid-angle density, the tree's
+//! choice included; 0 marks a delta light (point, spot, a directional light
+//! without a disc), which a BSDF sample cannot hit.
 //!
-//! Why a contract and not the lights' rows read by every consumer: GI read
-//! the light list itself (`local_lights`, a stand-in), and a reflection, a
-//! cache and the reference would each have grown a copy; how a light is
-//! chosen (uniform or by power today, ReSTIR or a light tree in r5) is the
-//! lights' business, behind this one entry point. The batch is the
-//! wavefront form of next-event estimation (rows a pass reads, as the ray
-//! streams are): no light code in any consumer's shader.
+//! Why the frame chooses and not each sampler: a choice made inside each
+//! sampler and merged across samplers by a reservoir has a probability no
+//! later ray can recompute, so nothing can weigh a BSDF sample that meets a
+//! sampled light; and a choice per kind cannot rank a lamp against an
+//! emitter. One tree over every kind's records ranks them all, at any
+//! distance (it has no extent: nothing is centred on the eye), at O(log N) a
+//! choice, and states its probability for any record.
 //!
-//! Cost scales with the points asked for, times the samplers that register
-//! (one in practice), never with the lights' count beyond what a sampler's
-//! own choice costs.
+//! Cost scales with the points asked for times the tree's depth (one choice
+//! a point), plus one evaluation a point by the sampler of the chosen
+//! record; records cost only where they change, and the tree is rebuilt only
+//! when the set of lights changes (refitted where lights moved, shifted on a
+//! frame-origin move).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::shader::ShaderSnippet;
@@ -51,26 +61,68 @@ use super::stream::StreamHeader;
 /// [`crate::sampling::HASH_SNIPPET`]).
 pub const MARKER: &str = "//!use frame_light_samples";
 /// The rows' WGSL (`shaders/light_samples.wgsl`): `LightQuery`,
-/// `LightSample`, the queries' helpers (`light_query_point`,
-/// `light_query_uniform`, `light_query_position_uniforms`,
-/// `light_query_sees_space`, `light_query_faces`), a sampler's
-/// (`light_sample_of`, `light_sample_offer`) and a consumer's
-/// (`light_sample_found`, `light_sample_dir`, `light_sample_distance`,
-/// `light_sample_radiance`, `light_sample_pdf`).
+/// `LightSample`, `LightPdfQuery`, the queries' helpers
+/// (`light_query_point`, `light_query_uniform`,
+/// `light_query_position_uniforms`, `light_query_sees_space`,
+/// `light_query_faces`), the light ids (`light_id`, `light_id_sampler`,
+/// `light_id_local`), a sampler's answer (`light_sample_of`) and a
+/// consumer's reads (`light_sample_found`, `light_sample_dir`,
+/// `light_sample_distance`, `light_sample_radiance`, `light_sample_pdf`).
 pub const SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(MARKER, "../shaders/light_samples.wgsl");
 
-/// Samplers a frame can hold: a sample names its sampler in four bits.
+/// Marker opting a shader into [`RECORDS_SNIPPET`] (with `frame_ray_stream`
+/// and `frame_light_samples`).
+pub const RECORDS_MARKER: &str = "//!use frame_light_records";
+/// The records' and nodes' WGSL (`shaders/light_records.wgsl`):
+/// `LightRecord`, `LightTreeNode`, `LightTreeInfo`, the record flags,
+/// `light_record_cones`
+/// (a cone pair packed conservatively), `light_record_info`,
+/// `light_tree_leaf`, `light_tree_union` (two nodes' bound), and
+/// `light_tree_importance`: the importance a point gives a node, pure, for
+/// the tree's build and any bottom-level tree.
+pub const RECORDS_SNIPPET: ShaderSnippet =
+    helio_core::wgsl_snippet!(RECORDS_MARKER, "../shaders/light_records.wgsl");
+
+/// Marker opting a shader into [`TREE_SNIPPET`] (with `frame_ray_stream`,
+/// `frame_hash`, `frame_light_samples` and `frame_light_records`).
+pub const TREE_MARKER: &str = "//!use frame_light_tree";
+/// The choice over the frame's tree (`shaders/light_tree.wgsl`):
+/// `light_tree_choose`, `light_tree_probability`,
+/// `light_tree_record`. The reader binds [`LIGHT_TREE_NODES`],
+/// [`LIGHT_TREE_LEAVES`] and [`LIGHT_TREE_INFO`] as `light_tree_nodes`,
+/// `light_tree_leaves` and `light_tree_info`.
+pub const TREE_SNIPPET: ShaderSnippet =
+    helio_core::wgsl_snippet!(TREE_MARKER, "../shaders/light_tree.wgsl");
+
+/// The tree's nodes ([`LightTreeNode`] rows), as its pass publishes them.
+pub const LIGHT_TREE_NODES: &str = "light_tree_nodes";
+/// Each record slot's leaf node (`u32`, `LIGHT_TREE_NONE`: not in the
+/// tree).
+pub const LIGHT_TREE_LEAVES: &str = "light_tree_leaves";
+/// The tree's counts ([`LightTreeInfo`]).
+pub const LIGHT_TREE_INFO: &str = "light_tree_info";
+
+/// Samplers a frame can hold: a light id names its sampler in four bits,
+/// from 1 (0 names no light).
 pub const MAX_SAMPLERS: usize = 15;
 
 /// `LightQuery::space` bit: the point is lit from every side.
 pub const QUERY_ANY_SIDE: u32 = 0x8000_0000;
 
-/// `LightSample::light` of a row without a sample.
-pub const SAMPLE_NONE: u32 = u32::MAX;
-
 /// How far a directional light is (`LightSample::distance`).
 pub const SAMPLE_FAR: f32 = 1e30;
+
+/// `LightRecord::info` flags (`light_records.wgsl`'s `LIGHT_RECORD_*`).
+pub const RECORD_DELTA: u32 = 1;
+pub const RECORD_TWO_SIDED: u32 = 2;
+pub const RECORD_INFINITE: u32 = 4;
+pub const RECORD_INSTANCE: u32 = 8;
+
+/// Words before a sampler's changed records in its changes buffer
+/// ([`LightRecords::changes`]): how many changed, and whether the set
+/// changed.
+pub const CHANGES_HEADER_WORDS: u32 = 4;
 
 /// `LightQuery` (see the WGSL), 32 bytes.
 #[repr(C)]
@@ -83,7 +135,7 @@ pub struct LightQuery {
     pub normal: u32,
     /// Two uniform numbers for where on a light, 16 bits each (low first).
     pub random: u32,
-    /// A uniform number for the choices among lights and samplers.
+    /// A uniform number for the choice among lights.
     pub pick: u32,
     /// Bits 0..16 its coordinate space (`SceneRay::space`'s encoding), bit
     /// 31 [`QUERY_ANY_SIDE`].
@@ -99,69 +151,117 @@ impl LightQuery {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct LightSample {
-    /// Incident radiance over its probability within its sampler.
+    /// Incident radiance over the whole choice's probability.
     pub radiance: [f32; 3],
     pub distance: f32,
     /// Toward the light (`pack_unit`).
     pub dir: u32,
-    /// Solid-angle density within its sampler (0: a delta light).
+    /// Solid-angle density, the tree's choice included (0: a delta light).
     pub pdf: f32,
-    /// The sum of the samplers' offers' weights (0: no sample).
-    pub weight: f32,
-    /// The sampler's number in bits 28..32, its own id of the light below.
+    /// The point on the light: the two 16-bit numbers it was drawn with.
+    pub point: u32,
+    /// The sampler's number (from 1) in bits 28..32, its own stable id of
+    /// the light below; 0: no sample.
     pub light: u32,
-}
-
-/// `light_luminance`.
-fn luminance(c: [f32; 3]) -> f32 {
-    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
 impl LightSample {
     pub const BYTES: u64 = std::mem::size_of::<Self>() as u64;
 
-    /// `light_sample_offer`, with the uniform number `u` the WGSL draws
-    /// from the query for this sampler.
-    pub fn offer(self, offer: LightSample, u: f32) -> LightSample {
-        let w = luminance(offer.radiance);
-        if w.is_nan() || w <= 0.0 {
-            return self;
-        }
-        let sum = self.weight + w;
-        let mut out = if u * sum < w { offer } else { self };
-        out.weight = sum;
-        out
-    }
-
     /// `light_sample_found`.
     pub fn found(&self) -> bool {
-        self.weight > 0.0
-    }
-
-    /// `light_sample_radiance`: over the whole choice's probability.
-    pub fn contribution(&self) -> [f32; 3] {
-        let w = luminance(self.radiance);
-        if self.weight > 0.0 && w > 0.0 {
-            self.radiance.map(|c| c * self.weight / w)
-        } else {
-            [0.0; 3]
-        }
-    }
-
-    /// `light_sample_pdf`.
-    pub fn pdf(&self) -> f32 {
-        let w = luminance(self.radiance);
-        if self.weight > 0.0 && w > 0.0 {
-            self.pdf * w / self.weight
-        } else {
-            0.0
-        }
+        self.light != 0
     }
 
     /// The sampler that gave the sample.
     pub fn sampler(&self) -> SamplerId {
         SamplerId(self.light >> 28)
     }
+}
+
+/// `LightRecord` (see `light_records.wgsl`), 48 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct LightRecord {
+    pub lo: [f32; 3],
+    pub power: f32,
+    pub hi: [f32; 3],
+    pub range: f32,
+    pub axis: u32,
+    pub cones: u32,
+    pub light: u32,
+    pub info: u32,
+}
+
+impl LightRecord {
+    pub const BYTES: u64 = std::mem::size_of::<Self>() as u64;
+}
+
+/// `LightTreeNode` (see `light_records.wgsl`), 64 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct LightTreeNode {
+    pub lo: [f32; 3],
+    pub power: f32,
+    pub hi: [f32; 3],
+    pub range: f32,
+    pub axis: u32,
+    pub cones: u32,
+    pub first: u32,
+    pub second: u32,
+    pub parent: u32,
+    pub info: u32,
+    pub spaces: [u32; 2],
+}
+
+impl LightTreeNode {
+    pub const BYTES: u64 = std::mem::size_of::<Self>() as u64;
+    /// `second`'s bit of a leaf.
+    pub const LEAF: u32 = 0x8000_0000;
+    /// No node (`parent` of a root).
+    pub const NONE: u32 = u32::MAX;
+}
+
+/// `LightTreeInfo` (see `light_records.wgsl`), 112 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct LightTreeInfo {
+    pub finite: u32,
+    pub infinite: u32,
+    pub root: u32,
+    pub leaf_base: u32,
+    pub records: u32,
+    pub builds: u32,
+    pub refits: u32,
+    pub shifts: u32,
+    pub depth: u32,
+    pub set_changes: u32,
+    pub updates: u32,
+    pub _pad: u32,
+    /// Sampler number s's first record slot is `bases[s]`.
+    pub bases: [u32; 16],
+}
+
+impl LightTreeInfo {
+    pub const BYTES: u64 = std::mem::size_of::<Self>() as u64;
+}
+
+/// `LightPdfQuery` (see the WGSL), 32 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct LightPdfQuery {
+    pub position: [f32; 3],
+    pub width: f32,
+    pub normal: u32,
+    pub space: u32,
+    /// The stream whose nearest hit met a light (its number in the frame).
+    pub stream: u32,
+    /// Its row.
+    pub row: u32,
+}
+
+impl LightPdfQuery {
+    pub const BYTES: u64 = std::mem::size_of::<Self>() as u64;
 }
 
 /// A batch of points a consumer asks for direct light at each frame (module
@@ -236,8 +336,8 @@ impl LightBatchBuffers {
         }
     }
 
-    /// Clears the samples: no point has one. Recorded before the samplers
-    /// run.
+    /// Clears the samples: no point has one. Recorded before the tree
+    /// chooses.
     pub fn clear(&self, cmds: &mut helio_core::CommandRecorder<'_>) {
         cmds.clear_buffer(&self.samples, 0, None);
     }
@@ -255,36 +355,154 @@ impl LightBatchBuffers {
     }
 }
 
-/// A sampler's number in the samples it writes (bits 28..32 of
-/// `LightSample::light`): 1 and up, in registration order.
+/// A batch of density questions ([`LightPdfQuery`] rows) a consumer asks
+/// for the rays that met a light; its densities (`f32` a query), cleared to
+/// 0 by the consumer, are written by the sampler owning each hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LightPdfBatch {
+    pub name: &'static str,
+    pub capacity: u32,
+    /// `StreamHeader`, one.
+    pub header: &'static str,
+    /// [`LightPdfQuery`] rows.
+    pub queries: &'static str,
+    /// `f32` densities, one a query.
+    pub densities: &'static str,
+}
+
+impl LightPdfBatch {
+    /// The batch `name` (its resources `<name>_pdf_header`,
+    /// `<name>_pdf_queries`, `<name>_pdf_densities`).
+    pub fn new(name: &'static str, capacity: u32) -> Self {
+        let resource = |suffix: &str| crate::static_name(&format!("{name}_{suffix}"));
+        Self {
+            name,
+            capacity,
+            header: resource("pdf_header"),
+            queries: resource("pdf_queries"),
+            densities: resource("pdf_densities"),
+        }
+    }
+}
+
+/// A sampler's number in the light ids it writes (bits 28..32): 1 and up,
+/// in registration order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SamplerId(pub u32);
 
+/// What a sampler's records pass tells the tree each frame (written in its
+/// `prepare`, read in the tree's).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecordsFrame {
+    /// Record slots its records buffer holds (its stable ids are below).
+    pub capacity: u32,
+    /// Whether it writes its records this frame (its changes buffer then
+    /// names what changed).
+    pub written: bool,
+    /// Bumped whenever its records buffer is made anew (its contents then
+    /// start from nothing: the tree takes every record again).
+    pub generation: u64,
+}
+
+/// Where a sampler publishes its records for the tree (names the frame
+/// gives it) and what it tells the tree each frame.
+#[derive(Clone, Debug)]
+pub struct LightRecords {
+    /// [`LightRecord`] rows, `capacity` of them, at its stable ids.
+    pub records: &'static str,
+    /// `u32` words: [`CHANGES_HEADER_WORDS`] (how many records changed this
+    /// frame, nonzero when the set changed: a record became a light or
+    /// stopped being one, or its flags changed, then two zeros), then the
+    /// changed records' stable ids.
+    pub changes: &'static str,
+    pub frame: Arc<Mutex<RecordsFrame>>,
+}
+
+impl LightRecords {
+    /// The names sampler `id` publishes under.
+    pub fn of(id: SamplerId) -> Self {
+        Self {
+            records: crate::static_name(&format!("light_records_{}", id.0)),
+            changes: crate::static_name(&format!("light_record_changes_{}", id.0)),
+            frame: Arc::default(),
+        }
+    }
+}
+
+/// Adds a sampler's records pass to the graph being built (once a graph).
+pub type RecordsBuild = Arc<
+    dyn Fn(&mut NodeBuild<'_, '_>, &LightRecords, SamplerId) -> Result<(), String> + Send + Sync,
+>;
 /// Adds a sampler's passes for one batch to the graph being built.
 pub type SamplerBuild =
     Arc<dyn Fn(&mut NodeBuild<'_, '_>, &LightBatch, SamplerId) -> Result<(), String> + Send + Sync>;
+/// Adds a sampler's density answers for one batch.
+pub type PdfBuild = Arc<
+    dyn Fn(&mut NodeBuild<'_, '_>, &LightPdfBatch, SamplerId) -> Result<(), String> + Send + Sync,
+>;
 
-/// A kind of light's answer to every light batch (module docs).
+/// A kind of light's answer to the frame's light contract (module docs).
 #[derive(Clone)]
 pub struct LightSampler {
     /// The kind, for diagnostics (`lights`).
     pub name: &'static str,
-    /// Whether it samples in this graph. `false`: it adds no pass, and its
-    /// lights are not sampled.
+    /// Whether it publishes lights in this graph. `false`: it adds no pass,
+    /// and its lights are not in the tree.
     pub supported: Arc<dyn Fn(&BuildEnv<'_>) -> bool + Send + Sync>,
-    /// Adds the passes that sample `batch`: one indirect dispatch over its
-    /// header's groups, which for each query chooses one of this kind's
-    /// lights that the query's space sees and its side faces (uniformly or
-    /// by power; r5 replaces the choice), draws a point on it with the
-    /// query's position numbers, and merges the sample into the row with
-    /// `light_sample_offer(row, light_sample_of(..), query, id)`. A point
-    /// none of its lights reach gets no offer. On a frame with no lights the
-    /// pass records nothing.
-    pub sample: SamplerBuild,
+    /// Adds the pass writing its [`LightRecord`]s under the given names
+    /// (module docs, [`LightRecords`]): in its `prepare` it sets the frame's
+    /// [`RecordsFrame`]; each frame its records may have changed it writes
+    /// every record at its stable id (frame space; power 0: no light),
+    /// compares each with what the buffer held (moved by the frame's origin
+    /// move, if any) and lists what changed. Frames nothing changed it
+    /// records nothing.
+    pub records: RecordsBuild,
+    /// Adds the pass that, for every row of `batch` whose light id names
+    /// this sampler (the tree's choice: the light id and its probability in
+    /// `pdf`), draws a point on that light with the query's position
+    /// numbers and writes the row (`light_sample_of`): every row naming it,
+    /// a sample or a cleared row.
+    pub evaluate: SamplerBuild,
+    /// Adds the pass answering density questions for the rays its tracer's
+    /// hits own (`None`: no ray meets its lights).
+    pub pdf: Option<PdfBuild>,
+}
+
+/// Adds the tree's build to the graph (once a graph, after every sampler's
+/// records pass), given every answering sampler's records.
+pub type TreeBuild = Arc<
+    dyn Fn(&mut NodeBuild<'_, '_>, &[(SamplerId, LightRecords)]) -> Result<(), String>
+        + Send
+        + Sync,
+>;
+/// Adds the tree's choice for one batch: every query's row gets its chosen
+/// record's light id and the choice's probability (in `pdf`), or stays
+/// cleared.
+pub type ChooseBuild =
+    Arc<dyn Fn(&mut NodeBuild<'_, '_>, &LightBatch) -> Result<(), String> + Send + Sync>;
+
+/// The frame's light tree, as the pass crate that builds it registers it.
+#[derive(Clone)]
+pub struct LightTree {
+    pub build: TreeBuild,
+    pub choose: ChooseBuild,
 }
 
 #[derive(Default)]
 struct Samplers(Vec<LightSampler>);
+
+/// This graph's tree: its builder, whether its passes were added, the
+/// records the samplers publish, and the member gates of the batches that
+/// use it (`None`: always a member). The records and the tree are members
+/// while any batch's passes can be: a consumer that runs only on request
+/// (the reference) does not keep them for the others, nor do the others
+/// drop them from under it.
+#[derive(Default)]
+struct Tree {
+    tree: Option<LightTree>,
+    added: bool,
+    users: Arc<Mutex<Vec<Option<helio_core::MemberGate>>>>,
+}
 
 /// What a feature registers its kind's light sampler through.
 pub trait RegisterLightSampler {
@@ -295,6 +513,18 @@ pub trait RegisterLightSampler {
 impl RegisterLightSampler for FeatureRegistrar<'_> {
     fn light_sampler(&mut self, sampler: LightSampler) {
         self.prepare(Arc::new(move |env| offer(env, sampler.clone())));
+    }
+}
+
+/// What the frame's light tree registers through.
+pub trait RegisterLightTree {
+    /// Registers `tree` for every graph built with this feature.
+    fn light_tree(&mut self, tree: LightTree);
+}
+
+impl RegisterLightTree for FeatureRegistrar<'_> {
+    fn light_tree(&mut self, tree: LightTree) {
+        self.prepare(Arc::new(move |env| offer_tree(env, tree.clone())));
     }
 }
 
@@ -311,6 +541,18 @@ pub fn offer(env: &mut BuildEnv<'_>, sampler: LightSampler) {
         "a frame holds at most {MAX_SAMPLERS} light samplers"
     );
     samplers.push(sampler);
+}
+
+/// Offers the frame's light tree to the graph being built
+/// ([`RegisterLightTree`] does it for a feature).
+///
+/// # Panics
+///
+/// When a graph is offered two trees: the choice has one owner.
+pub fn offer_tree(env: &mut BuildEnv<'_>, tree: LightTree) {
+    let state = env.shared(Tree::default);
+    assert!(state.tree.is_none(), "a frame has one light tree");
+    state.tree = Some(tree);
 }
 
 /// The samplers that can run in this graph, each with its id.
@@ -338,16 +580,86 @@ pub fn sampler_names(env: &mut BuildEnv<'_>) -> Vec<&'static str> {
         .collect()
 }
 
-/// Adds every sampler's passes for `batch`, after the consumer's pass that
-/// wrote its queries (and cleared its samples) and before whatever reads the
-/// samples, in registration order. Returns how many samplers answer.
+/// Adds what answers `batch`, after the consumer's pass that wrote its
+/// queries (and cleared its samples) and before whatever reads the samples:
+/// the first batch of a graph adds every sampler's records pass and the
+/// tree's build; each batch the tree's choice and every sampler's
+/// evaluation. Returns how many samplers answer (0: nothing added).
+///
+/// # Errors
+///
+/// When samplers answer but no light tree was offered (a host that builds
+/// no frame features), or a pass fails to build.
 pub fn sample(build: &mut NodeBuild<'_, '_>, batch: &LightBatch) -> Result<usize, String> {
     let samplers = supported(build.env);
+    if samplers.is_empty() {
+        return Ok(0);
+    }
+    let gate = build.graph.member_gate();
+    let state = build.env.shared(Tree::default);
+    let Some(tree) = state.tree.clone() else {
+        return Err(format!(
+            "`{}` asks for light samples, but the frame has no light tree",
+            batch.name
+        ));
+    };
+    state.users.lock().unwrap().push(gate);
+    if !std::mem::replace(&mut state.added, true) {
+        let users = state.users.clone();
+        let any: helio_core::MemberGate = Arc::new(move || {
+            users
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|gate| gate.as_ref().is_none_or(|open| open()))
+        });
+        let outer = build.graph.set_member_gate(Some(any));
+        let mut published = Vec::with_capacity(samplers.len());
+        let mut built = Ok(());
+        for (id, sampler) in &samplers {
+            let records = LightRecords::of(*id);
+            built = (sampler.records)(build, &records, *id)
+                .map_err(|error| format!("{}'s light records: {error}", sampler.name));
+            if built.is_err() {
+                break;
+            }
+            published.push((*id, records));
+        }
+        if built.is_ok() {
+            built = (tree.build)(build, &published).map_err(|e| format!("the light tree: {e}"));
+        }
+        build.graph.set_member_gate(outer);
+        built?;
+    }
+    (tree.choose)(build, batch)
+        .map_err(|error| format!("the light tree's choice for `{}`: {error}", batch.name))?;
     for (id, sampler) in &samplers {
-        (sampler.sample)(build, batch, *id)
+        (sampler.evaluate)(build, batch, *id)
             .map_err(|error| format!("{}'s samples of `{}`: {error}", sampler.name, batch.name))?;
     }
     Ok(samplers.len())
+}
+
+/// Adds every answering sampler's density answers for `batch` (after the
+/// consumer wrote its questions and cleared its densities; after the tree's
+/// build, which a batch of light samples added earlier in the graph).
+/// Returns how many samplers answer.
+///
+/// # Errors
+///
+/// When a pass fails to build.
+pub fn pdf(build: &mut NodeBuild<'_, '_>, batch: &LightPdfBatch) -> Result<usize, String> {
+    let samplers = supported(build.env);
+    let mut answered = 0;
+    for (id, sampler) in &samplers {
+        if let Some(pdf) = &sampler.pdf {
+            pdf(build, batch, *id).map_err(|error| {
+                format!("{}'s densities of `{}`: {error}", sampler.name, batch.name)
+            })?;
+            answered += 1;
+        }
+    }
+    Ok(answered)
 }
 
 #[cfg(test)]
@@ -358,6 +670,10 @@ mod tests {
     fn rows_have_their_contract_sizes() {
         assert_eq!(LightQuery::BYTES, 32);
         assert_eq!(LightSample::BYTES, 32);
+        assert_eq!(LightRecord::BYTES, 48);
+        assert_eq!(LightTreeNode::BYTES, 64);
+        assert_eq!(LightTreeInfo::BYTES, 112);
+        assert_eq!(LightPdfQuery::BYTES, 32);
     }
 
     #[test]
@@ -367,121 +683,62 @@ mod tests {
         assert_eq!(batch.queries, "test_points_light_queries");
         assert_eq!(batch.samples, "test_points_light_samples");
         assert_eq!(LightBatch::new("test_points", 64), batch);
+        let pdfs = LightPdfBatch::new("test_rays", 8);
+        assert_eq!(pdfs.densities, "test_rays_pdf_densities");
+        let records = LightRecords::of(SamplerId(3));
+        assert_eq!(records.records, "light_records_3");
+        assert_eq!(records.changes, "light_record_changes_3");
     }
 
-    fn sample(radiance: [f32; 3], light: u32) -> LightSample {
-        LightSample {
-            radiance,
-            distance: 1.0,
-            dir: 0,
-            pdf: 0.0,
-            weight: 0.0,
-            light,
-        }
-    }
-
-    /// One sampler: the row is its offer, at its own value.
+    /// A cleared row holds no sample; a light id names its sampler.
     #[test]
-    fn one_sampler_keeps_its_offer() {
-        let offer = sample([2.0, 1.0, 0.5], (1 << 28) | 7);
-        let row = LightSample::default().offer(offer, 0.99);
-        assert!(row.found());
-        assert_eq!(row.sampler(), SamplerId(1));
-        let c = row.contribution();
-        for (a, b) in c.iter().zip(offer.radiance) {
-            assert!((a - b).abs() < 1e-5, "{c:?}");
-        }
-        // No offer (black): no sample.
-        let none = LightSample::default().offer(sample([0.0; 3], 1 << 28), 0.0);
-        assert!(!none.found());
-        assert_eq!(none.contribution(), [0.0; 3]);
-    }
-
-    /// Several samplers: the expected contribution is the sum of their
-    /// offers (an unbiased one-sample choice among them), over the uniform
-    /// numbers the merge draws.
-    #[test]
-    fn the_merge_of_samplers_is_unbiased() {
-        let offers = [
-            sample([4.0, 3.0, 1.0], 1 << 28),
-            sample([0.1, 0.2, 0.9], 2 << 28),
-            sample([0.0, 0.0, 0.0], 3 << 28),
-            sample([1.0, 1.0, 1.0], 4 << 28),
-        ];
-        let n = 200_000;
-        let mut mean = [0.0f64; 3];
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut uniform = || {
-            // xorshift64*: independent uniforms for each merge.
-            state ^= state >> 12;
-            state ^= state << 25;
-            state ^= state >> 27;
-            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32 / (1u64 << 24) as f32
+    fn a_sample_names_its_sampler() {
+        assert!(!LightSample::default().found());
+        let s = LightSample {
+            light: (2 << 28) | 7,
+            ..Default::default()
         };
-        for _ in 0..n {
-            let mut row = LightSample::default();
-            for offer in &offers {
-                row = row.offer(*offer, uniform());
-            }
-            for (m, c) in mean.iter_mut().zip(row.contribution()) {
-                *m += f64::from(c) / n as f64;
-            }
-        }
-        let expected = [5.1, 4.2, 2.9];
-        for (m, e) in mean.iter().zip(expected) {
-            assert!((m - e).abs() < 0.02 * e, "{mean:?} against {expected:?}");
-        }
+        assert!(s.found());
+        assert_eq!(s.sampler(), SamplerId(2));
     }
 
-    /// The pdf a consumer weighs its BSDF sample against includes the
-    /// choice among samplers.
-    #[test]
-    fn the_pdf_includes_the_choice() {
-        let mut a = sample([1.0, 1.0, 1.0], 1 << 28);
-        a.pdf = 2.0;
-        let b = sample([3.0, 3.0, 3.0], 2 << 28);
-        // `a` chosen (u low), against a total weight of 4: chance 1/4.
-        let row = LightSample::default().offer(a, 0.0).offer(b, 0.9);
-        assert_eq!(row.sampler(), SamplerId(1));
-        assert!((row.pdf() - 0.5).abs() < 1e-6);
-        let c = row.contribution();
-        assert!((c[0] - 4.0).abs() < 1e-5, "{c:?}");
+    fn test_sampler(name: &'static str, supported: bool) -> LightSampler {
+        let none: SamplerBuild = Arc::new(|_, _, _| Ok(()));
+        LightSampler {
+            name,
+            supported: Arc::new(move |_| supported),
+            records: Arc::new(|_, _, _| Ok(())),
+            evaluate: none,
+            pdf: None,
+        }
     }
 
     #[test]
     fn samplers_register_in_order_and_unsupported_ones_drop_out() {
         crate::test_env::with_env(|env| {
             assert_eq!(sampled(env), 0);
-            let build: SamplerBuild = Arc::new(|_, _, _| Ok(()));
-            offer(
-                env,
-                LightSampler {
-                    name: "first",
-                    supported: Arc::new(|_| true),
-                    sample: build.clone(),
-                },
-            );
-            offer(
-                env,
-                LightSampler {
-                    name: "absent",
-                    supported: Arc::new(|_| false),
-                    sample: build.clone(),
-                },
-            );
-            offer(
-                env,
-                LightSampler {
-                    name: "third",
-                    supported: Arc::new(|_| true),
-                    sample: build,
-                },
-            );
+            offer(env, test_sampler("first", true));
+            offer(env, test_sampler("absent", false));
+            offer(env, test_sampler("third", true));
             assert_eq!(sampled(env), 2);
             assert_eq!(sampler_names(env), vec!["first", "third"]);
             // Ids keep registration order (the unsupported one's is unused).
             let ids: Vec<_> = supported(env).into_iter().map(|(id, _)| id).collect();
             assert_eq!(ids, vec![SamplerId(1), SamplerId(3)]);
+        });
+    }
+
+    /// The frame's choice has one owner.
+    #[test]
+    #[should_panic(expected = "one light tree")]
+    fn a_frame_has_one_tree() {
+        crate::test_env::with_env(|env| {
+            let tree = LightTree {
+                build: Arc::new(|_, _| Ok(())),
+                choose: Arc::new(|_, _| Ok(())),
+            };
+            offer_tree(env, tree.clone());
+            offer_tree(env, tree);
         });
     }
 }

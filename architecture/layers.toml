@@ -101,6 +101,8 @@ helio-pass-selection-outline = { layer = "feature", group = "debug" }
 helio-pass-reference = { layer = "feature", group = "reference" }
 # The frame's denoiser (helio_frame_api::denoise) over frame contracts alone.
 helio-pass-denoise = { layer = "feature", group = "denoise" }
+# The frame's light tree over every light kind's records (helio_frame_api::rays::light_samples).
+helio-pass-light-tree = { layer = "feature", group = "light-tree" }
 
 # renderer
 helio = { layer = "renderer" }

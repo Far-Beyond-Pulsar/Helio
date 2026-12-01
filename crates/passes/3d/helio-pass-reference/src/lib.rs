@@ -21,11 +21,11 @@
 //!    their `Full` surfaces); [`ReferenceStage`] `Shade` (emission, or the
 //!    sky on a miss; a light query a hit; the BSDF's sample for the next ray,
 //!    Russian roulette from [`ReferenceSettings::roulette_depth`], live
-//!    paths compacted into the next depth's stream); the light samplers
-//!    (`light_samples::sample`); `Shadow` (the sample weighted by the BSDF and
-//!    by multiple importance sampling against the BSDF's density, a shadow
-//!    ray toward it); the tracers again (occlusion); `Resolve` (what got
-//!    through).
+//!    paths compacted into the next depth's stream); the frame's light
+//!    choice and the kinds' evaluation of it (`light_samples::sample`);
+//!    `Shadow` (the sample weighted by the BSDF, counted whole until the
+//!    BSDF side of multiple importance sampling lands, a shadow ray toward
+//!    it); the tracers again (occlusion); `Resolve` (what got through).
 //! 3. [`ReferenceAccumulate`]: each path's radiance into its pixel's 32-bit
 //!    float sum and count. No cache, no denoiser, no clamp.
 //! 4. [`ReferenceDisplay`]: the mean over the scene colour, where the host
