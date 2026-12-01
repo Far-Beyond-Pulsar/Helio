@@ -8487,8 +8487,20 @@ word and not the origin's distance alone, as Risks proposed: GI's radiance
 cache cells' shadow rays carry origin 0 too and start `gi_ray_offset` off a
 surface point (`gi_cache.wgsl` `cache_rays`, the cell's own query in
 `gi_light.wgsl`), so distance cannot tell them from a pixel's; with the
-word, distance only finds the face (`on_solid_face` within the contract's
-offset). A pixel's ray says the word; the direct pass (step 6) sends it.
+word, distance only finds the face. The bound is the contract's: the
+consumer starts the ray the offset along the surface's normal, so the
+origin lies offset x |n . a| from a face of normal a plus the reconstructed
+point's own error, which the offset's ulp term already bounds; a tracer
+takes an origin within twice `scene_surface_offset` of its surface as on
+it (`on_solid_face` with that bound). The first build took the offset
+itself as the bound: on a hard face (normal along the axis) the origin lies
+at the bound exactly, so whether a pixel was recognised was decided by
+rounding, and an unrecognised terrain pixel took the mesh pixels' pages
+while its neighbour walked; corrected in review, with the test counting the
+rays found on their face. Taken for its own face too: a mesh point within
+twice the offset of the ground (a blade's root a few millimetres up), which
+then walks as the ground there. A pixel's ray says the word; the direct
+pass (step 6) sends it.
 
 **Which rays take the steps' share** (item 1), from the code:
 
@@ -8517,7 +8529,18 @@ where it stopped (`far_occlusion`: the finest level resident there, read a
 texel short of the stop, of an epoch whose sun is the ray's within the disc
 and half a texel), never "lit". It applies to every occlusion ray. The walk's
 box budget is the stream tracer's (`StreamTracer::with_boxes`, 96 by
-default), so a test can cut a walk short.
+default), so a test can cut a walk short. The pages are one answer for
+every volume they hold, so it is taken once a ray, as the paged read past
+the band is: the row's far bit (`SCENE_OCCLUSION_FAR`, bit 30 of an
+occlusion row's `b`, the frame's stream contract: a tracer whose far part
+is one shared answer for all its geometry sets it with
+`scene_occlusion_far` and skips the answer where it is set;
+`scene_occlusion` keeps it). The first build multiplied the far read in
+every volume whose walk ended short (a fractional read squared over two
+volumes) and kept the paged read to the cut's first volume, which a ray
+may not enter; and only the first volume knew the space the pages hold, so
+the others refused world-space rays the pages: every volume's parameters
+now carry it, and `RAY_VOLUME_FIRST` only marks who asks for pages.
 
 **The sun's disc** (item 3): an epoch's pages answer a ray whose direction
 is within the sun's disc of the epoch's sun plus the drift the ray's width
@@ -8537,6 +8560,18 @@ cut's first volume. The request buffer is now cleared as the draw copies it
 rays, traced after the chunk pass, reach the next frame's copy (their marks
 index the pages from that frame's eye page: a page off where the eye
 crossed a page boundary in between).
+
+*For step 8b*: once 8b deletes the pixels' shadow system the rays are the
+only askers, and every one of their marks is read against the wrong frame's
+window. The marks index pages from the eye's page of the frame that marked
+them (`ask_sun_pages`: `sun_occlusion_frame.epochs[0].levels[level].texel`
+of that frame's uniform), while the CPU decodes the copy against the window
+of the frame that copied it (`draw_sun_occlusion` sets `Asking { epoch,
+eye_pages }` for the frame it draws; `SunPages::asked` decodes by it). 8b
+must make the request buffer carry the window it was marked against: the
+marking frame's epoch id and eye pages written beside the bits by the frame
+that marks (or the copy taken after the rays, with that frame's `Asking`),
+and `asked` decode by those.
 
 **More than one sun** (item 5): keyed by direction, not by light id. The
 pages follow the one sun the voxel world is given (`PlanetFrame::sun`, the
@@ -8565,11 +8600,26 @@ from what its item claims):
 
 | item | test | result |
 |---|---|---|
-| 1 | `surface_rays_take_the_share_of_their_steps`: the desert's stepped ground seen from 3 m, a sun 15 degrees up along the cell rows, against them and across; pixel rays 0.2 m wide (`ORIGIN_SURFACE`) against zero-width walks from the same seen points | means 0.5459 / 0.5363, 0.6622 / 0.6524, 0.4269 / 0.4150 (within 0.012 each, the claim 0.03); 44-46 of 8,879 rays partly through (the share, no pages in this world): on these gentle slopes most facets face the sun and the share is near 1 |
+| 1 | `surface_rays_take_the_share_of_their_steps`: the desert's stepped ground seen from 3 m, a sun 15 degrees up along the cell rows, against them and across; pixel rays 0.2 m wide (`ORIGIN_SURFACE`) against zero-width walks from the same seen points; a counting build counts the rays found on their face | 8,872 of 8,879 found on their face under each sun (the bound twice the offset; with the offset alone, the first build's, nearly none were: its "44-46 in fractions" was that, not gentle slopes), 8,212-8,437 partly through. **The means do not agree**: surface rays 0.4592 / 0.6237 / 0.3514 against exact walks 0.5363 / 0.6524 / 0.4150, darker by 0.029-0.077 (the claim was 0.03). Open, below |
 | 2 | `a_walk_out_of_boxes_answers_from_the_pages_past_it`: zero-width rays walked one box at most under a roof 20 m up | 1,145 of 1,146 covered points stopped, 183 of 183 open ones lit |
 | 3, 5 | `pages_answer_rays_within_the_suns_disc_and_walk_another_suns`: rays 0.25 m wide, a disc of 0.02 rad, 0.016 rad off its centre; then with no disc; then a sun 30 degrees away | 322 partly through toward the centre and 322 off it, 6,459 of 6,513 within a tenth of the centre's; with no disc none partly through; another sun's rays equal the zero-width walks ray for ray |
 | 4 | `surface_rays_ask_for_the_pages_they_read`: metre-wide pixel rays | pages of level 4 marked only (the level `paged_occlusion` reads); none by rays saying no surface or toward another sun; after the frames, 6,513 of 6,513 points read at level 4 |
 | the fix | `pixels_off_the_terrain_read_the_finest_pages`: centimetre-wide pixel rays from 1 m over a forest's ground | 6,491 of 6,513 agree with zero-width walks, 146 partly through; the same rays saying no surface equal the walks ray for ray |
+
+**Open: the share against exact walks.** Once every pixel ray is found on
+its face, the per-ray share darkens the desert's stepped ground under a
+15-degree sun by 0.03-0.08 more than exact walks from the same points do, so
+the design's claim (real time and the reference agree in expectation) does
+not hold there. Read from the code, two causes can each give it, and the
+run does not separate them: the walk after the skip (`skip_along`, the
+pixels' rule: a cell's rise off the slope, at most 12 cells) can meet the
+same staircase again where the ground curves up or the light is nearly
+parallel to the slope, counting the steps' shade twice (share and hit); and
+the V-cavity share lights every facet facing the light by one fraction,
+while a heightfield under a low sun shades its treads more than its risers.
+Not tuned here. Step 8b's gate (the ground's direct light within 2% of the
+reference on voxel_craft) measures it on real frames before the pixels'
+system is deleted; the test keeps the claim and fails until it holds.
 
 Found on the way: since step 2's 160-byte light row, every chunks test drawing
 without scene lights failed validation (the draw's no-lights stand-in and the
@@ -8613,11 +8663,17 @@ The Earth fell by 42-48% (predicted 55-65%), every pixel now under the
 terrain's whole path; at a quarter (the terrain's own rate, a walk a 2x2
 block) 0.50 ms against 1.76, which leaves about 1.2 ms of today's budget for
 step 6's denoising. voxel_craft fell less than predicted (pose 0 by 12-17%),
-and its quarter-rate rays did not fall (pose 0 up 10-15%): there the
-terrain's own pixels are a larger share (meadow ground, the forest's canopy:
-walked from past their steps, as their shading has them), and every pixel
-ray now pays the surface recognition (`on_solid_face` within the offset, the
-face rule, a page request one in four); not measured apart. At the terrain's
+and its quarter-rate rays did not fall (pose 0 up 10-15%). Read from the
+kernel: a quarter ray is two pixels wide, so the level it reads
+(`paged_occlusion`: texels at most half its width) is the level of one
+pixel's footprint, which the pixels' own shading already asks for where it
+reads pages (`shadow`: sub-pixel cells and meshes, `sun_by_pages` at the
+footprint). Before this step the quarter rays past about 10 m were already
+paged; an every-pixel ray wants the level one finer, which nobody asked for,
+and walked. So the every-pixel rays gained from the requests and the mesh
+pixels' pages, the quarter rays gained only on near meshes, and both now pay
+the recognition (`on_solid_face` within the bound, the face rule, a page
+request one in four). At the terrain's
 rate the rays cost under its sun path in every case (pose 0: 0.42 ms
 against the sun samples 0.45 + the hits' kernel 0.50 + the denoiser 0.50),
 so the walk itself (r7's subject) is not brought forward further here.

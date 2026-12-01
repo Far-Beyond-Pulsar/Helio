@@ -318,9 +318,22 @@ impl SceneHit {
 
     /// `SCENE_ORIGIN_SURFACE`: the origin word of a ray leaving a surface its
     /// consumer cannot name by a tracer (a G-buffer pixel's), started
-    /// [`surface_offset`] off it; a tracer recognises its own surface under
-    /// it by the origin's distance. Tracer 0 with payload 1: no tracer's.
+    /// [`surface_offset`] off it along the surface's normal; a tracer takes
+    /// an origin within twice that offset of its surface as on it (the
+    /// offset times the normal's cosine to the face, plus the point's error,
+    /// which the offset's ulp term bounds). Tracer 0 with payload 1: no
+    /// tracer's.
     pub const ORIGIN_SURFACE: u32 = 1;
+
+    /// `SCENE_OCCLUSION_FAR` ([`Self::b`]'s bit 30 of an occlusion row): a
+    /// far field has answered the ray, so a tracer whose far part is one
+    /// shared answer for all its geometry multiplies it in once a ray.
+    pub const FAR: u32 = 0x4000_0000;
+
+    /// `scene_occlusion_far_answered`.
+    pub fn far_answered(&self) -> bool {
+        self.b & Self::FAR != 0
+    }
 }
 
 /// `scene_surface_offset`: how far off the surface it leaves, at frame point

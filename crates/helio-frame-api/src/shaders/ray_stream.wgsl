@@ -115,7 +115,8 @@ fn scene_ray_mask(ray: SceneRay) -> u32 {
 // tracer's own (what it needs to find the surface again: a triangle and its
 // barycentrics, a voxel and its face). Of an occlusion stream: `t` above 0
 // once nothing gets through, and in `b` the share of light stopped so far
-// (`scene_occlusion_through`); `a` and `c` are the consumer's, which the
+// (`scene_occlusion_through`, bits 0..30) and whether a far field answered
+// it (`SCENE_OCCLUSION_FAR`); `a` and `c` are the consumer's, which the
 // tracers keep as they are (`scene_occlusion`). In `c` the light the ray
 // asks about (`LightSample::light`; 0 names no light, a light's id holding
 // its sampler's number from 1 in bits 28..32), in `a` the surface the ray
@@ -174,7 +175,27 @@ fn scene_occlusion(row: SceneHit, through: vec3<f32>) -> SceneHit {
     let left = scene_occlusion_through(row) * through;
     let stopped = vec3<u32>(clamp(1.0 - left, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0 + 0.5);
     let blocked = all(stopped == vec3<u32>(1023u));
-    return SceneHit(select(0.0, 1.0, blocked), row.a, stopped.x | (stopped.y << 10u) | (stopped.z << 20u), row.c);
+    return SceneHit(select(0.0, 1.0, blocked), row.a, stopped.x | (stopped.y << 10u) | (stopped.z << 20u) | (row.b & SCENE_OCCLUSION_FAR), row.c);
+}
+
+// `SceneHit::b`'s bit 30 of an occlusion row: a far field has answered the
+// ray. A tracer whose far part is one shared answer for all its geometry
+// (a depth map of the occluders past a walked band, as the voxel terrain's
+// sun pages are for every volume) multiplies it in once a ray, however many
+// of its volumes or instances the ray crosses: the first to answer sets the
+// bit (`scene_occlusion_far`), the others see it
+// (`scene_occlusion_far_answered`). `scene_occlusion` keeps it.
+const SCENE_OCCLUSION_FAR: u32 = 0x40000000u;
+
+fn scene_occlusion_far_answered(row: SceneHit) -> bool {
+    return (row.b & SCENE_OCCLUSION_FAR) != 0u;
+}
+
+// Occlusion row `row` once a far field let `through` pass, marked answered.
+fn scene_occlusion_far(row: SceneHit, through: vec3<f32>) -> SceneHit {
+    var out = scene_occlusion(row, through);
+    out.b |= SCENE_OCCLUSION_FAR;
+    return out;
 }
 
 // The origin word of the surface at nearest hit `hit` (its tracer and
@@ -201,8 +222,10 @@ fn scene_occlusion_light(row: SceneHit) -> u32 {
 // kind tag, never the tracer that drew it). Tracer 0 (no tracer is 0) and
 // payload 1, so no tracer takes it for one of its own hits' words; 0 says no
 // surface (a radiance cache cell's point, a probe). The consumer starts the
-// ray `scene_surface_offset` off the surface, and a tracer recognises its
-// own surface under such a ray by the origin's distance to it.
+// ray `scene_surface_offset` off the surface along the surface's normal, so
+// the origin lies offset x |n . a| from a face of normal a, plus the point's
+// own error, which the offset's ulp term already bounds: a tracer takes an
+// origin within twice `scene_surface_offset` of its surface as on it.
 const SCENE_ORIGIN_SURFACE: u32 = 1u;
 
 // How far off the surface it leaves, at frame point `p`, a ray as wide as
