@@ -1,38 +1,51 @@
 //! The frame's BSDF (`frame_bsdf`) on a real device, by Monte Carlo over
 //! many surfaces and view angles (skipped without a device):
 //!
-//! - **White furnace**: under a uniform environment of radiance 1, a
-//!   surface of albedo 1 reflects `integral of bsdf_eval` toward the eye:
-//!   exactly 1 for a white Lambertian surface (F0 0), at most 1 for white
-//!   dielectrics (F0 2% and 4%, the roughnesses where the old coupling
-//!   `1 - F(wo.h)` gained most), a white wrapped-diffuse (subsurface)
-//!   surface and white metals, at every view down to n.wo 0.05
-//!   (microfacet multiple scattering is not modelled, so rough surfaces
-//!   return less). The function under test is the one the deferred lighting
-//!   calls (`frame_bsdf`'s `bsdf_eval`).
+//! - **White furnace** (`the_bsdf_conserves_energy_and_its_sampler_matches_it`):
+//!   under a uniform environment of radiance 1, a surface of albedo 1
+//!   reflects `integral of bsdf_eval` toward the eye. White dielectrics (F0
+//!   4%) and white metals at roughness 0.05, 0.1, 0.3, 0.6 and 1.0,
+//!   isotropic and anisotropic (widths 2:1 about the same area), at views
+//!   n.wo 1, 0.5, 0.2, 0.05 and 0.02: at most 1 plus the albedo fit's bound
+//!   (`BSDF_ALBEDO_FIT_ERROR`, relative to the lobe's albedo `E`: a white
+//!   metal returns `E / E_fit`, within `1 / (1 - bound)`), and a white metal
+//!   at least 1 less the bound and what reflectance 0.999 keeps back. An
+//!   anisotropic lobe's albedo is the isotropic fit's of `sqrt(ax ay)`, off
+//!   by up to `ANISO_BELOW` below and `ANISO_ABOVE` above at 2:1
+//!   (`bsdf_albedo`): its bounds widen by those over the fitted albedo. A
+//!   white Lambertian surface (F0 0) returns exactly 1; white dielectrics of
+//!   F0 2%, a wrapped-diffuse (subsurface) surface at most 1 plus the bound.
+//!   The function under test is the one the deferred lighting calls
+//!   (`frame_bsdf`'s `bsdf_eval`).
 //! - **The sampler matches the evaluation**: the mean of `bsdf_sample`'s
 //!   weights is that same integral (the estimator a path tracer uses agrees
 //!   with the evaluation a light uses), and `bsdf_pdf` integrates to at most
 //!   one.
-//! - **A specular sample never gains energy**: for a pure specular surface
-//!   each weight is `F G2 / G1`, at most 1.
+//! - **A specular sample's weight**: for a pure specular surface each
+//!   weight is `F G2 / G1` (at most 1) times the multiple-scattering factor.
 //! - **The diffuse reflectance is the diffuse lobe's integral**:
 //!   `bsdf_diffuse_reflectance` (what a lighting model multiplies an
 //!   irradiance by) against the integral over the hemisphere above of
 //!   `bsdf_eval` less its specular lobe (the same surface with no albedo).
-//!
+//! - **Reciprocity** (`the_diffuse_lobe_is_reciprocal`): for pairs of
+//!   directions above the surface (n.w from 0.02), the diffuse lobe's
+//!   `f(wo, wi) = f(wi, wo)` to f32 rounding, and the whole BSDF's
+//!   difference is the specular lobe's compensation's alone: `f(wo, wi) -
+//!   f(wi, wo) = f_s(wo, wi) (1 - c(n.wi) / c(n.wo))`.
 //! - **The specular lobe is GGX** (`the_specular_lobe_is_ggx`): for a white
 //!   metal at roughness 0.05, 0.1, 0.3, 0.6 and 1.0 and four views, the mean
-//!   of `bsdf_sample`'s weights (each `eval / pdf`, checked per sample) is
-//!   the lobe's directional albedo by quadrature here of Walter's GGX with
-//!   Smith's height-correlated masking (f64, over the half vector, where the
-//!   distribution cancels), at most 1; and `bsdf_pdf` integrates to 1, drawn
-//!   from an even mixture of the sampler and uniform directions (a density the
-//!   sampler does not draw by would not integrate to 1 under it).
+//!   of `bsdf_sample`'s weights (each `eval / pdf`, checked per sample) over
+//!   the multiple-scattering factor is the lobe's directional albedo by
+//!   quadrature here of Walter's GGX with Smith's height-correlated masking
+//!   (f64, over the half vector, where the distribution cancels), at most 1;
+//!   and `bsdf_pdf` integrates to 1, drawn from an even mixture of the
+//!   sampler and uniform directions (a density the sampler does not draw by
+//!   would not integrate to 1 under it).
 //!
 //! The integral is estimated with uniformly distributed directions over the
 //! sphere (independent of the BSDF's own sampling). Tolerances: five
-//! standard errors of each estimate, from the samples' spread.
+//! standard errors of each estimate, from the samples' spread, plus the
+//! stated bounds.
 
 use helio_frame_api::gbuffer::{BSDF_SNIPPET, SURFACE_SNIPPET};
 use helio_frame_api::sampling::HASH_SNIPPET;
@@ -40,13 +53,23 @@ use helio_frame_api::sampling::HASH_SNIPPET;
 const THREADS: u32 = 64 * 64;
 const SAMPLES: u32 = 512;
 /// Configurations (`config` in the kernel) and view angles.
-const CONFIGS: u32 = 12;
-const VIEWS: u32 = 4;
+const CONFIGS: u32 = 26;
+const VIEWS: u32 = 5;
 /// Per thread, configuration and view: sum and sum of squares of the
 /// uniform estimate (luminance), of the sampled weight, the pdf's uniform
-/// estimate, the largest weight, the pdf estimate's squares; sum and sum of squares of the diffuse lobe's
-/// uniform estimate, and `bsdf_diffuse_reflectance` (luminance).
-const STATS: usize = 10;
+/// estimate, the largest weight, the pdf estimate's squares; sum and sum of
+/// squares of the diffuse lobe's uniform estimate, `bsdf_diffuse_reflectance`
+/// (luminance), the fitted albedo `E` at the view, the fit's bound.
+const STATS: usize = 12;
+
+/// An anisotropic lobe's albedo against the isotropic fit's at widths 2:1
+/// (`bsdf_albedo`, measured by quadrature): the fit up to this much below
+/// it (a white surface gains) and above it (a white metal loses).
+const ANISO_BELOW: f64 = 0.03;
+const ANISO_ABOVE: f64 = 0.08;
+/// What reflectance 0.999 keeps back of a white metal's compensated lobe:
+/// `1 - E_c = 0.001 (1 - E)` at most.
+const METAL_KEPT: f64 = 0.001;
 
 const KERNEL: &str = r#"//!use frame_hash
 //!use frame_surface
@@ -61,42 +84,43 @@ fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-// The configurations: a white rough dielectric, a white Lambertian
-// surface (F0 0), white metal at three roughnesses, a white anisotropic
-// metal, a glossy dielectric, a thin two-sided leaf, white dielectrics
-// where the old coupling gained most (F0 4% and 2% at roughness 0.3, 2% at
-// 0.45), a white subsurface surface.
+// The configurations: 0-19 at roughness 0.05, 0.1, 0.3, 0.6, 1.0 (by fours)
+// a white dielectric (F0 4%), a white metal, the two anisotropic (widths
+// alpha / sqrt 2 and alpha sqrt 2, turned 0.7); 20 a white Lambertian
+// surface (F0 0); 21 a glossy dielectric; 22 a thin two-sided leaf; 23 and
+// 24 white dielectrics of F0 2% at roughness 0.3 and 0.45; 25 a white
+// subsurface surface.
 fn surface(config: u32) -> SurfaceData {
     let n = vec3<f32>(0.0, 0.0, 1.0);
+    if config < 20u {
+        let r = array<f32, 5>(0.05, 0.1, 0.3, 0.6, 1.0)[config / 4u];
+        let kind = config % 4u;
+        var s = surface_data(vec3<f32>(1.0), n, r, select(0.0, 1.0, kind % 2u == 1u), vec3<f32>(0.0));
+        if kind >= 2u {
+            let a = max(r * r, BSDF_MIN_ALPHA);
+            s.flags = SURFACE_FLAG_ANISOTROPIC;
+            s.roughness_aniso_x = a * 0.70710678;
+            s.roughness_aniso_y = a * 1.41421356;
+            s.aniso_rotation = 0.7;
+        }
+        return s;
+    }
     switch config {
-        case 0u: { return surface_data(vec3<f32>(1.0), n, 0.8, 0.0, vec3<f32>(0.0)); }
-        case 1u: {
+        case 20u: {
             var s = surface_data(vec3<f32>(1.0), n, 0.5, 0.0, vec3<f32>(0.0));
             s.specular_f0 = vec3<f32>(0.0);
             return s;
         }
-        case 2u: { return surface_data(vec3<f32>(1.0), n, 0.3, 1.0, vec3<f32>(0.0)); }
-        case 3u: { return surface_data(vec3<f32>(1.0), n, 0.6, 1.0, vec3<f32>(0.0)); }
-        case 4u: { return surface_data(vec3<f32>(1.0), n, 1.0, 1.0, vec3<f32>(0.0)); }
-        case 5u: {
-            var s = surface_data(vec3<f32>(1.0), n, 0.5, 1.0, vec3<f32>(0.0));
-            s.flags = SURFACE_FLAG_ANISOTROPIC;
-            s.roughness_aniso_x = 0.09;
-            s.roughness_aniso_y = 0.4;
-            s.aniso_rotation = 0.7;
-            return s;
-        }
-        case 6u: { return surface_data(vec3<f32>(0.6, 0.3, 0.1), n, 0.45, 0.0, vec3<f32>(0.0)); }
-        case 7u: {
+        case 21u: { return surface_data(vec3<f32>(0.6, 0.3, 0.1), n, 0.45, 0.0, vec3<f32>(0.0)); }
+        case 22u: {
             return surface_with_transmission(surface_data(vec3<f32>(0.5, 0.7, 0.3), n, 0.7, 0.0, vec3<f32>(0.0)), vec3<f32>(0.3, 0.45, 0.2));
         }
-        case 8u: { return surface_data(vec3<f32>(1.0), n, 0.3, 0.0, vec3<f32>(0.0)); }
-        case 9u: {
+        case 23u: {
             var s = surface_data(vec3<f32>(1.0), n, 0.3, 0.0, vec3<f32>(0.0));
             s.specular_f0 = vec3<f32>(0.02);
             return s;
         }
-        case 10u: {
+        case 24u: {
             var s = surface_data(vec3<f32>(1.0), n, 0.45, 0.0, vec3<f32>(0.0));
             s.specular_f0 = vec3<f32>(0.02);
             return s;
@@ -112,19 +136,21 @@ fn surface(config: u32) -> SurfaceData {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    for (var config = 0u; config < 12u; config++) {
+    for (var config = 0u; config < 26u; config++) {
         let s = surface(config);
-        for (var view = 0u; view < 4u; view++) {
-            let c = array<f32, 4>(1.0, 0.5, 0.2, 0.05)[view];
+        for (var view = 0u; view < 5u; view++) {
+            let c = array<f32, 5>(1.0, 0.5, 0.2, 0.05, 0.02)[view];
             let wo = vec3<f32>(sqrt(1.0 - c * c), 0.0, c);
-            var stats = array<f32, 10>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            var stats = array<f32, 12>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
             // The surface's specular lobe alone: no albedo to scatter.
             var specular_only = s;
             specular_only.albedo = vec4<f32>(0.0, 0.0, 0.0, s.albedo.a);
             specular_only.subsurface_color = vec3<f32>(0.0);
             stats[9] = luminance(bsdf_diffuse_reflectance(s, c));
+            stats[10] = bsdf_albedo(c, bsdf_alphas(s)).x;
+            stats[11] = BSDF_ALBEDO_FIT_ERROR;
             for (var k = 0u; k < 512u; k++) {
-                let r = ((id.x * 512u + k) * 16u + config) * 4u + view;
+                let r = ((id.x * 512u + k) * 26u + config) * 5u + view;
                 // A uniform direction over the sphere.
                 let z = h(r * 8u) * 2.0 - 1.0;
                 let phi = h(r * 8u + 1u) * 6.2831853;
@@ -144,8 +170,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 stats[6] += density * density;
                 stats[5] = max(stats[5], max(sample.weight.r, max(sample.weight.g, sample.weight.b)));
             }
-            let at = ((id.x * 12u + config) * 4u + view) * 10u;
-            for (var j = 0u; j < 10u; j++) { out[at + j] = stats[j]; }
+            let at = ((id.x * 26u + config) * 5u + view) * 12u;
+            for (var j = 0u; j < 12u; j++) { out[at + j] = stats[j]; }
         }
     }
 }
@@ -159,9 +185,11 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     })
 }
 
-fn run(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<f32> {
+/// Runs `kernel` (with the frame's hash, surface and BSDF snippets) on
+/// `THREADS` invocations and reads back its `floats` outputs.
+fn dispatch(device: &wgpu::Device, queue: &wgpu::Queue, kernel: &str, floats: u64) -> Vec<f32> {
     let source =
-        helio_core::shader::resolve_with(KERNEL, &[HASH_SNIPPET, SURFACE_SNIPPET, BSDF_SNIPPET]);
+        helio_core::shader::resolve_with(kernel, &[HASH_SNIPPET, SURFACE_SNIPPET, BSDF_SNIPPET]);
     #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
@@ -175,7 +203,7 @@ fn run(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<f32> {
         compilation_options: Default::default(),
         cache: None,
     });
-    let size = u64::from(THREADS * CONFIGS * VIEWS) * STATS as u64 * 4;
+    let size = floats * 4;
     let out = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size,
@@ -215,7 +243,8 @@ fn run(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<f32> {
 /// A configuration and view's totals: (mean, standard error) of the uniform
 /// estimate and of the sampled weight, (mean, standard error) of the pdf's
 /// integral, the largest weight; (mean, standard error) of the diffuse
-/// lobe's integral and `bsdf_diffuse_reflectance`.
+/// lobe's integral, `bsdf_diffuse_reflectance`, the fitted albedo and the
+/// fit's bound.
 struct Totals {
     uniform: [f64; 2],
     sampled: [f64; 2],
@@ -223,6 +252,8 @@ struct Totals {
     most: f64,
     diffuse: [f64; 2],
     reflectance: f64,
+    albedo: f64,
+    bound: f64,
 }
 
 fn totals(values: &[f32], config: u32, view: u32) -> Totals {
@@ -237,7 +268,9 @@ fn totals(values: &[f32], config: u32, view: u32) -> Totals {
         for (k, sum) in sums.iter_mut().enumerate().take(9).skip(6) {
             *sum += f64::from(values[at + k]);
         }
-        sums[9] = f64::from(values[at + 9]);
+        for k in 9..STATS {
+            sums[k] = f64::from(values[at + k]);
+        }
     }
     let n = f64::from(THREADS * SAMPLES);
     let stat = |sum: f64, squares: f64| {
@@ -251,6 +284,8 @@ fn totals(values: &[f32], config: u32, view: u32) -> Totals {
         most,
         diffuse: stat(sums[7], sums[8]),
         reflectance: sums[9],
+        albedo: sums[10],
+        bound: sums[11],
     }
 }
 
@@ -260,7 +295,12 @@ fn the_bsdf_conserves_energy_and_its_sampler_matches_it() {
         eprintln!("no GPU: skipped");
         return;
     };
-    let values = run(&device, &queue);
+    let values = dispatch(
+        &device,
+        &queue,
+        KERNEL,
+        u64::from(THREADS * CONFIGS * VIEWS) * STATS as u64,
+    );
     for config in 0..CONFIGS {
         for view in 0..VIEWS {
             let Totals {
@@ -270,10 +310,12 @@ fn the_bsdf_conserves_energy_and_its_sampler_matches_it() {
                 most,
                 diffuse,
                 reflectance,
+                albedo,
+                bound,
             } = totals(&values, config, view);
             let label = format!("config {config}, view {view}");
             println!(
-                "{label}: integral {:.4} (+-{:.4}), sampled {:.4} (+-{:.4}), pdf mass {:.4} (+-{:.4}), largest weight {most:.3}",
+                "{label}: integral {:.4} (+-{:.4}), sampled {:.4} (+-{:.4}), pdf mass {:.4} (+-{:.4}), largest weight {most:.3}, fitted albedo {albedo:.4}",
                 uniform[0], uniform[1], sampled[0], sampled[1], pdf[0], pdf[1]
             );
             // The two estimates of the same integral agree.
@@ -290,31 +332,166 @@ fn the_bsdf_conserves_energy_and_its_sampler_matches_it() {
                 pdf[0],
                 pdf[1]
             );
-            // A white Lambertian surface reflects all it receives; white
-            // dielectrics, metals and a wrapped diffuse surface no more.
-            if config == 1 {
-                assert!((sampled[0] - 1.0).abs() <= 1e-3, "{label}: {}", sampled[0]);
-            }
-            if config <= 5 || config >= 8 {
+            let noise = 5.0 * sampled[1] + 1e-4;
+            let energy = sampled[0];
+            let metal = config < 20 && config % 2 == 1;
+            let aniso = config < 20 && config % 4 >= 2;
+            // A white metal returns `E / E_fit` of what it receives.
+            let fitted = bound / (1.0 - bound);
+            let (above, below) = if aniso {
+                (fitted + ANISO_BELOW / albedo, fitted + ANISO_ABOVE / albedo)
+            } else {
+                (fitted, fitted)
+            };
+            if config == 20 {
+                // A white Lambertian surface reflects all it receives.
+                assert!((energy - 1.0).abs() <= 1e-3, "{label}: {energy}");
+            } else if config != 21 && config != 22 {
                 assert!(
-                    sampled[0] <= 1.0 + 5.0 * sampled[1] + 1e-4,
-                    "{label}: a white surface reflects {} of a uniform environment",
-                    sampled[0]
+                    energy <= 1.0 + above + noise,
+                    "{label}: a white surface reflects {energy} of a uniform environment (at most 1 + {above})"
+                );
+            }
+            if metal {
+                assert!(
+                    energy >= 1.0 - below - METAL_KEPT - noise,
+                    "{label}: a white metal reflects {energy} of a uniform environment (at least 1 - {})",
+                    below + METAL_KEPT
+                );
+                // Every specular sample's weight is `F G2 / G1` times the
+                // compensation `1 + f0 (1 / E - 1)`, at most `1 / E`.
+                assert!(
+                    most <= 1.0 / albedo + 1e-3,
+                    "{label}: a specular weight of {most}"
                 );
             }
             // The diffuse reflectance an irradiance is multiplied by is the
-            // diffuse lobe's integral (its fit within 0.001).
+            // diffuse lobe's integral (the normalisation's means within the
+            // fit's bound).
             assert!(
-                (diffuse[0] - reflectance).abs() <= 5.0 * diffuse[1] + 2e-3,
+                (diffuse[0] - reflectance).abs() <= 5.0 * diffuse[1] + bound * reflectance + 1e-4,
                 "{label}: the diffuse lobe integrates to {} (+-{}), bsdf_diffuse_reflectance {reflectance}",
                 diffuse[0],
                 diffuse[1]
             );
-            // White metals: every specular sample's weight is F G2 / G1.
-            if (2..=5).contains(&config) {
-                assert!(most <= 1.0 + 1e-3, "{label}: a specular weight of {most}");
+        }
+    }
+}
+
+const RECIPROCITY_KERNEL: &str = r#"//!use frame_hash
+//!use frame_surface
+//!use frame_bsdf
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+
+fn h(x: u32) -> f32 {
+    return frame_unit(frame_hash(x));
+}
+
+// A direction above the surface, n.w from 0.02.
+fn above(r: u32) -> vec3<f32> {
+    let z = 0.02 + 0.98 * h(r);
+    let phi = h(r + 1u) * 6.2831853;
+    return vec3<f32>(sqrt(max(1.0 - z * z, 0.0)) * cos(phi), sqrt(max(1.0 - z * z, 0.0)) * sin(phi), z);
+}
+
+// A white dielectric at roughness 0.3 and 0.8, a coloured one, an
+// anisotropic one, a rough metal of colour.
+fn surface(config: u32) -> SurfaceData {
+    let n = vec3<f32>(0.0, 0.0, 1.0);
+    switch config {
+        case 0u: { return surface_data(vec3<f32>(1.0), n, 0.3, 0.0, vec3<f32>(0.0)); }
+        case 1u: { return surface_data(vec3<f32>(1.0), n, 0.8, 0.0, vec3<f32>(0.0)); }
+        case 2u: { return surface_data(vec3<f32>(0.6, 0.3, 0.1), n, 0.45, 0.0, vec3<f32>(0.0)); }
+        case 3u: {
+            var s = surface_data(vec3<f32>(0.8), n, 0.5, 0.0, vec3<f32>(0.0));
+            s.flags = SURFACE_FLAG_ANISOTROPIC;
+            s.roughness_aniso_x = 0.09;
+            s.roughness_aniso_y = 0.4;
+            s.aniso_rotation = 0.7;
+            return s;
+        }
+        default: { return surface_data(vec3<f32>(0.9, 0.6, 0.3), n, 0.7, 1.0, vec3<f32>(0.0)); }
+    }
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    for (var config = 0u; config < 5u; config++) {
+        let s = surface(config);
+        var specular_only = s;
+        specular_only.albedo = vec4<f32>(0.0, 0.0, 0.0, s.albedo.a);
+        // The largest relative asymmetry of the diffuse lobe, and of the
+        // whole BSDF against the compensation's.
+        var worst = vec2<f32>(0.0);
+        for (var k = 0u; k < 64u; k++) {
+            let r = ((id.x * 64u + k) * 8u + config) * 4u;
+            let wo = above(r * 2u);
+            let wi = above(r * 2u + 2u);
+            let f_oi = bsdf_eval(s, wo, wi) / wi.z;
+            let f_io = bsdf_eval(s, wi, wo) / wo.z;
+            let s_oi = bsdf_eval(specular_only, wo, wi) / wi.z;
+            let s_io = bsdf_eval(specular_only, wi, wo) / wo.z;
+            let d_oi = f_oi - s_oi;
+            let d_io = f_io - s_io;
+            // The diffuse lobe is the evaluation less the specular lobe's
+            // (bit for bit the same in both): that subtraction rounds by
+            // the whole evaluation's last bits (four of them taken off).
+            let rounding = 2.4e-7 * max(abs(f_oi), abs(f_io));
+            let scale = max(max(d_oi.r, max(d_oi.g, d_oi.b)), 1e-6);
+            let d = max(abs(d_oi - d_io) - rounding, vec3<f32>(0.0)) / scale;
+            worst.x = max(worst.x, max(d.r, max(d.g, d.b)));
+            // `f(wo, wi) - f(wi, wo) = f_s(wo, wi) (1 - c(n.wi) / c(n.wo))`.
+            let alpha = bsdf_alphas(s);
+            let c_o = bsdf_compensation(bsdf_albedo(wo.z, alpha), s.specular_f0);
+            let c_i = bsdf_compensation(bsdf_albedo(wi.z, alpha), s.specular_f0);
+            let expected = s_oi * (1.0 - c_i / c_o);
+            let whole = abs((f_oi - f_io) - expected) / max(max(f_oi.r, max(f_oi.g, f_oi.b)), 1e-6);
+            worst.y = max(worst.y, max(whole.r, max(whole.g, whole.b)));
+        }
+        out[(id.x * 5u + config) * 2u] = worst.x;
+        out[(id.x * 5u + config) * 2u + 1u] = worst.y;
+    }
+}
+"#;
+
+#[test]
+fn the_diffuse_lobe_is_reciprocal() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU: skipped");
+        return;
+    };
+    let values = dispatch(
+        &device,
+        &queue,
+        RECIPROCITY_KERNEL,
+        u64::from(THREADS * 5 * 2),
+    );
+    for config in 0..5usize {
+        let mut worst = [0.0f32; 2];
+        for thread in 0..THREADS as usize {
+            for (k, w) in worst.iter_mut().enumerate() {
+                *w = w.max(values[(thread * 5 + config) * 2 + k]);
             }
         }
+        println!(
+            "config {config}: diffuse f(wo, wi) against f(wi, wo) within {:.2e}, the whole BSDF's difference the compensation's within {:.2e}",
+            worst[0], worst[1]
+        );
+        // f32 rounding: the fit is within 2.5e-5 of its f64 value in f32
+        // (`helio-bsdf-fit`), and the two directions' albedos are fitted at
+        // two call sites the compiler may round differently, so `1 - E_c`
+        // differs by up to 5e-5 over at least 0.22 (roughness 0.05 at n.wo
+        // 0.02; these surfaces' least is 0.48).
+        assert!(
+            worst[0] <= 2.5e-4,
+            "config {config}: the diffuse lobe is not reciprocal: {}",
+            worst[0]
+        );
+        assert!(
+            worst[1] <= 1e-4,
+            "config {config}: the BSDF's asymmetry is not the compensation's: {}",
+            worst[1]
+        );
     }
 }
 
@@ -336,13 +513,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         for (var view = 0u; view < 4u; view++) {
             let c = array<f32, 4>(1.0, 0.5, 0.2, 0.05)[view];
             let wo = vec3<f32>(sqrt(1.0 - c * c), 0.0, c);
+            // The multiple-scattering factor the lobe is evaluated with.
+            let compensation = bsdf_compensation(bsdf_albedo(c, bsdf_alphas(s)), s.specular_f0).g;
             var stats = array<f32, 5>(0.0, 0.0, 0.0, 0.0, 0.0);
             for (var k = 0u; k < 256u; k++) {
                 let r = ((id.x * 256u + k) * 8u + config) * 4u + view;
                 let sample = bsdf_sample(s, wo, vec3<f32>(h(r * 8u), h(r * 8u + 1u), h(r * 8u + 2u)));
                 let w = sample.weight.g;
-                stats[0] += w;
-                stats[1] += w * w;
+                stats[0] += w / compensation;
+                stats[1] += (w / compensation) * (w / compensation);
                 // The weight is the evaluation over the density.
                 if sample.pdf > 0.0 {
                     let expected = bsdf_eval(s, wo, sample.wi).g / bsdf_pdf(s, wo, sample.wi);
@@ -421,59 +600,12 @@ fn the_specular_lobe_is_ggx() {
         eprintln!("no GPU: skipped");
         return;
     };
-    let source = helio_core::shader::resolve_with(
+    let values = dispatch(
+        &device,
+        &queue,
         LOBE_KERNEL,
-        &[HASH_SNIPPET, SURFACE_SNIPPET, BSDF_SNIPPET],
+        u64::from(THREADS * 5 * VIEWS_GGX) * 5,
     );
-    #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: None,
-        source: wgpu::ShaderSource::Wgsl(source),
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: None,
-        layout: None,
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    let size = u64::from(THREADS * 5 * VIEWS) * 5 * 4;
-    let out = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let read = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: out.as_entire_binding(),
-        }],
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(THREADS / 64, 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
-    queue.submit([encoder.finish()]);
-    read.slice(..)
-        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let values: Vec<f32> =
-        bytemuck::cast_slice::<u8, f32>(&read.slice(..).get_mapped_range().expect("mapped"))
-            .to_vec();
     let n = f64::from(THREADS * 256);
     for (config, roughness) in [0.05, 0.1, 0.3, 0.6, 1.0].into_iter().enumerate() {
         for (view, cos_o) in [1.0, 0.5, 0.2, 0.05].into_iter().enumerate() {
@@ -512,3 +644,6 @@ fn the_specular_lobe_is_ggx() {
         }
     }
 }
+
+/// `the_specular_lobe_is_ggx`'s views.
+const VIEWS_GGX: u32 = 4;

@@ -1,0 +1,9 @@
+[package]
+name = "helio-bsdf-fit"
+version = "0.1.0"
+edition = "2021"
+workspace = "../../"
+description = "Fits the frame's specular lobe's directional albedo (helio_frame_api's frame_bsdf: the split-sum pair and its hemispherical means) by quadrature of the lobe and a minimax polynomial fit, deterministically, and writes the coefficients into surface_bsdf.wgsl"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
