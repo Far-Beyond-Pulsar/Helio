@@ -29,10 +29,25 @@ pub fn create_wgpu_instance(
     xr_instance: &openxr::Instance,
     xr_system: openxr::SystemId,
 ) -> Result<Instance> {
-    // Vulkan 1.1 guarantees multiview; request 1.2 to match wgpu-hal's
-    // timeline-semaphore expectations (which it treats as core).
-    let vk_target_version = vk::make_api_version(0, 1, 2, 0);
-    let vk_target_version_xr = openxr::Version::new(1, 2, 0);
+    let vk_entry =
+        unsafe { ash::Entry::load().map_err(|e| XrError::Platform(format!("ash: {e}")))? };
+
+    // The versions exactly as wgpu-hal's own instance has them, which its
+    // device code takes for granted: it asks for 1.3 and, judging by the
+    // *device's* version, uses what 1.3 made core without enabling the
+    // extensions. An instance asking for less leaves those off while wgpu
+    // relies on them, image robustness among them: it then leaves texture
+    // reads unchecked in shaders, and one out of range faults the GPU.
+    let loader_version = unsafe { vk_entry.try_enumerate_instance_version() }
+        .map_err(|e| XrError::Platform(format!("enumerating the Vulkan version: {e}")))?
+        .unwrap_or(vk::API_VERSION_1_0);
+    if loader_version < vk::API_VERSION_1_1 {
+        return Err(XrError::GraphicsUnavailable(
+            "the Vulkan loader is older than 1.1".to_string(),
+        ));
+    }
+    let vk_target_version = vk::API_VERSION_1_3;
+    let vk_target_version_xr = openxr::Version::new(1, 3, 0);
 
     // The `graphics_requirements` call is mandatory and must precede any other
     // Vulkan-via-OpenXR work; skipping it breaks the runtime in subtle ways.
@@ -47,12 +62,9 @@ pub fn create_wgpu_instance(
         )));
     }
 
-    let vk_entry =
-        unsafe { ash::Entry::load().map_err(|e| XrError::Platform(format!("ash: {e}")))? };
-
     let flags = InstanceFlags::empty();
     let extensions =
-        <Vulkan as Api>::Instance::desired_extensions(&vk_entry, vk_target_version, flags)
+        <Vulkan as Api>::Instance::desired_extensions(&vk_entry, loader_version, flags)
             .map_err(|e| XrError::Platform(format!("wgpu-hal desired_extensions: {e}")))?;
     let extensions_cchar: Vec<_> = extensions.iter().map(|s| s.as_ptr()).collect();
 
@@ -92,7 +104,7 @@ pub fn create_wgpu_instance(
         <Vulkan as Api>::Instance::from_raw(
             vk_entry,
             vk_instance,
-            vk_target_version,
+            loader_version,
             0,
             None,
             extensions,
@@ -125,6 +137,48 @@ pub fn create_wgpu_device(
     xr_system: openxr::SystemId,
     instance: &Instance,
     wanted_features: Features,
+) -> Result<(Adapter, Device, Queue)> {
+    create_device_through_openxr(
+        xr_instance,
+        xr_system,
+        instance,
+        Request::Stereo(wanted_features),
+        &[],
+    )
+}
+
+/// As [`create_wgpu_device`], with the host's own device description (its
+/// features, limits and experimental features) made from the headset's
+/// adapter, and no requirement for multiview: for a host that draws each eye
+/// by itself. Each of `optional_extensions` the physical device has is enabled
+/// besides what wgpu needs (wgpu-hal reports them as enabled).
+pub fn create_wgpu_device_for(
+    xr_instance: &openxr::Instance,
+    xr_system: openxr::SystemId,
+    instance: &Instance,
+    describe: &dyn Fn(&Adapter) -> DeviceDescriptor<'static>,
+    optional_extensions: &[&'static std::ffi::CStr],
+) -> Result<(Adapter, Device, Queue)> {
+    create_device_through_openxr(
+        xr_instance,
+        xr_system,
+        instance,
+        Request::Host(describe),
+        optional_extensions,
+    )
+}
+
+enum Request<'a> {
+    Stereo(Features),
+    Host(&'a dyn Fn(&Adapter) -> DeviceDescriptor<'static>),
+}
+
+fn create_device_through_openxr(
+    xr_instance: &openxr::Instance,
+    xr_system: openxr::SystemId,
+    instance: &Instance,
+    request: Request<'_>,
+    optional_extensions: &[&'static std::ffi::CStr],
 ) -> Result<(Adapter, Device, Queue)> {
     let hal_instance = unsafe { instance.as_hal::<Vulkan>() }
         .ok_or_else(|| XrError::GraphicsUnavailable("wgpu instance is not Vulkan".to_string()))?;
@@ -159,12 +213,34 @@ pub fn create_wgpu_device(
 
     // Mask the requested feature set down to what the adapter supports, the
     // same way helio's required_wgpu_features does (required | (wanted & available)).
-    let required_features = wanted_features & hal_adapter.features;
-    if !required_features.contains(Features::MULTIVIEW) {
-        return Err(XrError::GraphicsUnavailable(
-            "the HMD's Vulkan device does not support Features::MULTIVIEW".to_string(),
-        ));
-    }
+    let request_features = match &request {
+        Request::Stereo(wanted) => *wanted,
+        Request::Host(_) => Features::empty(),
+    };
+    let described = match request {
+        Request::Stereo(wanted) => {
+            if !(wanted & hal_adapter.features).contains(Features::MULTIVIEW) {
+                return Err(XrError::GraphicsUnavailable(
+                    "the HMD's Vulkan device does not support Features::MULTIVIEW".to_string(),
+                ));
+            }
+            None
+        }
+        Request::Host(describe) => {
+            let exposed = hal_instance
+                .expose_adapter(vk_physical_device)
+                .ok_or_else(|| {
+                    XrError::GraphicsUnavailable(
+                        "wgpu-hal could not expose the HMD adapter".to_string(),
+                    )
+                })?;
+            Some(describe(&unsafe { instance.create_adapter_from_hal(exposed) }))
+        }
+    };
+    let required_features = match (&described, &request_features) {
+        (Some(descriptor), _) => descriptor.required_features,
+        (None, wanted) => *wanted & hal_adapter.features,
+    };
 
     // Limits: cap a one-binding-per-texture table at helio_core::TEXTURE_TABLE_BINDINGS_LIMIT
     // (binding arrays count against the adapter's binding-array limits, kept as they are) and ask for two
@@ -193,9 +269,19 @@ pub fn create_wgpu_device(
     limits.max_buffer_size = limits.max_buffer_size.min(u32::MAX as u64);
 
     // The device extensions wgpu needs for the requested features.
-    let device_extensions = hal_adapter
+    let mut device_extensions = hal_adapter
         .adapter
         .required_device_extensions(required_features);
+    for &extension in optional_extensions {
+        if !device_extensions.contains(&extension)
+            && hal_adapter
+                .adapter
+                .physical_device_capabilities()
+                .supports_extension(extension)
+        {
+            device_extensions.push(extension);
+        }
+    }
     let device_extensions_cchar: Vec<_> = device_extensions.iter().map(|s| s.as_ptr()).collect();
     let mut enabled_physical_device_features = hal_adapter
         .adapter
@@ -245,6 +331,9 @@ pub fn create_wgpu_device(
     let vk_device =
         unsafe { ash::Device::load(raw_instance.fp_v1_0(), vk::Device::from_raw(vk_device as _)) };
 
+    let hal_limits = described
+        .as_ref()
+        .map_or_else(|| limits.clone(), |descriptor| descriptor.required_limits.clone());
     let memory_hints = MemoryHints::default();
     let hal_device = unsafe {
         hal_adapter.adapter.device_from_raw(
@@ -252,7 +341,7 @@ pub fn create_wgpu_device(
             None,
             &device_extensions,
             required_features,
-            &limits,
+            &hal_limits,
             &memory_hints,
             queue_family_index,
             0,
@@ -261,14 +350,14 @@ pub fn create_wgpu_device(
     .map_err(|e| XrError::GraphicsUnavailable(format!("wgpu-hal device_from_raw: {e:?}")))?;
 
     let wgpu_adapter = unsafe { instance.create_adapter_from_hal(hal_adapter) };
-    let device_desc = DeviceDescriptor {
+    let device_desc = described.unwrap_or_else(|| DeviceDescriptor {
         label: Some("helio xr device"),
         required_features,
         required_limits: limits,
         experimental_features: ExperimentalFeatures::default(),
         memory_hints,
         trace: Trace::default(),
-    };
+    });
     let (device, queue) = unsafe { wgpu_adapter.create_device_from_hal(hal_device, &device_desc) }
         .map_err(|e| XrError::GraphicsUnavailable(format!("wgpu create_device_from_hal: {e:?}")))?;
 

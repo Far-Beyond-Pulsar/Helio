@@ -265,7 +265,9 @@ pub fn texture_table_capacity(features: wgpu::Features, limits: &wgpu::Limits) -
     );
     capacity
 }
-pub use profiling::{GpuTimingAvailability, Profiler, RenderPassTiming, RenderTimingSnapshot};
+pub use profiling::{
+    CompletedGpuFrame, GpuSpanTicks, GpuTimingAvailability, Profiler, RenderPassTiming, RenderTimingSnapshot,
+};
 pub use scene_derivation::{
     run_scene_derivations, SceneDerivation, SceneDerivationContext, SceneDerivationFactory,
     SceneDerivationOutput,

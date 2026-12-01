@@ -932,6 +932,10 @@ impl RenderPass for DebugPass {
     }
 }
 
+/// How many frames the user debug draw stays in the graph with nothing to
+/// draw: a few seconds.
+const USER_LINGER_CHECKS: u32 = 240;
+
 pub struct DebugDrawPass {
     pass: DebugPass,
     state: Arc<Mutex<DebugDrawState>>,
@@ -947,6 +951,9 @@ pub struct DebugDrawPass {
     editor_origin: Option<glam::DVec3>,
     /// Frame origin the uploaded user geometry was rebased to.
     user_origin: Option<glam::DVec3>,
+    /// Membership checks left before the user instance, out of geometry,
+    /// leaves the graph.
+    user_linger: u32,
     /// `(editor_volume_generation, editor_layers_generation)` the cache was
     /// last built from.
     editor_last_volume_gen: Option<(u64, u64)>,
@@ -1055,6 +1062,7 @@ impl DebugDrawPass {
             editor_volume_cache: Vec::new(),
             editor_origin: None,
             user_origin: None,
+            user_linger: 0,
             editor_last_volume_gen: None,
         }
     }
@@ -1109,15 +1117,22 @@ impl RenderPass for DebugDrawPass {
     }
 
     /// The editor overlay is a member while the editor draws its overlay;
-    /// the user instance while there is user debug geometry.
+    /// the user instance while there is user debug geometry, and for a while
+    /// after: a host's gizmo comes and goes (behind the camera, deselected
+    /// and reselected), and each leave and rejoin schedules the graph again
+    /// and remakes the buffers.
     fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
         let Ok(state) = self.state.lock() else {
             return false;
         };
         if self.editor_mode {
             state.editor_enabled
+        } else if !state.user_lines.is_empty() || !state.user_tris.is_empty() {
+            self.user_linger = USER_LINGER_CHECKS;
+            true
         } else {
-            !state.user_lines.is_empty() || !state.user_tris.is_empty()
+            self.user_linger = self.user_linger.saturating_sub(1);
+            self.user_linger > 0
         }
     }
 

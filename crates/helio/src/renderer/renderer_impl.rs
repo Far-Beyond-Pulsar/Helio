@@ -551,6 +551,18 @@ impl Renderer {
         self.graph.profiler().timing_snapshot()
     }
 
+    /// The recently completed GPU frames, oldest first, their scopes in raw
+    /// timestamp ticks: for a host that places every frame on its own clock.
+    /// Reading them polls nothing.
+    pub fn completed_gpu_frames(&self) -> impl Iterator<Item = &helio_core::CompletedGpuFrame> {
+        self.graph.profiler().completed_gpu_frames()
+    }
+
+    /// Nanoseconds per GPU timestamp tick.
+    pub fn gpu_timestamp_period_ns(&self) -> f32 {
+        self.graph.profiler().timestamp_period_ns()
+    }
+
     /// GPU timings of the secondary views the frame rendered
     /// (`helio_core::view`), nested views included: the requesting pass, the
     /// view's key and its graph's own snapshot. [`Self::timing_snapshot`]
