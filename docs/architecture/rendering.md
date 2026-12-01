@@ -8938,3 +8938,206 @@ for pixels.
 Karras builder with its own Morton spread and ordered floats; the shared
 parts are a core snippet's to own (not moved here: another plugin's code,
 outside this step).
+
+### As built: step 5, emitters
+
+Pulsar-Native, Helio and the meshes, lights, GI and materials plugins on
+`render/r6-s5`.
+
+**The contract** (`helio_frame_api::rays::light_samples`):
+
+- *Two levels.* A sampler whose record stands for many lights
+  (`RECORD_INSTANCE`) asks the frame's tree to build a bottom-level tree over
+  records it wrote in the object's space (`LightRecords::bottoms`,
+  `BottomBuild`: its records' first slot and count, its nodes' first node,
+  its info's index, in its own `BottomBuffers`). `helio-pass-light-tree`
+  builds each the frame it is asked with the kernels of its own build
+  (`record_tail`: bounds, 64-bit keys, the two sorts, Karras's hierarchy, the
+  level-by-level bound), bound at the tree's offsets: the frame has one GPU
+  light tree builder, and a bottom tree has the frame's nodes. `//!use
+  frame_light_bottom` descends one (`light_bottom_choose`) and walks a
+  record's path (`light_bottom_probability`) with the frame's
+  `light_tree_importance`, each node taken to the frame by the instance's
+  transform as it is read (`light_bottom_in_frame`: the box's frame box, the
+  normal cone turned by the inverse transpose, every direction where the
+  transform does not keep angles, every space, no range).
+- *The record* keeps its 48 bytes and no bottom-tree fields: a sampler maps
+  its stable id to its bottom tree itself (the emitters' slot names its
+  shape, the shape its tree), so the frame carries nothing more.
+- *Densities* (`LightPdfBatch`): a batch now names the nearest-hit stream its
+  rows are about (`LightPdfBatch::stream`), and `LightPdfQuery` holds the
+  row (the frame number of a stream the contract had planned has no reader:
+  a sampler binds the stream by its names). `pdf` returns which samplers'
+  lights the stream can meet (a bit a sampler; `light_sample_met`), so a
+  consumer weighs its light sample of any other sampler by 1.
+  `light_mis_balance` and `light_mis_power` are the frame's two weights (a
+  delta's sample: 1). `LightPdfBatchBuffers` mirrors `LightBatchBuffers`.
+- *Streams that meet lights* (`Stream::meeting_lights`) and *light
+  tracers* (`RegisterRayTracer::light_tracer`): a tracer whose every surface
+  is a sampled light answers only streams whose consumer counts what they
+  meet once, and is no geometry: `stream::traced` and `tracer_names` count
+  geometry's tracers alone (a mesh scene without ray queries still has no
+  GI: `mesh_gi_graph` caught the lights' tracer counted as one).
+- `light_samples::tree(build)` adds the records and the tree for a pass that
+  reads the tree before any batch (the lights' tracer); `sample` calls it.
+  `light_samples::id_of` and `stream::id_of` give a kind its own sampler's
+  and tracer's numbers by name.
+
+**The emitters** (meshes; `helio_pass_mesh_rays::emitters`, the sampler
+`"emissive meshes"`, registered by `MeshRays` beside the tracer, supported
+only with ray queries: without them an emitter has no occluders):
+
+- *Records survive the TLAS.* Both projections (the engine world's
+  `WorldRayScene`, the standalone hosts' `SceneDbRayTracing`) keep an
+  `EmitterTable` (meshes api): a stable slot a section whose material may
+  emit (`FLAG_EMITS`), keyed by (owner, section), held while the section
+  lives whether the culling traces it or not, with its frame transform
+  (re-placed on a move or an origin move, culled ones too) and its shape (a
+  slot a (geometry, section, material, the material's revision): a material
+  that changes is a new shape with a new serial). They publish it as the
+  `RAY_EMITTERS` payload (a `RayEmitter` row a slot, a `RayEmitterShape` a
+  shape slot, uploaded by changed runs) and name the slot in each traced row
+  (`RayInstance::emitter`, the row's spare word). Skinned and deforming
+  meshes, cut-outs, glass and virtual geometry's proxies are not emitters
+  (their emission stays emission at hits: weight 1, density 0). The
+  standalone `MaterialRow::new` now sets `FLAG_EMITS` for a glowing row (the
+  materials' own flag; it was never set there).
+- *The bake* (`EmitterRecordsPass`): a shape's triangles are shaded once by
+  the meshes' hit programs (`MeshHitSurfaces`, `Diffuse` detail) at 16
+  stratified points each, as hits of a private stream in the object's space
+  (each point's footprint its stratum's), a budget of 16,384 triangles a
+  frame (a larger shape bakes over frames); each triangle's record is its
+  box, its outside's normal (the side its vertex normals call outside), its
+  area times its points' mean emitted luminance; then the bottom tree is
+  asked for. Ranges of records and nodes are first-fit in pools that grow by
+  copying.
+- *Instance records*: on a frame the emitters changed, a tree was built or
+  the origin moved: the root of the shape's bottom tree in the frame, its
+  power times the transform's area scale, `RECORD_INSTANCE`, the emitter's
+  space; compared with the slot's held record (moved by an origin move) and
+  listed when it changed, as the lights do.
+- *Evaluation* (`EmitterEvaluatePass`): the bottom tree picks a triangle,
+  a point uniform by area, and the point's emission is the material's
+  **at the point**: the ray from the query to it, as a hit of a private
+  stream, shaded by the same hit programs (mip 0); the sample is that
+  emission over the point's solid-angle density and the top and bottom
+  probabilities. A doc-hidden setting (`MeanEmission`) shades by the
+  triangle's mean instead, for the test that shows the bias.
+- *Densities* (`EmitterDensityPass`): a hit's row names its emitter; its
+  density is the tree's probability of the instance, the bottom tree's of
+  the triangle, and `d^2 / (cos A)`.
+- *Membership*: every pass is a member only while `RAY_EMITTERS` holds a live
+  emitter; the records pass leaving sets its slots to 0 (the tree drops its
+  records).
+
+**The lights' tracer** (`helio_pass_light_sampler::tracer`): rays of streams
+that meet lights walk the frame's light tree's boxes (a stack, nearest child
+first) and meet each shaped light analytically (`light_shape_hit`, the one
+intersection the shapes' density now uses too), on a side that emits toward
+the ray's origin; a ray that met nothing nearer and goes into a sun's disc
+meets it at its whole length. The surface is black with no reflectance and
+emits `light_seen` (what a light sample of the direction carries times its
+density; the clouds' transmittance on the sun as the sampler takes it). No
+occlusion pass. Its passes are members only while the lights' records count
+a light a ray can meet (`Hittable`, read back without waiting); the lights'
+`pdf` answers its hits (`light_shape_pdf` times the tree's probability).
+
+**MIS, both sides.**
+
+- *The reference*: its streams meet lights; past depth 0 an `Ask` stage asks
+  the density of each hit at the point its ray left (the path's last light
+  query, `prev`), and `Shade` weighs emission by the power heuristic against
+  it; `Shadow` weighs each light sample against `bsdf_pdf` of its direction
+  where the path draws a BSDF sample there (not at the last depth) and its
+  rays meet that sampler's lights; deltas keep 1.
+- *GI's cache*: a cache ray's hit on a sampled emitter and the cell's light
+  sample are weighed by the balance heuristic (one sample of each a ray),
+  and the emitter's share of the ray is the cell's **direct** light
+  (`CachePending::emitted`), so a reader that lights a hit by its own sample
+  and the cell's indirect counts the emitter once. GI's streams do not meet
+  lights: the deferred lighting lights the pixels from the lights. The
+  pixels' gather and the reflections' hits keep emission at weight 1 (the
+  pixel takes no light sample yet: step 6).
+
+**Differs from section 8.**
+
+- The bottom trees are built by the frame's tree pass (one builder), not by
+  the meshes; the VG BVH's copy of the Morton spread and Karras's search
+  stays as before this step (the meshes did not gain a third builder).
+- The bake's power is the bottom tree's importance and nothing shades by it;
+  the resolve runs for every sample the sampler evaluates (a hit's sample, a
+  reservoir's candidate later), not only a "kept" one: there is no
+  resampling consumer yet (step 6 decides its candidates' targets).
+- Spherical-triangle sampling (Arvo) is not built: area sampling only.
+- `LightPdfQuery` lost its stream number (the batch names the stream).
+- The probes keep sampled emission (step 7's rule); see Found.
+
+**Found.**
+
+- *Probes and sampled emitters.* A probe ray's hit the cache has no light
+  for is lit on the spot by its own light sample and the probes' irradiance
+  there; now that emitters are lights, the sample takes an emitter's direct
+  light while the probes' irradiance at that hit holds it too (probe rays
+  meet emitters at weight 1). The design's rule (part 4: probes drop sampled
+  emission) is step 7's; until then a probe-lit hit (a new cell, a probe in
+  `probes` quality) counts an emitter's light twice there, and dropping it
+  now would take the emitters' light from `probes` quality pixels, which
+  take none from the deferred lighting before step 6.
+- *A sun's disc and `SceneSurface`*: the surface's emission is RGB9E5, at
+  most 65,408; a disc of a physical sun (1e5 lux over 6.8e-5 sr) exceeds it.
+  The reference's BSDF side then underestimates the disc (its light side is
+  exact): the disc's MIS in the reference is step 6's gate, and its
+  emission's range is that step's to settle (a wider exponent, or the
+  emission's scale in the row).
+
+**Measured: the lights' tracer's cost a ray batch** (`light_rays_gpu`
+`the_tracer_s_cost_a_ray_batch`, run once; RTX 3060, the machine shared):
+1,048,576 rays from one point in every direction among 1,000 one-sided rect
+lights on a sphere of 50 m (33,059 rays meet one), the frame of the probe,
+the records, the tree and the samplers with the stream meeting lights
+against the same frame without: 68.2 ms against 50.4 ms, so 17.8 ms the
+batch (17 ns a ray: the walk of the tree's boxes each ray crosses, nearest
+first, and the rects it meets, plus the surfaces' pass). Wall-clock over 30
+waited frames, not pass timers: an upper bound. A frame of point and spot
+lights runs none of it.
+
+**Verified** (release, RTX 3060, under the GPU lock; Helio's crates' tests
+from a scratch Pulsar member including their test files unchanged, not
+kept):
+
+- `mesh_rays_gpu` `graph::emitters::a_textured_emitter_lights_by_its_texels`:
+  a 1 m sign, bright where u < 1/2 and dark past it, 1.2 m above two points;
+  against a 128 x 128 quadrature of the hit programs' own emission over its
+  face, 8,192 samples a point: **exact emission** 5.4375 (se 0.051) against
+  5.4553 and 3.2223 (se 0.032) against 3.2430, within 0.4 and 0.7 standard
+  errors; **the mean-emission shortcut** (`MeanEmission`) 4.7230 (se 0.016)
+  against 5.4553 and 3.9874 (se 0.015) against 3.2430: 45 and 49 standard
+  errors off, both ways (each triangle's mean lights both points alike).
+- `an_emitter_keeps_its_light_culled_and_laid_out_again`: a 2 m panel 2 km
+  away, culled by the projection (`culled_count` 1), lights a point beside it
+  at 10.756 (se 0.057) against the quadrature's 10.718; the same light id and
+  value after an object is added (the rows laid out again) and once traced
+  again; then every sample's ray meets the panel and the density answer
+  equals the sample's density within 0.2%.
+- `light_rays_gpu`: rays meet a rect, a two-sided disk, a sphere and a tube
+  at their analytic distances (the row named, black, emitting), a point
+  light and a one-sided rect's back are not met, a ray into the sun's disc
+  past the rect meets the sun at its length; 1,667 samples' rays: every
+  density answer equals the sample's within 0.2% (a tube's within the packed
+  direction's bound `2 e + t e / (r cos^2)`, e = 5e-5, which grows without
+  bound at its silhouette); point and spot lights with a delta sun: the
+  tracer's passes stay dormant over six frames; a stream that does not meet
+  lights gets none of its passes and no density answer.
+- `plugin_pass_lists`: every preset and config holds `MeshEmitterRecords`,
+  `MeshEmitterEvaluate`, `MeshEmitterDensity` and the lights' tracer's passes
+  for the reference's streams, all dormant with no content (the test asserts
+  it). `absent_plugins`: without the meshes, no `MeshEmitter*` pass in any
+  preset.
+- `mesh_gi_graph` (a mesh scene without ray queries has no GI: the lights'
+  tracer is no geometry), `probes` 16, `radiance_cache` 10, `pixel_gather` 7,
+  `reflections` 3, `reflection_flicker` 1, `vg_ray_proxies` 4, GI lib 23;
+  `sampler_gpu` 5, `shapes_gpu` 2, `light_tree_gpu` 2, `reference_gpu` 3
+  (furnace and direct), `mesh_rays_gpu` 18; the frame-api layouts (9, the
+  bottom snippet's reader among them), the meshes api's rows (`RayEmitter`,
+  `RayEmitterShape` against naga) and its emitter table's unit test, every
+  touched crate's shader validation; the layer gate.
