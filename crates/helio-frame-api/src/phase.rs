@@ -52,6 +52,13 @@ pub enum Slot {
     /// After the G-buffer phase, before decals: what reads the complete
     /// G-buffer (GI's tracers).
     Geometry,
+    /// After the opaque geometry and what reads the complete G-buffer, before
+    /// the lighting inputs: low-resolution re-draws of what is visible, for
+    /// whatever measures the scene from the surfaces' own shaders (a kind's
+    /// texture feedback pass: which mip each texture is read at). A kind that
+    /// draws with materials registers its pass here beside its shading
+    /// drawer; the frame's depth is final and nothing here writes the frame.
+    Feedback,
     /// After decals, before the lighting model: what lighting reads that is
     /// not the G-buffer (indirect diffuse and specular, the sun's
     /// visibility, transmission).
@@ -75,10 +82,11 @@ pub enum Slot {
 }
 
 impl Slot {
-    pub const ALL: [Slot; 9] = [
+    pub const ALL: [Slot; 10] = [
         Slot::Prepare,
         Slot::Visibility,
         Slot::Geometry,
+        Slot::Feedback,
         Slot::LightingInputs,
         Slot::Lighting,
         Slot::Media,
@@ -92,6 +100,7 @@ impl Slot {
             Slot::Prepare => "slot.prepare",
             Slot::Visibility => "slot.visibility",
             Slot::Geometry => "slot.geometry",
+            Slot::Feedback => "slot.feedback",
             Slot::LightingInputs => "slot.lighting_inputs",
             Slot::Lighting => "slot.lighting",
             Slot::Media => "slot.media",
