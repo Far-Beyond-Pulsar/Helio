@@ -10100,3 +10100,18 @@ Found building it: the emitters' draw kernel now reads the bottom tree's
 leaves (`light_bottom_probability` for an "at" row), a binding its pipeline
 layout did not list (the shaders' validation test does not compare a
 kernel's bindings with its layout; the graph's pipeline build did).
+
+**For the next piece (the direct pass).** A reservoir keeps `light` and
+`point` of its kept sample; reusing it at a receiver is one "at" row of a
+light batch (`light_query_at`) through `light_samples::sample`, which the
+tree's choice and every sampler already answer; the answer's radiance in the
+light's measure makes the target there, its `pdf` the MIS density. An "at"
+row costs one record walk (`light_tree_probability`) and one evaluation, no
+descent; a spherical rect pays its spherical construction twice in a draw
+(once to draw, once in `light_shape_at`), not measured. The two meshes
+tests of the ray-tracing projection (brief: written again on the
+`mesh_rays_gpu` fixture) are not written yet. Pulsar's layer gate's kind
+name in `ui_level_editor/src/ai/screenshot_tool.rs` ("spline curves" in a
+tool description) is on the integration branch too (450bfc084): not this
+branch's, reported, not changed. The integration branch (step 5b) is not
+merged yet; the gate of the step merges it first.
