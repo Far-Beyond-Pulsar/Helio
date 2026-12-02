@@ -9632,21 +9632,53 @@ Two things this left open, neither read yet:
 - `voxel_flight_moon` read 2.0 speckles against 0.14 +- 1.29 in step 5's
   gate run and passed in the integration's. Read in step 5b: voxel_flight's
   hold had the tour's form (the Moon settled at frames 613, 675 and 1,399 in
-  three runs) and now starts at a fixed frame (its note). Its margin is thin
-  (a settle at 1,399 against a hold from 2,000): a run that settles later
-  ends with exit code 3, which says so; the frame is raised when the
-  integration next builds.
+  three runs) and now starts at a fixed frame (its note). The integration
+  raised that frame from 2,000 to 3,000 (a settle at 1,399 left little room;
+  a run that settles later ends with exit code 3) and recorded the case
+  again.
 - `voxel_editor_planet` read its indirect at 1.002 against 1.000 +- 0.002 in
   two branches with different changes (step 6 after its HLFS deletion, step
   5b before its re-record). Read from the harness
   (`voxel_editor_harness.rs`, `settle`): under `still` it captures the first
   frame at which the editor goes idle, and the frame at which a view goes
-  idle follows the workers' wall clock: the third harness of this form. Its
-  doc comment says "two runs capture the same frames", which holds for the
-  frame step, not for the frame index. Not fixed yet: the editor stops
-  rendering when idle, so a capture at a fixed frame needs the harness to
-  keep the viewport rendering until that frame (the integration's, with the
-  editor check of step 11).
+  idle follows the workers' wall clock (the start went idle at frames 1,145,
+  1,146 and near 4,000 in different runs): the third harness of this form.
+  Its doc comment says "two runs capture the same frames", which holds for
+  the frame step, not for the frame index. **Open.** Tried and taken back:
+  drawing on to a fixed frame after the idle one with the renderer's
+  keep-rendering switch (`still:8000:1500`). Of three runs one did not go
+  idle again within 1,500 frames at the next view (the view normally idles
+  near frame 600; content was streaming, `needs_frame`), and one captured
+  everything and did not exit within its time limit. Neither was read
+  further; the harness is as it was. A fix has to say what a long forced
+  run does to the residency (frames age chunks out) before it fixes the
+  frame.
+
+**A tour counted frames the window did not draw.** After the fixed frame,
+`voxel_craft_pose0` failed once more (speckles 7.9 against 3.2 +- 1.0, lit
+`tile_max` 0.0040) in a run that took 44 s where it takes 160. Its log has 5
+of the 24 windows of 240 timed frames a run has, and 15 of its 16 burst
+frames: about 1,200 of the 6,000 frames the tour counted were drawn. Read
+from the code: `Renderer::render_window_frame` returns `Ok(())` without
+rendering when the window's surface gives no texture (occluded, or a
+timeout while another program holds the GPU: `render.rs`, the `_ => return
+Ok(())` arm), which is right for a game; the tour stepped once an update
+whatever the frame did, so it shot a view with a fifth of the frames it
+claimed. The tour now takes the surface texture itself for every frame of a
+tour, advances only by frames that were drawn, and asks again for a shot
+that was not (`Gfx::draw` answers whether it drew; `Game`'s `undrawn`).
+The other harnesses do not have the fault: `helio_capture::SurfaceCapture`
+(the GI, lights and meshes examples) counts in `frame`, after a render;
+voxel_flight's hold and the editor harness draw to their own targets.
+Validated by one gate run: every case passes, each voxel_craft run with all
+its timed windows; no frame went undrawn in that run, so the path that asks
+again was not exercised by it. This, not the settle frame alone, is the
+likelier cause of the case leaving its tolerance "in about half its gate
+runs" on a shared machine; both were real.
+
+The same night a link step failed with exit code 0xc0000142 (commit memory:
+a link in one checkout beside a GPU test of another; the build slot and the
+GPU lock are two locks). Not a code fault; run again.
 
 **A test that counted frames.** `appearance_edit_is_visible_in_one_frame_without_rebuilding_residency`
 (voxel `voxel_pass_graph`) waited at most 2,000 frames for the pass to
