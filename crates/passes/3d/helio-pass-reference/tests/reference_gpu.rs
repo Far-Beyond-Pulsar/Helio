@@ -166,9 +166,9 @@ fn evaluate(@builtin(global_invocation_id) id: vec3<u32>) {
         let d = length(to_light);
         let x = d / scene.range.x;
         let point = scene.point.w * max(0.0, 1.0 - x * x * x * x) / (d * d);
-        samples[id.x] = light_sample_of(q, chosen.light, chosen.pdf, vec3<f32>(point), to_light / d, d, 0.0);
+        samples[id.x] = light_sample_of(chosen.light, chosen.pdf, vec3<f32>(point), to_light / d, d, 0.0, 0u);
     } else {
-        samples[id.x] = light_sample_of(q, chosen.light, chosen.pdf, vec3<f32>(scene.sun.w), scene.sun.xyz, LIGHT_SAMPLE_FAR, 0.0);
+        samples[id.x] = light_sample_of(chosen.light, chosen.pdf, vec3<f32>(scene.sun.w), scene.sun.xyz, LIGHT_SAMPLE_FAR, 0.0, 0u);
     }
 }
 "#;

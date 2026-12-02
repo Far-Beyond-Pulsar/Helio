@@ -206,7 +206,7 @@ fn the_light_sample_rows_have_their_contract_sizes() {
              if light_id_sampler(row.light) != 1u { return; }
              let to = vec3<f32>(0.0, 4.0, 0.0) - q.position;
              let d = length(to);
-             samples[id.x] = light_sample_of(q, row.light, row.pdf, vec3<f32>(100.0) / (d * d), to / d, d, 0.0);
+             samples[id.x] = light_sample_of(row.light, row.pdf, vec3<f32>(100.0) / (d * d), to / d, d, 0.0, 0u);
          }
          @compute @workgroup_size(RAY_STREAM_GROUP)
          fn consume(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -216,6 +216,16 @@ fn the_light_sample_rows_have_their_contract_sizes() {
              var out = s;
              out.radiance = light_sample_radiance(s) * light_sample_pdf(s) * light_sample_distance(s) * f32(q.space);
              samples[id.x] = out;
+         }
+         // A kept sample's point asked again at another receiver, and its
+         // answer.
+         @compute @workgroup_size(RAY_STREAM_GROUP)
+         fn ask_at(@builtin(global_invocation_id) id: vec3<u32>) {
+             let s = samples[id.x];
+             let q = light_query_at(vec3<f32>(1.0), 0.0, vec3<f32>(0.0, 1.0, 0.0), false, light_sample_light(s), light_sample_point(s), SCENE_SPACE_ANY);
+             if light_query_is_at(q) && light_query_at_light(q) == s.light && light_query_at_point(q) == s.point {
+                 samples[id.x] = light_sample_at(q, 0.5, vec3<f32>(1.0), vec3<f32>(0.0, 1.0, 0.0), 2.0, 0.0);
+             }
          }
          @compute @workgroup_size(RAY_STREAM_GROUP)
          fn density(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -237,6 +247,22 @@ fn the_light_sample_rows_have_their_contract_sizes() {
     assert_eq!(struct_size(&source, "LightTreeNode"), LightTreeNode::BYTES);
     assert_eq!(struct_size(&source, "LightTreeInfo"), LightTreeInfo::BYTES);
     assert_eq!(struct_size(&source, "LightPdfQuery"), LightPdfQuery::BYTES);
+    // The query's flags are the contract's.
+    for (name, value) in [
+        (
+            "LIGHT_QUERY_ANY_SIDE",
+            helio_frame_api::rays::light_samples::QUERY_ANY_SIDE,
+        ),
+        (
+            "LIGHT_QUERY_AT",
+            helio_frame_api::rays::light_samples::QUERY_AT,
+        ),
+    ] {
+        assert!(
+            source.contains(&format!("const {name}: u32 = 0x{value:08x}u;")),
+            "{name} is {value:#x} in WGSL"
+        );
+    }
     validate(&source);
 }
 

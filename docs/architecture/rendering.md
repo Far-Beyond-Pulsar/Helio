@@ -9660,9 +9660,10 @@ every reference again. The exact levels' placement error at planet scale
 Pulsar-Native, Helio and the GI plugin on `render/r6-s6`, from the
 integration commit 450bfc084 (steps 0-5 and 8a). Built so far: the design
 note below (piece 1), the frame's reservoir snippet with GI's gather on it
-(piece 2) and HLFS's deletion (piece 6). Not built: the light-point
-contract, the direct pass, the infinite lights, the composite, the
-reference's additions (pieces 3-5, 7).
+(piece 2), HLFS's deletion (piece 6) and the light-point contract (the
+first part of piece 3, "Built: the light-point contract" at the end). Not
+built: the direct pass, the infinite lights, the composite, the reference's
+additions (pieces 3-5, 7).
 
 #### The design note, from the code
 
@@ -9841,19 +9842,23 @@ private streamed RIS) a copy of the frame's: it is, and HLFS's deletion
      point, a bit of `space` marks it; the row stays 32 bytes). The owning
      sampler answers; a light gone, or a point its encoding no longer fits,
      answers a cleared row and the reservoir is dropped.
-  3. An "at" answer is in the light's own measure (area for a surface, the
-     disc's solid angle for an infinite light, the point for a delta
-     light): the incident radiance a unit of that measure sends the
-     receiver, no probability divided out. A reservoir's target is then
-     `luminance(bsdf * cos * that)`, a function on the light's own domain,
-     the same at every receiver, and `W` is kept in that measure: reuse
-     needs no Jacobian. Fresh candidates are resampled at one receiver from
-     the draw's answers; the kept candidate's weight goes to the light's
-     measure by the factor an "at" answer gives. The answer also states the
-     density, in the light's measure, with which the frame's draw from this
-     receiver gives that point (`light_tree_probability` times the point's
-     density on the light), and what a consumer needs to get the
-     solid-angle density back for MIS against a BSDF ray.
+  3. An "at" answer is a `LightSample` row whose `radiance` is in the
+     light's own measure (area for a surface, the disc's solid angle for an
+     infinite light, the point for a delta light): the incident radiance a
+     unit of that measure sends the receiver, no probability divided out.
+     Its `pdf` keeps the draw's meaning, the solid-angle density of that
+     direction with the tree's probability (what MIS against a BSDF ray
+     needs); `distance`, `dir`, `point` and `light` as in a draw's answer.
+     The density in the light's measure is not carried: nothing needs it.
+     A reservoir's target is `luminance(bsdf * cos * radiance)`, a function
+     on the light's own domain, the same at every receiver, and `W` is kept
+     in that measure: reuse needs no Jacobian. Resampling weights (target
+     over density) are the same number in either measure, so fresh
+     candidates are resampled from the draw's answers, and a reservoir's
+     `W` is formed in the light's measure directly from the kept
+     candidate's "at" answer (`w_sum / (M * target)` with the target from
+     that answer). (Decided in review of the reading below, which proposed
+     this narrowing of the first wording.)
   4. The exact-emission resolve stays for the kept sample at final shading
      only. GI and the reference keep using the draw; only the meaning of
      `point` changes for them.
@@ -9982,3 +9987,116 @@ What the next piece needs, read from the code after the decision above:
 - Deltas: a draw's `pdf` is 0, so a delta's choice probability is lost in a
   draw answer; the kept candidate's "at" answer (`I / d²` per point) is what
   turns its `W` into the point measure, the same rule as above.
+
+#### Built: the light-point contract
+
+Helio and the lights and meshes plugins on `render/r6-s6`, as decided above
+(items 1 to 4, item 3 in its narrowed form).
+
+- **The frame** (`helio_frame_api::rays::light_samples`, `light_samples.wgsl`):
+  `LightSample::point` is the point in the light's own coordinates, the
+  sampler's word. An "at" query is `LIGHT_QUERY_AT` (`QUERY_AT`, bit 30 of
+  `space`; the WGSL constants are checked against Rust in the frame-api's
+  layout test) with the light id in `pick` and the word in `random`
+  (`light_query_at`, `light_query_is_at`, `light_query_at_light`,
+  `light_query_at_point`); the row stays 32 bytes. A sampler answers a draw
+  with `light_sample_of(light, chosen, radiance, dir, distance, density,
+  point)` (the word is the sampler's, no longer the query's numbers) and an
+  "at" query with `light_sample_at(q, chosen, radiance, dir, distance,
+  density)`: `radiance` in the light's measure, `pdf` the draw's solid-angle
+  density times the tree's probability. A light that sends this receiver
+  nothing answers a cleared row, which a consumer reads as target 0.
+- **The choice** (`light_tree_choose.wgsl`): an "at" row draws nothing; it
+  gets the named light and `light_tree_probability` of its record at the
+  query's point. The record slot is taken from the id and checked against
+  its leaf's light id (`light_tree_nodes[leaf].first`): a sampler absent from
+  this frame (whose base is 0), an id past its sampler's slots, or a light
+  whose slot went null keeps a cleared row. The probability may be 0 (a
+  light that cannot reach the point): the sampler still answers, with
+  density 0, since its radiance there is 0 too.
+- **The lights** (`light_shapes.wgsl`): two 16-bit numbers in [0, 1) a word,
+  read at the middle of their step as `light_query_position_uniforms`
+  reads a query's: a rect's place along its two edges, a disk's (radius
+  squared, angle) about its axis, a tube's (along its whole length with the
+  caps, around) about its axis, uniform in area over the capsule (a cap's
+  point by its height above the end, Archimedes' rule), a sun's numbers in
+  its disc's cone; a sphere's direction from its centre in its axis's basis,
+  packed by `scene_pack_unit` (so `light_shapes` now asks for
+  `frame_ray_stream`, added to the deferred lighting's and the tests'
+  snippet lists). A delta's word is 0. `light_shape_point` decodes,
+  `light_shape_word` encodes, `light_shape_at(light, p, word, eye)` gives
+  the direction, distance, what a ray there sees (`seen`), the measure's
+  share a unit of solid angle holds (`cos_l / d^2`; 1 for a disc or a
+  delta) and the draw's solid-angle density (the same rules as
+  `light_shape_pdf`). `light_sample_evaluate(light, p, random, eye)` draws
+  (`light_shape_draw`: the same draws as before), encodes, and evaluates at
+  the decoded point through `light_shape_at`, so the word is what was
+  evaluated; disks, suns and rects drawn by area take the query's word
+  itself (bit for bit the old draw). A continuous draw (a spherical rect, a
+  sphere, a tube) lands on a lattice of 1/65536 of the shape: a bias of
+  that order, below every test's tolerance. The sampler's pass answers an
+  "at" row with `seen * measure` (the clouds' transmittance on the sun as
+  for a draw). `light_area_sample` went (the draw no longer builds samples
+  itself).
+- **The emitters** (`emitter_evaluate.wgsl`): the word is the triangle in
+  the low `ceil(log2(triangles))` bits (the shape row's count), then two
+  numbers of `(32 - k) / 2` bits each in the square that maps onto the
+  triangle uniformly by area (`b = (1 - sqrt(a), sqrt(a)(1 - c), sqrt(a) c)`),
+  so every word names a point inside its triangle; 8 bits a number up to
+  65,536 triangles, 4 at 16 million. Read in the code: a shape's triangle
+  count is the section's index count over 3 (`u32`), nothing caps it, so a
+  word that holds any count is the rule, and the precision falls with the
+  count; the error it leaves is a step of the triangle's own size over 2^m,
+  and a shape of millions of triangles has triangles millions of times
+  smaller than itself, so the step on the emitter stays a lattice far finer
+  than the shape. Not grown to more bits (the reservoir's 4-byte point).
+  The draw encodes its point and shades the decoded one (the resolve ray
+  goes to it); an "at" row takes its triangle from the word, the bottom
+  tree's probability by `light_bottom_probability`, and its answer is the
+  emission there times `cos_l / d^2` (`Drawn` gained the measure and the
+  word: 24 bytes a row).
+- **Consumers**: GI and the reference read no `point`; their images do not
+  move by this (the draws are the old ones up to the lattice above).
+
+Tests (release, RTX 3060, under the GPU lock):
+
+- lights `shapes_gpu`: `answers_at_a_light_s_own_points_integrate_to_its_light`
+  (the "at" answer's mean over points uniform in the light's measure times
+  its size against the quadrature, five standard errors: rect 2.245149 /
+  2.245148, rect across the horizon 1.102982 / 1.102984, a small far rect
+  0.398670 / 0.398670, disk 3.859378 / 3.859395, a two-sided disk from
+  behind 7.506010 / 7.506103, tube 7.031149 / 7.031187, a sun's disc
+  2.816822 / 2.816793; a sphere's octahedral words are not uniform in area,
+  so it is checked by the next test only);
+  `a_point_on_a_light_names_one_place_from_every_receiver` (at the draw's
+  receiver the answer is the draw; from another receiver the same place; for
+  the light moved, the place moved with it, where the moved light's point
+  still faces the receiver: every shape, 4,096 draws each, a tube's 3,415
+  not null); the existing sampled-integral, density and closed-form tests
+  on the changed draw (unchanged results: rect 2.245148 against 2.245148).
+- lights `sampler_gpu` `an_at_query_answers_the_drawn_point`: through the
+  frame's tree and the lights' pass (a rect, a sphere, a tube, a disc sun, a
+  point light): the answer names its question, has the draw's direction,
+  distance and density, radiance the draw's times its density times
+  `cos_l / d^2` (a delta: its incidence, the draw's times the tree's
+  probability), the same place from another receiver (3,922 of 3,964); a
+  light whose row was cleared answers nothing. The CPU's `cos_l / d^2` is
+  read at the place the packed direction names, so its tolerance carries
+  that packing's bound (`d 5e-5 / (r cos_l)` on a curved shape of radius
+  r). The first run, with 2e-3 alone, failed this check (its message was
+  not kept); the packing's bound is the reading of why, and the run with it
+  passes. A failure from another cause would not have been told apart.
+- meshes `mesh_rays_gpu` `an_emitter_answers_at_the_point_a_sample_names`:
+  a 1 m panel, the same identities through the emitters' passes, both
+  triangles drawn.
+- frame-api layouts (the "at" helpers validate; the flags' values), 13;
+  `light_tree_gpu` 2, `reference_gpu` 3 (direct mean relative error
+  0.00055), `light_rays_gpu` 2, `sampler_gpu` 6, `shapes_gpu` 4, the lights
+  api's lib 4 and layouts 3, the sampler's lib 2 (its shaders validate), the
+  meshes rays' lib 8 and `mesh_rays_gpu` 19, the shadow matrix's 7, the
+  deferred lighting's 3; the layer gate.
+
+Found building it: the emitters' draw kernel now reads the bottom tree's
+leaves (`light_bottom_probability` for an "at" row), a binding its pipeline
+layout did not list (the shaders' validation test does not compare a
+kernel's bindings with its layout; the graph's pipeline build did).

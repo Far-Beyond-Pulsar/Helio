@@ -60,6 +60,24 @@
 //! distance (it has no extent: nothing is centred on the eye), at O(log N) a
 //! choice, and states its probability for any record.
 //!
+//! **Points on lights.** A sample names its point in the light's own
+//! coordinates (`LightSample::point`, the sampler's encoding: a rect's or
+//! disk's place on its face, a sphere's direction from its centre, a tube's
+//! place along and around it, a sun's place in its disc, an emitter's
+//! triangle and barycentrics; nothing for a delta light), so the same word
+//! names the same point from any receiver and follows the light as it moves
+//! or turns. The sampler encodes the point it drew and evaluates at the
+//! decoded point: the word is exactly what was evaluated. A consumer that
+//! keeps a sample (a reservoir, across frames or neighbours) asks for it
+//! again with an **"at" query** ([`QUERY_AT`]): the tree draws nothing (its
+//! choice pass writes the light and the probability its choice gives that
+//! light's record at the query's point), and the sampler answers in the
+//! light's own measure: `radiance` is what a unit of that measure (area on a
+//! surface, solid angle of a sun's disc, the point of a delta light) sends
+//! the receiver, the same function at every receiver, so a reservoir's
+//! weight kept in that measure needs no Jacobian when reused; `pdf` keeps
+//! the draw's solid-angle meaning for multiple importance sampling.
+//!
 //! Cost scales with the points asked for times the tree's depth (one choice
 //! a point), plus one evaluation a point by the sampler of the chosen
 //! record; records cost only where they change, and the tree is rebuilt only
@@ -83,9 +101,12 @@ pub const MARKER: &str = "//!use frame_light_samples";
 /// (`light_query_point`, `light_query_uniform`,
 /// `light_query_position_uniforms`, `light_query_sees_space`,
 /// `light_query_faces`), the light ids (`light_id`, `light_id_sampler`,
-/// `light_id_local`), a sampler's answer (`light_sample_of`) and a
+/// `light_id_local`), the "at" queries (`light_query_at`, `light_query_is_at`,
+/// `light_query_at_light`, `light_query_at_point`), a sampler's answers
+/// (`light_sample_of`, `light_sample_at`) and a
 /// consumer's reads (`light_sample_found`, `light_sample_dir`,
-/// `light_sample_distance`, `light_sample_radiance`, `light_sample_pdf`).
+/// `light_sample_distance`, `light_sample_radiance`, `light_sample_pdf`,
+/// `light_sample_point`).
 pub const SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(MARKER, "../shaders/light_samples.wgsl");
 
@@ -138,6 +159,11 @@ pub const MAX_SAMPLERS: usize = 15;
 
 /// `LightQuery::space` bit: the point is lit from every side.
 pub const QUERY_ANY_SIDE: u32 = 0x8000_0000;
+/// `LightQuery::space` bit: an "at" query (`light_query_at`): no choice is
+/// drawn; `pick` names a light (a light id) and `random` a point on it (a
+/// sample's `point`), and the light's sampler answers in the light's own
+/// measure (module docs, "Points on lights").
+pub const QUERY_AT: u32 = 0x4000_0000;
 
 /// How far a directional light is (`LightSample::distance`).
 pub const SAMPLE_FAR: f32 = 1e30;
@@ -164,10 +190,11 @@ pub struct LightQuery {
     pub normal: u32,
     /// Two uniform numbers for where on a light, 16 bits each (low first).
     pub random: u32,
-    /// A uniform number for the choice among lights.
+    /// A uniform number for the choice among lights (an "at" query: the
+    /// light id).
     pub pick: u32,
     /// Bits 0..16 its coordinate space (`SceneRay::space`'s encoding), bit
-    /// 31 [`QUERY_ANY_SIDE`].
+    /// 31 [`QUERY_ANY_SIDE`], bit 30 [`QUERY_AT`].
     pub space: u32,
 }
 
@@ -180,14 +207,16 @@ impl LightQuery {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct LightSample {
-    /// Incident radiance over the whole choice's probability.
+    /// Incident radiance over the whole choice's probability (an "at"
+    /// answer: in the light's own measure, no probability divided out).
     pub radiance: [f32; 3],
     pub distance: f32,
     /// Toward the light (`pack_unit`).
     pub dir: u32,
     /// Solid-angle density, the tree's choice included (0: a delta light).
     pub pdf: f32,
-    /// The point on the light: the two 16-bit numbers it was drawn with.
+    /// The point on the light in the light's own coordinates (its sampler's
+    /// encoding; the same from every receiver).
     pub point: u32,
     /// The sampler's number (from 1) in bits 28..32, its own stable id of
     /// the light below; 0: no sample.
@@ -604,8 +633,10 @@ pub struct LightSampler {
     /// Adds the pass that, for every row of `batch` whose light id names
     /// this sampler (the tree's choice: the light id and its probability in
     /// `pdf`), draws a point on that light with the query's position
-    /// numbers and writes the row (`light_sample_of`): every row naming it,
-    /// a sample or a cleared row.
+    /// numbers and writes the row (`light_sample_of`, the point in the
+    /// light's own coordinates), or for an "at" query evaluates the light at
+    /// the point it names (`light_sample_at`): every row naming it, a sample
+    /// or a cleared row.
     pub evaluate: SamplerBuild,
     /// Adds the pass answering density questions for the rays its tracer's
     /// hits own (`None`: no ray meets its lights): for each query whose
@@ -625,7 +656,9 @@ pub type TreeBuild = Arc<
 >;
 /// Adds the tree's choice for one batch: every query's row gets its chosen
 /// record's light id and the choice's probability (in `pdf`), or stays
-/// cleared.
+/// cleared; an "at" query's row gets the light it names and the probability
+/// the choice gives that light's record there, or stays cleared when the
+/// light is not in the tree.
 pub type ChooseBuild =
     Arc<dyn Fn(&mut NodeBuild<'_, '_>, &LightBatch) -> Result<(), String> + Send + Sync>;
 

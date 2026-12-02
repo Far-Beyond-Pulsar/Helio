@@ -16,6 +16,14 @@
 // solid-angle density of the direction (the tree's choice included); 0 marks
 // a delta light (a point, a spot, a directional light without a disc), which
 // a BSDF sample cannot hit: the light sample's weight is then 1.
+//
+// A sample names its point on the light in the light's own coordinates
+// (`point`, the sampler's encoding: the same whatever receiver asks, and it
+// follows the light as it moves). A consumer that keeps a sample (a
+// reservoir) asks for that point again at another receiver with an "at"
+// query (`light_query_at`): no choice is drawn; the sampler that owns the
+// light evaluates it at the point and answers in the light's own measure
+// (`LightSample`, below).
 
 // A point asking for direct light, in the frame's space. `width`: the
 // footprint the point stands for (`scene_ray_footprint` of the ray that
@@ -26,7 +34,9 @@
 // (16 bits each, low first); `pick`: a uniform number for the choices among
 // lights (`light_query_uniform`). `space`: bits 0..16 the coordinate space
 // the point is in (`SceneRay::space`'s encoding: only lights that space sees
-// are chosen, `light_query_space`), bit 31 `LIGHT_QUERY_ANY_SIDE`. 32 bytes.
+// are chosen, `light_query_space`), bit 31 `LIGHT_QUERY_ANY_SIDE`, bit 30
+// `LIGHT_QUERY_AT`: an "at" query, whose `pick` is the light id asked about
+// and `random` its point (`light_query_at`). 32 bytes.
 struct LightQuery {
     position: vec3<f32>,
     width: f32,
@@ -38,6 +48,8 @@ struct LightQuery {
 
 // `LightQuery::space` bit: the point is lit from every side.
 const LIGHT_QUERY_ANY_SIDE: u32 = 0x80000000u;
+// `LightQuery::space` bit: an "at" query (`light_query_at`).
+const LIGHT_QUERY_AT: u32 = 0x40000000u;
 
 // The query's coordinate space (`SceneRay::space`'s encoding).
 fn light_query_space(q: LightQuery) -> u32 {
@@ -61,11 +73,24 @@ fn light_query_faces(q: LightQuery, dir: vec3<f32>) -> bool {
 // how far the light is (`distance`; a directional light:
 // `LIGHT_SAMPLE_FAR`), toward it (`dir`, `scene_pack_unit`), the solid-angle
 // density of `dir` with the tree's choice (`pdf`; 0: a delta light), the
-// point on the light as the two 16-bit numbers it was drawn with (`point`:
-// the query's `random`, so a reservoir can evaluate the same point again)
-// and the light (`light`: the sampler's number from 1 in bits 28..32, its
-// own stable id of the light below; 0: no sample). A cleared row (zeros)
-// holds no sample. 32 bytes.
+// point on the light in the light's own coordinates (`point`: the sampler's
+// encoding, opaque to consumers, which an "at" query names again) and the
+// light (`light`: the sampler's number from 1 in bits 28..32, its own stable
+// id of the light below; 0: no sample). A cleared row (zeros) holds no
+// sample. 32 bytes.
+//
+// An "at" query's answer is the same row with `radiance` in the light's own
+// measure: the incident radiance a unit of that measure at `point` sends the
+// receiver, no probability divided out (a surface's area: `L cos_l / d^2`; a
+// directional light's disc, a solid angle: `L`; a delta light, a point: its
+// incidence). `pdf` keeps its meaning: the solid-angle density of `dir` from
+// the frame's draw at this receiver (the tree's probability of the light
+// times the point's density on it; 0: a delta light), for multiple
+// importance sampling. A resampling weight `target / density` is the same
+// number in either measure, so a reservoir resamples fresh candidates from
+// the draw's answers and takes its weight `W` into the light's measure from
+// the kept candidate's "at" answer (its target there). The light gone, or
+// sending nothing to this receiver: a cleared row.
 struct LightSample {
     radiance: vec3<f32>,
     distance: f32,
@@ -102,6 +127,29 @@ fn light_query_point(position: vec3<f32>, width: f32, normal: vec3<f32>, any_sid
     return LightQuery(position, width, scene_pack_unit(normal), r.x | (r.y << 16u), pick, (space & 0xffffu) | select(0u, LIGHT_QUERY_ANY_SIDE, any_side));
 }
 
+// Whether `q` is an "at" query.
+fn light_query_is_at(q: LightQuery) -> bool {
+    return (q.space & LIGHT_QUERY_AT) != 0u;
+}
+
+// The "at" query for light `light` (a light id) at its point `point` (a
+// sample's `point`), from the frame point `position` of footprint `width`,
+// lit from the side of `normal` (`any_side`: from every side), in coordinate
+// space `space`.
+fn light_query_at(position: vec3<f32>, width: f32, normal: vec3<f32>, any_side: bool, light: u32, point: u32, space: u32) -> LightQuery {
+    return LightQuery(position, width, scene_pack_unit(normal), point, light, (space & 0xffffu) | LIGHT_QUERY_AT | select(0u, LIGHT_QUERY_ANY_SIDE, any_side));
+}
+
+// The light an "at" query asks about.
+fn light_query_at_light(q: LightQuery) -> u32 {
+    return q.pick;
+}
+
+// The point an "at" query asks about (the light's own coordinates).
+fn light_query_at_point(q: LightQuery) -> u32 {
+    return q.random;
+}
+
 // The sampler's number a light id names (0: none).
 fn light_id_sampler(light: u32) -> u32 {
     return light >> 28u;
@@ -117,16 +165,35 @@ fn light_id(sampler: u32, local: u32) -> u32 {
     return (sampler << 28u) | (local & 0x0fffffffu);
 }
 
-// A sampler's answer for query `q`, whose chosen light `light` the tree chose
-// with probability `chosen`: the point on it drawn with the query's position
-// numbers, toward unit `dir`, `distance` away, the radiance it sends to the
-// point over that point's solid-angle density `density` (0: a delta light).
-// No light (black, or nothing chosen): a cleared row.
-fn light_sample_of(q: LightQuery, light: u32, chosen: f32, radiance: vec3<f32>, dir: vec3<f32>, distance: f32, density: f32) -> LightSample {
+// A sampler's answer to a drawing query, whose chosen light `light` the tree
+// chose with probability `chosen`: the point on it drawn with the query's
+// position numbers (`point`, in the light's own coordinates), toward unit
+// `dir`, `distance` away, the radiance it sends to the query's point over
+// that point's solid-angle density `density` (0: a delta light). No light
+// (black, or nothing chosen): a cleared row.
+fn light_sample_of(light: u32, chosen: f32, radiance: vec3<f32>, dir: vec3<f32>, distance: f32, density: f32, point: u32) -> LightSample {
     if !(chosen > 0.0) || !any(radiance > vec3<f32>(0.0)) {
         return LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u);
     }
-    return LightSample(radiance / chosen, distance, scene_pack_unit(dir), density * chosen, q.random, light);
+    return LightSample(radiance / chosen, distance, scene_pack_unit(dir), density * chosen, point, light);
+}
+
+// A sampler's answer to "at" query `q`, its light chosen by the tree with
+// probability `chosen` at the query's point: the radiance a unit of the
+// light's own measure at the asked point sends the query's point
+// (`radiance`; see `LightSample`), toward unit `dir`, `distance` away, the
+// point's solid-angle density `density` on the light (0: a delta light).
+// Black: a cleared row.
+fn light_sample_at(q: LightQuery, chosen: f32, radiance: vec3<f32>, dir: vec3<f32>, distance: f32, density: f32) -> LightSample {
+    if !any(radiance > vec3<f32>(0.0)) {
+        return LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u);
+    }
+    return LightSample(radiance, distance, scene_pack_unit(dir), density * max(chosen, 0.0), light_query_at_point(q), light_query_at_light(q));
+}
+
+// The point on the light a sample names (for an "at" query).
+fn light_sample_point(s: LightSample) -> u32 {
+    return s.point;
 }
 
 // Whether the row holds a sample.
