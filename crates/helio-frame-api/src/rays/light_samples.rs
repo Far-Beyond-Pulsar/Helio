@@ -645,7 +645,15 @@ pub struct LightSampler {
     /// times the density of the point on the light its evaluation would
     /// draw, as a solid angle.
     pub pdf: Option<PdfBuild>,
+    /// Whether the scene holds any of its lights (asked once a frame, as a
+    /// pass's membership is): a consumer whose points only lights light (the
+    /// lights' direct pass) is dormant while no sampler holds one
+    /// ([`content`]).
+    pub content: ContentFn,
 }
+
+/// Whether the scene holds any of a sampler's lights ([`LightSampler::content`]).
+pub type ContentFn = Arc<dyn Fn(&mut helio_core::SceneContent<'_>) -> bool + Send + Sync>;
 
 /// Adds the tree's build to the graph (once a graph, after every sampler's
 /// records pass), given every answering sampler's records.
@@ -761,6 +769,18 @@ pub fn id_of(env: &mut BuildEnv<'_>, name: &str) -> Option<SamplerId> {
         .into_iter()
         .find(|(_, sampler)| sampler.name == name)
         .map(|(id, _)| id)
+}
+
+/// Whether the scene holds any light a batch in this graph could be answered
+/// with: any answering sampler's [`LightSampler::content`]. A consumer that
+/// asks for light only where there is some (the lights' direct pass) makes its
+/// first pass's membership of it.
+pub fn content(env: &mut BuildEnv<'_>) -> ContentFn {
+    let samplers: Vec<ContentFn> = supported(env)
+        .into_iter()
+        .map(|(_, sampler)| sampler.content)
+        .collect();
+    Arc::new(move |scene| samplers.iter().any(|holds| holds(scene)))
 }
 
 /// The names of the samplers that would answer a batch in this graph.
@@ -932,6 +952,7 @@ mod tests {
             records: Arc::new(|_, _, _| Ok(())),
             evaluate: none,
             pdf: None,
+            content: Arc::new(move |_| supported),
         }
     }
 

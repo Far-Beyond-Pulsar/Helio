@@ -270,6 +270,7 @@ fn test_kind(kind: Shared) -> LightSampler {
         // and the probability.
         evaluate: Arc::new(|_, _, _| Ok(())),
         pdf: None,
+        content: Arc::new(|_| true),
     }
 }
 

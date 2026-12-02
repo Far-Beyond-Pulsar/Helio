@@ -28,6 +28,8 @@
 //                             lights a point by many lights (the deferred
 //                             lighting: building the frame a light cost it
 //                             0.1 ms in indoor_cathedral_gi)
+//   bsdf_eval_specular(p, wi) `bsdf_eval_prepared`'s specular lobe alone
+//                             (the diffuse lobe is the rest)
 //
 // `wo` and `wi` are unit vectors leaving the surface (toward the eye, toward
 // the light), about the surface's normal as it is: a writer that knows the
@@ -344,10 +346,7 @@ fn bsdf_eval_prepared(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
         }
         return vec3<f32>(0.0);
     }
-    let lo = p.lo;
-    let h = normalize(lo + li);
-    let f = bsdf_fresnel(max(dot(h, lo), 0.0), s.specular_f0);
-    let specular = bsdf_specular(p.alpha, lo, li, f) * p.compensation;
+    let specular = bsdf_specular_lobe(p, li);
     if (s.flags & SURFACE_FLAG_SUBSURFACE) != 0u {
         // The wrapped lobe normalised over the hemisphere it lights.
         let w = bsdf_wrap(s);
@@ -357,6 +356,26 @@ fn bsdf_eval_prepared(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
     // light arriving from `wi`.
     let e = bsdf_albedo(cos_i, p.alpha);
     return p.diffuse * (1.0 - bsdf_reflected(e, s.specular_f0)) * cos_i + specular;
+}
+
+// `bsdf_eval_prepared`'s specular lobe alone (compensated, times the
+// cosine) for the light toward `wi`: what a consumer that writes its
+// specular light apart from its diffuse light (the lights' direct pass)
+// takes, the diffuse lobe being the rest.
+fn bsdf_eval_specular(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
+    let li = bsdf_to_local(p.frame, wi);
+    if li.z <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    return bsdf_specular_lobe(p, li);
+}
+
+// The compensated specular lobe times the cosine for local `li` above the
+// horizon.
+fn bsdf_specular_lobe(p: BsdfPrepared, li: vec3<f32>) -> vec3<f32> {
+    let h = normalize(p.lo + li);
+    let f = bsdf_fresnel(max(dot(h, p.lo), 0.0), p.s.specular_f0);
+    return bsdf_specular(p.alpha, p.lo, li, f) * p.compensation;
 }
 
 // A cosine-distributed local direction about +z.

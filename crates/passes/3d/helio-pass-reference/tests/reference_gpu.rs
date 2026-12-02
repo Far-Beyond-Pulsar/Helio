@@ -495,6 +495,7 @@ fn sampler(scene: wgpu::Buffer) -> LightSampler {
             Ok(())
         }),
         pdf: None,
+        content: Arc::new(|_| true),
     }
 }
 
