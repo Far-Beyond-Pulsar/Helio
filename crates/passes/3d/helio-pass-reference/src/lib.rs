@@ -1000,7 +1000,8 @@ impl RenderPass for ReferenceBegin {
             });
             pass.set_bind_group(0, Some(&group), &[]);
             pass.set_pipeline(&shared.kernels.camera);
-            pass.dispatch_workgroups(paths.div_ceil(64), 1, 1);
+            let [x, y, z] = stream::groups(paths);
+            pass.dispatch_workgroups(x, y, z);
         }
         drop(cmds);
         state.clear = false;

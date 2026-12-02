@@ -8,11 +8,35 @@
 // for workgroups this size (`RAY_STREAM_GROUP` in Rust).
 const RAY_STREAM_GROUP: u32 = 64u;
 
-// A stream's header: the indirect dispatch that covers its rays (x groups
-// of `RAY_STREAM_GROUP`, then 1, 1), and how many rays it holds this frame.
+// Workgroups a dispatch over rows lays along x before it wraps into y
+// (`ROW_GROUPS` in Rust): a dispatch's x is at most 65,535 groups, so rows
+// past 4,194,240 (a ray a pixel at 4K is 8.3 M) need a second dimension.
+// A row of y is a fixed 2,097,152 rows, so a row's index is
+// `ray_stream_row`'s and every kernel over a stream's or a light batch's rows
+// takes it from there.
+const RAY_STREAM_ROW_GROUPS: u32 = 32768u;
+
+// A stream's header: the indirect dispatch that covers its rays
+// (`ray_stream_groups` of its count), and how many rays it holds this frame.
 struct RayStreamHeader {
     groups: vec3<u32>,
     count: u32,
+}
+
+// The dispatch over `count` rows of a kernel of `RAY_STREAM_GROUP`
+// invocations a workgroup reading its row by `ray_stream_row`: what a header
+// written on the GPU holds (`StreamHeader::of` on the CPU).
+fn ray_stream_groups(count: u32) -> vec3<u32> {
+    let groups = (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP;
+    let y = (groups + RAY_STREAM_ROW_GROUPS - 1u) / RAY_STREAM_ROW_GROUPS;
+    return vec3<u32>(min(groups, RAY_STREAM_ROW_GROUPS), max(y, 1u), 1u);
+}
+
+// The row an invocation of a dispatch of `ray_stream_groups` answers, from its
+// `global_invocation_id` (past the count in the last groups: the kernel checks
+// the row against the count, as before).
+fn ray_stream_row(id: vec3<u32>) -> u32 {
+    return id.y * (RAY_STREAM_ROW_GROUPS * RAY_STREAM_GROUP) + id.x;
 }
 
 // A ray, 32 bytes: its origin and the most distance it travels (0 or less:

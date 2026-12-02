@@ -107,31 +107,69 @@ fn the_ray_stream_rows_have_their_contract_sizes() {
          @group(0) @binding(3) var<storage, read_write> surfaces: array<SceneSurface>;
          @compute @workgroup_size(RAY_STREAM_GROUP)
          fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-             if id.x >= header.count { return; }
-             var ray = rays[id.x];
+             let i = ray_stream_row(id);
+             if i >= header.count { return; }
+             var ray = rays[i];
              ray.cone = scene_ray_cone(scene_ray_width(ray), scene_ray_spread(ray), RAY_MASK_ALL);
              if !scene_ray_sees_space(ray, 3u) { ray.cone = scene_cone_in_space(ray.cone, scene_space_of_slot(0u)); }
              if scene_ray_space(ray) == SCENE_SPACE_ANY { return; }
-             let reach = scene_hit_reach(ray, hits[id.x]);
+             let reach = scene_hit_reach(ray, hits[i]);
              let n = scene_unpack_unit(scene_pack_unit(ray.dir));
-             hits[id.x] = scene_nearest(1u, reach, false, scene_ray_mask(ray), 0u, 0u);
-             var asked = scene_occlusion_ask(scene_occlusion_light(hits[id.x]), scene_hit_origin(hits[id.x]));
+             hits[i] = scene_nearest(1u, reach, false, scene_ray_mask(ray), 0u, 0u);
+             var asked = scene_occlusion_ask(scene_occlusion_light(hits[i]), scene_hit_origin(hits[i]));
              if scene_hit_origin(asked) == SCENE_ORIGIN_SURFACE { ray.origin += ray.dir * scene_surface_offset(ray.origin, scene_ray_width(ray)); }
-             hits[id.x] = scene_occlusion(asked, vec3<f32>(scene_ray_footprint(ray, reach)));
-             if !scene_occlusion_far_answered(hits[id.x]) { hits[id.x] = scene_occlusion_far(hits[id.x], vec3<f32>(0.5)); }
+             hits[i] = scene_occlusion(asked, vec3<f32>(scene_ray_footprint(ray, reach)));
+             if !scene_occlusion_far_answered(hits[i]) { hits[i] = scene_occlusion_far(hits[i], vec3<f32>(0.5)); }
              let s = surface_with_transmission(surface_data(vec3<f32>(0.5), n, 1.0, 0.0, scene_unpack_radiance(scene_pack_radiance(n))), vec3<f32>(0.25));
-             surfaces[id.x] = scene_surface_pack(s, n);
-             let back = scene_surface_unpack(surfaces[id.x]);
-             surfaces[id.x].face = scene_pack_unit(scene_surface_face(surfaces[id.x]) + surface_transmission(back));
+             surfaces[i] = scene_surface_pack(s, n);
+             let back = scene_surface_unpack(surfaces[i]);
+             surfaces[i].face = scene_pack_unit(scene_surface_face(surfaces[i]) + surface_transmission(back));
          }
 ",
         &[SNIPPET, ROWS, SURFACE_SNIPPET],
     );
     assert_eq!(struct_size(&source, "RayStreamHeader"), StreamHeader::BYTES);
+    // The dispatch's wrap is the Rust one.
+    let wrap = format!(
+        "const RAY_STREAM_ROW_GROUPS: u32 = {}u;",
+        helio_frame_api::rays::stream::ROW_GROUPS
+    );
+    assert!(SNIPPET.source.contains(&wrap), "{wrap}");
     assert_eq!(struct_size(&source, "SceneRay"), SceneRay::BYTES);
     assert_eq!(struct_size(&source, "SceneHit"), SceneHit::BYTES);
     assert_eq!(struct_size(&source, "SceneSurface"), SceneSurface::BYTES);
     validate(&source);
+}
+
+/// A dispatch over rows wraps into y past `ROW_GROUPS` workgroups, so a
+/// stream or a batch of any count (a ray a pixel at 4K is 8.3 M rows) is
+/// dispatched within the API's 65,535 workgroups a dimension, every row
+/// covered: what `StreamHeader::of` writes and `ray_stream_groups` computes.
+#[test]
+fn a_dispatch_covers_its_rows_past_the_widest_x() {
+    use helio_frame_api::rays::stream::{groups, StreamHeader, GROUP, ROW_GROUPS};
+    let wide = ROW_GROUPS * GROUP;
+    assert_eq!(StreamHeader::of(0).groups, [0, 1, 1]);
+    assert_eq!(StreamHeader::of(65).groups, [2, 1, 1]);
+    assert_eq!(StreamHeader::of(wide).groups, [ROW_GROUPS, 1, 1]);
+    assert_eq!(StreamHeader::of(wide + 1).groups, [ROW_GROUPS, 2, 1]);
+    assert_eq!(StreamHeader::of(8_294_400).groups, [ROW_GROUPS, 4, 1]);
+    for count in [
+        1,
+        63,
+        64,
+        wide - 1,
+        wide,
+        wide + 1,
+        3 * wide + 5,
+        u32::MAX / 2,
+    ] {
+        let [x, y, z] = groups(count);
+        assert!(x <= 65_535 && y <= 65_535 && z == 1, "{count}");
+        // Every row has an invocation, and a row of y is `wide` rows.
+        assert!(u64::from(x) * u64::from(y) * u64::from(GROUP) >= u64::from(count));
+        assert!(y == 1 || x == ROW_GROUPS);
+    }
 }
 
 /// The G-buffer's encoding of a surface: a drawer's output and a lighting
@@ -189,48 +227,54 @@ fn the_light_sample_rows_have_their_contract_sizes() {
          // A point light's record: at (0, 4, 0), omnidirectional.
          @compute @workgroup_size(RAY_STREAM_GROUP)
          fn publish(@builtin(global_invocation_id) id: vec3<u32>) {
+             let i = ray_stream_row(id);
              let at = vec3<f32>(0.0, 4.0, 0.0);
              records[0] = LightRecord(at, 100.0, at, 10.0, scene_pack_unit(vec3<f32>(0.0, -1.0, 0.0)), light_record_cones(-1.0, 0.0), light_id(1u, 0u), light_record_info(LIGHT_RECORD_DELTA, 0u));
          }
          @compute @workgroup_size(RAY_STREAM_GROUP)
          fn choose(@builtin(global_invocation_id) id: vec3<u32>) {
-             if id.x >= header.count { return; }
-             let c = light_tree_choose(queries[id.x]);
-             samples[id.x] = LightSample(vec3<f32>(0.0), 0.0, 0u, c.probability, c.record, c.light);
+             let i = ray_stream_row(id);
+             if i >= header.count { return; }
+             let c = light_tree_choose(queries[i]);
+             samples[i] = LightSample(vec3<f32>(0.0), 0.0, 0u, c.probability, c.record, c.light);
          }
          @compute @workgroup_size(RAY_STREAM_GROUP)
          fn evaluate(@builtin(global_invocation_id) id: vec3<u32>) {
-             if id.x >= header.count { return; }
-             let q = queries[id.x];
-             let row = samples[id.x];
+             let i = ray_stream_row(id);
+             if i >= header.count { return; }
+             let q = queries[i];
+             let row = samples[i];
              if light_id_sampler(row.light) != 1u { return; }
              let to = vec3<f32>(0.0, 4.0, 0.0) - q.position;
              let d = length(to);
-             samples[id.x] = light_sample_of(row.light, row.pdf, vec3<f32>(100.0) / (d * d), to / d, d, 0.0, 0u);
+             samples[i] = light_sample_of(row.light, row.pdf, vec3<f32>(100.0) / (d * d), to / d, d, 0.0, 0u);
          }
          @compute @workgroup_size(RAY_STREAM_GROUP)
          fn consume(@builtin(global_invocation_id) id: vec3<u32>) {
-             let s = samples[id.x];
+             let i = ray_stream_row(id);
+             let s = samples[i];
              if !light_sample_found(s) { return; }
-             let q = light_query_point(vec3<f32>(0.0), 0.01, light_sample_dir(s), false, light_query_position_uniforms(queries[id.x]), 7u, SCENE_SPACE_ANY);
+             let q = light_query_point(vec3<f32>(0.0), 0.01, light_sample_dir(s), false, light_query_position_uniforms(queries[i]), 7u, SCENE_SPACE_ANY);
              var out = s;
              out.radiance = light_sample_radiance(s) * light_sample_pdf(s) * light_sample_distance(s) * f32(q.space);
-             samples[id.x] = out;
+             samples[i] = out;
          }
          // A kept sample's point asked again at another receiver, and its
          // answer.
          @compute @workgroup_size(RAY_STREAM_GROUP)
          fn ask_at(@builtin(global_invocation_id) id: vec3<u32>) {
-             let s = samples[id.x];
+             let i = ray_stream_row(id);
+             let s = samples[i];
              let q = light_query_at(vec3<f32>(1.0), 0.0, vec3<f32>(0.0, 1.0, 0.0), false, light_sample_light(s), light_sample_point(s), SCENE_SPACE_ANY);
              if light_query_is_at(q) && light_query_at_light(q) == s.light && light_query_at_point(q) == s.point {
-                 samples[id.x] = light_sample_at(q, 0.5, vec3<f32>(1.0), vec3<f32>(0.0, 1.0, 0.0), 2.0, 0.0);
+                 samples[i] = light_sample_at(q, 0.5, vec3<f32>(1.0), vec3<f32>(0.0, 1.0, 0.0), 2.0, 0.0);
              }
          }
          @compute @workgroup_size(RAY_STREAM_GROUP)
          fn density(@builtin(global_invocation_id) id: vec3<u32>) {
-             let q = light_pdf_query_point(pdf_queries[id.x]);
-             densities[id.x] = light_tree_probability(q, light_tree_record(1u, 0u));
+             let i = ray_stream_row(id);
+             let q = light_pdf_query_point(pdf_queries[i]);
+             densities[i] = light_tree_probability(q, light_tree_record(1u, 0u));
          }
 ",
         &[
@@ -292,17 +336,18 @@ fn a_bottom_tree_reader_and_a_weighing_consumer_validate() {
          @group(1) @binding(2) var<storage, read> light_tree_info: LightTreeInfo;
          @group(2) @binding(0) var<storage, read> light_bottom_nodes: array<LightTreeNode>;
          @group(2) @binding(1) var<storage, read> light_bottom_leaves: array<u32>;
-         @compute @workgroup_size(64)
+         @compute @workgroup_size(RAY_STREAM_GROUP)
          fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-             let q = queries[id.x];
+             let i = ray_stream_row(id);
+             let q = queries[i];
              let t = LightBottomTree(0u, 0u, 0u, 0u);
              let x = LightBottomTransform(array<vec4<f32>, 3>(vec4<f32>(2.0, 0.0, 0.0, 1.0), vec4<f32>(0.0, 2.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 2.0, 0.0)));
              let c = light_bottom_choose(q, t, x);
              let p = light_bottom_probability(q, t, x, c.record);
              let n = light_bottom_in_frame(light_bottom_nodes[0], x);
-             asked[id.x] = light_pdf_query_of(q, id.x);
-             let met = light_sample_met(samples[id.x], 6u);
-             out[id.x] = p * c.probability * n.power * light_bottom_area_scale(x)
+             asked[i] = light_pdf_query_of(q, i);
+             let met = light_sample_met(samples[i], 6u);
+             out[i] = p * c.probability * n.power * light_bottom_area_scale(x)
                  + light_mis_balance(1.0, 2.0) + light_mis_power(0.0, 1.0) + select(0.0, 1.0, met && light_bottom_keeps_angles(x));
          }
 ",

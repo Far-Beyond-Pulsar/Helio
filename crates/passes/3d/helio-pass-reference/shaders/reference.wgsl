@@ -182,9 +182,9 @@ fn add(path: ptr<function, Path>, c: vec3<f32>, depth: u32) {
 // The camera's rays: a path a pixel of this frame's window, from the eye
 // through a uniformly jittered point of the pixel. Every ray leaves the eye
 // (the stream's one run).
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn reference_camera(@builtin(global_invocation_id) id: vec3<u32>) {
-    let p = id.x;
+    let p = ray_stream_row(id);
     if p >= frame.info.x { return; }
     let pixel = (frame.size.w + p) % frame.size.z;
     let xy = vec2<f32>(f32(pixel % frame.size.x), f32(pixel / frame.size.x));
@@ -203,14 +203,15 @@ fn reference_camera(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // The density questions about a stage's hits (past the camera's): each
 // row's path's last light query, about the row (`densities[r]` answers it).
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn reference_ask(@builtin(global_invocation_id) id: vec3<u32>) {
-    let r = id.x;
+    let r = ray_stream_row(id);
     let count = atomicLoad(&cur_header[3]);
     if r == 0u {
-        atomicStore(&pdf_header[0], (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
-        atomicStore(&pdf_header[1], 1u);
-        atomicStore(&pdf_header[2], 1u);
+        let pdf_header_groups = ray_stream_groups(count);
+        atomicStore(&pdf_header[0], pdf_header_groups.x);
+        atomicStore(&pdf_header[1], pdf_header_groups.y);
+        atomicStore(&pdf_header[2], pdf_header_groups.z);
         atomicStore(&pdf_header[3], count);
     }
     if r >= count { return; }
@@ -223,14 +224,14 @@ fn reference_ask(@builtin(global_invocation_id) id: vec3<u32>) {
 // technique of the point the ray left, a light query a hit, and the BSDF's
 // sample for the next ray (Russian roulette from depth `frame.sky.w`),
 // compacted into the next stage's stream.
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     if li == 0u {
         atomicStore(&w_count[0], 0u);
         atomicStore(&w_count[1], 0u);
     }
     workgroupBarrier();
-    let r = id.x;
+    let r = ray_stream_row(id);
     let depth = stage.x;
     let live = r < atomicLoad(&cur_header[3]);
     var path: Path;
@@ -352,24 +353,26 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
 @compute @workgroup_size(1)
 fn reference_shade_headers() {
     let next = atomicLoad(&next_header[3]);
-    atomicStore(&next_header[0], (next + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
-    atomicStore(&next_header[1], 1u);
-    atomicStore(&next_header[2], 1u);
+    let next_header_groups = ray_stream_groups(next);
+    atomicStore(&next_header[0], next_header_groups.x);
+    atomicStore(&next_header[1], next_header_groups.y);
+    atomicStore(&next_header[2], next_header_groups.z);
     let queries = atomicLoad(&batch_header[3]);
-    atomicStore(&batch_header[0], (queries + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
-    atomicStore(&batch_header[1], 1u);
-    atomicStore(&batch_header[2], 1u);
+    let batch_header_groups = ray_stream_groups(queries);
+    atomicStore(&batch_header[0], batch_header_groups.x);
+    atomicStore(&batch_header[1], batch_header_groups.y);
+    atomicStore(&batch_header[2], batch_header_groups.z);
     atomicAdd(&stats[REFERENCE_STAT], next);
 }
 
 // Each light sample's light off its hit, weighted against the BSDF's
 // sample of its direction, waiting on a shadow ray toward the light, a
 // workgroup's rows together.
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     if li == 0u { atomicStore(&w_count[0], 0u); }
     workgroupBarrier();
-    let q = id.x;
+    let q = ray_stream_row(id);
     var want = false;
     var shadow: SceneRay;
     // The shadow row's question: the light sampled and the surface left.
@@ -432,17 +435,18 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
 @compute @workgroup_size(1)
 fn reference_shadow_header() {
     let count = atomicLoad(&shadow_header[3]);
-    atomicStore(&shadow_header[0], (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
-    atomicStore(&shadow_header[1], 1u);
-    atomicStore(&shadow_header[2], 1u);
+    let shadow_header_groups = ray_stream_groups(count);
+    atomicStore(&shadow_header[0], shadow_header_groups.x);
+    atomicStore(&shadow_header[1], shadow_header_groups.y);
+    atomicStore(&shadow_header[2], shadow_header_groups.z);
     atomicAdd(&stats[REFERENCE_STAT], count);
 }
 
 // What each shadow ray let through of its light (a path has one at most a
 // stage).
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn reference_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
-    let n = id.x;
+    let n = ray_stream_row(id);
     if n >= atomicLoad(&shadow_header[3]) { return; }
     let c = pending[n];
     let p = c.w;
@@ -454,9 +458,9 @@ fn reference_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
 // The frame's paths into the image: each pixel's sum and its count of
 // paths, in 32-bit floats. A path that came back not finite (a fault
 // upstream) is counted as no light, so one cannot erase a pixel's sum.
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn reference_accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
-    let p = id.x;
+    let p = ray_stream_row(id);
     if p >= frame.info.x { return; }
     let path = paths[p];
     let finite = all(abs(path.radiance) < vec3<f32>(3e38)) && all(abs(path.diffuse) < vec3<f32>(3e38));

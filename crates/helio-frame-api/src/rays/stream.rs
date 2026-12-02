@@ -80,6 +80,26 @@ pub const SURFACE_SNIPPET: ShaderSnippet =
 /// dispatch for workgroups this size (`RAY_STREAM_GROUP` in WGSL).
 pub const GROUP: u32 = 64;
 
+/// Workgroups a dispatch over rows lays along x before it wraps into y
+/// (`RAY_STREAM_ROW_GROUPS` in WGSL): a dispatch's x is at most 65,535
+/// groups, so a stream or a light batch of more than 4,194,240 rows needs a
+/// second dimension. Every kernel over a stream's or a batch's rows reads its
+/// row through `ray_stream_row(global_invocation_id)`.
+pub const ROW_GROUPS: u32 = 32768;
+
+/// The dispatch over `count` rows of [`GROUP`]-wide workgroups whose kernel
+/// reads its row by `ray_stream_row` (`ray_stream_groups` in WGSL): what a
+/// [`StreamHeader`] holds, and what a pass dispatching directly over rows
+/// passes.
+pub fn groups(count: u32) -> [u32; 3] {
+    let groups = count.div_ceil(GROUP);
+    [
+        groups.min(ROW_GROUPS),
+        groups.div_ceil(ROW_GROUPS).max(1),
+        1,
+    ]
+}
+
 /// TLAS instance and ray mask bit: casters that never move.
 pub const MASK_STATIC: u8 = 1;
 /// TLAS instance and ray mask bit: casters that may move.
@@ -96,7 +116,7 @@ pub const MAX_TRACERS: usize = 15;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct StreamHeader {
-    /// `[ceil(count / GROUP), 1, 1]`.
+    /// [`groups`]`(count)`.
     pub groups: [u32; 3],
     pub count: u32,
 }
@@ -106,7 +126,7 @@ impl StreamHeader {
 
     pub fn of(count: u32) -> Self {
         Self {
-            groups: [count.div_ceil(GROUP), 1, 1],
+            groups: groups(count),
             count,
         }
     }

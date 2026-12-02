@@ -10474,3 +10474,148 @@ two-sided surface's light from behind is in the targets (`bsdf_eval`) but in
 no signal yet; pixels drawn through a remap (portals) are treated as any
 pixel. The regression gate's images cannot move: the pass is off and has no
 reader.
+
+#### Piece 3b: streams past 65,535 groups, and light evaluation a kernel can call
+
+Helio and the lights, meshes, GI and voxel plugins on `render/r6-s6`.
+
+**Fault 1, built: a dispatch over rows wraps into y.** `StreamHeader::of`
+and the WGSL `ray_stream_groups(count)` (`helio_frame_api::rays::stream`,
+`ray_stream.wgsl`) are the one dispatch over rows: `[min(g, ROW_GROUPS),
+ceil(g / ROW_GROUPS), 1]` for `g = ceil(count / 64)`, `ROW_GROUPS` 32,768
+(`RAY_STREAM_ROW_GROUPS`), so a row of y is a fixed 2,097,152 rows; and
+`ray_stream_row(global_invocation_id)` is the one row index (`id.y * 2^21 +
+id.x`), the count check as before. `stream::groups(n)` is the same dispatch
+for a pass that dispatches directly over a stream's rows. Moved onto them:
+every kernel dispatched over a stream's or a light batch's rows (the tree's
+choice; the lights' evaluation and tracer; the meshes' trace, hit bins, hit
+surfaces and emitters' draw, finish and density; the voxel tracer's six;
+GI's gather hits and shadow; the reference's six over its paths; the voxel
+example's compare; the test tracers and samplers), and every header written
+on the GPU (GI's cache, gather and light, the reference's three, the voxel
+example's) now stores `ray_stream_groups`. The meshes' hit bins had their
+own copy of the wrap (`HIT_ROW_GROUPS`, 32,768): deleted, the bins'
+arguments are `ray_stream_groups` of a bin's count. Kernels over their own
+domain (pixels in 8 x 8 groups, probes, cache cells, records, a shape's bake
+points: each bounded by its own capacity) keep their dispatch. The last
+partial row of y runs up to 32,767 workgroups that return at the count
+check (a fixed row width costs that; `num_workgroups` would avoid it at the
+price of a builtin every kernel reads).
+
+A baseline WebGPU device binds at most 128 MiB a storage buffer, which a
+32-byte row reaches at 4,194,304 rows: past the old dispatch limit a batch
+needs the adapter's limits, which the engine's device asks for
+(`helio::renderer::config`); the tests below ask for them too.
+
+*Verified* (release, RTX 3060, under the GPU lock): a light batch of
+4,195,304 rows (three rows of y, the last partly filled) answered whole by
+the tree's choice and the lights' evaluation (`sampler_gpu`
+`a_batch_past_the_widest_dispatch_is_answered_whole`, every row found), a
+nearest-hit stream of as many rays answered whole by the meshes' trace, hit
+bins and surfaces (`mesh_rays_gpu`
+`a_stream_past_the_widest_dispatch_is_answered_whole`, every row's hit and
+surface at the quad); `frame_api` 14 (the dispatch's wrap against the Rust
+and every row covered: `a_dispatch_covers_its_rows_past_the_widest_x`),
+`sampler_gpu` 7, `light_rays_gpu` 2, the sampler's lib 2, `light_tree` 2,
+`reference` 3, `mesh_rays_gpu` 22, the meshes' lib 8, GI's lib 23,
+`pixel_gather` 7, the voxel's `wgsl` 2 and `chunks` 65; `absent_plugins` 1,
+now waiting for a frame that starts and ends with no pipeline compile in
+flight (`helio_core::compile::in_flight`) instead of six frames;
+`one_owner`, the layer gate (0 new), clippy on the touched crates (nothing
+on a changed line; `installed_plugins`' tests carry disallowed-method
+errors in lines this piece does not touch). Not run for this part: the
+regression gate (no image can move: every changed kernel computes the same
+row for the same row count below 4,194,240), `probes`, `radiance_cache`,
+`reflections`, `direct_gpu`.
+
+**Fault 2, the design (from the code; to build).**
+
+*What exists.* A sampler's evaluation is a pass a batch:
+`LightEvaluatePass` (lights: `sampler_evaluate.wgsl`, binding the light
+list, the sky frame, the IES array and its sampler, the sun's transmittance
+map and frame, and a uniform with the eye) and `EmitterEvaluatePass`
+(meshes: `emitter_draw` writes a private stream of the drawn points,
+`MeshHitSurfaces` shades them, `emitter_finish` divides; it binds the
+emitter and shape tables, the bottom trees' infos, nodes and leaves, the
+vertices and indices, the triangles' records, and the frame's tree). The
+tree's choice is a third pass (`LightChoosePass`). Snippets are
+`ShaderSnippet { marker, source: &'static str }` that `resolve_with`
+prepends when a kernel's own text names the marker; layouts are hand-written
+and checked against the kernel by `reflect_entry`.
+
+*How a sampler declares its evaluation.* `LightSampler` gains
+`evaluation: SamplerEvaluation`:
+
+- `prefix`: its functions are `<prefix>_draw(q: LightQuery, local: u32) ->
+  LightDraw`, `<prefix>_at(q, local, point: u32) -> LightDraw` and
+  `<prefix>_density(q, local, point) -> f32`. `LightDraw` (frame-owned,
+  `light_samples.wgsl`) is a sampler's answer before the tree's probability:
+  radiance (a draw: over the point's density; "at": in the light's measure,
+  as `light_sample_at` takes it today), direction, distance, the point's
+  solid-angle density on the light (0: a delta light) and the point's word.
+- `source`: those functions' WGSL, with no binding declared, and
+  `snippets`: the snippets it reads (`light_list`, `light_shapes`, `frame_sky`,
+  `sun_transmittance`; `mesh_ray_rows`, `frame_light_bottom`).
+- `bindings`: each binding as a name, its WGSL declaration after `var` and
+  its `wgpu::BindingType` (the emitters' table form, checked the same way by
+  `reflect_entry` against the composed source).
+- `binder`: made once a graph, it states the graph resources and scene
+  buffers its bindings read (so a consumer pass reads them), writes its
+  uniforms in `prepare`, and gives its entries in `execute` (`None`: nothing
+  of its kind this frame; the frame then binds its stand-ins and the
+  dispatch never calls into it, since the tree holds none of its records).
+
+*How the frame composes it.* `light_samples::evaluation(env)`, once a
+graph (`env.shared`), over the supported samplers: one bind group layout,
+the tree's three bindings at 0..3, a frame uniform at 3 (the eye: the lights
+read it today through their own uniform), then each sampler's bindings in
+registration order (binding numbers the frame assigns); the composed
+snippet `//!use frame_light_evaluate`, for the bind group number the
+consumer gives (`snippet(group)`: WGSL needs the number in the attribute):
+the declarations, each sampler's `source`, and the frame's
+`light_evaluate_draw(q, light)`, `light_evaluate_at(q, light, point)`,
+`light_evaluate_density(q, light, point)` switching on `light_id_sampler`
+to the sampler's functions, and `light_evaluate_sample(q) -> LightSample`
+(the tree's choice, or an "at" query's probability, then the draw or "at"
+answer: what a batch row holds). A sampler absent from the project or
+unsupported here is absent from the text and the layout. The composed text
+is interned once a graph (as the frame interns resource names), so it is a
+`ShaderSnippet` like any other; the snippets it reads are added to the
+consumer's resolve by `evaluation.resolve(source, own)` (WGSL's module
+scope has no order, so only the set matters). A consumer binds
+`evaluation.bind_group(ctx)` at its group and lists `evaluation.reads()`.
+With no sampler, `light_samples::sampled` is 0 and a consumer builds nothing,
+as today.
+
+*Limits.* One group a pipeline for the evaluation; the direct pass uses
+three of its own at most, so four, WebGPU's baseline. Storage buffers in
+the composed group: the tree 3, the lights 1, the emitters 9 (tables 3, the
+bottom trees' infos, nodes and leaves, vertices, indices, triangles'
+records). Without ray queries the emitters are unsupported (they have no
+occluders), so a baseline device's group holds 4 storage buffers of its 8 a
+stage, 2 textures and a sampler; a device with ray queries reports far
+more than the 13 plus a consumer's own. The frame checks the composed
+group plus the consumer's against `device.limits()` when the consumer's
+pipeline is built and fails the graph with the counts, never at dispatch.
+
+*The batch form* is the tree crate's one pass over the snippet: a row's
+`light_evaluate_sample(q)`, replacing `LightChoosePass`,
+`LightEvaluatePass` and the emitters' draw and finish. Its readers (GI, the
+reference) are unchanged. A sampler may add a **resolve** over the batch's
+rows that name it: the emitters' exact emission. In a kernel an emitter's
+evaluation shades by its triangle's mean emission (its record's power over
+its area: what the tree already weighs it by), a valid resampling target
+wherever the emission is positive; the batch form's resolve then traces
+each drawn point as a hit of the private stream, as `emitter_draw` does now,
+and scales the row by the exact emission over the mean, so GI and the
+reference keep exact samples.
+
+*The direct pass on it.* Candidates, the temporal and spatial targets and
+the pair weights call `light_tree_choose` and `light_evaluate_*` in its own
+kernels; the batches `direct_a`, `direct_b` and `direct_c` are deleted;
+what leaves a kernel as rows is its occlusion rays (`direct_visibility`,
+`direct_spatial`) and one "at" row a traced pixel for the sample it keeps,
+answered by the batch form (the exact emission), which the shade uses.
+Memory a traced pixel at k = 2: 72 (reservoirs) + 96 (picks, texels,
+neighbours) + 6 x 48 (rays) + 64 (the exact row) = 520 bytes, against 1,512
+at C = 8, and the same at every C.

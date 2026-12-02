@@ -131,7 +131,8 @@ impl RenderPass for ReferenceStage {
         // (a buffer bound for writing is not an indirect argument in the
         // same dispatch).
         pass.set_pipeline(kernel);
-        pass.dispatch_workgroups(state.paths.div_ceil(64), 1, 1);
+        let [x, y, z] = helio_frame_api::rays::stream::groups(state.paths);
+        pass.dispatch_workgroups(x, y, z);
         drop(pass);
         // The counts' dispatches in a pass of their own: they read what
         // every workgroup of the step counted.
@@ -186,7 +187,8 @@ impl RenderPass for ReferenceAccumulate {
         });
         pass.set_bind_group(0, Some(&group), &[]);
         pass.set_pipeline(&shared.kernels.accumulate);
-        pass.dispatch_workgroups(state.paths.div_ceil(64), 1, 1);
+        let [x, y, z] = helio_frame_api::rays::stream::groups(state.paths);
+        pass.dispatch_workgroups(x, y, z);
         Ok(())
     }
 }

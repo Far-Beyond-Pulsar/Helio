@@ -23,8 +23,9 @@
 
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn choose(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= header.count { return; }
-    let q = queries[id.x];
+    let row = ray_stream_row(id);
+    if row >= header.count { return; }
+    let q = queries[row];
     if light_query_is_at(q) {
         let light = light_query_at_light(q);
         let sampler = light_id_sampler(light);
@@ -35,10 +36,10 @@ fn choose(@builtin(global_invocation_id) id: vec3<u32>) {
         // or an id past its slots, lands on another's).
         let leaf = light_tree_leaves[record];
         if leaf == LIGHT_TREE_NONE || light_tree_nodes[leaf].first != light { return; }
-        samples[id.x] = LightSample(vec3<f32>(0.0), 0.0, 0u, light_tree_probability(q, record), record, light);
+        samples[row] = LightSample(vec3<f32>(0.0), 0.0, 0u, light_tree_probability(q, record), record, light);
         return;
     }
     let c = light_tree_choose(q);
     if c.light == 0u { return; }
-    samples[id.x] = LightSample(vec3<f32>(0.0), 0.0, 0u, c.probability, c.record, c.light);
+    samples[row] = LightSample(vec3<f32>(0.0), 0.0, 0u, c.probability, c.record, c.light);
 }

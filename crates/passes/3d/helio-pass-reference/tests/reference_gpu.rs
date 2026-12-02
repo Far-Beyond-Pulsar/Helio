@@ -110,10 +110,11 @@ struct Scene { lo: vec4<f32>, hi: vec4<f32>, albedo: vec4<f32>, emission: vec4<f
 // x: the tracer's id, y: 1 for an occlusion stream.
 @group(0) @binding(5) var<uniform> info: vec4<u32>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= header.count { return; }
-    let ray = rays[id.x];
+    let row = ray_stream_row(id);
+    if row >= header.count { return; }
+    let ray = rays[row];
     if ray.t_max <= 0.0 { return; }
     var t = -1.0;
     var n = vec3<f32>(0.0, 1.0, 0.0);
@@ -128,16 +129,16 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     } else if ray.dir.y < 0.0 && ray.origin.y > scene.lo.y {
         t = (scene.lo.y - ray.origin.y) / ray.dir.y;
     }
-    if t <= 0.0 || t >= scene_hit_reach(ray, hits[id.x]) { return; }
+    if t <= 0.0 || t >= scene_hit_reach(ray, hits[row]) { return; }
     if info.y == 1u {
-        hits[id.x] = scene_occlusion(hits[id.x], vec3<f32>(0.0));
+        hits[row] = scene_occlusion(hits[row], vec3<f32>(0.0));
         return;
     }
-    hits[id.x] = scene_nearest(info.x, t, false, 0u, 0u, 0u);
+    hits[row] = scene_nearest(info.x, t, false, 0u, 0u, 0u);
     // Pure Lambert: no specular reflectance at all (F0 0, so F90 0 too).
     var s = surface_data(scene.albedo.rgb, n, 1.0, 0.0, scene.emission.rgb);
     s.specular_f0 = vec3<f32>(0.0);
-    surfaces[id.x] = scene_surface_pack(s, n);
+    surfaces[row] = scene_surface_pack(s, n);
 }
 "#;
 
@@ -155,20 +156,21 @@ struct Scene { lo: vec4<f32>, hi: vec4<f32>, albedo: vec4<f32>, emission: vec4<f
 @group(0) @binding(3) var<uniform> scene: Scene;
 @group(0) @binding(4) var<uniform> info: vec4<u32>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAY_STREAM_GROUP)
 fn evaluate(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= header.count { return; }
-    let chosen = samples[id.x];
+    let row = ray_stream_row(id);
+    if row >= header.count { return; }
+    let chosen = samples[row];
     if light_id_sampler(chosen.light) != info.x { return; }
-    let q = queries[id.x];
+    let q = queries[row];
     if light_id_local(chosen.light) == 0u {
         let to_light = scene.point.xyz - q.position;
         let d = length(to_light);
         let x = d / scene.range.x;
         let point = scene.point.w * max(0.0, 1.0 - x * x * x * x) / (d * d);
-        samples[id.x] = light_sample_of(chosen.light, chosen.pdf, vec3<f32>(point), to_light / d, d, 0.0, 0u);
+        samples[row] = light_sample_of(chosen.light, chosen.pdf, vec3<f32>(point), to_light / d, d, 0.0, 0u);
     } else {
-        samples[id.x] = light_sample_of(chosen.light, chosen.pdf, vec3<f32>(scene.sun.w), scene.sun.xyz, LIGHT_SAMPLE_FAR, 0.0, 0u);
+        samples[row] = light_sample_of(chosen.light, chosen.pdf, vec3<f32>(scene.sun.w), scene.sun.xyz, LIGHT_SAMPLE_FAR, 0.0, 0u);
     }
 }
 "#;
