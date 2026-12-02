@@ -9664,8 +9664,9 @@ note below (piece 1), the frame's reservoir snippet with GI's gather on it
 first part of piece 3, "Built: the light-point contract" at the end), then
 the two things the contract left unsure, the projection's tests and piece
 3's design from the code ("Settled before piece 3", "Piece 3 designed from
-the code"). Not built: the direct pass, the infinite lights, the composite,
-the reference's additions (pieces 3-5, 7).
+the code"), then the direct pass itself, off by default until the batch
+contract's dispatch is settled ("Built: piece 3"). Not built: the infinite
+lights, the composite, the reference's additions (pieces 4, 5, 7).
 
 #### The design note, from the code
 
@@ -10292,3 +10293,184 @@ reservoir) and only noisier. The pass is a member only where
 `light_samples::sampled` is nonzero and the history is published; it has
 no reader before piece 5's composite, so piece 3's tests read its estimate
 (the undenoised signal) directly.
+
+#### Built: piece 3, the direct pass (off by default: see Found)
+
+Helio and the lights, meshes and GI plugins on `render/r6-s6`.
+
+- **The pass** (`lights/feature/direct`, `helio-pass-light-direct`, feature
+  `helio.lights.direct`, node `helio.pass.lights_direct` at
+  `Slot::LightingInputs` 1, the primary view): `shaders/direct.wgsl`, five
+  graph passes sharing one state (`DirectCandidates`, `DirectPick`,
+  `DirectReuse`, `DirectSpatialRays`, `DirectShade`), the frame's answers
+  between them: light batch `direct_a` (`C` draws and the previous
+  reservoir's sample "at" this receiver and "at" its own), the tree's
+  choice and every sampler; the pick (RIS over the draws, target
+  `lum(bsdf_eval * radiance)`), the occlusion stream `direct_visibility` (to
+  the kept candidate, to the previous sample) and batch `direct_b` (the kept
+  candidate "at" here and "at" the previous receiver), the tracers and the
+  samplers; temporal reuse (two domains, the frame's pairwise weights),
+  kept as next frame's reservoir, then the spatial neighbours (GI's disc of
+  3 texels, the surface stops and `surface_stops_seen`) and batch
+  `direct_c` (`2k` rows); the stream `direct_spatial` (`2k` rays); the
+  spatial combine and the signals. It names no kind and reads only frame
+  contracts. Reservoir: 36 bytes as decided (light, point, `W` in the
+  light's measure, the target it was taken against, M in 16ths with the
+  luminance at its receiver as a half, the receiver from the eye, normal
+  8:8 and a surface flag).
+- **Settings**: the lights' api `DIRECT` group (`helio_settings`), host
+  group registered by the plugin, mapped by `configure_renderer`:
+  `enabled` (off), `candidates` 4/8/16 (8), `reuse` (on), `neighbours` 0-4
+  (2), `history` (the M cap, 8), `block` 1/4/16 (1).
+  `DirectSettings::with_choices` takes a run's choices; `light_benchmark`
+  and the GI examples read `HELIO_DIRECT_<KEY>` (`HELIO_DIRECT_ENABLED=1`).
+- **The frame**: `LightSampler::content` (whether the scene holds any of a
+  sampler's lights: the lights' `holds_rows(LIGHT_LIST)`, the emitters'
+  `has_emitters`) and `light_samples::content`, which the first stage's
+  membership takes; every later stage, and the samplers' and tracers'
+  passes for its batches and streams, sit under a member gate on it, so the
+  pass is dormant with no light and absent without a sampler.
+  `bsdf_eval_specular` (the BSDF's specular lobe alone; `bsdf_eval_prepared`
+  calls the same `bsdf_specular_lobe`).
+- **The signals**: diffuse as `Signal::irradiance("direct_diffuse")` with a
+  confidence (`a W cos_i bsdf_diffuse_light_share` along the light's
+  direction: demodulated by `bsdf_diffuse_reflectance / pi`); specular in
+  `Signal::radiance("direct_specular")`'s textures in the decided form (b):
+  input 0 the estimate over the pixel's own lobe (`bsdf_eval_specular a W`)
+  over the lobe's split-sum albedo (`bsdf_reflected(bsdf_albedo(...))`) and
+  the light's distance; input 1 the light's direction and the confidence.
+  `denoise::filter` is not called: nothing reads them before piece 5, and
+  the radiance kind's second form (neighbours weighted by how alike the
+  lobes are) is piece 5's first item, not built.
+- **The M cap: 8**, GI's argument (`gather.rs` `M_CAP`): a kept sample lives
+  about M + 1 frames, so the denoiser's 32 frames rest on at least 32 / (M +
+  1) independent samples; part 5's "20 times the candidates" in GI's units
+  (M one a frame) would keep one sample for up to 160 frames.
+- **Random numbers**: `frame_hash` of the texel, frame and dimension, not the
+  frame's blue-noise masks part 5 names: `C` candidates resampled into one
+  do not carry a mask's stratification through the choice; whether masks
+  help the denoised image is piece 5's to measure.
+
+**Found.**
+
+1. *Pairwise MIS without visibility is biased under visibility reuse.*
+   Part 5 says pairwise MIS keeps the spatial combine unbiased "without a ray
+   a neighbour". A neighbour's reservoir only holds samples its receiver
+   sees (visibility before reuse), so a canonical pair weight that counts the
+   neighbour's unshadowed target gives the neighbour a share of samples it
+   cannot produce: dark where a neighbour's receiver is shadowed from a
+   point this one sees (the fault "Settled before piece 3" found in GI's
+   reuse). Built instead: every target in the weights carries the
+   visibility from its receiver, `V(x_i, y_c)` and `V(x, y_i)` traced (`2k`
+   rays, the stream `direct_spatial`); the chosen sample's visibility is then
+   known and no final ray is traced (RTXDI's ray-traced bias correction).
+   With pairwise MIS a neighbour's own sample's weight involves only its
+   pair, so the `k` rays to `y_i` from here also serve the estimate.
+2. *The previous receiver's surface is not in the frame.* The temporal
+   pair's weight needs the previous domain's target at this frame's
+   candidate; the frame keeps the previous depth and normal, not the
+   material. Built: the previous domain's target function is this pixel's
+   surface at the previous receiver's point, normal and view (from the
+   previous eye), used alike for both samples of the pair, so the weights
+   still sum to one; its visibility is taken as this receiver's (the same
+   place within a block's reach, GI's rejection).
+3. *A light batch of more than 65,535 workgroups is not dispatched.* The
+   batches' and streams' headers put every group in x (`StreamHeader::of`:
+   `[ceil(n / 64), 1, 1]`), and an indirect dispatch's x is at most 65,535:
+   4,194,240 rows. Batch A at 1280x720 every pixel is 921,600 x (C + 2)
+   rows (5.5 M at C = 4, 9.2 M at C = 8), so its tree choice and evaluation
+   are an invalid dispatch: the profile's `LightChoose` reads 0.3 ms at C = 8
+   and 16 (that round not run) and 108 / 294 / 878 ms at C = 4 for 1k / 10k
+   / 50k lights (undefined behaviour). The tests (48 x 48 traced) are far
+   under the limit. Any consumer of the contract meets it past 4 M rows (a
+   1080p frame's two rays a pixel); the contract's header must wrap groups
+   into y (every kernel reading row `id.x + id.y * 65535 * 64`, the tracers'
+   and samplers' too), or a consumer slices its batches. This is why the pass
+   is off by default: the contract's form is decided first (piece 4 or 5,
+   before the composite reads the pass).
+4. *Memory and bandwidth are the batches', not the reservoirs'.* A traced
+   pixel holds two reservoirs (72 bytes) and its picks, texels and
+   neighbours (96), but each light row costs 64 bytes (a query and a
+   sample: `(C + 2 + 2 + 2k) x 64`) and each ray 48 (`(2 + 2k) x 48`):
+   1,256 / 1,512 / 2,024 bytes a traced pixel at C = 4 / 8 / 16 (k = 2),
+   1.4 GB at 1280x720 every pixel at C = 8, 3.1 GB at 1080p. The stages
+   that write rows are bandwidth bound: `Direct: candidates` 1.9 / 3.1 / 5.4
+   ms for C = 4 / 8 / 16, the same in every scene and at every light count.
+   The AAA shape draws and resamples the candidates in one kernel (RTXDI's
+   initial sampling evaluates its light types in place), which this contract
+   cannot do since the samplers own their lights' code: a sampler's
+   evaluation as a snippet a consumer kernel includes, or a batch processed
+   in slices resampled as they come, is the decision before the trace
+   block's default (piece 4 or 5).
+
+**Tests** (release, RTX 3060, the machine shared). `direct_gpu`: a 64 x 64
+mesh scene (48 x 48 traced: the renderer's internal resolution), floor,
+occluder, a rect light, a sphere light, a point light and a glowing box;
+the meshes' tracer and emitter sampler (ray queries):
+
+- `the_reused_estimate_is_the_plain_one`: 4 x 4 tiles, diffuse and specular,
+  the reused estimate (1,024 frames in batches of 64, after 64 frames that
+  fill the history) against the estimate without reuse (256 independent
+  frames) within five standard errors of the difference plus the half
+  floats' rounding: every tile passes (tile 5 diffuse 4.18597 +- 0.00527
+  against 4.18637 +- 0.00612; tile 9 specular 1.92642 +- 0.01686 against
+  1.94130 +- 0.01181). The estimate without reuse is this frame's resampled
+  candidate from its draws alone (no "at" row), an estimator the samplers'
+  tests check against the sum over every light; the reuse goes through
+  every "at" row and both streams.
+- `a_light_switched_off_leaves_no_light`: 1,960 of 1,960 reservoirs naming
+  the light read it gone (confidence 0) the frame it happens; after the
+  history's 8 frames every signal is 0.
+- `a_moved_light_s_reservoirs_follow_it`: the frame after the move 1,960 of
+  1,960 reservoirs keep more than that frame's worth; then every tile
+  matches the estimate without reuse at the new place.
+- The pass's lib (the shader validates, the rows' sizes), the lights api's
+  lib 5, `sampler_gpu` 6, `light_rays_gpu` 2, the sampler's lib 2,
+  `light_tree` 2, `reference` 3, `frame_api` 13, `mesh_rays_gpu` 21,
+  `lights_plugin` 4, `plugin_pass_lists` 1 (the pass's stages dormant with
+  no light); `one_owner`, Helio's layer gate, clippy on the touched crates
+  (nothing on a changed line), fmt on every touched file (`installed_plugins`
+  reports `runtime_render_parity.rs`, not touched here).
+- `mesh_rays_gpu` `a_hit_s_surface_is_the_g_buffer_s_at_the_same_pixel`
+  failed once (one hit bin of two): it rendered four frames and took every
+  hit program asked for as bound by then; the pass joining on its first frame
+  with content moved when the hits are first seen. It now renders until two
+  frames in a row have no program compiling and none newly seen (a
+  readiness signal), and passes.
+- `absent_plugins` failed once (the unlit cube read 0 0 0 after six frames).
+  Without the lights plugin its graph holds nothing of this piece (no direct
+  feature; the emitters' `content` closure is read by the direct pass
+  alone); its wait is six frames while pipelines compile off the frame.
+  Reported, not changed.
+
+**Stage profile** (GPU ms, medians from frame 60, 1280x720 every pixel, k =
+2, `HELIO_DIRECT_ENABLED=1`; `LightChoose` and `LightEvaluate` are one entry
+a name in the timing snapshot, so the three rounds are not told apart, and
+batch A's round did not run: Found 3):
+
+| run | candidates | pick | temporal | spatial rows | spatial rays | shade | rays V1 | rays V2 | LightChoose | LightEvaluate |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1k, C 4 | 2.07 | 1.00 | 0.54 | 0.93 | 1.60 | 0.73 | 0.12 | 0.22 | 107.75 | 0.73 |
+| 1k, C 8 | 3.06 | 1.10 | 0.53 | 1.15 | 1.58 | 0.71 | 0.11 | 0.21 | 0.34 | 0.34 |
+| 1k, C 16 | 5.43 | 1.48 | 0.53 | 1.16 | 1.56 | 0.79 | 0.11 | 0.21 | 0.28 | 0.34 |
+| 10k, C 8 | 3.06 | 1.10 | 0.53 | 1.15 | 1.58 | 0.71 | 0.11 | 0.21 | 0.34 | 0.34 |
+| 50k, C 8 | 3.06 | 1.10 | 0.53 | 1.15 | 1.58 | 0.71 | 0.11 | 0.21 | 0.34 | 0.36 |
+| 50k, C 16 | 5.44 | 1.49 | 0.53 | 1.16 | 1.57 | 0.77 | 0.11 | 0.21 | 0.28 | 0.36 |
+| cathedral, C 4 | 1.89 | 1.04 | 0.68 | 1.13 | 1.60 | 0.99 | 0.20 | 0.31 | 6.23 | 1.47 |
+| cathedral, C 8 | 3.07 | 1.05 | 0.42 | 1.11 | 1.58 | 0.78 | 0.11 | 0.20 | 0.40 | 0.34 |
+| cathedral, C 16 | 5.44 | 1.58 | 0.38 | 1.11 | 1.58 | 0.59 | 0.05 | 0.20 | 0.40 | 0.19 |
+
+The pass's own stages do not move with the number of lights (O(log N) a
+choice); they are bound by the rows they write. The emitters'
+exact-emission share and the spherical rect's double construction cannot be
+read until batch A runs (Found 3). Memory as built: Found 4.
+
+**For pieces 4 and 5.** First the batch contract's dispatch (Found 3) and the
+shape of the candidates' round (Found 4); then `enabled` on and the profile
+again (the samplers' rounds apart: one timing entry a pass name today); the
+infinite lights' budget flag in the pass's queries (piece 4); the radiance
+kind's second form and `denoise::filter` for both signals (piece 5); a thin
+two-sided surface's light from behind is in the targets (`bsdf_eval`) but in
+no signal yet; pixels drawn through a remap (portals) are treated as any
+pixel. The regression gate's images cannot move: the pass is off and has no
+reader.
