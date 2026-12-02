@@ -10619,3 +10619,16 @@ answered by the batch form (the exact emission), which the shade uses.
 Memory a traced pixel at k = 2: 72 (reservoirs) + 96 (picks, texels,
 neighbours) + 6 x 48 (rays) + 64 (the exact row) = 520 bytes, against 1,512
 at C = 8, and the same at every C.
+
+*Not built yet (the next agent's):* all of fault 2 above (the frame's
+composition and its test against the batch form for every shape and an
+emitter, the lights' and emitters' snippets, the tree crate's one batch
+pass, the emitters' resolve, the deletion of `LightChoosePass`,
+`LightEvaluatePass` and `emitter_draw`/`emitter_finish`, the direct pass's
+kernels on the snippet); the direct pass stays off by default until then
+(fault 1 no longer stops it: its batch A at 1280 x 720 every pixel, 9.2 M
+rows at C = 8, is now dispatched, but costs Found 4's memory); the stage
+profile again and the regression gate. Before building the composition,
+check that naga accepts the composed group's declarations at the group
+number a consumer gives (the plan is a literal written into the text, not a
+WGSL constant in the attribute).
