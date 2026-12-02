@@ -9630,9 +9630,23 @@ Two things this left open, neither read yet:
   stays false at that pose is the terrain's to read (step 8b); the case
   keeps the long wait until then.
 - `voxel_flight_moon` read 2.0 speckles against 0.14 +- 1.29 in step 5's
-  gate run and passed in the integration's. voxel_flight holds its frames
-  after its own settle; whether its hold has the form the tour's had is not
-  read.
+  gate run and passed in the integration's. Read in step 5b: voxel_flight's
+  hold had the tour's form (the Moon settled at frames 613, 675 and 1,399 in
+  three runs) and now starts at a fixed frame (its note). Its margin is thin
+  (a settle at 1,399 against a hold from 2,000): a run that settles later
+  ends with exit code 3, which says so; the frame is raised when the
+  integration next builds.
+- `voxel_editor_planet` read its indirect at 1.002 against 1.000 +- 0.002 in
+  two branches with different changes (step 6 after its HLFS deletion, step
+  5b before its re-record). Read from the harness
+  (`voxel_editor_harness.rs`, `settle`): under `still` it captures the first
+  frame at which the editor goes idle, and the frame at which a view goes
+  idle follows the workers' wall clock: the third harness of this form. Its
+  doc comment says "two runs capture the same frames", which holds for the
+  frame step, not for the frame index. Not fixed yet: the editor stops
+  rendering when idle, so a capture at a fixed frame needs the harness to
+  keep the viewport rendering until that frame (the integration's, with the
+  editor check of step 11).
 
 **A test that counted frames.** `appearance_edit_is_visible_in_one_frame_without_rebuilding_residency`
 (voxel `voxel_pass_graph`) waited at most 2,000 frames for the pass to
