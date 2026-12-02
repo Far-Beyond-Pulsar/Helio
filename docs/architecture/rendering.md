@@ -9661,9 +9661,11 @@ Pulsar-Native, Helio and the GI plugin on `render/r6-s6`, from the
 integration commit 450bfc084 (steps 0-5 and 8a). Built so far: the design
 note below (piece 1), the frame's reservoir snippet with GI's gather on it
 (piece 2), HLFS's deletion (piece 6) and the light-point contract (the
-first part of piece 3, "Built: the light-point contract" at the end). Not
-built: the direct pass, the infinite lights, the composite, the reference's
-additions (pieces 3-5, 7).
+first part of piece 3, "Built: the light-point contract" at the end), then
+the two things the contract left unsure, the projection's tests and piece
+3's design from the code ("Settled before piece 3", "Piece 3 designed from
+the code"). Not built: the direct pass, the infinite lights, the composite,
+the reference's additions (pieces 3-5, 7).
 
 #### The design note, from the code
 
@@ -10115,3 +10117,178 @@ name in `ui_level_editor/src/ai/screenshot_tool.rs` ("spline curves" in a
 tool description) is on the integration branch too (450bfc084): not this
 branch's, reported, not changed. The integration branch (step 5b) is not
 merged yet; the gate of the step merges it first.
+
+#### Settled before piece 3
+
+Helio and the lights and meshes plugins on `render/r6-s6`.
+
+- **The "at" test's bound** (`sampler_gpu`
+  `an_at_query_answers_the_drawn_point`). Read from both sides: the GPU
+  answers a draw and an "at" row at the same decoded word, so the two GPU
+  values differ by f32 rounding alone; the CPU's expected value reads the
+  light's measure (`cos_l / d^2`) at the place the *packed* direction names.
+  `pack_unit` (octahedral, 16 bits an axis) is within e = 5e-5 rad (its
+  largest error, 4.8e-5, at the octahedron's folds), so the place is within
+  `d e`, a curved shape's normal there (radius r) within `d e / r`, and the
+  cosine `n . -dir` also takes the direction's own error: its relative error
+  is at most `(d / r + 1) e / cos_l`. The earlier wording left out the `+ 1`
+  (the direction's own error); now in the test. Run once with the bound
+  removed from the check (the test records the largest miss a light and its
+  share of the derived bound, then asserts): rect 4.9e-6, sphere 9.3e-4
+  (both inside the 2e-3 rounding slack alone), the tube 0.051, every miss
+  within 0.26 of its derived bound; the sun and the point light read exactly.
+  So the first run's failure was the tube's packing near its silhouette (r =
+  8 cm, d / r about 25), as derived; the bound stays, with its derivation
+  beside it.
+- **A kernel's bindings against its layout.** naga's validator gives each
+  entry point's use of every global (`ModuleInfo::get_entry_point`), so the
+  shader tests can check it with no new mechanism: Helio's reflection gains
+  `reflect_entry(source, entry)` (`helio_core::shader::reflection`, beside
+  `reflect`: the resource globals an entry point reaches, through the
+  functions it calls), and the emitters' kernels name their bindings in one
+  table each (`Bindings`: entry, reads, writes), from which `Kernel::new`
+  makes the layout and against which `the_shaders_validate` checks
+  `reflect_entry` (equality: the uniform at 0, reads read-only, writes
+  read-write). Its first run found `emitter_density`'s layout listing the
+  stream's rays (binding 26), which the kernel never reads (it places the hit
+  by its barycentrics): removed, with the pass's fetch of them. Other
+  hand-written layouts (GI's, the lights', the voxel tracer's) are not
+  converted; each owner's next change takes the same table and check. The
+  reflection's unit test cannot run in this workspace (helio-core is not a
+  member and has dev-dependencies); its assertions ran from the scratch
+  member, and the emitters' test exercises the function.
+- **The projection's tests, written again** on the `mesh_rays_gpu` fixture
+  (running, not ignored): `the_projection_follows_edits_moves_transmission_and_removal`
+  (the full projection seen through the meshes' occlusion answers along one
+  ray: a sheet added blocks it; glass with a transmission of 1 lets all
+  through, of 0.25 a quarter; an opaque second instance of the same mesh
+  blocks and, removed, leaves the glass; a transmission of NaN and a cut-out
+  in a full projection fail the preparation and leave no ray scene to
+  publish; the mesh edited in place, the object moved and the object removed
+  each show at once) and
+  `a_mesh_that_does_not_deform_keeps_its_blas_until_marked_dynamic` (a
+  `Static` mesh edited keeps blocking and builds no BLAS; marked `Dynamic` it
+  is rebuilt and lets the ray by). What HLFS's fixture called stale frames
+  (its own one-frame publication) has no counterpart now: scene payloads
+  persist until replaced, so the property kept is that a failed preparation
+  has no TLAS to publish.
+- **The spherical rectangle built twice** in a draw: not timed yet (no
+  profile without the pass); piece 3's stage profile times it.
+- **GI's former spatial combine against the pairwise one** (piece 6's gate
+  question), from the code. Both use targets without visibility (the
+  luminance times the geometry term), and both take a neighbour whose
+  receiver passes the surface stops. A neighbour's temporal reservoir only
+  ever holds samples its own receiver saw (they come from its rays), so its
+  true density is zero where its receiver does not see a point, while its
+  MIS weight there (balance: `M_i p_i / sum M_j p_j`; pairwise: `share_i M_i
+  p_i / (M_i p_i + M_c / k p_c)`) is not. So neither weight set sums to one
+  over the domains that can produce such a sample: both lose the canonical
+  domain's share there and are biased dark where a neighbour's receiver is
+  occluded from a point this receiver sees, by different amounts (pairwise
+  caps each neighbour's take at its pair's share). The two expectations
+  therefore differ, in the same direction; a brighter image after the
+  change (`emitter_box` +1.5%) is the pairwise form losing less, which the
+  code allows and does not fix. The bias is GI's reuse's (step 7's to weigh
+  against a visibility term in the weights), not the snippet's.
+  `voxel_editor_planet`'s indirect 1.002 is not read as this: its harness
+  captures the first idle frame, whose index follows the workers' clock
+  (the coordinator's note; the integration's to fix).
+
+#### Piece 3 designed from the code (not built)
+
+What the direct pass needs, read from the contracts as built, for the agent
+who builds it. Nothing below is built.
+
+**Rounds of light rows.** Every target and MIS weight at a receiver other
+than the one a sample was drawn at needs an "at" row (the light's radiance
+toward a receiver depends on its range, cone, IES, shape and, for an
+emitter, the texel: only its sampler knows it). A frame of the pass is three
+light batches and two occlusion streams, a traced texel `i` with receiver
+`x`:
+
+1. Batch A, written by the generator: `C` drawing queries at `x`
+   (`light_query_point`, the frame's sampling texture for the numbers);
+   with a temporal reservoir found (history reprojection and the surface
+   stops, as GI's `gather_temporal`), "at" rows for its sample at `x`
+   (its target here) and at its own receiver (the confidence's comparison:
+   the same receiver, so any change is the light's).
+2. Pick: RIS over the `C` answers (resampling weight `lum(f_r cos r)`, `r`
+   the draw's radiance over the whole probability: the same number in any
+   measure), the kept candidate's occlusion ray (stream V1, origin word
+   `SCENE_ORIGIN_SURFACE`, offset `scene_surface_offset(x, w)`), and batch B:
+   "at" rows for the kept candidate at `x` (its target in the light's
+   measure, which turns `W` into that measure: a draw does not return
+   `cos_l / d^2`, so this row is needed) and at the temporal receiver (the
+   pair's weight).
+3. Temporal: the kept candidate zeroed if V1 stopped it (visibility before
+   reuse), combined with the temporal reservoir by the snippet's pairwise
+   weights (k = 1). Kept as next frame's.
+4. Spatial generator (after every texel's temporal reservoir is written):
+   `k` neighbours by the surface stops; batch C, `2k` "at" rows (each
+   neighbour's sample at `x`, this texel's sample at each neighbour's
+   receiver).
+5. Spatial combine (pairwise MIS over `k + 1` domains), the final sample's
+   visibility: V1's answer where it is this frame's candidate, else a ray
+   (stream V2). Its radiance is its "at" answer at `x` (exact: below).
+6. Signals: diffuse as irradiance (`cos a W V` with the light's direction),
+   specular (below), confidence.
+
+Rows a traced texel: `C + 2` (A), 2 (B), `2k` (C); rays 1 to 2. A light
+batch costs the tree's choice pass and every sampler's evaluation: each
+round is a chain of passes, which the stage profile must show.
+
+**Measures.** A draw's answer `r = L / (p_w P)`; an "at" answer `a = L cos_l
+/ d^2` (area), `L` (a disc), `I / d^2` (a delta); its `pdf` keeps the draw's
+solid-angle density. The kept candidate's `W` in the light's measure is
+`w_sum / (C p(y))` with `p(y) = lum(f_r cos a)` from batch B; the estimate
+`f_r cos a W` equals `f_r cos r w_sum / (C lum(f_r cos r))`, so batch B's row
+changes no estimate, only what is kept. M: one a frame for the canonical
+reservoir (GI's convention), capped (the setting, 20 times by default per
+part 5: to be argued against GI's 8 from the denoiser's 32 frames).
+
+**Targets and support.** The target is `lum(f_r(x, wo, wi) cos a)` with the
+frame's whole BSDF. Its support must hold every signal's integrand: true
+for the diffuse and specular lobes of any surface (a metal's diffuse is zero
+and so is its signal's reflectance). Emitters: every row, "at" rows too, is
+shaded by the exact-emission resolve today (`emitter_evaluate.wgsl`
+`emitter_draw` writes a resolve ray for every row); a query bit asking for
+the mean emission would let targets skip it and the final row keep it
+(unbiased: the mean is positive wherever the emission is). Measure the
+resolve's share first.
+
+**The specular signal: the code contradicts part 5.** Part 5 says the
+specular estimate is a `SignalKind::Radiance` signal, "exactly what that
+kind was built for". The radiance denoiser weighs a neighbour's sample by
+the pixel's lobe toward it over `lobe_density(theirs, direction)`
+(`helio-pass-denoise/shaders/radiance.wgsl:251-253`), the producer's own
+VNDF density: it assumes the direction was drawn from the producer's lobe.
+A light-sampled direction's density is the light technique's (for a
+reservoir, `1 / W` in solid angle), so as built the kind's estimator does
+not hold for these samples. Two forms, for the piece's author to argue:
+(a) the radiance kind carries the producer's density of each sample (input
+1's w, unused today; 0: the lobe's, as now) and the weight divides by it,
+so a light sample is radiance along its direction, as BRDF-weighted reuse
+needs; the density in solid angle is `1 / (W_mu J)` with `J = cos_l / d^2`,
+which no row carries (an "at" answer's row is full), so the pass would
+need `J` from the sampler (or the specular sample written in the light's
+measure with the denoiser told so); (b) the pass writes its own
+lobe-integrated estimate over `E_s` and the denoiser averages it with
+neighbours (ratio 1 for the pixel's own lobe), a reuse that is right for
+alike lobes and approximate across different roughness. Not decided here.
+
+**Confidence.** The temporal sample's "at" answer at its own receiver
+against the luminance kept in the reservoir (the half in its M word):
+unchanged light gives the same f32 value (same row, same receiver), a light
+switched off answers a cleared row (confidence 0, the reservoir dropped),
+a moved light a changed value (its reservoir follows it: the point is in
+the light's coordinates). Visibility: the final sample's ray where it is
+the temporal one, against a visibility bit kept in the reservoir's flags.
+
+**Membership and the infinite lights.** Piece 3 is the local lights and
+emitters; until piece 4's query flag gives the budgeted infinite lights no
+importance in the pass's queries, the tree may choose a sun among the
+candidates, which is unbiased (each light counted by one technique: the
+reservoir) and only noisier. The pass is a member only where
+`light_samples::sampled` is nonzero and the history is published; it has
+no reader before piece 5's composite, so piece 3's tests read its estimate
+(the undenoised signal) directly.
