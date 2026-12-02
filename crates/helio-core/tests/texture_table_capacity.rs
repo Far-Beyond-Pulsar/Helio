@@ -96,7 +96,7 @@ fn one_binding_per_texture_stays_under_the_bindings_limit() {
         assert_eq!(
             texture_table_capacity(features, &vulkan_descriptor_indexing()),
             TEXTURE_TABLE_BINDINGS_LIMIT
-                .min(wgpu::Limits::default().max_bindings_per_bind_group as usize - 3)
+                .min(wgpu::Limits::default().max_bindings_per_bind_group as usize - 4)
         );
     }
     // The WebGPU baseline: 16 sampled textures, five kept for the reader.

@@ -502,10 +502,12 @@ impl Nodes<'_> {
     fn geometry_and_lighting(&mut self, model: &LightingModel) {
         if model.shading == Shading::Forward {
             self.phase(Phase::Forward);
+            self.slot(Slot::Feedback);
             self.slot(Slot::LightingInputs);
         } else {
             self.phase(Phase::GBuffer);
             self.slot(Slot::Geometry);
+            self.slot(Slot::Feedback);
             self.slot(Slot::LightingInputs);
             self.lighting_model(model);
         }
