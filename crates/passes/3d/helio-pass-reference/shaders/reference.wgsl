@@ -112,7 +112,8 @@ const REFERENCE_REACH: f32 = 1e9;
 @group(0) @binding(23) var<storage, read_write> stats: array<atomic<u32>>;
 // x: this stage's depth; y: the samplers whose lights the stage's rays can
 // meet (`light_samples::pdf`'s answer, a bit a sampler); z: those the next
-// stage's rays can meet (the BSDF rays this stage sends).
+// stage's rays can meet (the BSDF rays this stage sends); w: 1 where paths
+// take no light sample (BSDF sampling alone, `ReferenceSettings::light_samples`).
 @group(0) @binding(24) var<uniform> stage: vec4<u32>;
 @group(0) @binding(25) var sky_radiance_sampler: sampler;
 // Each path's last light query (where its last BSDF ray left), the density
@@ -265,7 +266,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             // sampler samples it, weight 1). The camera's ray took no
             // light sample.
             var w = 1.0;
-            if depth > 0u { w = light_mis_power(path.pdf, densities[r]); }
+            if depth > 0u && stage.w == 0u { w = light_mis_power(path.pdf, densities[r]); }
             add(&path, path.throughput * s.emissive * w, depth);
             let footprint = scene_ray_footprint(cone_ray(path.cone), hit.t);
             // One light sample at the hit (every kind's samplers'), lit from
@@ -381,7 +382,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
     var light = vec4<u32>(0u);
     if q < atomicLoad(&batch_header[3]) {
         let sample = samples[q];
-        if light_sample_found(sample) {
+        if light_sample_found(sample) && stage.w == 0u {
             let o = owners[q];
             let ray = cur_rays[o.row];
             let hit = cur_hits[o.row];

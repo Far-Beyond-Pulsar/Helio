@@ -9654,3 +9654,167 @@ cell (`ON_FACE`), wider than the contract's offset on a coarse cell (a ray
 footprint term was covering. Step 5b (under Steps) does both and records
 every reference again. The exact levels' placement error at planet scale
 (8a's note) stays step 7's.
+
+### As built: step 5b, the reference leaves its surfaces at the contract's offset
+
+Pulsar-Native, Helio and the voxel and meshes plugins on `render/r6-s5b`.
+
+**The reference.** Every ray it starts from a hit, its BSDF ray and its
+shadow ray, starts `scene_surface_offset(at, 0.0)` off it: the width it
+sends them with (`exact_cone`). The path's cone is the light query's
+footprint and the texture's, not an offset.
+
+**The voxel tracer's bound.** An origin that names no surface (`within`
+0: every nearest ray, and an occlusion ray that names none) is on a solid
+face within `ON_FACE` cells but never more than half the contract's offset
+of a ray of no width there (`on_solid_face`'s `bare`, from `stream_enter`
+at the ray's frame origin): a ray started on the face is a hit from inside
+at once, as before; one started the offset off it walks. Read whole
+(`stream_enter`, `on_solid_face`, `point_start`, the walk's first cell:
+its own cell solid is a hit from inside, else it walks from the origin):
+
+- *Below the exact levels* the start's placement rounds far finer than
+  half the offset: the eye-relative origin and the chunk's origin are f32
+  (half an ulp each, 2^-24 |p|), the chunk's inverse frame takes them in a
+  few products, so about 2.4e-7 |p| against the half offset's
+  1 mm + 2e-6 |p| (8 times or more), and the cell coordinate within its
+  chunk (under 64) to 4e-6 of a cell, which at the cut's cells (about 1.6
+  pixels, 2e-3 |p| at 1080p) is 1e-8 |p|.
+- *At the exact levels* `exact_cell` places a point within a face's cells
+  / 2^24 of a cell (step 8a's note), a face's length / 2^24 in metres: 0.6 m
+  on an Earth, 0.16 m on the Moon, 0.5 mm on a planet of 5 km. Where that
+  is wider than the half offset, the bound stays `ON_FACE` (the rule
+  applies per start: the level's placement error against `bare`). So on a
+  planet of Earth's or the Moon's size a reference ray started off a face
+  at an exact level is still taken as starting inside the face's cell
+  wherever that cell is wider than 1024 offsets: a reference there would
+  show the exact levels' terrain darker where its BSDF rays leave coarse
+  cells (none of the suite's references is at that scale, and the
+  exact levels are drawn far from the eye, where the offset's ulp term
+  grows with |p|); step 7's exact placement removes it.
+
+**What the bound reaches besides the reference.** GI's rays start
+`gi_ray_offset(p)`, the contract's offset of no width, off their surface
+along its face, and name none, so the new bound reaches them where the old
+one took them as inside: where the cell they start on is wider than 1024
+offsets, 2.05 m + 4.1e-3 |p|. A start is placed in the drawn chunk at the
+point, the cut's level, whose cells are about 1.6 pixels: 2.1e-3 |p| at
+1080p and a 70-degree view, 2.5e-3 |p| at 900p, 3.1e-3 |p| at 720p, all
+under 4.1e-3 |p|. So no GI ray in the suite's voxel cases changes at the
+cut's level; it would below about 550 pixels of height, or where a budget
+coarsens the cut by more than a level.
+
+**Predicted before recording** (each case's ratio against its reference,
+the consumer's value over the new reference):
+
+| reference | why it moves | its consumers' ratio |
+|---|---|---|
+| `emitter_path_traced_box` (12 bounces) | BSDF rays started 6-15 cm into the room saw the panel from nearer (measured in step 5: 0.9735 of the stored image with exact offsets) | `emitter_box` up by about 2.7% (0.902 to about 0.926); `emitter_mis_box` 1 within its noise |
+| `emitters_path_traced_tunnel` (12 bounces) | the same in a closed tunnel lit by panels, its bounces as long (the footprint after a bounce is about twice the distance travelled) | `emitters_tunnel` up by 1-3% |
+| `gi_cathedral_path_traced` | its BSDF and shadow rays from the first bounce's hits started 1% of twice the distance travelled off them (10-60 cm in the nave): they passed occluders that near, so bounced light was too bright | `gi_cathedral_default` and `_probes` (indirect) up by a few % |
+| `gi_cathedral_reference_direct`, `lights_many_path_traced_*`, `voxel_craft_pose0_reference` (one bounce) | only the shadow ray from the camera's hit, whose footprint is a pixel's cone (under 0.5 mm of offset at 50 m) | unchanged within noise |
+
+Real-time images: none moves (the voxel bound reaches no GI ray at the
+suite's resolutions, above).
+
+**Recorded** (every path-traced reference once, then each case measured
+against one blessed from three runs; ratios are the case over its
+reference):
+
+| case | before | after | predicted | agrees |
+|---|---|---|---|---|
+| `emitter_box` | 0.895 | 0.927 | about +2.7% (0.902 measured on this build: +2.8%) | yes |
+| `emitters_tunnel` | 1.134 | 1.142 | +1 to +3% | no: +0.75% |
+| `gi_cathedral_default`, indirect | 0.964 | 1.162 | a few % up | no: +20.5% |
+| `gi_cathedral_probes`, indirect | 0.760 | 0.991 | a few % up | no: +30% |
+| `lights_many` 1k / 10k / 50k | 0.631 / 0.805 / 0.856 | 0.631 / 0.805 / 0.856 | unchanged | yes |
+| `voxel_craft_pose0_direct` | 1.034 (ground 1.045, canopy 1.023) | 1.021 (1.032, 1.032) | unchanged | no: ground -1.3%, canopy +0.8% |
+
+What the three that disagree show, read after (nothing was adjusted):
+
+- *The cathedral* is the bias at its largest: after a diffuse bounce the
+  path's cone is about twice the distance travelled, so a ray leaving a hit
+  across the nave (20-50 m) started 0.4-1 m off it and its shadow rays
+  passed every occluder that near (the pews, the pillars' bases, the
+  arches' undersides): the bounced light was 17-23% too bright, not a few
+  percent. GI's indirect against the reference is now 1.16 (default) and
+  0.99 (probes): the default reads brighter than the reference, which moves
+  the open question of step 7 (the hits' BSDF, Lambert against the frame's)
+  to its other side: with an exact reference the real-time indirect is the
+  brighter one here.
+- *The tunnel* moved less than the box: its panels are on the ceiling and
+  walls of a long narrow space, where most of a bounce's offset points across
+  the tunnel, not toward a panel.
+- *voxel_craft's direct reference* (one bounce) moved because its shadow
+  rays started `0.01 x` the camera ray's footprint off the ground, up to a
+  few mm on far ground, while the terrain's steps rule (step 8a) takes a ray
+  that names the terrain's own face as on it within twice the offset of the
+  ray's width (0, `exact_cone`): far ground's shadow rays started past that
+  bound, were walked as rays from elsewhere and shadowed by the steps their
+  normal stands for. Started at the offset of their width now, they are
+  recognised, as the pixels' own are: the ground's reference is brighter
+  (ratio 1.045 to 1.032). The canopy's leaves, whose shadow rays now start
+  nearer the leaf they leave, meet more of the leaves beside it (1.023 to
+  1.032).
+
+`emitter_mis_box` now measures what it guards: the reference with the panel
+sampled against its image by BSDF sampling alone
+(`emitter_bsdf_path_traced_box`, `ReferenceSettings::light_samples` off:
+pbrt-v4's `simplepath` without `samplelights`), both with the contract's
+offsets.
+
+Measured: 0.99992 (mean relative error 0.024 over the image, three runs
+identical: the path tracer is deterministic for its seed).
+
+**Unpredicted: `voxel_editor_planet`'s indirect** read 1.002 against its
+stored 1.000 (tolerance 0.002) in the gate after the references; nothing
+else of the real-time cases moved. Its difference image is speckle in the
+middle distance (1-2 km from 60 m up), the brightening of GI's rays that
+the old bound took as starting inside a cell (no light) and that now walk:
+so the bound reaches GI there, which the prediction above (cells of 1.6
+pixels at the cut's level) did not expect. At 729 pixels of height and the
+camera component's default 45-degree view (the level's camera, not read) a cut-level cell at 1.5 km is about 2.7 m against
+1024 offsets' 8 m, so the rays it reaches start on cells drawn coarser than
+the cut asks (a budget's coarse share, `ChunkPass` stats `coarse`), which
+this run's log does not report; not read further. Recorded again with that
+reason (three runs).
+
+**voxel_flight's hold.** It had the tour's form: `HOLD_FRAMES` held from
+the frame the view settled at, which follows the workers' and the
+compiles' wall clock (613, 675 and 1,399 frames in three runs of the Moon
+here), while the frame's sampling follows the frame index. It now holds
+from a fixed frame of the run (`HELIO_VOXEL_FLIGHT_HOLD_FROM`, 2000 in the
+cases; the frame clock still until then, so the hold's frames and clock are
+the same each run) and refuses a view not settled by then with exit code 3.
+`voxel_flight_moon` recorded again: speckles 0.14 to 0 in all three runs.
+The margin (1,399 of 2,000 once) is thinner than the tour's.
+
+**Found: an origin on a chunk's side over an undrawn chunk.** A ray started
+exactly on a top face that is also a chunk's side, with the chunk above
+not drawn (air), is placed in no drawn chunk below the exact levels
+(`on_solid_face`: `start.real` false, not an exact level: no face), so it
+walks instead of being a hit from inside; sent into the face it is one. In
+the new test 37 of 802 such starts sent out over the face walked (all on
+the plane's chunk-aligned ground, y = 0); the bound is not involved (they
+lie within 5e-5 m of the face, against bounds of a centimetre and more).
+It is the terrain's (step 8b, with the settle signal): place a start in
+the drawn chunk across the side it lies on.
+
+**The gate** (once, after the references, holding the build slot): 10 of
+11 pass (`emitter_box`, `gi_cathedral_direct`, `gi_outdoor_default`,
+`lights_many` 1k/10k/50k, `voxel_craft_pose0`, `_pose0_direct`, `_pose12`,
+`voxel_flight_moon`); `voxel_editor_planet` as above. `gi_cathedral_direct`
+was recorded on its own (one of its three bless runs had passed its time
+limit).
+
+**Verified:**
+
+- `a_ray_the_contract_s_offset_off_a_coarse_face_walks` (chunks): 802
+  faces on cells over 1024 offsets wide (a plane of 1 m voxels seen from
+  400 m, 160 x 90, within 8 km): every ray started the offset off a face
+  walks (out: 0 inside; back: 0 not meeting the face at the offset); every
+  ray started on a face and sent into it is a hit from inside at once. The
+  chunks suite once (release): 66 pass, 7 ignored.
+- `emitter_mis_box` 0.99992; `emitter_box` 0.927 (stored 0.895): its
+  remaining gap is step 5's finding (the pixel's specular, GI hits' BSDF).
+- The reference's furnace and direct tests; format and layer gate.

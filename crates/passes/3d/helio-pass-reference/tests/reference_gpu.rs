@@ -599,6 +599,7 @@ fn render(
         paths_per_frame: SIZE * SIZE,
         max_depth: depth,
         roulette_depth: 3,
+        light_samples: true,
     })
     .with_setting(LightingSettings {
         debug_mode: REFERENCE_VIEW,
