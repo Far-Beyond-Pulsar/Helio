@@ -251,7 +251,9 @@ fn half_value(bits: u16) -> f32 {
     }
 }
 
-/// `SceneHit` (see the WGSL).
+/// `SceneHit` (see the WGSL). Of an occlusion stream, `t` and `b` are the
+/// tracers' answer and `a` and `c` the consumer's question, which every
+/// tracer keeps ([`Self::ask`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct SceneHit {
@@ -285,6 +287,64 @@ impl SceneHit {
     pub fn through(&self) -> [f32; 3] {
         [0, 10, 20].map(|shift| 1.0 - ((self.b >> shift) & 1023) as f32 / 1023.0)
     }
+
+    /// `scene_hit_origin`: the origin word naming the surface at this
+    /// nearest hit (its tracer and payload, without [`Self::INSIDE`]), what
+    /// an occlusion ray leaving that surface carries ([`Self::ask`]).
+    pub fn origin(&self) -> u32 {
+        self.a & !Self::INSIDE
+    }
+
+    /// `scene_occlusion_ask`: an occlusion row before the tracers run,
+    /// nothing stopped yet, asking about light `light`
+    /// (`LightSample::light`, 0: none) for a ray leaving surface `origin`
+    /// ([`Self::origin`] of the hit it leaves, 0: none). The tracers keep
+    /// both words: the row's [`Self::light`], and its [`Self::tracer`] and
+    /// [`Self::payload`] naming the origin.
+    pub fn ask(light: u32, origin: u32) -> Self {
+        Self {
+            t: 0.0,
+            a: origin & !Self::INSIDE,
+            b: 0,
+            c: light,
+        }
+    }
+
+    /// `scene_occlusion_light`: the light an occlusion row asks about (0:
+    /// none said).
+    pub fn light(&self) -> u32 {
+        self.c
+    }
+
+    /// `SCENE_ORIGIN_SURFACE`: the origin word of a ray leaving a surface its
+    /// consumer cannot name by a tracer (a G-buffer pixel's). Tracer 0 with
+    /// payload 1: no tracer's. A ray that names its surface (this word or a
+    /// hit's [`Self::origin`]) is started [`surface_offset`]`(p, w)` off it
+    /// along the surface's normal, `w` the width it is sent with, so a
+    /// tracer takes an origin within twice that offset of its own surface as
+    /// on it; a surface the tracer lights by a filtered normal (a slope
+    /// standing for steps) has that geometry's self-shadowing in its normal,
+    /// so the tracer answers the ray for everything but that geometry,
+    /// judged at the footprint the ray carries (the one the surface was
+    /// shaded at). A ray naming no surface is answered against everything.
+    pub const ORIGIN_SURFACE: u32 = 1;
+
+    /// `SCENE_OCCLUSION_FAR` ([`Self::b`]'s bit 30 of an occlusion row): a
+    /// far field has answered the ray, so a tracer whose far part is one
+    /// shared answer for all its geometry multiplies it in once a ray.
+    pub const FAR: u32 = 0x4000_0000;
+
+    /// `scene_occlusion_far_answered`.
+    pub fn far_answered(&self) -> bool {
+        self.b & Self::FAR != 0
+    }
+}
+
+/// `scene_surface_offset`: how far off the surface it leaves, at frame point
+/// `p`, a ray as wide as `width` starts (2 mm, f32's ulps at the point, a
+/// hundredth of the footprint).
+pub fn surface_offset(p: [f32; 3], width: f32) -> f32 {
+    0.002 + 4e-6 * p[0].abs().max(p[1].abs()).max(p[2].abs()) + 0.01 * width
 }
 
 /// `SceneSurface` (see the WGSL): a `SurfaceData` (the frame's surface at a
@@ -451,6 +511,10 @@ pub struct Stream {
     /// ([`Self::with_detail`]; [`SurfaceDetail::Full`] unless the
     /// consumer asks for less; occlusion streams write none).
     pub detail: SurfaceDetail,
+    /// Whether its rays may meet lights' own surfaces ([`Self::meeting_lights`]):
+    /// a tracer whose every surface is a sampled light (the lights' shapes
+    /// and a sun's disc) answers only such streams.
+    pub meets_lights: bool,
     /// [`StreamHeader`], one.
     pub header: &'static str,
     /// [`SceneRay`] rows.
@@ -472,6 +536,7 @@ impl Stream {
             capacity,
             run: 1,
             detail: SurfaceDetail::Full,
+            meets_lights: false,
             header: resource("ray_header"),
             rays: resource("rays"),
             hits: resource("hits"),
@@ -497,6 +562,19 @@ impl Stream {
     /// ([`SurfaceDetail`]).
     pub fn with_detail(mut self, detail: SurfaceDetail) -> Self {
         self.detail = detail;
+        self
+    }
+
+    /// A nearest-hit stream whose rays meet the lights' own surfaces too (a
+    /// rect light's face, a sun's disc), for a consumer that counts what
+    /// they emit once: by multiple importance sampling against its light
+    /// samples at the point each ray left (`light_samples::pdf`), or where it
+    /// takes no light sample whose technique covers those lights. A consumer
+    /// whose receiver takes those lights as direct light by other means (a
+    /// pixel's lighting model) leaves them out, so they are not counted
+    /// twice.
+    pub fn meeting_lights(mut self) -> Self {
+        self.meets_lights = true;
         self
     }
 
@@ -655,7 +733,9 @@ pub struct Tracer {
     /// the ray's origin itself (a consumer whose rays leave a surface starts
     /// them off it: a tracer adds no offset of its own); for
     /// [`RayClass::Occlusion`], what the row lets through times what this
-    /// kind's geometry does (`scene_occlusion`). One indirect dispatch over
+    /// kind's geometry does (`scene_occlusion`), keeping the row's light and
+    /// origin words as the consumer seeded them ([`SceneHit::ask`]: a tracer
+    /// may read them, never writes them). One indirect dispatch over
     /// the header's groups ([`GROUP`] invocations each). On a frame where
     /// the kind has nothing to trace the pass does nothing; on one where it
     /// knows geometry it cannot trace yet, it marks the stream's
@@ -670,18 +750,32 @@ pub struct Tracer {
     pub surface: TracerBuild,
 }
 
+/// The offered tracers in registration order, each marked whether its
+/// every surface is a light's ([`RegisterRayTracer::light_tracer`]).
 #[derive(Default)]
-struct Tracers(Vec<Tracer>);
+struct Tracers(Vec<(Tracer, bool)>);
 
 /// What a feature registers its kind's tracer through.
 pub trait RegisterRayTracer {
     /// Registers `tracer` for every graph built with this feature.
     fn ray_tracer(&mut self, tracer: Tracer);
+
+    /// Registers `tracer`, whose every surface is a sampled light's (a rect
+    /// light's face, a sun's disc), for every graph built with this
+    /// feature: it answers only streams that meet lights
+    /// ([`Stream::meeting_lights`]) and is no geometry: it casts no shadow
+    /// and a consumer whose rays only it could answer builds nothing
+    /// ([`traced`] does not count it).
+    fn light_tracer(&mut self, tracer: Tracer);
 }
 
 impl RegisterRayTracer for FeatureRegistrar<'_> {
     fn ray_tracer(&mut self, tracer: Tracer) {
         self.prepare(Arc::new(move |env| offer(env, tracer.clone())));
+    }
+
+    fn light_tracer(&mut self, tracer: Tracer) {
+        self.prepare(Arc::new(move |env| offer_light_tracer(env, tracer.clone())));
     }
 }
 
@@ -692,32 +786,66 @@ impl RegisterRayTracer for FeatureRegistrar<'_> {
 ///
 /// Past [`MAX_TRACERS`] tracers.
 pub fn offer(env: &mut BuildEnv<'_>, tracer: Tracer) {
+    push(env, tracer, false);
+}
+
+/// Offers a tracer of lights' surfaces ([`RegisterRayTracer::light_tracer`]).
+///
+/// # Panics
+///
+/// Past [`MAX_TRACERS`] tracers.
+pub fn offer_light_tracer(env: &mut BuildEnv<'_>, tracer: Tracer) {
+    push(env, tracer, true);
+}
+
+fn push(env: &mut BuildEnv<'_>, tracer: Tracer, lights: bool) {
     let tracers = &mut env.shared(Tracers::default).0;
     assert!(
         tracers.len() < MAX_TRACERS,
         "a frame holds at most {MAX_TRACERS} ray tracers"
     );
-    tracers.push(tracer);
+    tracers.push((tracer, lights));
 }
 
-/// The tracers that can run in this graph, each with its id.
-fn supported(env: &mut BuildEnv<'_>) -> Vec<(TracerId, Tracer)> {
+/// The tracers that can run in this graph, each with its id and whether
+/// it traces lights' surfaces alone.
+fn supported_all(env: &mut BuildEnv<'_>) -> Vec<(TracerId, Tracer, bool)> {
     let tracers = env.shared(Tracers::default).0.clone();
     tracers
         .into_iter()
         .enumerate()
-        .filter(|(_, tracer)| (tracer.supported)(env))
-        .map(|(index, tracer)| (TracerId(index as u32 + 1), tracer))
+        .filter(|(_, (tracer, _))| (tracer.supported)(env))
+        .map(|(index, (tracer, lights))| (TracerId(index as u32 + 1), tracer, lights))
         .collect()
 }
 
-/// How many tracers would answer a stream in this graph: a consumer whose
-/// rays nothing can trace builds nothing.
+/// The geometry's tracers that can run in this graph, each with its id.
+fn supported(env: &mut BuildEnv<'_>) -> Vec<(TracerId, Tracer)> {
+    supported_all(env)
+        .into_iter()
+        .filter(|(_, _, lights)| !lights)
+        .map(|(id, tracer, _)| (id, tracer))
+        .collect()
+}
+
+/// How many tracers of geometry would answer a stream in this graph: a
+/// consumer whose rays nothing can trace builds nothing.
 pub fn traced(env: &mut BuildEnv<'_>) -> usize {
     supported(env).len()
 }
 
-/// The names of the tracers that would answer a stream in this graph.
+/// The id the tracer registered as `name` writes into its hits in this
+/// graph (`None`: not registered, or unsupported here): how a kind's light
+/// sampler knows its own tracer's hits.
+pub fn id_of(env: &mut BuildEnv<'_>, name: &str) -> Option<TracerId> {
+    supported_all(env)
+        .into_iter()
+        .find(|(_, tracer, _)| tracer.name == name)
+        .map(|(id, _, _)| id)
+}
+
+/// The names of the geometry's tracers that would answer a stream in this
+/// graph.
 pub fn tracer_names(env: &mut BuildEnv<'_>) -> Vec<&'static str> {
     supported(env)
         .into_iter()
@@ -727,22 +855,26 @@ pub fn tracer_names(env: &mut BuildEnv<'_>) -> Vec<&'static str> {
 
 /// Adds every tracer's passes for `stream`, after the consumer's generator
 /// pass and before whatever reads the hits: each tracer's trace passes in
-/// registration order, then (for [`RayClass::Nearest`]) each one's surface
-/// passes. Returns how many tracers answer.
+/// registration order (the lights' surfaces' only for a stream that meets
+/// lights), then (for [`RayClass::Nearest`]) each one's surface passes.
+/// Returns how many tracers of geometry answer.
 pub fn trace(build: &mut NodeBuild<'_, '_>, stream: &Stream) -> Result<usize, String> {
-    let tracers = supported(build.env);
-    for (id, tracer) in &tracers {
+    let tracers: Vec<(TracerId, Tracer, bool)> = supported_all(build.env)
+        .into_iter()
+        .filter(|(_, _, lights)| !lights || stream.meets_lights)
+        .collect();
+    for (id, tracer, _) in &tracers {
         (tracer.trace)(build, stream, *id)
             .map_err(|error| format!("{}'s tracer of `{}`: {error}", tracer.name, stream.name))?;
     }
     if stream.class == RayClass::Nearest {
-        for (id, tracer) in &tracers {
+        for (id, tracer, _) in &tracers {
             (tracer.surface)(build, stream, *id).map_err(|error| {
                 format!("{}'s surfaces of `{}`: {error}", tracer.name, stream.name)
             })?;
         }
     }
-    Ok(tracers.len())
+    Ok(tracers.iter().filter(|(_, _, lights)| !lights).count())
 }
 
 #[cfg(test)]
@@ -880,6 +1012,35 @@ mod tests {
             c: 0,
         };
         assert_eq!(blocked.through(), [0.0; 3]);
+    }
+
+    /// An occlusion row's question: the light in `c`, the surface it leaves
+    /// in `a` as a nearest hit names it (tracer and payload, never the
+    /// inside bit), and nothing stopped.
+    #[test]
+    fn an_occlusion_row_names_its_light_and_origin() {
+        let leaving = SceneHit {
+            t: 2.5,
+            a: (5 << 28) | SceneHit::INSIDE | 0x0123_4567,
+            b: 7,
+            c: 9,
+        };
+        let row = SceneHit::ask(0x3000_0042, leaving.origin());
+        assert_eq!(row.light(), 0x3000_0042);
+        assert_eq!(row.tracer(), TracerId(5));
+        assert_eq!(row.payload(), 0x0123_4567);
+        assert!(!row.inside());
+        assert_eq!(row.through(), [1.0; 3]);
+        assert_eq!(row.t, 0.0);
+        // A cleared row says neither.
+        assert_eq!(SceneHit::ask(0, 0), SceneHit::default());
+        assert_eq!(SceneHit::default().tracer(), TracerId(0));
+        // A surface its consumer cannot name: no tracer's, and kept.
+        let pixel = SceneHit::ask(7, SceneHit::ORIGIN_SURFACE);
+        assert_eq!(pixel.tracer(), TracerId(0));
+        assert_eq!(pixel.origin(), SceneHit::ORIGIN_SURFACE);
+        assert_eq!(surface_offset([0.0; 3], 0.0), 0.002);
+        assert_eq!(surface_offset([-1e3, 2.0, 0.0], 1.0), 0.002 + 4e-3 + 0.01);
     }
 
     #[test]

@@ -1,0 +1,9 @@
+[package]
+name = "helio-sampling-gen"
+version = "0.1.0"
+edition = "2021"
+workspace = "../../"
+description = "Generates the frame's spatiotemporal blue-noise masks (helio_frame_api::sampling) by void-and-cluster over space and time, deterministically from a fixed seed, and measures their spectra"
+license = "MIT OR Apache-2.0"
+
+[dependencies]

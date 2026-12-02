@@ -2,6 +2,7 @@
 //!use frame_ray_surface
 //!use frame_surface
 //!use frame_bsdf
+//!use frame_hash
 //!use frame_light_samples
 //!use frame_sky
 //!use sky_radiance
@@ -11,10 +12,15 @@
 // paths budget), stage by stage: camera rays from the eye (one run), then
 // at every depth the nearest hits and their surfaces (the kinds' tracers),
 // the hit's emission (or the sky on a miss), one light sample (the frame's
-// light samplers) with its shadow ray, multiple importance sampling of that
-// sample against the BSDF, and the BSDF's sample for the next ray, live
-// paths compacted into the next stage's stream. No cache, no denoiser, no
-// clamp: each pixel's paths are summed in 32-bit floats over frames.
+// light samplers) with its shadow ray, and the BSDF's sample for the next
+// ray, live paths compacted into the next stage's stream. A light a sampler
+// samples and a BSDF ray can meet (an emitter, a shaped light, a sun's
+// disc) is counted by both techniques, each weighted by the power
+// heuristic: the light sample against the BSDF's density of its direction,
+// the emission a BSDF ray met against the light technique's density at the
+// point it left (`light_samples::pdf`, asked by `reference_ask`). No cache,
+// no denoiser, no clamp: each pixel's paths are summed in 32-bit floats over
+// frames.
 
 // The frame (`GpuFrame` in Rust, 144 bytes).
 struct ReferenceFrame {
@@ -52,9 +58,13 @@ struct Path {
     diffuse: vec3<f32>,
     pdf: f32,
     // The path's own ray cone (`scene_ray_cone`'s encoding): the footprint
-    // its hits stand for, which sets how far a ray leaving one starts off it
-    // and the light query's footprint (`cone_ray`). Its rays are sent
-    // with no width (`exact_cone`).
+    // its hits stand for, the light query's footprint (`cone_ray`). Its
+    // rays are sent with no width (`exact_cone`), so a ray leaving a hit
+    // starts the contract's offset of no width off it
+    // (`scene_surface_offset(at, 0.0)`), not one of the footprint: a ray
+    // started a share of a wide cone off its point (6 to 15 cm after a
+    // diffuse bounce) measures another point than the light sample taken at
+    // it.
     cone: u32,
 }
 
@@ -100,9 +110,18 @@ const REFERENCE_REACH: f32 = 1e9;
 @group(0) @binding(21) var<uniform> sky_frame: SkyFrame;
 @group(0) @binding(22) var sky_radiance: texture_3d<f32>;
 @group(0) @binding(23) var<storage, read_write> stats: array<atomic<u32>>;
-// x: this stage's depth.
+// x: this stage's depth; y: the samplers whose lights the stage's rays can
+// meet (`light_samples::pdf`'s answer, a bit a sampler); z: those the next
+// stage's rays can meet (the BSDF rays this stage sends); w: 1 where paths
+// take no light sample (BSDF sampling alone, `ReferenceSettings::light_samples`).
 @group(0) @binding(24) var<uniform> stage: vec4<u32>;
 @group(0) @binding(25) var sky_radiance_sampler: sampler;
+// Each path's last light query (where its last BSDF ray left), the density
+// questions about the current stage's hits, and their answers.
+@group(0) @binding(26) var<storage, read_write> prev: array<LightPdfQuery>;
+@group(0) @binding(27) var<storage, read_write> pdf_header: array<atomic<u32>, 4>;
+@group(0) @binding(28) var<storage, read_write> pdf_queries: array<LightPdfQuery>;
+@group(0) @binding(29) var<storage, read> densities: array<f32>;
 
 override REFERENCE_STAT: u32 = 0u;
 
@@ -111,30 +130,15 @@ override REFERENCE_STAT: u32 = 0u;
 var<workgroup> w_count: array<atomic<u32>, 2>;
 var<workgroup> w_base: array<u32, 2>;
 
-fn hash(x: u32) -> u32 {
-    var h = x * 747796405u + 2891336453u;
-    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
-    return (h >> 22u) ^ h;
-}
-
 // Uniform number `dim` of pixel `pixel`'s path this frame at depth `depth`,
-// in [0, 1).
+// in [0, 1): white noise from the frame's hash (an unbiased reference must
+// not lean on a mask's correlation).
 fn random(pixel: u32, depth: u32, dim: u32) -> f32 {
-    let h = hash(hash(hash(pixel) ^ frame.info.y) ^ (depth * 16u + dim));
-    return f32(h >> 8u) / 16777216.0;
+    return frame_unit(frame_hash(frame_hash(frame_hash(pixel) ^ frame.info.y) ^ (depth * 16u + dim)));
 }
 
 fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-}
-
-// How far a ray leaving frame point `p` starts off the surface a ray of
-// footprint `width` found there: a few ulps of f32 at the point, 2 mm, and a
-// hundredth of the footprint (a tracer resolves geometry about as fine as
-// the footprint, a terrain at a level of cells about that wide, and takes an
-// origin within a thousandth of a cell of a solid face for an inside).
-fn ray_offset(p: vec3<f32>, width: f32) -> f32 {
-    return 0.002 + 4e-6 * max(abs(p.x), max(abs(p.y), abs(p.z))) + 0.01 * width;
 }
 
 // The cone a reference ray is sent with, in coordinate space `space`: no
@@ -202,9 +206,28 @@ fn reference_camera(@builtin(global_invocation_id) id: vec3<u32>) {
     cur_hits[p] = SceneHit(0.0, 0u, 0u, 0u);
 }
 
-// A stage's hits: emission (the sky on a miss), a light query a hit, and
-// the BSDF's sample for the next ray (Russian roulette from depth
-// `frame.sky.w`), compacted into the next stage's stream.
+// The density questions about a stage's hits (past the camera's): each
+// row's path's last light query, about the row (`densities[r]` answers it).
+@compute @workgroup_size(64)
+fn reference_ask(@builtin(global_invocation_id) id: vec3<u32>) {
+    let r = id.x;
+    let count = atomicLoad(&cur_header[3]);
+    if r == 0u {
+        atomicStore(&pdf_header[0], (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP);
+        atomicStore(&pdf_header[1], 1u);
+        atomicStore(&pdf_header[2], 1u);
+        atomicStore(&pdf_header[3], count);
+    }
+    if r >= count { return; }
+    var q = prev[cur_rows[r]];
+    q.row = r;
+    pdf_queries[r] = q;
+}
+
+// A stage's hits: emission (the sky on a miss) weighted against the light
+// technique of the point the ray left, a light query a hit, and the BSDF's
+// sample for the next ray (Russian roulette from depth `frame.sky.w`),
+// compacted into the next stage's stream.
 @compute @workgroup_size(64)
 fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     if li == 0u {
@@ -238,19 +261,24 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             // from that side, as a drawer turns it by `front_facing`.
             let s = bsdf_facing(scene_surface_unpack(row), face, wo);
             let at = ray.origin + ray.dir * hit.t;
-            // Emission, found by the BSDF's sample: no sampler offers
-            // emissive surfaces (emission stays emission at hits), so its
-            // weight is 1 and it is counted once.
-            add(&path, path.throughput * s.emissive, depth);
+            // Emission, found by the BSDF's sample: weighted against the
+            // light technique at the point the ray left (its density 0: no
+            // sampler samples it, weight 1). The camera's ray took no
+            // light sample.
+            var w = 1.0;
+            if depth > 0u && stage.w == 0u { w = light_mis_power(path.pdf, densities[r]); }
+            add(&path, path.throughput * s.emissive * w, depth);
             let footprint = scene_ray_footprint(cone_ray(path.cone), hit.t);
             // One light sample at the hit (every kind's samplers'), lit from
             // both sides where light passes through it.
             let two_sided = (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u;
             let pixel = path.pixel;
             let u = vec2<f32>(random(pixel, depth, 2u), random(pixel, depth, 3u));
-            query = light_query_point(at, footprint, s.normal, two_sided, u, hash(hash(pixel ^ frame.info.y) ^ (depth * 0x9e3779b9u)), scene_ray_space(ray));
+            query = light_query_point(at, footprint, s.normal, two_sided, u, frame_hash(frame_hash(pixel ^ frame.info.y) ^ (depth * 0x9e3779b9u)), scene_ray_space(ray));
             owner = Owner(path.throughput, p, r, path.cone, 0u, 0u);
             want_query = true;
+            // Where a BSDF ray from here leaves: its hit's density question.
+            prev[p] = light_pdf_query_of(query, 0u);
             if depth < frame.info.w {
                 let b = bsdf_sample(s, wo, vec3<f32>(random(pixel, depth, 4u), random(pixel, depth, 5u), random(pixel, depth, 6u)));
                 let side_o = dot(face, wo);
@@ -293,7 +321,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
                     let alpha = bsdf_alphas(s);
                     let lobe = select(2.0, 2.0 * sqrt(alpha.x * alpha.y), b.lobe == BSDF_LOBE_SPECULAR);
                     path.cone = scene_ray_cone(footprint, scene_ray_spread(cone_ray(path.cone)) + lobe, RAY_MASK_ALL);
-                    next = SceneRay(at + face * (sign(side_i) * ray_offset(at, footprint)), REFERENCE_REACH, b.wi, exact_cone(scene_ray_space(ray)));
+                    next = SceneRay(at + face * (sign(side_i) * scene_surface_offset(at, 0.0)), REFERENCE_REACH, b.wi, exact_cone(scene_ray_space(ray)));
                     want_next = true;
                 }
             }
@@ -340,9 +368,8 @@ fn reference_shade_headers() {
 }
 
 // Each light sample's light off its hit, weighted against the BSDF's
-// sample of the same direction (the power heuristic; a delta light's
-// weight is 1), waiting on a shadow ray toward the light, a workgroup's
-// rows together.
+// sample of its direction, waiting on a shadow ray toward the light, a
+// workgroup's rows together.
 @compute @workgroup_size(64)
 fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     if li == 0u { atomicStore(&w_count[0], 0u); }
@@ -350,10 +377,12 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
     let q = id.x;
     var want = false;
     var shadow: SceneRay;
+    // The shadow row's question: the light sampled and the surface left.
+    var asked = SceneHit(0.0, 0u, 0u, 0u);
     var light = vec4<u32>(0u);
     if q < atomicLoad(&batch_header[3]) {
         let sample = samples[q];
-        if light_sample_found(sample) {
+        if light_sample_found(sample) && stage.w == 0u {
             let o = owners[q];
             let ray = cur_rays[o.row];
             let hit = cur_hits[o.row];
@@ -366,20 +395,24 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
             let side_o = dot(face, wo);
             let side_i = dot(face, dir);
             let crosses = side_o * side_i < 0.0;
-            let light_pdf = light_sample_pdf(sample);
-            var weight = 1.0;
-            if light_pdf > 0.0 {
-                let bsdf_pdf = bsdf_pdf(s, wo, dir);
-                weight = light_pdf * light_pdf / (light_pdf * light_pdf + bsdf_pdf * bsdf_pdf);
+            // The power heuristic against the BSDF's density of the
+            // direction, where the path draws a BSDF sample here (not at
+            // the last depth) whose ray can meet this light (its sampler's
+            // lights are met by the next stage's rays, the ones this stage's
+            // BSDF samples send); else weight 1, and 1 for a delta light
+            // (density 0).
+            var w = 1.0;
+            if stage.x < frame.info.w && light_sample_met(sample, stage.z) {
+                w = light_mis_power(light_sample_pdf(sample), bsdf_pdf(s, wo, dir));
             }
-            let c = o.throughput * bsdf_eval(s, wo, dir) * light_sample_radiance(sample) * weight;
+            let c = o.throughput * bsdf_eval(s, wo, dir) * light_sample_radiance(sample) * w;
             if luminance(c) > 0.0 && (!crosses || (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u) {
-                let footprint = scene_ray_footprint(cone_ray(o.cone), hit.t);
-                let off = ray_offset(at, footprint);
+                let off = scene_surface_offset(at, 0.0);
                 let distance = light_sample_distance(sample);
                 let reach = select(max(distance - 2.0 * off, 1e-4), REFERENCE_REACH, distance >= LIGHT_SAMPLE_FAR);
                 shadow = SceneRay(at + face * (sign(side_i) * off), reach, dir, exact_cone(scene_ray_space(ray)));
                 light = vec4<u32>(bitcast<vec3<u32>>(c), o.path);
+                asked = scene_occlusion_ask(sample.light, scene_hit_origin(hit));
                 want = true;
             }
         }
@@ -395,7 +428,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
     if want {
         let n = w_base[0] + slot;
         shadow_rays[n] = shadow;
-        shadow_hits[n] = SceneHit(0.0, 0u, 0u, 0u);
+        shadow_hits[n] = asked;
         pending[n] = light;
     }
 }

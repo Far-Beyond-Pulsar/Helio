@@ -43,6 +43,7 @@ pub fn default_features() -> FeatureSet {
         .with(helio_pass_selection_outline::SelectionOutlineFeature)
         .with(helio_pass_reference::ReferenceFeature)
         .with(helio_pass_denoise::DenoiseFeature)
+        .with(helio_pass_light_tree::LightTreeFeature)
         .with(RendererNodes)
 }
 

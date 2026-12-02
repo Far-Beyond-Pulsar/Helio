@@ -1,0 +1,13 @@
+[package]
+name = "helio-capture"
+version = "0.1.0"
+edition = "2021"
+description = "What a standalone Helio host needs to take part in a render regression case: frames captured at a fixed step after the pipelines compiled, their pass timings and statistics, and a run's choices of the reference path tracer's settings"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+helio = { workspace = true }
+helio-core = { workspace = true }
+helio-pass-reference = { path = "../passes/3d/helio-pass-reference" }
+wgpu = { workspace = true }
+image = { workspace = true, features = ["png"] }

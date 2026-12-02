@@ -82,6 +82,7 @@ helio-pass-fxaa = { path = "crates/passes/3d/helio-pass-fxaa" }
 helio-pass-buffer-view = { path = "crates/passes/3d/helio-pass-buffer-view" }
 helio-pass-hiz = { path = "crates/passes/3d/helio-pass-hiz" }
 helio-controls = { path = "crates/helio-controls" }
+helio-capture = { path = "crates/helio-capture" }
 microfont = "3.7.8"
 
 # wgpu 30.0.1: the upstream v30.0.1 tag plus Helio's patches, on

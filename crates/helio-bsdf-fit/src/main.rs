@@ -1,0 +1,43 @@
+//! Writes the frame's specular albedo fit into `surface_bsdf.wgsl`.
+//!
+//! ```text
+//! cargo run --release -p helio-bsdf-fit [-- --file <surface_bsdf.wgsl>]
+//! ```
+//!
+//! The file defaults to `helio-frame-api/src/shaders/surface_bsdf.wgsl`
+//! beside this crate; the region between `helio_bsdf_fit::BEGIN` and `END`
+//! is replaced (it must be there). Prints the fit's bound on the check grid.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+fn main() {
+    let mut file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../helio-frame-api/src/shaders/surface_bsdf.wgsl");
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--file" => file = PathBuf::from(args.next().expect("--file takes a path")),
+            other => panic!("unknown argument {other} (takes --file <path>)"),
+        }
+    }
+    let started = Instant::now();
+    let fit = helio_bsdf_fit::fit();
+    println!(
+        "fit in {:.1} s: bound {} ({} terms each, means degree {})",
+        started.elapsed().as_secs_f64(),
+        fit.bound,
+        helio_bsdf_fit::terms().len(),
+        helio_bsdf_fit::AVERAGE_DEGREE
+    );
+    let text = std::fs::read_to_string(&file).expect("reading surface_bsdf.wgsl");
+    let old = helio_bsdf_fit::region(&text).expect("the file has no generated region");
+    // The file's own line endings (a Windows checkout's are CRLF).
+    let mut generated = helio_bsdf_fit::wgsl(&fit);
+    if text.contains("\r\n") {
+        generated = generated.replace('\n', "\r\n");
+    }
+    let new = text.replacen(old, &generated, 1);
+    std::fs::write(&file, new).expect("writing surface_bsdf.wgsl");
+    println!("wrote {}", file.display());
+}

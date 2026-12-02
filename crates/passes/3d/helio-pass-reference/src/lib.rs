@@ -21,11 +21,16 @@
 //!    their `Full` surfaces); [`ReferenceStage`] `Shade` (emission, or the
 //!    sky on a miss; a light query a hit; the BSDF's sample for the next ray,
 //!    Russian roulette from [`ReferenceSettings::roulette_depth`], live
-//!    paths compacted into the next depth's stream); the light samplers
-//!    (`light_samples::sample`); `Shadow` (the sample weighted by the BSDF and
-//!    by multiple importance sampling against the BSDF's density, a shadow
-//!    ray toward it); the tracers again (occlusion); `Resolve` (what got
-//!    through).
+//!    paths compacted into the next depth's stream); the frame's light
+//!    choice and the kinds' evaluation of it (`light_samples::sample`);
+//!    `Shadow` (the sample weighted by the BSDF and by the power heuristic
+//!    against the BSDF's density of its direction, a shadow ray toward it);
+//!    the tracers again (occlusion); `Resolve` (what got through). Past the
+//!    camera's depth, before `Shade`, `Ask` asks the samplers the density
+//!    their light technique gave each hit's direction at the point its ray
+//!    left (`light_samples::pdf`), which weighs the emission `Shade` adds: a
+//!    light both techniques find (an emitter, a shaped light, a sun's disc;
+//!    the streams meet lights, `Stream::meeting_lights`) is counted once.
 //! 3. [`ReferenceAccumulate`]: each path's radiance into its pixel's 32-bit
 //!    float sum and count. No cache, no denoiser, no clamp.
 //! 4. [`ReferenceDisplay`]: the mean over the scene colour, where the host
@@ -63,7 +68,9 @@ use helio_frame_api::lighting::sky::{
     sky_radiance_sampler, sky_radiance_stand_in, SKY_FRAME, SKY_FRAME_BYTES, SKY_RADIANCE,
     SKY_RADIANCE_SNIPPET, SKY_SNIPPET,
 };
-use helio_frame_api::rays::light_samples::{self, LightBatch, LightBatchBuffers};
+use helio_frame_api::rays::light_samples::{
+    self, LightBatch, LightBatchBuffers, LightPdfBatch, LightPdfBatchBuffers, LightPdfQuery,
+};
 use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
 use helio_frame_api::{FrameNode, Slot};
 use helio_settings::{number, Group, Resolved};
@@ -94,6 +101,12 @@ pub struct ReferenceSettings {
     pub max_depth: u32,
     /// The depth from which Russian roulette ends paths by their throughput.
     pub roulette_depth: u32,
+    /// Whether a path takes a light sample at each surface (weighed with the
+    /// emission its BSDF rays meet by multiple importance sampling); false:
+    /// BSDF sampling alone, every emission at weight 1 (pbrt-v4's
+    /// `simplepath` with `samplelights` off): the image the two techniques
+    /// together must equal (`emitter_mis_box`).
+    pub light_samples: bool,
 }
 
 impl Default for ReferenceSettings {
@@ -103,6 +116,7 @@ impl Default for ReferenceSettings {
             paths_per_frame: 1 << 19,
             max_depth: 6,
             roulette_depth: 3,
+            light_samples: true,
         }
     }
 }
@@ -138,24 +152,52 @@ pub static REFERENCE: Group = Group {
             6.0,
             "Surfaces a path meets at most (1: direct light only)",
         ),
+        number(
+            "light_samples",
+            "Reference Light Samples",
+            "Reference Path Tracer",
+            (0.0, 1.0, 1.0),
+            1.0,
+            "1: a light sample at each surface, weighed with what BSDF rays meet; 0: BSDF sampling alone",
+        ),
     ],
 };
 
 impl ReferenceSettings {
     /// The settings `settings` (of [`REFERENCE`]) hold.
     pub fn from_settings(settings: &Resolved) -> Self {
-        let default = Self::default();
-        Self {
-            resolution_scale: settings
-                .optional("resolution_scale")
-                .map_or(default.resolution_scale, |v| v as f32),
-            paths_per_frame: settings
-                .optional("paths_per_frame")
-                .map_or(default.paths_per_frame, |v| v as u32),
-            max_depth: settings
-                .optional("max_depth")
-                .map_or(default.max_depth, |v| v as u32),
-            roulette_depth: default.roulette_depth,
+        let mut out = Self::default();
+        for setting in REFERENCE.settings {
+            if let Some(value) = settings.optional(setting.key) {
+                out.set(setting.key, value);
+            }
+        }
+        out
+    }
+
+    /// `self` with a run's choices of [`REFERENCE`]'s settings over it (text
+    /// by setting key, from an environment or a command line:
+    /// `helio_settings::Group::choices`), as a host's measurement asks for a
+    /// direct-light-only reference (`max_depth` 1).
+    pub fn with_choices(mut self, choice: impl Fn(&str) -> Option<String>) -> Self {
+        for (key, value) in REFERENCE.choices(choice) {
+            let number = value
+                .number()
+                .unwrap_or_else(|| panic!("reference.{key} does not hold {value:?}"));
+            self.set(key, number);
+        }
+        self
+    }
+
+    /// Sets the field [`REFERENCE`]'s setting `key` holds to `value`: the one
+    /// place a key meets its field.
+    fn set(&mut self, key: &str, value: f64) {
+        match key {
+            "resolution_scale" => self.resolution_scale = value as f32,
+            "paths_per_frame" => self.paths_per_frame = value as u32,
+            "max_depth" => self.max_depth = value as u32,
+            "light_samples" => self.light_samples = value != 0.0,
+            _ => panic!("reference.{key} is not a setting"),
         }
     }
 
@@ -165,12 +207,14 @@ impl ReferenceSettings {
             paths_per_frame: self.paths_per_frame.clamp(64, 1 << 22),
             max_depth: self.max_depth.clamp(1, MAX_DEPTH),
             roulette_depth: self.roulette_depth.max(1),
+            light_samples: self.light_samples,
         }
     }
 }
 
 /// The snippets `reference.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
+    helio_frame_api::sampling::HASH_SNIPPET,
     stream::SNIPPET,
     stream::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
@@ -202,6 +246,9 @@ struct Streams {
     nearest: Vec<Stream>,
     shadows: Vec<Stream>,
     batches: Vec<LightBatch>,
+    /// The density questions about each depth's hits (none at depth 0: the
+    /// camera takes no light sample).
+    pdfs: Vec<LightPdfBatch>,
 }
 
 impl Streams {
@@ -211,13 +258,22 @@ impl Streams {
         let mut nearest = Vec::new();
         let mut shadows = Vec::new();
         let mut batches = Vec::new();
+        let mut pdfs = Vec::new();
         for d in 0..settings.max_depth {
+            // Its rays meet the lights' own surfaces: it weighs what they
+            // meet against its light samples.
             let mut s = Stream::new(name(format!("reference_d{d}")), RayClass::Nearest, capacity)
-                .with_detail(SurfaceDetail::Full);
+                .with_detail(SurfaceDetail::Full)
+                .meeting_lights();
             if d == 0 {
                 // Every camera ray leaves the eye: one run.
                 s = s.with_run(capacity);
             }
+            pdfs.push(LightPdfBatch::new(
+                name(format!("reference_d{d}")),
+                capacity,
+                s,
+            ));
             nearest.push(s);
             shadows.push(Stream::new(
                 name(format!("reference_shadow_d{d}")),
@@ -230,6 +286,7 @@ impl Streams {
             nearest,
             shadows,
             batches,
+            pdfs,
         }
     }
 }
@@ -243,6 +300,10 @@ struct Buffers {
     rays: [StreamBuffers; 2],
     rows: [wgpu::Buffer; 2],
     lights: LightBatchBuffers,
+    /// Each path's last light query, and the density questions about a
+    /// stage's hits.
+    prev: wgpu::Buffer,
+    pdfs: LightPdfBatchBuffers,
     owners: wgpu::Buffer,
     shadows: StreamBuffers,
     pending: wgpu::Buffer,
@@ -281,6 +342,12 @@ impl Buffers {
                 storage("Reference rows B", rows * 4, wgpu::BufferUsages::empty()),
             ],
             lights: LightBatchBuffers::new(device, &streams.batches[0]),
+            prev: storage(
+                "Reference last queries",
+                rows * LightPdfQuery::BYTES,
+                wgpu::BufferUsages::empty(),
+            ),
+            pdfs: LightPdfBatchBuffers::new(device, &streams.pdfs[0]),
             owners: storage(
                 "Reference owners",
                 rows * OWNER_BYTES,
@@ -338,8 +405,9 @@ struct Kernels {
     shadow_header: wgpu::ComputePipeline,
     resolve: wgpu::ComputePipeline,
     accumulate: wgpu::ComputePipeline,
+    ask: wgpu::ComputePipeline,
     frame: wgpu::Buffer,
-    /// A uniform a stage holding its depth.
+    /// A uniform a stage holding its depth and the samplers its rays meet.
     stages: Vec<wgpu::Buffer>,
     no_sky: wgpu::Buffer,
     no_sky_radiance: wgpu::TextureView,
@@ -394,6 +462,12 @@ impl Kernels {
             entries.push(storage(b, b == 5 || b == 13));
         }
         entries.extend([uniform(21), storage(23, false), uniform(24)]);
+        entries.extend([
+            storage(26, false),
+            storage(27, false),
+            storage(28, false),
+            storage(29, true),
+        ]);
         // The sky a miss takes (`sky_radiance_eval`): the radiance table and
         // its sampler.
         entries.extend([
@@ -462,6 +536,7 @@ impl Kernels {
             shadow_header: pipeline("reference_shadow_header"),
             resolve: pipeline("reference_resolve"),
             accumulate: pipeline("reference_accumulate"),
+            ask: pipeline("reference_ask"),
             layout,
             frame: uniform_buffer("Reference frame", std::mem::size_of::<GpuFrame>() as u64),
             stages: (0..settings.max_depth)
@@ -524,6 +599,10 @@ impl Shared {
                         binding: 25,
                         resource: wgpu::BindingResource::Sampler(&k.sky_radiance_sampler),
                     },
+                    entry(26, &b.prev),
+                    entry(27, &b.pdfs.header),
+                    entry(28, &b.pdfs.queries),
+                    entry(29, &b.pdfs.densities),
                 ],
             },
         )
@@ -617,14 +696,7 @@ fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         }),
         cache: helio_core::gpu_cache::GpuCache::new(),
     });
-    for k in shared.kernels.stages.iter().enumerate() {
-        helio_core::upload::write_buffer(
-            build.env.queue,
-            k.1,
-            0,
-            bytemuck::cast_slice(&[k.0 as u32, 0, 0, 0]),
-        );
-    }
+
     // Every pass from here on, the tracers' and samplers' included, is
     // scheduled only while a view shows the reference (module docs).
     let gate: helio_core::MemberGate = {
@@ -653,9 +725,18 @@ fn build_stages(
     build.graph.add_pass(Box::new(ReferenceBegin {
         shared: shared.clone(),
     }));
+    // The samplers whose lights each stage's rays can meet (the density
+    // answers of its hits; the camera's need none).
+    let mut met = vec![0u32; settings.max_depth as usize + 1];
     for d in 0..settings.max_depth {
         let d_usize = d as usize;
         stream::trace(build, &streams.nearest[d_usize])?;
+        if d > 0 {
+            build
+                .graph
+                .add_pass(Box::new(ReferenceStage::new(shared.clone(), d, Step::Ask)));
+            met[d_usize] = light_samples::pdf(build, &streams.pdfs[d_usize])?;
+        }
         build.graph.add_pass(Box::new(ReferenceStage::new(
             shared.clone(),
             d,
@@ -673,6 +754,20 @@ fn build_stages(
             d,
             Step::Resolve,
         )));
+    }
+    // A stage's uniform: its depth, the samplers its rays meet (its hits'
+    // emission is weighed against them), those the next stage's rays meet
+    // (its light samples are weighed against the BSDF ray it sends there;
+    // the camera's stage too) and 1 where paths take no light sample.
+    for d in 0..settings.max_depth {
+        let d_usize = d as usize;
+        let next = met[d_usize + 1];
+        helio_core::upload::write_buffer(
+            build.env.queue,
+            &shared.kernels.stages[d_usize],
+            0,
+            bytemuck::cast_slice(&[d, met[d_usize], next, u32::from(!settings.light_samples)]),
+        );
     }
     build.graph.add_pass(Box::new(ReferenceAccumulate {
         shared: shared.clone(),
@@ -725,6 +820,7 @@ impl RenderPass for ReferenceBegin {
                 s.batches[d].queries,
                 s.batches[d].samples,
             ]);
+            names.extend([s.pdfs[d].header, s.pdfs[d].queries, s.pdfs[d].densities]);
         }
         helio_frame_api::static_names(&names)
     }
@@ -940,6 +1036,7 @@ impl RenderPass for ReferenceBegin {
             // stream serve every depth.
             b.rays[d % 2].publish(&s.nearest[d], frame, "ReferenceBegin");
             b.lights.publish(&s.batches[d], frame, "ReferenceBegin");
+            b.pdfs.publish(&s.pdfs[d], frame, "ReferenceBegin");
             b.shadows.publish(&s.shadows[d], frame, "ReferenceBegin");
         }
     }
@@ -990,6 +1087,21 @@ mod tests {
                 .unwrap();
             assert_eq!(u64::from(layouter[handle].size), bytes, "{name}");
         }
+    }
+
+    #[test]
+    fn a_run_chooses_the_settings_by_key() {
+        let chosen = ReferenceSettings::default().with_choices(|key| match key {
+            "max_depth" => Some("1".into()),
+            "paths_per_frame" => Some("65536".into()),
+            _ => None,
+        });
+        assert_eq!(chosen.max_depth, 1);
+        assert_eq!(chosen.paths_per_frame, 65536);
+        assert_eq!(
+            chosen.resolution_scale,
+            ReferenceSettings::default().resolution_scale
+        );
     }
 
     #[test]

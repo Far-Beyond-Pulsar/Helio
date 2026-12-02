@@ -885,6 +885,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "helio-bsdf-fit"
+version = "0.1.0"
+
+[[package]]
 name = "helio-components"
 version = "0.1.0"
 dependencies = [
@@ -1182,6 +1186,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "helio-sampling-gen"
+version = "0.1.0"
+
+[[package]]
 name = "helio-scene-derivations"
 version = "0.1.0"
 dependencies = [
@@ -1211,6 +1219,7 @@ version = "0.1.0"
 name = "helio-spine"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "helio-core",
  "helio-feature-api",
  "helio-frame-api",
@@ -1218,6 +1227,8 @@ dependencies = [
  "helio-pass-hiz",
  "helio-pass-postprocess",
  "helio-pass-tsr",
+ "helio-sampling-gen",
+ "pollster",
  "wgpu",
 ]
 

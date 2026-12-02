@@ -686,6 +686,15 @@ impl Renderer {
         self.scene_payloads.insert(contract, value);
     }
 
+    /// Stop publishing anything under `contract` (a payload whose content is
+    /// gone: what read it leaves the frame).
+    pub fn clear_scene_payload<T: std::any::Any + Send + Sync>(
+        &mut self,
+        contract: &helio_core::PayloadContract<T>,
+    ) {
+        self.scene_payloads.take(contract);
+    }
+
     /// How many frames after the last change the graph's picture keeps
     /// improving ([`helio_core::RenderPass::settling_frames`]).
     pub fn settling_frames(&self) -> u32 {

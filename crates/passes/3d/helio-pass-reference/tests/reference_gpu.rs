@@ -1,7 +1,8 @@
 //! The reference path tracer against analytic answers, independent of the
 //! engine's own lighting: the tests offer their own tracer (a closed room or
-//! a ground plane, analytic intersections) and their own light sampler (a
-//! point light and a directional light evaluated here), through the frame's
+//! a ground plane, analytic intersections) and their own light kind (a
+//! point light and a directional light, published as records to the frame's
+//! light tree and evaluated here where it chose them), through the frame's
 //! contracts, and read the accumulated image back. Skipped without a GPU.
 //!
 //! - **Furnace**: inside a closed room of albedo `a` whose walls emit `E`,
@@ -24,7 +25,9 @@ use helio_core::{
 };
 use helio_feature_api::{BuildEnv, FeatureSet, FrameDesc, NodeBuild, NodeRegistry};
 use helio_frame_api::lighting::LightingSettings;
-use helio_frame_api::rays::light_samples::{self, LightBatch, LightSampler};
+use helio_frame_api::rays::light_samples::{
+    self, LightBatch, LightRecords, LightSampler, RecordsFrame,
+};
 use helio_frame_api::rays::stream::{self, RayClass, Stream, Tracer, TracerId};
 use helio_pass_reference::{ReferenceDisplay, ReferenceFeature, ReferenceSettings, REFERENCE_VIEW};
 
@@ -127,7 +130,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if t <= 0.0 || t >= scene_hit_reach(ray, hits[id.x]) { return; }
     if info.y == 1u {
-        hits[id.x] = scene_occlusion(vec3<f32>(0.0));
+        hits[id.x] = scene_occlusion(hits[id.x], vec3<f32>(0.0));
         return;
     }
     hits[id.x] = scene_nearest(info.x, t, false, 0u, 0u, 0u);
@@ -138,8 +141,13 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+/// The test's light kind: a point light (inverse square, windowed by
+/// `(1 - (d / range)^4)`) and a directional light, published to the frame's
+/// light tree as two records and evaluated where the tree chose them.
 const SAMPLER: &str = r#"//!use frame_ray_stream
+//!use frame_hash
 //!use frame_light_samples
+//!use frame_light_records
 struct Scene { lo: vec4<f32>, hi: vec4<f32>, albedo: vec4<f32>, emission: vec4<f32>, point: vec4<f32>, range: vec4<f32>, sun: vec4<f32> }
 @group(0) @binding(0) var<storage, read> header: RayStreamHeader;
 @group(0) @binding(1) var<storage, read> queries: array<LightQuery>;
@@ -147,31 +155,167 @@ struct Scene { lo: vec4<f32>, hi: vec4<f32>, albedo: vec4<f32>, emission: vec4<f
 @group(0) @binding(3) var<uniform> scene: Scene;
 @group(0) @binding(4) var<uniform> info: vec4<u32>;
 
-// A point light (inverse square, windowed by (1 - (d / range)^4)) and a
-// directional light, one chosen by its unshadowed light times the cosine.
 @compute @workgroup_size(64)
-fn sample(@builtin(global_invocation_id) id: vec3<u32>) {
+fn evaluate(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= header.count { return; }
+    let chosen = samples[id.x];
+    if light_id_sampler(chosen.light) != info.x { return; }
     let q = queries[id.x];
-    let n = scene_unpack_unit(q.normal);
-    let to_light = scene.point.xyz - q.position;
-    let d = length(to_light);
-    let l = to_light / d;
-    let x = d / scene.range.x;
-    let point = scene.point.w * max(0.0, 1.0 - x * x * x * x) / (d * d);
-    let wp = point * max(dot(n, l), 0.0);
-    let ws = scene.sun.w * max(dot(n, scene.sun.xyz), 0.0);
-    let total = wp + ws;
-    if total <= 0.0 { return; }
-    var offer: LightSample;
-    if light_query_uniform(q, 16u) * total < wp {
-        offer = light_sample_of(vec3<f32>(point) * total / wp, l, d, 0.0, info.x, 0u);
+    if light_id_local(chosen.light) == 0u {
+        let to_light = scene.point.xyz - q.position;
+        let d = length(to_light);
+        let x = d / scene.range.x;
+        let point = scene.point.w * max(0.0, 1.0 - x * x * x * x) / (d * d);
+        samples[id.x] = light_sample_of(q, chosen.light, chosen.pdf, vec3<f32>(point), to_light / d, d, 0.0);
     } else {
-        offer = light_sample_of(vec3<f32>(scene.sun.w) * total / ws, scene.sun.xyz, LIGHT_SAMPLE_FAR, 0.0, info.x, 1u);
+        samples[id.x] = light_sample_of(q, chosen.light, chosen.pdf, vec3<f32>(scene.sun.w), scene.sun.xyz, LIGHT_SAMPLE_FAR, 0.0);
     }
-    samples[id.x] = light_sample_offer(samples[id.x], offer, q, info.x);
 }
 "#;
+
+/// The test kind's records: the point light (its position, power its
+/// intensity, its range) and the sun (infinite, toward it), none where its
+/// intensity is 0.
+const RECORDS: &str = r#"//!use frame_ray_stream
+//!use frame_hash
+//!use frame_light_samples
+//!use frame_light_records
+struct Scene { lo: vec4<f32>, hi: vec4<f32>, albedo: vec4<f32>, emission: vec4<f32>, point: vec4<f32>, range: vec4<f32>, sun: vec4<f32> }
+@group(0) @binding(0) var<storage, read_write> records: array<LightRecord>;
+@group(0) @binding(1) var<storage, read_write> changes: array<u32>;
+@group(0) @binding(2) var<uniform> scene: Scene;
+@group(0) @binding(3) var<uniform> info: vec4<u32>;
+
+@compute @workgroup_size(1)
+fn publish() {
+    let p = scene.point.xyz;
+    records[0] = LightRecord(p, max(scene.point.w, 0.0), p, scene.range.x, scene_pack_unit(vec3<f32>(0.0, -1.0, 0.0)), light_record_cones(-1.0, 0.0), light_id(info.x, 0u), light_record_info(LIGHT_RECORD_DELTA, 0u));
+    records[1] = LightRecord(vec3<f32>(0.0), max(scene.sun.w, 0.0), vec3<f32>(0.0), LIGHT_RECORD_FAR, scene_pack_unit(scene.sun.xyz), light_record_cones(1.0, 0.0), light_id(info.x, 1u), light_record_info(LIGHT_RECORD_DELTA | LIGHT_RECORD_INFINITE, 0u));
+    changes[0] = 2u;
+    changes[1] = 1u;
+    changes[4] = 0u;
+    changes[5] = 1u;
+}
+"#;
+
+/// The test kind's records pass: its two records written on the first
+/// frame, under the names the frame gave it.
+struct TestRecords {
+    published: LightRecords,
+    pipeline: wgpu::ComputePipeline,
+    records: wgpu::Buffer,
+    changes: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    written: bool,
+}
+
+impl TestRecords {
+    fn new(device: &wgpu::Device, published: LightRecords, scene: &wgpu::Buffer, id: u32) -> Self {
+        use wgpu::util::DeviceExt;
+        let module = helio_core::shader::module_with(
+            device,
+            "TestRecords",
+            RECORDS,
+            &[
+                helio_frame_api::sampling::HASH_SNIPPET,
+                stream::SNIPPET,
+                light_samples::SNIPPET,
+                light_samples::RECORDS_SNIPPET,
+            ],
+        );
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("TestRecords"),
+            layout: None,
+            module: &module,
+            entry_point: Some("publish"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let records = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test records"),
+            size: 2 * light_samples::LightRecord::BYTES,
+            usage,
+            mapped_at_creation: false,
+        });
+        let changes = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test record changes"),
+            size: 8 * 4,
+            usage,
+            mapped_at_creation: false,
+        });
+        let info = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("TestRecords"),
+            contents: bytemuck::cast_slice(&[id, 0, 0, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("TestRecords"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: records.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: changes.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: scene.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: info.as_entire_binding(),
+                },
+            ],
+        });
+        Self {
+            published,
+            pipeline,
+            records,
+            changes,
+            group,
+            written: false,
+        }
+    }
+}
+
+impl RenderPass for TestRecords {
+    fn name(&self) -> &'static str {
+        "TestRecords"
+    }
+    fn writes(&self) -> &'static [&'static str] {
+        helio_frame_api::static_names(&[self.published.records, self.published.changes])
+    }
+    fn prepare(&mut self, _: &helio_core::PrepareContext) -> HelioResult<()> {
+        *self.published.frame.lock().unwrap() = RecordsFrame {
+            capacity: 2,
+            written: !self.written,
+            generation: 1,
+        };
+        Ok(())
+    }
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        if std::mem::replace(&mut self.written, true) {
+            return Ok(());
+        }
+        let mut cmds = ctx.graphics_cmds();
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("TestRecords"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, Some(&self.group), &[]);
+        pass.set_pipeline(&self.pipeline);
+        pass.dispatch_workgroups(1, 1, 1);
+        Ok(())
+    }
+    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+        frame.write_buffer_binding(self.published.records, &self.records, "TestRecords");
+        frame.write_buffer_binding(self.published.changes, &self.changes, "TestRecords");
+    }
+}
 
 /// A compute pass of the test's (the tracer's or the sampler's): one
 /// indirect dispatch over `header`, its buffers by name.
@@ -203,10 +347,12 @@ impl TestPass {
             name,
             source,
             &[
+                helio_frame_api::sampling::HASH_SNIPPET,
                 stream::SNIPPET,
                 stream::SURFACE_SNIPPET,
                 helio_frame_api::gbuffer::SURFACE_SNIPPET,
                 light_samples::SNIPPET,
+                light_samples::RECORDS_SNIPPET,
             ],
         );
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -324,16 +470,22 @@ fn tracer(scene: wgpu::Buffer) -> Tracer {
 }
 
 fn sampler(scene: wgpu::Buffer) -> LightSampler {
+    let records_scene = scene.clone();
     LightSampler {
         name: "test",
         supported: Arc::new(|_| true),
-        sample: Arc::new(move |build, batch: &LightBatch, id| {
+        records: Arc::new(move |build, records: &LightRecords, id| {
+            let pass = TestRecords::new(build.env.device, records.clone(), &records_scene, id.0);
+            build.graph.add_pass(Box::new(pass));
+            Ok(())
+        }),
+        evaluate: Arc::new(move |build, batch: &LightBatch, id| {
             let names = vec![Some(batch.header), Some(batch.queries), Some(batch.samples)];
             let pass = TestPass::new(
                 build.env.device,
                 "TestSampler",
                 SAMPLER,
-                "sample",
+                "evaluate",
                 names,
                 &scene,
                 [id.0, 0, 0, 0],
@@ -342,6 +494,7 @@ fn sampler(scene: wgpu::Buffer) -> LightSampler {
             build.graph.add_pass(Box::new(pass));
             Ok(())
         }),
+        pdf: None,
     }
 }
 
@@ -446,6 +599,7 @@ fn render(
         paths_per_frame: SIZE * SIZE,
         max_depth: depth,
         roulette_depth: 3,
+        light_samples: true,
     })
     .with_setting(LightingSettings {
         debug_mode: REFERENCE_VIEW,
@@ -453,6 +607,7 @@ fn render(
     });
     stream::offer(&mut env, tracer(scene_buffer.clone()));
     light_samples::offer(&mut env, sampler(scene_buffer));
+    light_samples::offer_tree(&mut env, helio_pass_light_tree::tree());
     let mut registry = NodeRegistry::new();
     FeatureSet::new()
         .with(ReferenceFeature)
