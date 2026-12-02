@@ -42,12 +42,12 @@ notify = "8.2.0"
 serde_json = "1"
 
 # SolidRS - 3D asset loading library
-solid-rs =   { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fdf07061c159963f7c73bbe22b68fec60bc12" }
-solid-gltf = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fdf07061c159963f7c73bbe22b68fec60bc12" }
-solid-fbx =  { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fdf07061c159963f7c73bbe22b68fec60bc12" }
-solid-obj =  { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fdf07061c159963f7c73bbe22b68fec60bc12" }
-solid-usd =  { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fdf07061c159963f7c73bbe22b68fec60bc12" }
-solid-unreal = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "a87fdf07061c159963f7c73bbe22b68fec60bc12" }
+solid-rs =   { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b" }
+solid-gltf = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b" }
+solid-fbx =  { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b" }
+solid-obj =  { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b" }
+solid-usd =  { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b" }
+solid-unreal = { git = "https://github.com/Far-Beyond-Pulsar/Solid3D", rev = "2e30b3b0871a9f56ddbbc3e7f0d75747f896147b" }
 quark = { git = "https://github.com/Far-Beyond-Pulsar/Quark", package = "quark" }
 thiserror = "2.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
