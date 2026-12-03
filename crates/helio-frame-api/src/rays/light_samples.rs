@@ -825,9 +825,25 @@ fn intern_evaluation_wgsl(
     use std::sync::OnceLock;
 
     #[derive(Hash, PartialEq, Eq)]
+    struct BindingKey {
+        name: &'static str,
+        wgsl: &'static str,
+        ty: wgpu::BindingType,
+    }
+
+    #[derive(Hash, PartialEq, Eq)]
+    struct SamplerKey {
+        id: u32,
+        name: &'static str,
+        prefix: &'static str,
+        source: &'static str,
+        bindings: Vec<BindingKey>,
+    }
+
+    #[derive(Hash, PartialEq, Eq)]
     struct Key {
         group: u32,
-        samplers: Vec<(u32, &'static str, &'static str)>,
+        samplers: Vec<SamplerKey>,
     }
 
     static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
@@ -835,7 +851,21 @@ fn intern_evaluation_wgsl(
         group,
         samplers: samplers
             .iter()
-            .map(|(id, name, eval)| (id.0, *name, eval.prefix))
+            .map(|(id, name, eval)| SamplerKey {
+                id: id.0,
+                name: *name,
+                prefix: eval.prefix,
+                source: eval.source,
+                bindings: eval
+                    .bindings
+                    .iter()
+                    .map(|b| BindingKey {
+                        name: b.name,
+                        wgsl: b.wgsl,
+                        ty: b.ty,
+                    })
+                    .collect(),
+            })
             .collect(),
     };
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
@@ -1790,8 +1820,8 @@ mod tests {
             assert!(reflected.iter().any(|b| b.group == 0 && b.binding == 0));
 
             // Baseline device (8 storage buffers/stage): 3 tree + 4 consumer fits, 3 + 6 fails.
-            assert!(
-                eval.check_limits(
+            assert!(eval
+                .check_limits(
                     env.device,
                     ShaderResourceCounts {
                         bind_groups: 3,
@@ -1799,8 +1829,7 @@ mod tests {
                         ..Default::default()
                     },
                 )
-                .is_ok()
-            );
+                .is_ok());
             let err = eval
                 .check_limits(
                     env.device,

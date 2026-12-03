@@ -27,7 +27,7 @@ use helio_feature_api::{BuildEnv, FeatureSet, FrameDesc, NodeBuild, NodeRegistry
 use helio_frame_api::lighting::LightingSettings;
 use helio_frame_api::rays::light_samples::{self, LightRecords, LightSampler, RecordsFrame};
 use helio_frame_api::rays::stream::{self, RayClass, Stream, Tracer, TracerId};
-use helio_pass_reference::{REFERENCE_VIEW, ReferenceDisplay, ReferenceFeature, ReferenceSettings};
+use helio_pass_reference::{ReferenceDisplay, ReferenceFeature, ReferenceSettings, REFERENCE_VIEW};
 
 const SIZE: u32 = 32;
 

@@ -10,7 +10,8 @@
 //! it (Conty Estevez and Kulla, HPG 2018: box, normal cone, emission spread,
 //! power; here also the farthest range and the coordinate spaces).
 //! Directional lights are infinite records beside the root. A point's choice
-//! ([`LightChoosePass`], one a batch) descends the tree by the importance it
+//! ([`LightSamplePass`] for batches, or consumer kernels over
+//! `//!use frame_light_evaluate`) descends the tree by the importance it
 //! gives each child (`light_tree_choose`, `//!use frame_light_tree`), and
 //! the probability of any record is the same importance walked up its path
 //! (`light_tree_probability`): what multiple importance sampling needs.
@@ -60,19 +61,19 @@
 //! a choice O(depth) nodes; nothing depends on the world's extent (a lamp
 //! 400 km away is a leaf like any other).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::gpu_cache::{GpuCache, PooledBuffer, ReadbackPool};
-use helio_core::radix_sort::{RADIX_SORT_BLOCK, RadixSort, RadixSortBinds};
+use helio_core::radix_sort::{RadixSort, RadixSortBinds, RADIX_SORT_BLOCK};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 use helio_feature_api::{Feature, FeatureRegistrar, NodeBuild};
 use helio_frame_api::rays::light_samples::{
-    self, BOTTOM_INFO_STRIDE, BottomBuffers, BottomBuild, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES,
-    LIGHT_TREE_NODES, LightBatch, LightEvaluation, LightRecord, LightRecords, LightTree,
-    LightTreeInfo, LightTreeNode, MAX_SAMPLERS, RecordsFrame, RegisterLightTree, SamplerId,
-    ShaderResourceCounts,
+    self, BottomBuffers, BottomBuild, LightBatch, LightEvaluation, LightRecord, LightRecords,
+    LightTree, LightTreeInfo, LightTreeNode, RecordsFrame, RegisterLightTree, SamplerId,
+    ShaderResourceCounts, BOTTOM_INFO_STRIDE, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES, LIGHT_TREE_NODES,
+    MAX_SAMPLERS,
 };
 use helio_frame_api::rays::stream;
 
@@ -1272,8 +1273,6 @@ impl RenderPass for LightTreePass {
     }
 }
 
-/// One batch's choice: for every query, a record by the tree's importance
-/// (`light_tree_choose`), written into its row as the light id and the
 /// Evaluates one [`LightBatch`] in a single pass over the frame's composed
 /// light-evaluation group (`//!use frame_light_evaluate`, `@group(1)`):
 /// every query gets `light_evaluate_sample(q)` (the tree's choice + the owning

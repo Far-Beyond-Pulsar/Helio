@@ -95,7 +95,7 @@ fn validate(source: &str) {
 fn the_ray_stream_rows_have_their_contract_sizes() {
     use helio_frame_api::gbuffer::SURFACE_SNIPPET;
     use helio_frame_api::rays::stream::{
-        SNIPPET, SURFACE_SNIPPET as ROWS, SceneHit, SceneRay, SceneSurface, StreamHeader,
+        SceneHit, SceneRay, SceneSurface, StreamHeader, SNIPPET, SURFACE_SNIPPET as ROWS,
     };
     let source = helio_core::shader::resolve_with(
         "//!use frame_ray_stream
@@ -147,7 +147,7 @@ fn the_ray_stream_rows_have_their_contract_sizes() {
 /// covered: what `StreamHeader::of` writes and `ray_stream_groups` computes.
 #[test]
 fn a_dispatch_covers_its_rows_past_the_widest_x() {
-    use helio_frame_api::rays::stream::{GROUP, ROW_GROUPS, StreamHeader, groups};
+    use helio_frame_api::rays::stream::{groups, StreamHeader, GROUP, ROW_GROUPS};
     let wide = ROW_GROUPS * GROUP;
     assert_eq!(StreamHeader::of(0).groups, [0, 1, 1]);
     assert_eq!(StreamHeader::of(65).groups, [2, 1, 1]);
@@ -527,10 +527,10 @@ fn a_resampling_consumer_validates() {
 
 #[test]
 fn light_evaluation_composes_zero_and_two_samplers_and_reflects_bindings() {
+    use helio_core::shader::reflection::{reflect_entry, BindingKind};
     use helio_core::shader::ShaderSnippet;
-    use helio_core::shader::reflection::{BindingKind, reflect_entry};
     use helio_frame_api::rays::light_samples::{
-        SamplerBinding, SamplerEvaluation, SamplerId, resolve_evaluation_for_test,
+        resolve_evaluation_for_test, SamplerBinding, SamplerEvaluation, SamplerId,
     };
     use std::sync::Arc;
 
@@ -620,4 +620,35 @@ fn main() {
         group1_two.iter().map(|b| b.binding).collect::<Vec<_>>(),
         vec![0, 1, 2, 3, 4, 5, 6]
     );
+
+    // Cache key includes `source` and `bindings`, so distinct samplers sharing
+    // `(group, id, name, prefix)` never collide.
+    let eval_alt_source = SamplerEvaluation {
+        prefix: "s0",
+        source: "//!use test_s0_helper\nfn s0_draw(q: LightQuery, light: u32) -> LightDraw { var d = light_draw_none(); d.radiance = vec3<f32>(s0_helper(light), test_s0_buf[0].x * 2.0, 1.0); return d; }\nfn s0_at(q: LightQuery, light: u32, point: u32) -> LightDraw { return light_draw_none(); }\nfn s0_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.0; }\n",
+        snippets: &[S0_HELPER],
+        bindings: S0_BINDINGS,
+        make_binder: Arc::new(|_, _| panic!("unused")),
+    };
+    const S0_ALT_BINDINGS: &[SamplerBinding] = &[SamplerBinding {
+        name: "test_s0_buf_alt",
+        wgsl: "var<storage, read> test_s0_buf_alt: array<vec4<f32>>",
+        ty: STORAGE_RO,
+    }];
+    let eval_alt_bindings = SamplerEvaluation {
+        prefix: "s0",
+        source: "//!use test_s0_helper\nfn s0_draw(q: LightQuery, light: u32) -> LightDraw { var d = light_draw_none(); d.radiance = vec3<f32>(s0_helper(light), test_s0_buf_alt[0].x, 0.0); return d; }\nfn s0_at(q: LightQuery, light: u32, point: u32) -> LightDraw { return light_draw_none(); }\nfn s0_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.0; }\n",
+        snippets: &[S0_HELPER],
+        bindings: S0_ALT_BINDINGS,
+        make_binder: Arc::new(|_, _| panic!("unused")),
+    };
+    let wgsl_a = resolve_evaluation_for_test(1, &[(SamplerId(1), "s0", &eval0)], KERNEL, &[]);
+    let wgsl_b =
+        resolve_evaluation_for_test(1, &[(SamplerId(1), "s0", &eval_alt_source)], KERNEL, &[]);
+    let wgsl_c =
+        resolve_evaluation_for_test(1, &[(SamplerId(1), "s0", &eval_alt_bindings)], KERNEL, &[]);
+    assert_ne!(wgsl_a, wgsl_b);
+    assert_ne!(wgsl_a, wgsl_c);
+    assert!(wgsl_b.contains("test_s0_buf[0].x * 2.0"));
+    assert!(wgsl_c.contains("test_s0_buf_alt: array<vec4<f32>>"));
 }
