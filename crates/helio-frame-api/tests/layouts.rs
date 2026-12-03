@@ -95,7 +95,7 @@ fn validate(source: &str) {
 fn the_ray_stream_rows_have_their_contract_sizes() {
     use helio_frame_api::gbuffer::SURFACE_SNIPPET;
     use helio_frame_api::rays::stream::{
-        SceneHit, SceneRay, SceneSurface, StreamHeader, SNIPPET, SURFACE_SNIPPET as ROWS,
+        SNIPPET, SURFACE_SNIPPET as ROWS, SceneHit, SceneRay, SceneSurface, StreamHeader,
     };
     let source = helio_core::shader::resolve_with(
         "//!use frame_ray_stream
@@ -147,7 +147,7 @@ fn the_ray_stream_rows_have_their_contract_sizes() {
 /// covered: what `StreamHeader::of` writes and `ray_stream_groups` computes.
 #[test]
 fn a_dispatch_covers_its_rows_past_the_widest_x() {
-    use helio_frame_api::rays::stream::{groups, StreamHeader, GROUP, ROW_GROUPS};
+    use helio_frame_api::rays::stream::{GROUP, ROW_GROUPS, StreamHeader, groups};
     let wide = ROW_GROUPS * GROUP;
     assert_eq!(StreamHeader::of(0).groups, [0, 1, 1]);
     assert_eq!(StreamHeader::of(65).groups, [2, 1, 1]);
@@ -523,4 +523,101 @@ fn a_resampling_consumer_validates() {
 ",
         &[STREAM, SNIPPET],
     ));
+}
+
+#[test]
+fn light_evaluation_composes_zero_and_two_samplers_and_reflects_bindings() {
+    use helio_core::shader::ShaderSnippet;
+    use helio_core::shader::reflection::{BindingKind, reflect_entry};
+    use helio_frame_api::rays::light_samples::{
+        SamplerBinding, SamplerEvaluation, SamplerId, resolve_evaluation_for_test,
+    };
+    use std::sync::Arc;
+
+    const KERNEL: &str = r#"
+//!use frame_light_evaluate
+
+@group(0) @binding(0) var<storage, read_write> out: array<vec4<f32>>;
+
+@compute @workgroup_size(1)
+fn main() {
+    let q = light_query_at(vec3<f32>(0.0), 0.0, vec3<f32>(0.0, 1.0, 0.0), true, 1u, 0u, 0u);
+    let d = light_evaluate_draw(q, 1u);
+    let a = light_evaluate_at(q, 1u, 0u);
+    let p = light_evaluate_density(q, 1u, 0u);
+    let chosen = light_evaluate_sample(q);
+    let eye = light_evaluate_eye();
+    out[0] = vec4<f32>(d.radiance + a.radiance + chosen.radiance + eye, d.density + a.density + p + chosen.pdf);
+}
+"#;
+
+    // 0 samplers: bindings 0..=3 at @group(1)
+    let zero_wgsl = resolve_evaluation_for_test(1, &[], KERNEL, &[]);
+    let zero_bindings = reflect_entry(&zero_wgsl, "main")
+        .unwrap_or_else(|e| panic!("0-sampler compose failed: {e}\n{zero_wgsl}"));
+    let group1_zero: Vec<_> = zero_bindings.iter().filter(|b| b.group == 1).collect();
+    assert_eq!(group1_zero.len(), 4);
+    assert_eq!(
+        group1_zero.iter().map(|b| b.binding).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
+    assert_eq!(group1_zero[3].kind, BindingKind::UniformBuffer);
+
+    // 2 samplers: transitive //!use snippet + literal bindings 4..=6 at @group(1)
+    const S0_HELPER: ShaderSnippet = ShaderSnippet::new(
+        "//!use test_s0_helper",
+        "fn s0_helper(light: u32) -> f32 { return f32(light) + 1.0; }\n",
+    );
+    const S0_SRC: &str = "//!use test_s0_helper\nfn s0_draw(q: LightQuery, light: u32) -> LightDraw { var d = light_draw_none(); d.radiance = vec3<f32>(s0_helper(light), test_s0_buf[0].x, 0.0); return d; }\nfn s0_at(q: LightQuery, light: u32, point: u32) -> LightDraw { var d = light_draw_none(); d.radiance = vec3<f32>(test_s0_buf[0].y, f32(point), 0.0); return d; }\nfn s0_density(q: LightQuery, light: u32, point: u32) -> f32 { return test_s0_buf[0].z; }\n";
+    const S1_SRC: &str = "fn s1_draw(q: LightQuery, light: u32) -> LightDraw { return light_draw_none(); }\nfn s1_at(q: LightQuery, light: u32, point: u32) -> LightDraw { var d = light_draw_none(); d.radiance = test_s1_a[0].xyz + test_s1_b[0].xyz; return d; }\nfn s1_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.5; }\n";
+    const STORAGE_RO: wgpu::BindingType = wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only: true },
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    const S0_BINDINGS: &[SamplerBinding] = &[SamplerBinding {
+        name: "test_s0_buf",
+        wgsl: "var<storage, read> test_s0_buf: array<vec4<f32>>",
+        ty: STORAGE_RO,
+    }];
+    const S1_BINDINGS: &[SamplerBinding] = &[
+        SamplerBinding {
+            name: "test_s1_a",
+            wgsl: "var<storage, read> test_s1_a: array<vec4<f32>>",
+            ty: STORAGE_RO,
+        },
+        SamplerBinding {
+            name: "test_s1_b",
+            wgsl: "var<storage, read> test_s1_b: array<vec4<f32>>",
+            ty: STORAGE_RO,
+        },
+    ];
+    let eval0 = SamplerEvaluation {
+        prefix: "s0",
+        source: S0_SRC,
+        snippets: &[S0_HELPER],
+        bindings: S0_BINDINGS,
+        make_binder: Arc::new(|_, _| panic!("unused")),
+    };
+    let eval1 = SamplerEvaluation {
+        prefix: "s1",
+        source: S1_SRC,
+        snippets: &[],
+        bindings: S1_BINDINGS,
+        make_binder: Arc::new(|_, _| panic!("unused")),
+    };
+    let two_wgsl = resolve_evaluation_for_test(
+        1,
+        &[(SamplerId(1), "s0", &eval0), (SamplerId(2), "s1", &eval1)],
+        KERNEL,
+        &[],
+    );
+    let two_bindings = reflect_entry(&two_wgsl, "main")
+        .unwrap_or_else(|e| panic!("2-sampler compose failed: {e}\n{two_wgsl}"));
+    let group1_two: Vec<_> = two_bindings.iter().filter(|b| b.group == 1).collect();
+    assert_eq!(group1_two.len(), 7);
+    assert_eq!(
+        group1_two.iter().map(|b| b.binding).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4, 5, 6]
+    );
 }

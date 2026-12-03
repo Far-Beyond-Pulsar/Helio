@@ -268,7 +268,34 @@ fn test_kind(kind: Shared) -> LightSampler {
         }),
         // The rows keep the tree's choice: the light id, the record slot
         // and the probability.
-        evaluate: Arc::new(|_, _, _| Ok(())),
+        evaluation: light_samples::SamplerEvaluation {
+            prefix: "test",
+            source: "fn test_draw(q: LightQuery, light: u32) -> LightDraw {\n\
+                     return LightDraw(vec3<f32>(1.0), 1.0, vec3<f32>(0.0, 1.0, 0.0), 1.0, light_tree_record(light_id_sampler(light), light_id_local(light)));\n\
+                     }\n\
+                     fn test_at(q: LightQuery, light: u32, point: u32) -> LightDraw {\n\
+                     return LightDraw(vec3<f32>(1.0), 1.0, vec3<f32>(0.0, 1.0, 0.0), 1.0, point);\n\
+                     }\n\
+                     fn test_density(q: LightQuery, light: u32, point: u32) -> f32 {\n\
+                     return 1.0;\n\
+                     }\n",
+            snippets: &[],
+            bindings: &[],
+            make_binder: Arc::new(|_, _| {
+                struct Noop;
+                impl light_samples::SamplerBinder for Noop {
+                    fn bind<'a>(
+                        &'a mut self,
+                        _: &'a helio_core::PassContext<'_>,
+                        _: u32,
+                    ) -> Vec<wgpu::BindGroupEntry<'a>> {
+                        Vec::new()
+                    }
+                }
+                Box::new(Noop)
+            }),
+        },
+        resolve: None,
         pdf: None,
         content: Arc::new(|_| true),
     }

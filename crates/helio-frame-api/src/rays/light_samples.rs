@@ -599,11 +599,16 @@ impl LightRecords {
     }
 }
 
+/// Marker opting a consumer compute shader into the frame's composed light
+/// evaluation group (`LightEvaluation::snippet` / `LightEvaluation::resolve`).
+pub const EVALUATE_MARKER: &str = "//!use frame_light_evaluate";
+
 /// Adds a sampler's records pass to the graph being built (once a graph).
 pub type RecordsBuild = Arc<
     dyn Fn(&mut NodeBuild<'_, '_>, &LightRecords, SamplerId) -> Result<(), String> + Send + Sync,
 >;
-/// Adds a sampler's passes for one batch to the graph being built.
+/// Adds a sampler's optional post-pass over a [`LightBatch`] (for example,
+/// resolving exact textured emission for rows naming this sampler).
 pub type SamplerBuild =
     Arc<dyn Fn(&mut NodeBuild<'_, '_>, &LightBatch, SamplerId) -> Result<(), String> + Send + Sync>;
 /// Adds a sampler's density answers for one batch, if the batch's stream
@@ -613,6 +618,78 @@ pub type SamplerBuild =
 pub type PdfBuild = Arc<
     dyn Fn(&mut NodeBuild<'_, '_>, &LightPdfBatch, SamplerId) -> Result<bool, String> + Send + Sync,
 >;
+
+/// One GPU resource a [`LightSampler`]'s evaluation WGSL reads inside the
+/// frame's composed evaluation bind group (`//!use frame_light_evaluate`).
+#[derive(Clone, Copy, Debug)]
+pub struct SamplerBinding {
+    /// Diagnostic label (for example, `"lights"`).
+    pub name: &'static str,
+    /// WGSL module-scope binding declaration without attributes (for example,
+    /// `"var<storage, read> lights: array<GpuLight>"`).
+    pub wgsl: &'static str,
+    /// Binding layout type for compute shader stage visibility.
+    pub ty: wgpu::BindingType,
+}
+
+/// Per-graph runtime binder produced by [`SamplerEvaluation::make_binder`]:
+/// declares graph dependencies, updates any frame state in `prepare`, and
+/// provides the sampler's bind group entries starting at `first_binding`.
+pub trait SamplerBinder: Send + Sync {
+    /// Required graph resources read by this sampler's evaluation code.
+    fn reads(&self) -> &[&'static str] {
+        &[]
+    }
+
+    /// Optional graph resources read by this sampler's evaluation code (written
+    /// by passes that may be dormant or absent; registered with
+    /// `ResourceBuilder::read_optional`).
+    fn optional_reads(&self) -> &[&'static str] {
+        &[]
+    }
+
+    /// Scene buffer keys read by this sampler's evaluation code.
+    fn scene_buffers(&self) -> &[&'static str] {
+        &[]
+    }
+
+    /// Updates any per-frame CPU-prepared uniform/state before `bind`.
+    fn prepare(&mut self, _ctx: &helio_core::PrepareContext<'_>) {}
+
+    /// Returns one [`wgpu::BindGroupEntry`] per declared [`SamplerBinding`] in
+    /// order, starting at `first_binding`, falling back to stand-ins when scene
+    /// content is absent.
+    fn bind<'a>(
+        &'a mut self,
+        ctx: &'a helio_core::PassContext<'_>,
+        first_binding: u32,
+    ) -> Vec<wgpu::BindGroupEntry<'a>>;
+}
+
+/// Constructs a [`SamplerBinder`] for one graph build.
+pub type BinderMake =
+    Arc<dyn Fn(&mut BuildEnv<'_>, SamplerId) -> Box<dyn SamplerBinder> + Send + Sync>;
+
+/// How a [`LightSampler`] exposes its light evaluation functions
+/// (`<prefix>_draw`, `<prefix>_at`, `<prefix>_density`) directly inside
+/// consumer compute kernels via `//!use frame_light_evaluate`.
+#[derive(Clone)]
+pub struct SamplerEvaluation {
+    /// Function prefix: `<prefix>_draw(q, light)`, `<prefix>_at(q, light, point)`,
+    /// `<prefix>_density(q, light, point)`.
+    pub prefix: &'static str,
+    /// WGSL source defining `<prefix>_draw`, `<prefix>_at`, `<prefix>_density`
+    /// using the binding names declared in `bindings` (without `@group`/`@binding`
+    /// attributes, which [`evaluation`] assigns).
+    pub source: &'static str,
+    /// Additional snippets referenced by `source` (collected transitively by
+    /// [`LightEvaluation::resolve`]).
+    pub snippets: &'static [ShaderSnippet],
+    /// Bindings appended to the frame's composed bind group in registration order.
+    pub bindings: &'static [SamplerBinding],
+    /// Creates the per-graph binder for this sampler.
+    pub make_binder: BinderMake,
+}
 
 /// A kind of light's answer to the frame's light contract (module docs).
 #[derive(Clone)]
@@ -630,14 +707,13 @@ pub struct LightSampler {
     /// move, if any) and lists what changed. Frames nothing changed it
     /// records nothing.
     pub records: RecordsBuild,
-    /// Adds the pass that, for every row of `batch` whose light id names
-    /// this sampler (the tree's choice: the light id and its probability in
-    /// `pdf`), draws a point on that light with the query's position
-    /// numbers and writes the row (`light_sample_of`, the point in the
-    /// light's own coordinates), or for an "at" query evaluates the light at
-    /// the point it names (`light_sample_at`): every row naming it, a sample
-    /// or a cleared row.
-    pub evaluate: SamplerBuild,
+    /// Composable evaluation WGSL + bindings callable inside any consumer
+    /// compute kernel via `//!use frame_light_evaluate`.
+    pub evaluation: SamplerEvaluation,
+    /// Optional post-pass over a [`LightBatch`] for batch consumers that need
+    /// work outside inline evaluation (for example, exact textured emission
+    /// resolved by a ray-trace / hit-program stream for rows naming this sampler).
+    pub resolve: Option<SamplerBuild>,
     /// Adds the pass answering density questions for the rays its tracer's
     /// hits own (`None`: no ray meets its lights): for each query whose
     /// stream row's nearest hit is on one of its lights, the density
@@ -662,11 +738,8 @@ pub type TreeBuild = Arc<
         + Send
         + Sync,
 >;
-/// Adds the tree's choice for one batch: every query's row gets its chosen
-/// record's light id and the choice's probability (in `pdf`), or stays
-/// cleared; an "at" query's row gets the light it names and the probability
-/// the choice gives that light's record there, or stays cleared when the
-/// light is not in the tree.
+/// Adds the frame's batch evaluation pass (`LightSamplePass`) over
+/// `//!use frame_light_evaluate` for one [`LightBatch`].
 pub type ChooseBuild =
     Arc<dyn Fn(&mut NodeBuild<'_, '_>, &LightBatch) -> Result<(), String> + Send + Sync>;
 
@@ -674,7 +747,672 @@ pub type ChooseBuild =
 #[derive(Clone)]
 pub struct LightTree {
     pub build: TreeBuild,
-    pub choose: ChooseBuild,
+    pub batch: ChooseBuild,
+}
+
+/// Shader binding counts per compute stage, checked against `device.limits()`
+/// when building a pipeline that binds [`LightEvaluation`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShaderResourceCounts {
+    pub bind_groups: u32,
+    pub storage_buffers: u32,
+    pub uniform_buffers: u32,
+    pub sampled_textures: u32,
+    pub storage_textures: u32,
+    pub samplers: u32,
+}
+
+struct BoundSampler {
+    first_binding: u32,
+    bindings_len: u32,
+    snippets: &'static [ShaderSnippet],
+    binder: Box<dyn SamplerBinder>,
+}
+
+/// Composed light-evaluation bind group and WGSL snippet (`//!use frame_light_evaluate`)
+/// for a consumer compute pass at a specific `@group(group)` index.
+pub struct LightEvaluation {
+    group: u32,
+    layout: wgpu::BindGroupLayout,
+    snippet: ShaderSnippet,
+    total_bindings: usize,
+    frame_uniform: wgpu::Buffer,
+    empty_nodes: wgpu::Buffer,
+    empty_leaves: wgpu::Buffer,
+    empty_info: wgpu::Buffer,
+    samplers: Vec<BoundSampler>,
+    cache: helio_core::gpu_cache::GpuCache,
+    counts: ShaderResourceCounts,
+    reads: &'static [&'static str],
+    optional_reads: &'static [&'static str],
+    scene_buffers: &'static [&'static str],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Zeroable, Pod)]
+struct LightEvaluateFrame {
+    eye: [f32; 4],
+}
+
+fn has_marker(text: &str, marker: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find(marker) {
+        let end = at + marker.len();
+        let whole = !rest[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if whole {
+            return true;
+        }
+        rest = &rest[end..];
+    }
+    false
+}
+
+fn push_unique_snippet(out: &mut Vec<ShaderSnippet>, snippet: ShaderSnippet) {
+    if !out.iter().any(|s| s.marker == snippet.marker) {
+        out.push(snippet);
+    }
+}
+
+fn intern_evaluation_wgsl(
+    group: u32,
+    samplers: &[(SamplerId, &'static str, &SamplerEvaluation)],
+) -> &'static str {
+    use std::collections::HashMap;
+    use std::fmt::Write as _;
+    use std::sync::OnceLock;
+
+    #[derive(Hash, PartialEq, Eq)]
+    struct Key {
+        group: u32,
+        samplers: Vec<(u32, &'static str, &'static str)>,
+    }
+
+    static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
+    let key = Key {
+        group,
+        samplers: samplers
+            .iter()
+            .map(|(id, name, eval)| (id.0, *name, eval.prefix))
+            .collect(),
+    };
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+    if let Some(&wgsl) = cache.get(&key) {
+        return wgsl;
+    }
+
+    let mut text = String::new();
+    let _ = writeln!(text, "//!use frame_ray_stream");
+    let _ = writeln!(text, "//!use frame_hash");
+    let _ = writeln!(text, "//!use frame_light_samples");
+    let _ = writeln!(text, "//!use frame_light_records");
+    let _ = writeln!(text, "//!use frame_light_tree");
+    let _ = writeln!(text, "struct LightEvaluateFrame {{ eye: vec4<f32>, }}");
+    let _ = writeln!(
+        text,
+        "@group({group}) @binding(0) var<storage, read> light_tree_nodes: array<LightTreeNode>;"
+    );
+    let _ = writeln!(
+        text,
+        "@group({group}) @binding(1) var<storage, read> light_tree_leaves: array<u32>;"
+    );
+    let _ = writeln!(
+        text,
+        "@group({group}) @binding(2) var<storage, read> light_tree_info: LightTreeInfo;"
+    );
+    let _ = writeln!(
+        text,
+        "@group({group}) @binding(3) var<uniform> light_evaluate_frame: LightEvaluateFrame;"
+    );
+    let _ = writeln!(
+        text,
+        "fn light_evaluate_eye() -> vec3<f32> {{ return light_evaluate_frame.eye.xyz; }}"
+    );
+
+    let mut binding = 4u32;
+    for (_, _, eval) in samplers {
+        for b in eval.bindings {
+            let _ = writeln!(text, "@group({group}) @binding({binding}) {};", b.wgsl);
+            binding += 1;
+        }
+    }
+    for (_, _, eval) in samplers {
+        text.push_str(eval.source);
+        if !eval.source.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+
+    let _ = writeln!(
+        text,
+        "fn light_evaluate_draw(q: LightQuery, light: u32) -> LightDraw {{"
+    );
+    let _ = writeln!(text, "    switch light_id_sampler(light) {{");
+    for (id, _, eval) in samplers {
+        let _ = writeln!(
+            text,
+            "        case {}u: {{ return {}_draw(q, light); }}",
+            id.0, eval.prefix
+        );
+    }
+    let _ = writeln!(text, "        default: {{ return light_draw_none(); }}");
+    let _ = writeln!(text, "    }}");
+    let _ = writeln!(text, "}}");
+
+    let _ = writeln!(
+        text,
+        "fn light_evaluate_at(q: LightQuery, light: u32, point: u32) -> LightDraw {{"
+    );
+    let _ = writeln!(text, "    let sampler = light_id_sampler(light);");
+    let _ = writeln!(
+        text,
+        "    if sampler == 0u || sampler > 15u {{ return light_draw_none(); }}"
+    );
+    let _ = writeln!(
+        text,
+        "    let record = light_tree_record(sampler, light_id_local(light));"
+    );
+    let _ = writeln!(
+        text,
+        "    if record >= light_tree_info.records {{ return light_draw_none(); }}"
+    );
+    let _ = writeln!(text, "    let leaf = light_tree_leaves[record];");
+    let _ = writeln!(
+        text,
+        "    if leaf == LIGHT_TREE_NONE || light_tree_nodes[leaf].first != light {{ return light_draw_none(); }}"
+    );
+    let _ = writeln!(text, "    switch sampler {{");
+    for (id, _, eval) in samplers {
+        let _ = writeln!(
+            text,
+            "        case {}u: {{ return {}_at(q, light, point); }}",
+            id.0, eval.prefix
+        );
+    }
+    let _ = writeln!(text, "        default: {{ return light_draw_none(); }}");
+    let _ = writeln!(text, "    }}");
+    let _ = writeln!(text, "}}");
+
+    let _ = writeln!(
+        text,
+        "fn light_evaluate_density(q: LightQuery, light: u32, point: u32) -> f32 {{"
+    );
+    let _ = writeln!(text, "    let sampler = light_id_sampler(light);");
+    let _ = writeln!(
+        text,
+        "    if sampler == 0u || sampler > 15u {{ return 0.0; }}"
+    );
+    let _ = writeln!(
+        text,
+        "    let record = light_tree_record(sampler, light_id_local(light));"
+    );
+    let _ = writeln!(
+        text,
+        "    if record >= light_tree_info.records {{ return 0.0; }}"
+    );
+    let _ = writeln!(text, "    let leaf = light_tree_leaves[record];");
+    let _ = writeln!(
+        text,
+        "    if leaf == LIGHT_TREE_NONE || light_tree_nodes[leaf].first != light {{ return 0.0; }}"
+    );
+    let _ = writeln!(text, "    switch sampler {{");
+    for (id, _, eval) in samplers {
+        let _ = writeln!(
+            text,
+            "        case {}u: {{ return {}_density(q, light, point); }}",
+            id.0, eval.prefix
+        );
+    }
+    let _ = writeln!(text, "        default: {{ return 0.0; }}");
+    let _ = writeln!(text, "    }}");
+    let _ = writeln!(text, "}}");
+
+    let _ = writeln!(
+        text,
+        "fn light_evaluate_sample(q: LightQuery) -> LightSample {{"
+    );
+    let _ = writeln!(text, "    if light_query_is_at(q) {{");
+    let _ = writeln!(text, "        let light = light_query_at_light(q);");
+    let _ = writeln!(text, "        let point = light_query_at_point(q);");
+    let _ = writeln!(text, "        let d = light_evaluate_at(q, light, point);");
+    let _ = writeln!(
+        text,
+        "        if !any(d.radiance > vec3<f32>(0.0)) {{ return LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u); }}"
+    );
+    let _ = writeln!(
+        text,
+        "        let record = light_tree_record(light_id_sampler(light), light_id_local(light));"
+    );
+    let _ = writeln!(
+        text,
+        "        let chosen = light_tree_probability(q, record);"
+    );
+    let _ = writeln!(
+        text,
+        "        return light_sample_at(q, chosen, d.radiance, d.dir, d.distance, d.density);"
+    );
+    let _ = writeln!(text, "    }}");
+    let _ = writeln!(text, "    let c = light_tree_choose(q);");
+    let _ = writeln!(
+        text,
+        "    if c.light == 0u || !(c.probability > 0.0) {{ return LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u); }}"
+    );
+    let _ = writeln!(text, "    let d = light_evaluate_draw(q, c.light);");
+    let _ = writeln!(
+        text,
+        "    return light_sample_of(c.light, c.probability, d.radiance, d.dir, d.distance, d.density, d.point);"
+    );
+    let _ = writeln!(text, "}}");
+
+    let leaked: &'static str = Box::leak(text.into_boxed_str());
+    cache.insert(key, leaked);
+    leaked
+}
+
+fn resolve_composed(
+    source: &str,
+    own: &[ShaderSnippet],
+    eval_snippet: ShaderSnippet,
+    extra_snippets: &[&'static [ShaderSnippet]],
+) -> String {
+    let mut all = Vec::new();
+    for &s in own {
+        push_unique_snippet(&mut all, s);
+    }
+    push_unique_snippet(&mut all, super::stream::SNIPPET);
+    push_unique_snippet(&mut all, super::stream::SURFACE_SNIPPET);
+    push_unique_snippet(&mut all, crate::sampling::HASH_SNIPPET);
+    push_unique_snippet(&mut all, SNIPPET);
+    push_unique_snippet(&mut all, RECORDS_SNIPPET);
+    push_unique_snippet(&mut all, TREE_SNIPPET);
+    push_unique_snippet(&mut all, BOTTOM_SNIPPET);
+    for snippets in extra_snippets {
+        for &s in *snippets {
+            push_unique_snippet(&mut all, s);
+        }
+    }
+    push_unique_snippet(&mut all, eval_snippet);
+
+    let mut seed = source.to_owned();
+    loop {
+        let mut extra = String::new();
+        for s in &all {
+            if has_marker(&seed, s.marker) {
+                for line in s.source.lines() {
+                    let t = line.trim_start();
+                    if t.starts_with("//!use ") && !has_marker(&seed, t) && !has_marker(&extra, t) {
+                        extra.push_str(t);
+                        extra.push('\n');
+                    }
+                }
+            }
+        }
+        if extra.is_empty() {
+            break;
+        }
+        seed = format!("{extra}{seed}");
+    }
+    helio_core::shader::resolve_with(&seed, &all).into_owned()
+}
+
+/// Composes `//!use frame_light_evaluate` for CPU shader validation tests
+/// without requiring a GPU device (`naga` / `reflect_entry`).
+pub fn resolve_evaluation_for_test(
+    group: u32,
+    samplers: &[(SamplerId, &'static str, &SamplerEvaluation)],
+    source: &str,
+    own: &[ShaderSnippet],
+) -> String {
+    let wgsl = intern_evaluation_wgsl(group, samplers);
+    let eval_snippet = ShaderSnippet::new(EVALUATE_MARKER, wgsl);
+    let extra: Vec<&'static [ShaderSnippet]> =
+        samplers.iter().map(|(_, _, e)| e.snippets).collect();
+    resolve_composed(source, own, eval_snippet, &extra)
+}
+
+impl LightEvaluation {
+    /// The `@group(group)` index this evaluation's bindings occupy.
+    pub fn group(&self) -> u32 {
+        self.group
+    }
+
+    /// The bind group layout for `@group(group)`.
+    pub fn layout(&self) -> &wgpu::BindGroupLayout {
+        &self.layout
+    }
+
+    /// The interned `//!use frame_light_evaluate` snippet.
+    pub fn snippet(&self) -> ShaderSnippet {
+        self.snippet
+    }
+
+    /// Resource counts contributed by this group alone.
+    pub fn counts(&self) -> ShaderResourceCounts {
+        self.counts
+    }
+
+    /// Validates `self.counts + consumer` against `device.limits()` at
+    /// pipeline build time so limits are never exceeded at dispatch.
+    pub fn check_limits(
+        &self,
+        device: &wgpu::Device,
+        consumer: ShaderResourceCounts,
+    ) -> Result<(), String> {
+        let limits = device.limits();
+        let bind_groups = consumer.bind_groups.max(self.group + 1);
+        let storage = self.counts.storage_buffers + consumer.storage_buffers;
+        let uniform = self.counts.uniform_buffers + consumer.uniform_buffers;
+        let sampled = self.counts.sampled_textures + consumer.sampled_textures;
+        let storage_tex = self.counts.storage_textures + consumer.storage_textures;
+        let samplers = self.counts.samplers + consumer.samplers;
+        let mut exceeded = Vec::new();
+        if bind_groups > limits.max_bind_groups {
+            exceeded.push(format!(
+                "bind_groups {bind_groups} > {}",
+                limits.max_bind_groups
+            ));
+        }
+        if storage > limits.max_storage_buffers_per_shader_stage {
+            exceeded.push(format!(
+                "storage_buffers {storage} > {}",
+                limits.max_storage_buffers_per_shader_stage
+            ));
+        }
+        if uniform > limits.max_uniform_buffers_per_shader_stage {
+            exceeded.push(format!(
+                "uniform_buffers {uniform} > {}",
+                limits.max_uniform_buffers_per_shader_stage
+            ));
+        }
+        if sampled > limits.max_sampled_textures_per_shader_stage {
+            exceeded.push(format!(
+                "sampled_textures {sampled} > {}",
+                limits.max_sampled_textures_per_shader_stage
+            ));
+        }
+        if storage_tex > limits.max_storage_textures_per_shader_stage {
+            exceeded.push(format!(
+                "storage_textures {storage_tex} > {}",
+                limits.max_storage_textures_per_shader_stage
+            ));
+        }
+        if samplers > limits.max_samplers_per_shader_stage {
+            exceeded.push(format!(
+                "samplers {samplers} > {}",
+                limits.max_samplers_per_shader_stage
+            ));
+        }
+        if exceeded.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "light evaluation + consumer exceeds device limits: {}",
+                exceeded.join(", ")
+            ))
+        }
+    }
+
+    /// Required graph resource names read by this evaluation group.
+    pub fn reads(&self) -> &'static [&'static str] {
+        self.reads
+    }
+
+    /// Optional graph resource names read by this evaluation group.
+    pub fn optional_reads(&self) -> &'static [&'static str] {
+        self.optional_reads
+    }
+
+    /// Scene buffer keys read by this evaluation group.
+    pub fn scene_buffers(&self) -> &'static [&'static str] {
+        self.scene_buffers
+    }
+
+    /// Declares required and optional graph reads on `builder`.
+    pub fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
+        for &name in self.reads {
+            builder.read(name);
+        }
+        for &name in self.optional_reads {
+            builder.read_optional(name);
+        }
+    }
+
+    /// Updates the frame uniform (`eye`) and each sampler binder.
+    pub fn prepare(&mut self, ctx: &helio_core::PrepareContext<'_>) {
+        let eye = ctx.camera_data.position_near;
+        let frame = LightEvaluateFrame {
+            eye: [eye[0], eye[1], eye[2], 0.0],
+        };
+        helio_core::upload::write_buffer(
+            ctx.queue,
+            &self.frame_uniform,
+            0,
+            bytemuck::bytes_of(&frame),
+        );
+        for sampler in &mut self.samplers {
+            sampler.binder.prepare(ctx);
+        }
+    }
+
+    /// Builds or fetches from cache the bind group for `@group(self.group)`.
+    pub fn bind_group(&mut self, ctx: &helio_core::PassContext<'_>) -> wgpu::BindGroup {
+        self.cache.end_frame();
+        let mut entries = Vec::with_capacity(self.total_bindings);
+        let nodes = ctx
+            .registry
+            .buffer_binding(LIGHT_TREE_NODES)
+            .unwrap_or(&self.empty_nodes);
+        let leaves = ctx
+            .registry
+            .buffer_binding(LIGHT_TREE_LEAVES)
+            .unwrap_or(&self.empty_leaves);
+        let info = ctx
+            .registry
+            .buffer_binding(LIGHT_TREE_INFO)
+            .unwrap_or(&self.empty_info);
+        entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: nodes.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 1,
+            resource: leaves.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 2,
+            resource: info.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 3,
+            resource: self.frame_uniform.as_entire_binding(),
+        });
+        for sampler in &mut self.samplers {
+            let bound = sampler.binder.bind(ctx, sampler.first_binding);
+            debug_assert_eq!(bound.len(), sampler.bindings_len as usize);
+            entries.extend(bound);
+        }
+        self.cache.bind_group(
+            ctx.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("Light evaluation"),
+                layout: &self.layout,
+                entries: &entries,
+            },
+        )
+    }
+
+    /// Expands `source` with `own` snippets, `frame_light_evaluate`, and all
+    /// transitive `//!use` markers reachable from active snippets.
+    pub fn resolve(&self, source: &str, own: &[ShaderSnippet]) -> String {
+        let extra: Vec<&'static [ShaderSnippet]> =
+            self.samplers.iter().map(|s| s.snippets).collect();
+        resolve_composed(source, own, self.snippet, &extra)
+    }
+}
+
+/// Composes [`LightEvaluation`] for all supported light samplers in this graph
+/// at bind group `group`. Returns `None` when [`sampled`] is 0 (no consumer
+/// should build anything).
+pub fn evaluation(env: &mut BuildEnv<'_>, group: u32) -> Option<LightEvaluation> {
+    let samplers = supported(env);
+    if samplers.is_empty() {
+        return None;
+    }
+
+    let pairs: Vec<(SamplerId, &'static str, &SamplerEvaluation)> = samplers
+        .iter()
+        .map(|(id, s)| (*id, s.name, &s.evaluation))
+        .collect();
+    let wgsl = intern_evaluation_wgsl(group, &pairs);
+    let snippet = ShaderSnippet::new(EVALUATE_MARKER, wgsl);
+
+    let storage_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+
+    let mut layout_entries = vec![
+        storage_entry(0),
+        storage_entry(1),
+        storage_entry(2),
+        uniform_entry(3),
+    ];
+    let mut counts = ShaderResourceCounts {
+        bind_groups: 1,
+        storage_buffers: 3,
+        uniform_buffers: 1,
+        sampled_textures: 0,
+        storage_textures: 0,
+        samplers: 0,
+    };
+
+    let mut next_binding = 4u32;
+    let mut bound_samplers = Vec::with_capacity(samplers.len());
+    let mut reads = vec![LIGHT_TREE_NODES, LIGHT_TREE_LEAVES, LIGHT_TREE_INFO];
+    let mut optional_reads = Vec::new();
+    let mut scene_buffers = Vec::new();
+
+    for (id, sampler) in &samplers {
+        let first_binding = next_binding;
+        for b in sampler.evaluation.bindings {
+            layout_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: next_binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: b.ty,
+                count: None,
+            });
+            match b.ty {
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { .. },
+                    ..
+                } => counts.storage_buffers += 1,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    ..
+                } => counts.uniform_buffers += 1,
+                wgpu::BindingType::Texture { .. } => counts.sampled_textures += 1,
+                wgpu::BindingType::StorageTexture { .. } => counts.storage_textures += 1,
+                wgpu::BindingType::Sampler(_) => counts.samplers += 1,
+                _ => {}
+            }
+            next_binding += 1;
+        }
+        let binder = (sampler.evaluation.make_binder)(env, *id);
+        for &r in binder.reads() {
+            if !reads.contains(&r) {
+                reads.push(r);
+            }
+        }
+        for &r in binder.optional_reads() {
+            if !reads.contains(&r) && !optional_reads.contains(&r) {
+                optional_reads.push(r);
+            }
+        }
+        for &k in binder.scene_buffers() {
+            if !scene_buffers.contains(&k) {
+                scene_buffers.push(k);
+            }
+        }
+        bound_samplers.push(BoundSampler {
+            first_binding,
+            bindings_len: sampler.evaluation.bindings.len() as u32,
+            snippets: sampler.evaluation.snippets,
+            binder,
+        });
+    }
+
+    let layout = env
+        .device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Light evaluation"),
+            entries: &layout_entries,
+        });
+
+    let zero_buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+        env.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let frame_uniform = zero_buffer(
+        "Light evaluation frame",
+        std::mem::size_of::<LightEvaluateFrame>() as u64,
+        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    );
+    let empty_nodes = zero_buffer(
+        "Light evaluation empty nodes",
+        LightTreeNode::BYTES,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    );
+    let empty_leaves = zero_buffer(
+        "Light evaluation empty leaves",
+        4,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    );
+    env.queue
+        .write_buffer(&empty_leaves, 0, bytemuck::bytes_of(&u32::MAX));
+    let empty_info = zero_buffer(
+        "Light evaluation empty info",
+        LightTreeInfo::BYTES,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    );
+
+    Some(LightEvaluation {
+        group,
+        layout,
+        snippet,
+        total_bindings: next_binding as usize,
+        frame_uniform,
+        empty_nodes,
+        empty_leaves,
+        empty_info,
+        samplers: bound_samplers,
+        cache: helio_core::gpu_cache::GpuCache::new(),
+        counts,
+        reads: crate::static_names(&reads),
+        optional_reads: crate::static_names(&optional_reads),
+        scene_buffers: crate::static_names(&scene_buffers),
+    })
 }
 
 #[derive(Default)]
@@ -845,9 +1583,9 @@ pub fn tree(build: &mut NodeBuild<'_, '_>) -> Result<bool, String> {
 
 /// Adds what answers `batch`, after the consumer's pass that wrote its
 /// queries (and cleared its samples) and before whatever reads the samples:
-/// the frame's tree ([`tree`], the first time), the tree's choice and every
-/// sampler's evaluation. Returns how many samplers answer (0: nothing
-/// added).
+/// the frame's tree ([`tree`], the first time), the frame's batch evaluation
+/// pass ([`LightTree::batch`]), and every sampler's optional [`LightSampler::resolve`]
+/// post-pass. Returns how many samplers answer (0: nothing added).
 ///
 /// # Errors
 ///
@@ -861,11 +1599,14 @@ pub fn sample(build: &mut NodeBuild<'_, '_>, batch: &LightBatch) -> Result<usize
     tree(build).map_err(|error| format!("`{}` asks for light samples: {error}", batch.name))?;
     let state = build.env.shared(Tree::default);
     let tree = state.tree.clone().expect("offered: `tree` checked");
-    (tree.choose)(build, batch)
-        .map_err(|error| format!("the light tree's choice for `{}`: {error}", batch.name))?;
+    (tree.batch)(build, batch)
+        .map_err(|error| format!("the light tree's batch for `{}`: {error}", batch.name))?;
     for (id, sampler) in &samplers {
-        (sampler.evaluate)(build, batch, *id)
-            .map_err(|error| format!("{}'s samples of `{}`: {error}", sampler.name, batch.name))?;
+        if let Some(resolve) = &sampler.resolve {
+            resolve(build, batch, *id).map_err(|error| {
+                format!("{}'s resolve of `{}`: {error}", sampler.name, batch.name)
+            })?;
+        }
     }
     Ok(samplers.len())
 }
@@ -944,13 +1685,56 @@ mod tests {
         assert_eq!(s.sampler(), SamplerId(2));
     }
 
+    struct EmptyBinder;
+    impl SamplerBinder for EmptyBinder {
+        fn bind<'a>(
+            &'a mut self,
+            _ctx: &'a helio_core::PassContext<'_>,
+            _first_binding: u32,
+        ) -> Vec<wgpu::BindGroupEntry<'a>> {
+            Vec::new()
+        }
+    }
+
     fn test_sampler(name: &'static str, supported: bool) -> LightSampler {
-        let none: SamplerBuild = Arc::new(|_, _, _| Ok(()));
         LightSampler {
             name,
             supported: Arc::new(move |_| supported),
             records: Arc::new(|_, _, _| Ok(())),
-            evaluate: none,
+            evaluation: SamplerEvaluation {
+                prefix: name,
+                source: match name {
+                    "first" => {
+                        "fn first_draw(q: LightQuery, light: u32) -> LightDraw { return light_draw_none(); }\n\
+                         fn first_at(q: LightQuery, light: u32, point: u32) -> LightDraw { return light_draw_none(); }\n\
+                         fn first_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.0; }\n"
+                    }
+                    "third" => {
+                        "//!use test_extra_helper\n\
+                         fn third_draw(q: LightQuery, light: u32) -> LightDraw { return helper_draw(); }\n\
+                         fn third_at(q: LightQuery, light: u32, point: u32) -> LightDraw { return helper_draw(); }\n\
+                         fn third_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.0; }\n"
+                    }
+                    _ => {
+                        "fn absent_draw(q: LightQuery, light: u32) -> LightDraw { return light_draw_none(); }\n\
+                         fn absent_at(q: LightQuery, light: u32, point: u32) -> LightDraw { return light_draw_none(); }\n\
+                         fn absent_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.0; }\n"
+                    }
+                },
+                snippets: match name {
+                    "third" => {
+                        const EXTRA: &[ShaderSnippet] = &[ShaderSnippet::new(
+                            "//!use test_extra_helper",
+                            "fn helper_draw() -> LightDraw { return light_draw_none(); }",
+                        )];
+                        EXTRA
+                    }
+                    _ => &[],
+                },
+                bindings: &[],
+                make_binder: Arc::new(|_, _| Box::new(EmptyBinder)),
+            },
+            resolve: None,
             pdf: None,
             content: Arc::new(move |_| supported),
         }
@@ -960,6 +1744,7 @@ mod tests {
     fn samplers_register_in_order_and_unsupported_ones_drop_out() {
         crate::test_env::with_env(|env| {
             assert_eq!(sampled(env), 0);
+            assert!(evaluation(env, 1).is_none());
             offer(env, test_sampler("first", true));
             offer(env, test_sampler("absent", false));
             offer(env, test_sampler("third", true));
@@ -971,6 +1756,65 @@ mod tests {
         });
     }
 
+    /// Composed evaluation shaders validate with naga at the requested group
+    /// number, resolve transitive snippets, and reflect exact group/bindings.
+    #[test]
+    fn evaluation_composes_literal_group_and_transitive_snippets() {
+        crate::test_env::with_env(|env| {
+            offer(env, test_sampler("first", true));
+            offer(env, test_sampler("absent", false));
+            offer(env, test_sampler("third", true));
+
+            let eval = evaluation(env, 2).expect("2 supported samplers");
+            let consumer = "\
+                //!use frame_light_evaluate\n\
+                @group(0) @binding(0) var<storage, read_write> out_buf: array<LightSample>;\n\
+                @compute @workgroup_size(1)\n\
+                fn main() {\n\
+                    let eye = light_evaluate_eye();\n\
+                    let q = LightQuery(eye, 0.0, 0u, 0u, 0u, 0u);\n\
+                    out_buf[0] = light_evaluate_sample(q);\n\
+                }\n";
+            let resolved = eval.resolve(consumer, &[]);
+            assert!(!resolved.contains("absent_draw"));
+            assert!(resolved.contains("@group(2) @binding(0)"));
+            assert!(resolved.contains("@group(2) @binding(3)"));
+            let reflected = helio_core::shader::reflection::reflect_entry(&resolved, "main")
+                .expect("naga + reflect_entry");
+            let group2: Vec<u32> = reflected
+                .iter()
+                .filter(|b| b.group == 2)
+                .map(|b| b.binding)
+                .collect();
+            assert_eq!(group2, vec![0, 1, 2, 3]);
+            assert!(reflected.iter().any(|b| b.group == 0 && b.binding == 0));
+
+            // Baseline device (8 storage buffers/stage): 3 tree + 4 consumer fits, 3 + 6 fails.
+            assert!(
+                eval.check_limits(
+                    env.device,
+                    ShaderResourceCounts {
+                        bind_groups: 3,
+                        storage_buffers: 4,
+                        ..Default::default()
+                    },
+                )
+                .is_ok()
+            );
+            let err = eval
+                .check_limits(
+                    env.device,
+                    ShaderResourceCounts {
+                        bind_groups: 3,
+                        storage_buffers: 6,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(err.contains("storage_buffers 9 > 8"), "{err}");
+        });
+    }
+
     /// The frame's choice has one owner.
     #[test]
     #[should_panic(expected = "one light tree")]
@@ -978,7 +1822,7 @@ mod tests {
         crate::test_env::with_env(|env| {
             let tree = LightTree {
                 build: Arc::new(|_, _| Ok(())),
-                choose: Arc::new(|_, _| Ok(())),
+                batch: Arc::new(|_, _| Ok(())),
             };
             offer_tree(env, tree.clone());
             offer_tree(env, tree);

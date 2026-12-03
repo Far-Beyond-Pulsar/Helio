@@ -226,6 +226,28 @@ fn light_sample_pdf(s: LightSample) -> f32 {
     return s.pdf;
 }
 
+// One light evaluated at a point (`light_evaluate_draw`,
+// `light_evaluate_at` in `//!use frame_light_evaluate`): a sampler's own
+// answer before the frame's choice probability `chosen` enters.
+//
+// - `draw`: `radiance` is incident radiance over the point's `density`
+//   on the light, `density` is the point's solid-angle density on the
+//   light (0: delta).
+// - `at`: `radiance` is in the light's own measure (no density divided
+//   out), `density` is the point's solid-angle density on the light
+//   (0: delta).
+struct LightDraw {
+    radiance: vec3<f32>,
+    distance: f32,
+    dir: vec3<f32>,
+    density: f32,
+    point: u32,
+}
+
+fn light_draw_none() -> LightDraw {
+    return LightDraw(vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, 0u);
+}
+
 // A density question (`LightPdfQuery`): the point a ray left (frame space,
 // its footprint, the side it is lit from, its space as in `LightQuery`: the
 // query the point's light sample was asked with) and the row of the batch's

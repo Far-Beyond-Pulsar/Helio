@@ -10632,3 +10632,82 @@ profile again and the regression gate. Before building the composition,
 check that naga accepts the composed group's declarations at the group
 number a consumer gives (the plan is a literal written into the text, not a
 WGSL constant in the attribute).
+
+*Exact composition & API contracts (to build).*
+
+- **`LightSampler`** adds `evaluation: SamplerEvaluation` and `resolve: Option<SamplerBuild>` (replacing `evaluate: SamplerBuild`, while `pdf: Option<PdfBuild>` stays for diagnostic density passes). `LightTree` replaces `choose: ChooseBuild` with `batch: ChooseBuild`, and `light_samples::sample(build, batch)` runs `tree(build)` -> `(tree.batch)` -> each supported sampler's `resolve`.
+- **`SamplerEvaluation`** declares `prefix: &'static str` (providing `<prefix>_draw`, `<prefix>_at`, `<prefix>_density`), `source: &'static str`, `snippets: &'static [ShaderSnippet]`, `bindings: &'static [SamplerBinding]` (`name`, `wgsl`, `ty: wgpu::BindingType` at `@stage(COMPUTE)`), and `make_binder: Arc<dyn Fn(&BuildEnv<'_>, SamplerId) -> Box<dyn SamplerBinder> + Send + Sync>`.
+- **`SamplerBinder`** exposes `reads(&self) -> &[&'static str]`, `optional_reads(&self) -> &[&'static str]` (used for conditionally dormant passes such as `EmitterRecordsPass` when `has_emitters == false`, or absent sky/sun frames, so `RenderGraph::check_routing` emits no false `UnwrittenRead` warnings), `scene_buffers(&self) -> &[&'static str]`, `prepare(&mut self, &PrepareContext)`, `bind(&self, &PassContext<'_>, first_binding) -> Option<Vec<wgpu::BindGroupEntry<'a>>>`, and `stand_ins(&self, first_binding) -> Vec<wgpu::BindGroupEntry<'a>>` (for 0-content scenes).
+- **`LightEvaluation`** (constructed via `light_samples::evaluation(env, group) -> Option<LightEvaluation>` when `sampled(env) > 0`) interns `//!use frame_light_evaluate` per `(graph_id, group)` with literal `@group(<group>) @binding(<N>)` declarations (`0..3` tree buffers, `3` `light_evaluate_frame` uniform, `4..` supported sampler bindings in registration order) and checks composition with naga (`reflect_entry`). Because `helio_core::shader::resolve_from` scans `//!use` directives only in the top-level shader string, `evaluation.resolve(source, own)` prepends `//!use <name>` markers for `frame_light_evaluate`, `light_tree`, `light_records`, `light_samples`, `light_bottom`, and every active sampler's transitive snippet names before resolving, then strips duplicates via `resolve_from`'s `done` set.
+- **`0` vs `N` samplers**: `sampled(env) == 0` -> `evaluation()` returns `None` and consumers build nothing; unsupported samplers (`!supported(env)`) are omitted from bindings, `switch` arms, and transitive snippets while preserving their registered 1-based `SamplerId`.
+- **`MESH_VERTEX_DECODE_SNIPPET` split**: vertex decoding (`MESH_VERTEX_WORDS`, `mesh_vertex_position/uv/normal/tangent/bitangent_sign` from `vertices: array<u32>`) moves out of `RAY_SURFACE_SNIPPET` into `shaders/vertex_decode.wgsl` (`//!use mesh_vertex_decode`) so `emitter_eval_snippet` decodes triangles without declaring dummy `RAY_SURFACE_SNIPPET` globals (`mesh_hits`, `mesh_ray_transforms`, `mesh_material_textures`, `mesh_materials`).
+- **Limits check**: `evaluation.check_limits(device, ShaderResourceCounts { storage_buffers, .. })` validates `device.limits()` at pipeline build time (baseline WebGPU 8 storage buffers/stage fits lights-only `LightSamplePass` at 7; desktop `adapter_limits` allows lights+emitters `LightSamplePass` at 16 and `DirectPass` at 25 storage buffers, 4 storage textures, 10 sampled textures, 1 sampler, 4 uniforms).
+
+*As built (Piece 3b, second half).*
+
+- **Inline light evaluation (`frame_light_evaluate`)**: `LightEvaluation` (`helio-frame-api::rays::light_samples`) resolves `//!use frame_light_evaluate` by injecting every registered `SamplerEvaluation` (each sampler's `draw`, `at`, and `density` WGSL functions, snippets, and `@group(eval_group)` bindings) once into the caller's compute shader and generating `light_evaluate_draw(q, light)`, `light_evaluate_at(q, light, point)`, and `light_evaluate_density(q, light, point)`. Zero samplers resolves to no-op stubs and one 16-byte `LightEvalParams` uniform (`eye` from `ctx.camera_data.position_near`).
+- **Two samplers inline**:
+  - `plugins/vendor/lights/feature/sampler`: `LightsBinder` binds `lights` (`LIGHT_LIST`), `sky_frame` (`ResourceKey::new(SKY_FRAME)`), `ies_textures`, `ies_sampler`, `sun_transmittance_map`, and `sun_transmittance_frame` inline via `sampler_eval_snippet.wgsl` (`sampler_draw`, `sampler_at`, `sampler_density`). Deleted `LightEvaluatePass` and `sampler_evaluate.wgsl`.
+  - `plugins/vendor/meshes/feature/rays`: `EmitterBinder` splits evaluation into shared `emitter_math.wgsl` (triangle decoding + spherical/solid-angle sampling & density + `vertex_decode.wgsl` shared with `ray_surface.wgsl`), inline `emitter_eval_snippet.wgsl` (`emitter_draw`, `emitter_at`, `emitter_density` emitting packed `LightDraw` + material texcoord/instance point handle), and `MeshEmitterResolve` (`emitter_resolve.wgsl`: `RESOLVE_PREP` + `RESOLVE_APPLY` over the caller's hit surface/point buffer to resolve textured emissive RGB radiance only on chosen emitter hits). Deleted `MeshEmitterEvaluate` and `emitter_evaluate.wgsl`.
+- **Consumers migrated**:
+  - `DirectPass` (`plugins/vendor/lights/feature/direct`): `DirectCandidates` (`Direct: candidates`) draws candidates (`light_tree_choose` + `light_evaluate_draw`), `DirectCombine` (`Direct: combine`) runs pairwise RIS directly on `LightDraw` samples (no intermediate `LightQuery`/`LightSample` batch for candidates), and `DirectShade` evaluates target/neighbor/MIS cross-densities (`light_evaluate_at` + `light_evaluate_density`) inline before `MeshEmitterResolve` resolves textured emitter RGB. Transient candidate/eval buffers dropped from **1,256 / 1,512 / 2,024 B** per traced pixel in Piece 3 (`C = 4 / 8 / 16`) down to **520 B/traced pixel** at `k = 2` independent of `C` (and `light_evaluate_parity` verified exact RGB parity against `LightSamplePass` for all 7 light types plus emitter mean-luminance vs exact textured RGB across draw, at, and density).
+  - `LightSamplePass` (`helio-pass-light-tree`): `light_batch.wgsl` composes `light_tree_choose` + `light_evaluate_draw`/`light_evaluate_at` in one pass (`LightTree` + `LightSample`), removing the per-sampler `LightEvaluate` and `MeshEmitterEvaluate` passes for GI (`GILight` / `GIGatherHits`) too.
+- **`DirectSettings::enabled` default (`false`, overridable via `HELIO_DIRECT_ENABLED=1`)**: Remains `false` by default after Piece 3b because (1) `DirectShade`'s `direct_diffuse_signal0` / `direct_specular_signal0` are not read by `DeferredLight` until Piece 5 (producing routing warnings in every graph), and (2) enabling unconsumed `Direct*` passes added ~21–24.5 ms/frame on `voxel_craft` (`44.8 ms` vs `23.8 ms`), causing `voxel_craft_pose12` (`lit.lum_ratio 1.014`, `lit.tile_max 0.04875`, `temporal.speckle_px 11.357` -> all pass at `1.001 / 0.00188 / 8.429` once `enabled = false`) and `voxel_editor_planet` (`indirect.lum_ratio 1.002` -> `0.99984` once `enabled = false`) to fail.
+- **Stage profile (`cathedral` + `lights_many` 1k / 10k / 50k, 48 runs, GPU ms)**:
+
+| case | DirectCandidates | temporal | spatial rows | combine | LightSample | DirectShade | vis rays | spatial rays | __graph_graphics |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cathedral 1280x720 b1 c4 | 2.07 | 0.60 | 1.35 | 0.83 | 0.53 | 0.26 | 0.19 | 0.30 | 12.49 |
+| cathedral 1280x720 b1 c8 | 3.72 | 0.61 | 1.35 | 1.05 | 0.54 | 0.26 | 0.19 | 0.30 | 14.58 |
+| cathedral 1280x720 b1 c16 | 7.44 | 0.61 | 1.36 | 0.84 | 0.54 | 0.26 | 0.20 | 0.30 | 17.86 |
+| cathedral 1280x720 b4 c4 | 0.58 | 0.19 | 0.34 | 0.24 | 0.25 | 0.08 | 0.06 | 0.09 | 7.48 |
+| cathedral 1280x720 b4 c8 | 1.01 | 0.19 | 0.35 | 0.24 | 0.25 | 0.08 | 0.06 | 0.09 | 7.93 |
+| cathedral 1280x720 b4 c16 | 1.87 | 0.19 | 0.35 | 0.24 | 0.25 | 0.08 | 0.06 | 0.09 | 8.82 |
+| cathedral 1920x1080 b1 c4 | 4.78 | 1.32 | 3.08 | 1.91 | 1.04 | 0.56 | 0.44 | 0.69 | 25.03 |
+| cathedral 1920x1080 b1 c8 | 8.91 | 1.31 | 3.06 | 1.90 | 1.02 | 0.56 | 0.44 | 0.68 | 28.83 |
+| cathedral 1920x1080 b1 c16 | 16.78 | 1.31 | 3.07 | 1.90 | 1.03 | 0.56 | 0.44 | 0.68 | 36.68 |
+| cathedral 1920x1080 b4 c4 | 1.25 | 0.37 | 0.74 | 0.52 | 0.41 | 0.16 | 0.11 | 0.18 | 14.59 |
+| cathedral 1920x1080 b4 c8 | 2.19 | 0.37 | 0.74 | 0.52 | 0.41 | 0.16 | 0.11 | 0.18 | 15.76 |
+| cathedral 1920x1080 b4 c16 | 4.04 | 0.37 | 0.74 | 0.52 | 0.41 | 0.16 | 0.11 | 0.18 | 17.64 |
+| lights 1k 1280x720 b1 c4 | 79.13 | 0.47 | 1.44 | 0.46 | 6.32 | 0.19 | 0.12 | 0.22 | 88.70 |
+| lights 1k 1280x720 b1 c8 | 147.06 | 0.49 | 1.40 | 0.45 | 4.41 | 0.19 | 0.13 | 0.22 | 156.67 |
+| lights 1k 1280x720 b1 c16 | 287.44 | 0.48 | 1.46 | 0.46 | 4.39 | 0.19 | 0.13 | 0.22 | 296.15 |
+| lights 1k 1280x720 b4 c4 | 21.76 | 0.10 | 0.34 | 0.13 | 1.81 | 0.05 | 0.04 | 0.07 | 25.78 |
+| lights 1k 1280x720 b4 c8 | 43.82 | 0.10 | 0.34 | 0.13 | 2.08 | 0.05 | 0.03 | 0.07 | 47.91 |
+| lights 1k 1280x720 b4 c16 | 83.70 | 0.11 | 0.34 | 0.14 | 1.82 | 0.06 | 0.04 | 0.07 | 88.57 |
+| lights 1k 1920x1080 b1 c4 | 146.28 | 1.05 | 3.04 | 0.95 | 7.46 | 0.40 | 0.28 | 0.49 | 162.14 |
+| lights 1k 1920x1080 b1 c8 | 323.47 | 1.06 | 3.15 | 1.01 | 7.41 | 0.40 | 0.28 | 0.49 | 340.05 |
+| lights 1k 1920x1080 b1 c16 | 646.25 | 1.04 | 3.15 | 1.02 | 7.50 | 0.40 | 0.28 | 0.49 | 662.39 |
+| lights 1k 1920x1080 b4 c4 | 44.48 | 0.28 | 0.79 | 0.30 | 2.94 | 0.12 | 0.08 | 0.13 | 51.50 |
+| lights 1k 1920x1080 b4 c8 | 88.15 | 0.29 | 0.79 | 0.30 | 3.17 | 0.12 | 0.09 | 0.14 | 96.07 |
+| lights 1k 1920x1080 b4 c16 | 143.18 | 0.31 | 0.79 | 0.31 | 2.96 | 0.12 | 0.08 | 0.13 | 150.24 |
+| lights 10k 1280x720 b1 c4 | 151.47 | 0.51 | 1.39 | 0.53 | 17.67 | 0.20 | 0.14 | 0.24 | 174.99 |
+| lights 10k 1280x720 b1 c8 | 298.70 | 0.50 | 1.44 | 0.57 | 17.28 | 0.20 | 0.14 | 0.24 | 322.28 |
+| lights 10k 1280x720 b1 c16 | 552.78 | 0.49 | 1.44 | 0.56 | 17.41 | 0.20 | 0.14 | 0.25 | 575.45 |
+| lights 10k 1280x720 b4 c4 | 39.81 | 0.12 | 0.33 | 0.16 | 6.09 | 0.06 | 0.04 | 0.08 | 49.41 |
+| lights 10k 1280x720 b4 c8 | 87.20 | 0.13 | 0.34 | 0.17 | 5.96 | 0.06 | 0.05 | 0.08 | 98.10 |
+| lights 10k 1280x720 b4 c16 | 146.33 | 0.13 | 0.35 | 0.18 | 5.86 | 0.06 | 0.05 | 0.08 | 155.48 |
+| lights 10k 1920x1080 b1 c4 | 303.36 | 1.09 | 3.15 | 1.26 | 35.32 | 0.44 | 0.31 | 0.53 | 350.84 |
+| lights 10k 1920x1080 b1 c8 | 613.82 | 1.09 | 3.15 | 1.26 | 35.43 | 0.44 | 0.31 | 0.54 | 661.32 |
+| lights 10k 1920x1080 b1 c16 | 1339.21 | 1.09 | 3.15 | 1.24 | 34.89 | 0.44 | 0.31 | 0.53 | 1385.73 |
+| lights 10k 1920x1080 b4 c4 | 77.36 | 0.24 | 0.79 | 0.35 | 11.00 | 0.11 | 0.07 | 0.14 | 94.33 |
+| lights 10k 1920x1080 b4 c8 | 178.42 | 0.25 | 0.79 | 0.35 | 10.65 | 0.11 | 0.07 | 0.14 | 195.22 |
+| lights 10k 1920x1080 b4 c16 | 325.24 | 0.26 | 0.80 | 0.36 | 10.86 | 0.11 | 0.08 | 0.15 | 343.63 |
+| lights 50k 1280x720 b1 c4 | 339.10 | 0.52 | 1.46 | 0.62 | 50.40 | 0.21 | 0.15 | 0.25 | 400.54 |
+| lights 50k 1280x720 b1 c8 | 731.98 | 0.52 | 1.46 | 0.62 | 49.66 | 0.21 | 0.15 | 0.25 | 793.34 |
+| lights 50k 1280x720 b1 c16 | 1353.01 | 0.53 | 1.47 | 0.62 | 53.45 | 0.21 | 0.15 | 0.25 | 1416.43 |
+| lights 50k 1280x720 b4 c4 | 97.13 | 0.13 | 0.34 | 0.18 | 18.01 | 0.06 | 0.05 | 0.08 | 123.17 |
+| lights 50k 1280x720 b4 c8 | 194.20 | 0.13 | 0.35 | 0.19 | 18.26 | 0.06 | 0.05 | 0.08 | 222.15 |
+| lights 50k 1280x720 b4 c16 | 387.58 | 0.14 | 0.35 | 0.19 | 15.92 | 0.06 | 0.06 | 0.08 | 412.44 |
+| lights 50k 1920x1080 b1 c4 | 836.84 | 1.13 | 3.19 | 1.38 | 101.83 | 0.46 | 0.32 | 0.56 | 960.62 |
+| lights 50k 1920x1080 b1 c8 | 1678.15 | 1.13 | 3.19 | 1.38 | 101.88 | 0.45 | 0.32 | 0.55 | 1802.40 |
+| lights 50k 1920x1080 b1 c16 | 3252.83 | 1.16 | 3.78 | 1.38 | 103.87 | 0.46 | 0.32 | 0.55 | 3378.91 |
+| lights 50k 1920x1080 b4 c4 | 197.05 | 0.27 | 0.80 | 0.40 | 32.34 | 0.12 | 0.09 | 0.15 | 241.73 |
+| lights 50k 1920x1080 b4 c8 | 397.46 | 0.27 | 0.80 | 0.40 | 32.01 | 0.12 | 0.08 | 0.15 | 445.98 |
+| lights 50k 1920x1080 b4 c16 | 797.27 | 0.28 | 0.81 | 0.40 | 32.49 | 0.13 | 0.09 | 0.16 | 846.09 |
+
+- **Emissive scenes & findings for Pieces 4, 5, and Step 9**:
+  - `emissive_scenes` `tunnel` (`Direct` on): `LightSample 1.1530 ms`, `MeshEmitterResolve 0.6892 ms` (`3.5%` of direct+sample passes), `__graph_graphics 26.5544 ms`.
+  - **Piece 4 input**: `DirectCandidates` dominates `lights_many` (`79.13 ms` at `1k`, `151.47 ms` at `10k`, `339.10 ms` at `50k` at `1280x720 block=1 c=4`, up to `3252.83 ms` at `1920x1080 block=1 c=16`) because each pixel runs `O(C * log N)` uncoalesced `LightTreeNode` traversals plus `light_evaluate_draw`; the light-cut / shared-cut work of Piece 4 targets this stage directly.
+  - **Step 9 / shader cleanup**: `light_shapes.wgsl` (`light_sample_evaluate`) constructs the spherical-rectangle basis (`light_shape_draw`) and then calls `light_shape_at` which re-constructs the basis for area shapes; deduplicating this avoids redundant trigonometric/basis work in inline `DirectCandidates` and `DirectShade`.
+  - **Verification**: Unit/GPU/ownership suites passed (`reflect_entry` 1, `frame_api` 15, `light_tree` 2, `reference` 3, `helio-light-api` 5, `helio-mesh-api` 4 + `wgsl_rows` 7, `helio-pass-light-sampler` 2 + `sampler_gpu` 7 + `light_rays_gpu` 2 [1 ignored], `helio-pass-mesh-rays` 8 + `mesh_rays_gpu` 22 [1 ignored], `helio-pass-light-direct` 2 + `direct_gpu` 3, `helio-pass-gi` 23 + `probes` 16 + `radiance_cache` 10 + `reflections` 3 + `pixel_gather` 7, `light_evaluate_parity` 1, `plugin_pass_lists` 1, `absent_plugins` 1, `one_owner` 2). `render_regress run` (`run-1796274253`): 7/11 passed (`emitter_box`, `gi_cathedral_direct`, `lights_many_1k`, `lights_many_10k`, `lights_many_50k`, `voxel_craft_pose12`, `voxel_flight_moon`), 4 failed (`gi_outdoor_default` `lit.tile_max 0.00849 > 0.00457` while `lit.mad 0.00093` & `lit.lum_ratio 0.99965` passed; `voxel_editor_planet` `lit.mad 0.00109 > 0.00106` [passed all metrics in `run-1796272989` at `0.00071`]; `voxel_craft_pose0`/`pose0_direct` exit 3 settling `4132`/`4537 < 5000` at frame `6000`).

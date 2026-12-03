@@ -25,11 +25,9 @@ use helio_core::{
 };
 use helio_feature_api::{BuildEnv, FeatureSet, FrameDesc, NodeBuild, NodeRegistry};
 use helio_frame_api::lighting::LightingSettings;
-use helio_frame_api::rays::light_samples::{
-    self, LightBatch, LightRecords, LightSampler, RecordsFrame,
-};
+use helio_frame_api::rays::light_samples::{self, LightRecords, LightSampler, RecordsFrame};
 use helio_frame_api::rays::stream::{self, RayClass, Stream, Tracer, TracerId};
-use helio_pass_reference::{ReferenceDisplay, ReferenceFeature, ReferenceSettings, REFERENCE_VIEW};
+use helio_pass_reference::{REFERENCE_VIEW, ReferenceDisplay, ReferenceFeature, ReferenceSettings};
 
 const SIZE: u32 = 32;
 
@@ -142,36 +140,26 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
-/// The test's light kind: a point light (inverse square, windowed by
-/// `(1 - (d / range)^4)`) and a directional light, published to the frame's
-/// light tree as two records and evaluated where the tree chose them.
-const SAMPLER: &str = r#"//!use frame_ray_stream
-//!use frame_hash
-//!use frame_light_samples
-//!use frame_light_records
-struct Scene { lo: vec4<f32>, hi: vec4<f32>, albedo: vec4<f32>, emission: vec4<f32>, point: vec4<f32>, range: vec4<f32>, sun: vec4<f32> }
-@group(0) @binding(0) var<storage, read> header: RayStreamHeader;
-@group(0) @binding(1) var<storage, read> queries: array<LightQuery>;
-@group(0) @binding(2) var<storage, read_write> samples: array<LightSample>;
-@group(0) @binding(3) var<uniform> scene: Scene;
-@group(0) @binding(4) var<uniform> info: vec4<u32>;
+const SAMPLER_EVAL: &str = r#"
+struct TestLightScene { lo: vec4<f32>, hi: vec4<f32>, albedo: vec4<f32>, emission: vec4<f32>, point: vec4<f32>, range: vec4<f32>, sun: vec4<f32> }
 
-@compute @workgroup_size(RAY_STREAM_GROUP)
-fn evaluate(@builtin(global_invocation_id) id: vec3<u32>) {
-    let row = ray_stream_row(id);
-    if row >= header.count { return; }
-    let chosen = samples[row];
-    if light_id_sampler(chosen.light) != info.x { return; }
-    let q = queries[row];
-    if light_id_local(chosen.light) == 0u {
-        let to_light = scene.point.xyz - q.position;
+fn test_draw(q: LightQuery, light: u32) -> LightDraw {
+    if light_id_local(light) == 0u {
+        let to_light = test_scene.point.xyz - q.position;
         let d = length(to_light);
-        let x = d / scene.range.x;
-        let point = scene.point.w * max(0.0, 1.0 - x * x * x * x) / (d * d);
-        samples[row] = light_sample_of(chosen.light, chosen.pdf, vec3<f32>(point), to_light / d, d, 0.0, 0u);
-    } else {
-        samples[row] = light_sample_of(chosen.light, chosen.pdf, vec3<f32>(scene.sun.w), scene.sun.xyz, LIGHT_SAMPLE_FAR, 0.0, 0u);
+        let x = d / test_scene.range.x;
+        let point = test_scene.point.w * max(0.0, 1.0 - x * x * x * x) / (d * d);
+        return LightDraw(vec3<f32>(point), d, to_light / d, 0.0, 0u);
     }
+    return LightDraw(vec3<f32>(test_scene.sun.w), LIGHT_SAMPLE_FAR, test_scene.sun.xyz, 0.0, 0u);
+}
+
+fn test_at(q: LightQuery, light: u32, point: u32) -> LightDraw {
+    return test_draw(q, light);
+}
+
+fn test_density(q: LightQuery, light: u32, point: u32) -> f32 {
+    return 0.0;
 }
 "#;
 
@@ -481,21 +469,37 @@ fn sampler(scene: wgpu::Buffer) -> LightSampler {
             build.graph.add_pass(Box::new(pass));
             Ok(())
         }),
-        evaluate: Arc::new(move |build, batch: &LightBatch, id| {
-            let names = vec![Some(batch.header), Some(batch.queries), Some(batch.samples)];
-            let pass = TestPass::new(
-                build.env.device,
-                "TestSampler",
-                SAMPLER,
-                "evaluate",
-                names,
-                &scene,
-                [id.0, 0, 0, 0],
-                &[batch.samples],
-            );
-            build.graph.add_pass(Box::new(pass));
-            Ok(())
-        }),
+        evaluation: light_samples::SamplerEvaluation {
+            prefix: "test",
+            source: SAMPLER_EVAL,
+            snippets: &[],
+            bindings: &[light_samples::SamplerBinding {
+                name: "test_scene",
+                wgsl: "var<uniform> test_scene: TestLightScene",
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            }],
+            make_binder: Arc::new(move |_, _| {
+                struct SceneBinder(wgpu::Buffer);
+                impl light_samples::SamplerBinder for SceneBinder {
+                    fn bind<'a>(
+                        &'a mut self,
+                        _: &'a helio_core::PassContext<'_>,
+                        first: u32,
+                    ) -> Vec<wgpu::BindGroupEntry<'a>> {
+                        vec![wgpu::BindGroupEntry {
+                            binding: first,
+                            resource: self.0.as_entire_binding(),
+                        }]
+                    }
+                }
+                Box::new(SceneBinder(scene.clone()))
+            }),
+        },
+        resolve: None,
         pdf: None,
         content: Arc::new(|_| true),
     }

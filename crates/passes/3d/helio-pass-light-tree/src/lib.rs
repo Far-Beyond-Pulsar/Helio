@@ -60,18 +60,19 @@
 //! a choice O(depth) nodes; nothing depends on the world's extent (a lamp
 //! 400 km away is a leaf like any other).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::gpu_cache::{GpuCache, PooledBuffer, ReadbackPool};
-use helio_core::radix_sort::{RadixSort, RadixSortBinds, RADIX_SORT_BLOCK};
+use helio_core::radix_sort::{RADIX_SORT_BLOCK, RadixSort, RadixSortBinds};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 use helio_feature_api::{Feature, FeatureRegistrar, NodeBuild};
 use helio_frame_api::rays::light_samples::{
-    self, BottomBuffers, BottomBuild, LightBatch, LightRecord, LightRecords, LightTree,
-    LightTreeInfo, LightTreeNode, RecordsFrame, RegisterLightTree, SamplerId, BOTTOM_INFO_STRIDE,
-    LIGHT_TREE_INFO, LIGHT_TREE_LEAVES, LIGHT_TREE_NODES, MAX_SAMPLERS,
+    self, BOTTOM_INFO_STRIDE, BottomBuffers, BottomBuild, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES,
+    LIGHT_TREE_NODES, LightBatch, LightEvaluation, LightRecord, LightRecords, LightTree,
+    LightTreeInfo, LightTreeNode, MAX_SAMPLERS, RecordsFrame, RegisterLightTree, SamplerId,
+    ShaderResourceCounts,
 };
 use helio_frame_api::rays::stream;
 
@@ -149,9 +150,10 @@ pub fn tree() -> LightTree {
                 Ok(())
             },
         ),
-        choose: Arc::new(|build: &mut NodeBuild<'_, '_>, batch: &LightBatch| {
-            let pass = LightChoosePass::new(build.env.device, *batch);
-            build.graph.add_pass(Box::new(pass));
+        batch: Arc::new(|build: &mut NodeBuild<'_, '_>, batch: &LightBatch| {
+            if let Some(pass) = LightSamplePass::new(build.env, *batch)? {
+                build.graph.add_pass(Box::new(pass));
+            }
             Ok(())
         }),
     }
@@ -1272,73 +1274,89 @@ impl RenderPass for LightTreePass {
 
 /// One batch's choice: for every query, a record by the tree's importance
 /// (`light_tree_choose`), written into its row as the light id and the
-/// probability (in `pdf`) the chosen record's sampler evaluates.
-pub struct LightChoosePass {
+/// Evaluates one [`LightBatch`] in a single pass over the frame's composed
+/// light-evaluation group (`//!use frame_light_evaluate`, `@group(1)`):
+/// every query gets `light_evaluate_sample(q)` (the tree's choice + the owning
+/// sampler's draw, or for an "at" query the tree's probability + the sampler's
+/// "at" answer). Registered [`LightSampler::resolve`] post-passes run over the
+/// resulting rows afterward.
+pub struct LightSamplePass {
     batch: LightBatch,
     layout: wgpu::BindGroupLayout,
+    evaluation: LightEvaluation,
     pipeline: helio_core::shader::DeferredCompute,
     cache: GpuCache,
     reads: &'static [&'static str],
     writes: &'static [&'static str],
 }
 
-impl LightChoosePass {
-    pub fn new(device: &wgpu::Device, batch: LightBatch) -> Self {
+impl LightSamplePass {
+    pub fn new(
+        env: &mut helio_feature_api::BuildEnv<'_>,
+        batch: LightBatch,
+    ) -> Result<Option<Self>, String> {
+        let Some(evaluation) = light_samples::evaluation(env, 1) else {
+            return Ok(None);
+        };
+        evaluation.check_limits(
+            env.device,
+            ShaderResourceCounts {
+                bind_groups: 2,
+                storage_buffers: 3,
+                ..Default::default()
+            },
+        )?;
         let layout = layout(
-            device,
-            "Light choice",
-            &[
-                storage(0, true),
-                storage(1, true),
-                storage(2, false),
-                storage(3, true),
-                storage(4, true),
-                storage(5, true),
-            ],
+            env.device,
+            "Light sample batch",
+            &[storage(0, true), storage(1, true), storage(2, false)],
         );
-        let module = helio_core::shader::module_with(
-            device,
-            "Light choice",
-            helio_core::include_wgsl!("../shaders/light_tree_choose.wgsl"),
-            &SNIPPETS,
+        let source = helio_core::shader::source_text(
+            "Light sample batch",
+            helio_core::include_wgsl!("../shaders/light_batch.wgsl"),
         );
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Light choice"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
+        let resolved = evaluation.resolve(&source, &[stream::SNIPPET, light_samples::SNIPPET]);
+        let module =
+            helio_core::shader::module(env.device, "Light sample batch", resolved.as_str());
+        let pipeline_layout = env
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Light sample batch"),
+                bind_group_layouts: &[Some(&layout), Some(evaluation.layout())],
+                immediate_size: 0,
+            });
         let pipeline = helio_core::shader::create_compute_pipeline_deferred(
-            device,
+            env.device,
             wgpu::ComputePipelineDescriptor {
-                label: Some("Light choice"),
+                label: Some("Light sample batch"),
                 layout: Some(&pipeline_layout),
                 module: &module,
-                entry_point: Some("choose"),
+                entry_point: Some("sample_batch"),
                 compilation_options: Default::default(),
                 cache: None,
             },
         );
-        Self {
+        let mut reads = vec![batch.header, batch.queries, batch.samples];
+        for &r in evaluation.reads() {
+            if !reads.contains(&r) {
+                reads.push(r);
+            }
+        }
+        Ok(Some(Self {
             batch,
             layout,
+            evaluation,
             pipeline,
             cache: GpuCache::new(),
-            reads: helio_frame_api::static_names(&[
-                batch.header,
-                batch.queries,
-                batch.samples,
-                LIGHT_TREE_NODES,
-                LIGHT_TREE_LEAVES,
-                LIGHT_TREE_INFO,
-            ]),
+            reads: helio_frame_api::static_names(&reads),
             writes: helio_frame_api::static_names(&[batch.samples]),
-        }
+        }))
     }
 }
 
-impl RenderPass for LightChoosePass {
+impl RenderPass for LightSamplePass {
     fn name(&self) -> &'static str {
-        "LightChoose"
+        "LightSample"
     }
 
     fn reads(&self) -> &'static [&'static str] {
@@ -1349,41 +1367,48 @@ impl RenderPass for LightChoosePass {
         self.writes
     }
 
+    fn scene_buffers(&self) -> &'static [&'static str] {
+        self.evaluation.scene_buffers()
+    }
+
+    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
+        for &name in self.evaluation.optional_reads() {
+            builder.read_optional(name);
+        }
+    }
+
+    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        self.evaluation.prepare(ctx);
+        Ok(())
+    }
+
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.cache.end_frame();
         let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (Some(header), Some(queries), Some(samples), Some(nodes), Some(leaves), Some(info)) = (
+        let (Some(header), Some(queries), Some(samples)) = (
             binding(self.batch.header),
             binding(self.batch.queries),
             binding(self.batch.samples),
-            binding(LIGHT_TREE_NODES),
-            binding(LIGHT_TREE_LEAVES),
-            binding(LIGHT_TREE_INFO),
         ) else {
             return Ok(());
         };
-        let group = self.cache.bind_group(
+        let group0 = self.cache.bind_group(
             ctx.device,
             &wgpu::BindGroupDescriptor {
-                label: Some("Light choice"),
+                label: Some("Light sample batch"),
                 layout: &self.layout,
-                entries: &[
-                    entry(0, header),
-                    entry(1, queries),
-                    entry(2, samples),
-                    entry(3, nodes),
-                    entry(4, leaves),
-                    entry(5, info),
-                ],
+                entries: &[entry(0, header), entry(1, queries), entry(2, samples)],
             },
         );
+        let group1 = self.evaluation.bind_group(ctx);
         let header = header.clone();
         let mut cmds = ctx.graphics_cmds();
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Light choice"),
+            label: Some("Light sample batch"),
             timestamp_writes: None,
         });
-        pass.set_bind_group(0, Some(&group), &[]);
+        pass.set_bind_group(0, Some(&group0), &[]);
+        pass.set_bind_group(1, Some(&group1), &[]);
         pass.set_pipeline(&self.pipeline);
         pass.dispatch_workgroups_indirect(&header, 0);
         Ok(())
@@ -1394,24 +1419,43 @@ impl RenderPass for LightChoosePass {
 mod tests {
     use super::*;
 
-    /// Both shaders parse and validate as their passes compose them, and the
-    /// build's constants are this crate's.
+    /// The build and batch shaders parse and validate as their passes compose
+    /// them, and the build's constants are this crate's.
     #[test]
     fn the_shaders_validate() {
-        for source in [
+        let build_text = helio_core::shader::resolve_with(
             include_str!("../shaders/light_tree_build.wgsl"),
-            include_str!("../shaders/light_tree_choose.wgsl"),
-        ] {
-            let text = helio_core::shader::resolve_with(source, &SNIPPETS);
-            let module = wgpu::naga::front::wgsl::parse_str(&text)
-                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
-            wgpu::naga::valid::Validator::new(
-                wgpu::naga::valid::ValidationFlags::all(),
-                wgpu::naga::valid::Capabilities::all(),
-            )
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
-        }
+            &SNIPPETS,
+        );
+        let module = wgpu::naga::front::wgsl::parse_str(&build_text)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&build_text)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&build_text)));
+
+        let noop_eval = light_samples::SamplerEvaluation {
+            prefix: "noop",
+            source: "fn noop_draw(q: LightQuery, light: u32) -> LightDraw { return light_draw_none(); }\n\
+                     fn noop_at(q: LightQuery, light: u32, point: u32) -> LightDraw { return light_draw_none(); }\n\
+                     fn noop_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.0; }\n",
+            snippets: &[],
+            bindings: &[],
+            make_binder: Arc::new(|_, _| panic!("unused in shader validation")),
+        };
+        let batch_text = light_samples::resolve_evaluation_for_test(
+            1,
+            &[(SamplerId(1), "noop", &noop_eval)],
+            include_str!("../shaders/light_batch.wgsl"),
+            &[stream::SNIPPET, light_samples::SNIPPET],
+        );
+        let reflected = helio_core::shader::reflection::reflect_entry(&batch_text, "sample_batch")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(reflected.iter().any(|b| b.group == 0));
+        assert!(reflected.iter().any(|b| b.group == 1));
+
         let build = include_str!("../shaders/light_tree_build.wgsl");
         assert!(build.contains(&format!("const TREE_LEVELS: u32 = {TREE_LEVELS}u;")));
         assert!(build.contains(&format!("const APPLY_ARGS: u32 = {APPLY_ARGS}u;")));
