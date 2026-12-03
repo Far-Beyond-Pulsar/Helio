@@ -41,6 +41,9 @@ const LIGHT_RECORD_INFINITE: u32 = 4u;
 // The root of a bottom-level tree its sampler descends (an emitting mesh's
 // triangles); its stable id names that tree to the sampler.
 const LIGHT_RECORD_INSTANCE: u32 = 8u;
+// Infinite light handled directly by the direct pass's infinite-light budget
+// (skipped when `LIGHT_QUERY_NO_DIRECT_INFINITE` is set on the query).
+const LIGHT_RECORD_DIRECT_INFINITE: u32 = 16u;
 const LIGHT_RECORD_FAR: f32 = 3.0e38;
 
 // The frame's light tree: nodes over the finite records (`LightTreeNode`,
@@ -184,6 +187,11 @@ fn light_tree_importance(q: LightQuery, n: LightTreeNode) -> f32 {
     let flags = light_record_flags(n.info);
     let any_side = (q.space & LIGHT_QUERY_ANY_SIDE) != 0u;
     if (flags & LIGHT_RECORD_INFINITE) != 0u {
+        if (q.space & LIGHT_QUERY_NO_DIRECT_INFINITE) != 0u
+            && (flags & LIGHT_RECORD_DIRECT_INFINITE) != 0u
+        {
+            return 0.0;
+        }
         if any_side { return n.power; }
         // The disc's angular radius widens the point's cosine.
         let cos_d = light_record_cos_o(n.cones);

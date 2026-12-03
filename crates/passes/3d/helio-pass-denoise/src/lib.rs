@@ -183,7 +183,10 @@ pub fn denoiser() -> Denoiser {
     Denoiser {
         name: "helio",
         supports: Arc::new(|_, signal| {
-            matches!(signal.kind, SignalKind::Irradiance | SignalKind::Radiance)
+            matches!(
+                signal.kind,
+                SignalKind::Irradiance | SignalKind::Radiance | SignalKind::Visibility { .. }
+            )
         }),
         filter: Arc::new(filter),
     }
@@ -203,7 +206,7 @@ fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal) -> Result<(), String> 
     }
     let (device, queue, settings) = (build.env.device, build.env.queue, settings(build.env));
     match signal.kind {
-        SignalKind::Irradiance => build
+        SignalKind::Irradiance | SignalKind::Visibility { .. } => build
             .graph
             .add_pass(Box::new(DenoisePass::new(device, queue, *signal, settings))),
         SignalKind::Radiance => build.graph.add_pass(Box::new(RadianceDenoisePass::new(
@@ -236,7 +239,8 @@ struct Params {
     flags: u32,
     max_history: f32,
     pixel_scale: f32,
-    _pad: [u32; 7],
+    penumbra_scale: f32,
+    _pad: [u32; 6],
 }
 
 const PARAMS_BYTES: u64 = std::mem::size_of::<Params>() as u64;
@@ -251,6 +255,9 @@ impl Params {
         let p = camera.proj;
         // The view matrix's rotation alone (frame space to view space).
         let v = camera.view;
+        let penumbra_scale = signal
+            .angular_radius()
+            .map_or(0.0, |alpha| 2.0 * alpha.clamp(0.0, 1.56).tan());
         Self {
             inv_proj: proj.inverse().to_cols_array().map(|v| v as f32),
             view_rotation: [
@@ -268,7 +275,8 @@ impl Params {
             // A pixel's width a metre of view depth (the projection's
             // vertical scale: 2 / (P[1][1] h)).
             pixel_scale: 2.0 / (p[5].abs().max(1e-12) * size[1] as f32),
-            _pad: [0; 7],
+            penumbra_scale,
+            _pad: [0; 6],
         }
     }
 }
@@ -304,7 +312,13 @@ struct Targets {
 }
 
 impl Targets {
-    fn new(device: &wgpu::Device, size: [u32; 2], traced: [u32; 2], side: u32) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        size: [u32; 2],
+        traced: [u32; 2],
+        side: u32,
+        visibility: bool,
+    ) -> Self {
         let made = std::cell::RefCell::new(Vec::new());
         let texture = |label: &str, size: [u32; 2], format: wgpu::TextureFormat| {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -328,9 +342,14 @@ impl Targets {
             made.borrow_mut().push(texture);
             view
         };
+        // Visibility signals carry `(S, U, 1/blocker_dist, worth)` in A alone;
+        // allocate 1x1 dummy B textures (~8 B each) so unused B bindings never
+        // alias `dummy_half` across read and write usages in the same pass.
+        let b_size = if visibility { [1, 1] } else { size };
+        let b_traced = if visibility { [1, 1] } else { traced };
         let history = [
             texture("Denoise history A", size, HALF),
-            texture("Denoise history B", size, HALF),
+            texture("Denoise history B", b_size, HALF),
         ];
         let lengths = [
             texture("Denoise lengths A", size, LENGTHS),
@@ -338,14 +357,14 @@ impl Targets {
         ];
         let temp = [
             texture("Denoise temporal A", size, HALF),
-            texture("Denoise temporal B", size, HALF),
+            texture("Denoise temporal B", b_size, HALF),
         ];
         let sets = if side == 1 { 2 } else { 3 };
         let records = (0..sets)
             .map(|_| {
                 [
                     texture("Denoise records A", traced, HALF),
-                    texture("Denoise records B", traced, HALF),
+                    texture("Denoise records B", b_traced, HALF),
                     texture("Denoise records length", traced, LENGTH),
                 ]
             })
@@ -367,6 +386,7 @@ impl Targets {
 struct View {
     id: u32,
     used: u64,
+    size: [u32; 2],
     targets: Option<Targets>,
 }
 
@@ -386,10 +406,14 @@ struct Kernels {
     params: wgpu::Buffer,
     /// A uniform each spatial iteration (its index), written once.
     iterations: Vec<wgpu::Buffer>,
+    /// Shared `1x1` zeroed `Rgba16Float` texture for absent `signal1` /
+    /// `visibility_scale` reads.
+    _dummy_half: wgpu::Texture,
+    dummy_half_view: wgpu::TextureView,
 }
 
 impl Kernels {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, visibility: bool) -> Self {
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -428,7 +452,7 @@ impl Kernels {
         };
         let shared_layout = layout(
             "Denoise shared",
-            &[texture(0), texture(1), texture(2), uniform(3)],
+            &[texture(0), texture(1), texture(2), uniform(3), texture(4)],
         );
         let temporal_layout = layout(
             "Denoise temporal",
@@ -485,6 +509,7 @@ impl Kernels {
             helio_core::include_wgsl!("../shaders/irradiance.wgsl"),
             &SNIPPETS,
         );
+        let constants = [("DENOISE_VISIBILITY", if visibility { 1.0 } else { 0.0 })];
         let pipeline = |entry: &str, stage: &wgpu::BindGroupLayout| {
             helio_core::shader::create_compute_pipeline(
                 device,
@@ -499,11 +524,52 @@ impl Kernels {
                     ),
                     module: &module,
                     entry_point: Some(entry),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &constants,
+                        ..Default::default()
+                    },
                     cache: None,
                 },
             )
         };
+        let dummy_half = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Denoise dummy half"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HALF,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        helio_core::upload::write_texture(
+            queue,
+            wgpu::TexelCopyTextureInfo {
+                texture: &dummy_half,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8; 8],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let dummy_half_view = dummy_half.create_view(&Default::default());
         let buffer = |label: &str, size: u64| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -536,6 +602,8 @@ impl Kernels {
             reconstruct_layout,
             params: buffer("Denoise params", PARAMS_BYTES),
             iterations,
+            _dummy_half: dummy_half,
+            dummy_half_view,
         }
     }
 }
@@ -545,6 +613,7 @@ impl Kernels {
 /// `Denoise: records`, `Denoise: spatial`, `Denoise: reconstruct`).
 pub struct DenoisePass {
     signal: Signal,
+    visibility: bool,
     settings: DenoiseSettings,
     kernels: Kernels,
     views: Mutex<Vec<View>>,
@@ -563,18 +632,29 @@ impl DenoisePass {
         signal: Signal,
         settings: DenoiseSettings,
     ) -> Self {
-        let mut reads = signal.inputs.to_vec();
+        let visibility = matches!(signal.kind, SignalKind::Visibility { .. });
+        let mut reads = if visibility {
+            vec![signal.inputs[0]]
+        } else {
+            signal.inputs.to_vec()
+        };
         reads.extend([history::PIXELS, history::DEPTH, history::NORMAL]);
+        let writes = if visibility {
+            &signal.outputs[..1]
+        } else {
+            &signal.outputs[..]
+        };
         Self {
             signal,
+            visibility,
             settings,
-            kernels: Kernels::new(device, queue),
+            kernels: Kernels::new(device, queue, visibility),
             views: Mutex::new(Vec::new()),
             active: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
             ran: false,
             reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(&signal.outputs),
+            writes: helio_frame_api::static_names(writes),
         }
     }
 
@@ -635,6 +715,12 @@ impl RenderPass for DenoisePass {
         self.writes
     }
 
+    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
+        if self.visibility {
+            builder.read_optional(self.signal.inputs[1]);
+        }
+    }
+
     fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::graph::RenderSize) {
         for view in self.views.get_mut().unwrap() {
             view.targets = None;
@@ -644,8 +730,6 @@ impl RenderPass for DenoisePass {
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let id = ctx.camera_data.jitter_frame[3].to_bits();
         let size = [ctx.width.max(1), ctx.height.max(1)];
-        let side = self.signal.block.side();
-        let traced = self.signal.traced_size(size);
         let views = self.views.get_mut().unwrap();
         let index = match views.iter().position(|v| v.id == id) {
             Some(i) => i,
@@ -657,17 +741,23 @@ impl RenderPass for DenoisePass {
                 views.push(View {
                     id,
                     used: 0,
+                    size,
                     targets: None,
                 });
                 views.len() - 1
             }
         };
         views[index].used = ctx.frame_num;
-        if views[index].targets.as_ref().is_none_or(|t| t.size != size) {
-            views[index].targets = Some(Targets::new(ctx.device, size, traced, side));
+        views[index].size = size;
+        if views[index]
+            .targets
+            .as_ref()
+            .is_some_and(|t| t.size != size)
+        {
+            views[index].targets = None;
         }
         self.active = Some(index);
-        let primed = views[index].targets.as_ref().unwrap().primed;
+        let primed = views[index].targets.as_ref().is_some_and(|t| t.primed);
         let params = Params::of(ctx, &self.signal, &self.settings, primed);
         ctx.write_buffer(&self.kernels.params, 0, bytemuck::bytes_of(&params));
         Ok(())
@@ -677,9 +767,8 @@ impl RenderPass for DenoisePass {
         self.ran = false;
         let key = |name| helio_core::ResourceKey::new(name);
         let view = |name| ctx.registry.texture_view(key(name));
-        let (Some(signal0), Some(signal1), Some(pixels), Some(depth), Some(normal)) = (
+        let (Some(signal0), Some(pixels), Some(depth), Some(normal)) = (
             view(self.signal.inputs[0]),
-            view(self.signal.inputs[1]),
             view(history::PIXELS),
             view(history::DEPTH),
             view(history::NORMAL),
@@ -688,15 +777,31 @@ impl RenderPass for DenoisePass {
             // is kept.
             return Ok(());
         };
+        let signal1_opt = view(self.signal.inputs[1]);
+        let signal1 = if self.visibility {
+            &self.kernels.dummy_half_view
+        } else {
+            let Some(s1) = signal1_opt else {
+                return Ok(());
+            };
+            s1
+        };
+        let visibility_scale = if self.visibility {
+            signal1_opt.unwrap_or(&self.kernels.dummy_half_view)
+        } else {
+            &self.kernels.dummy_half_view
+        };
         let k = &self.kernels;
         let mut views = self.views.lock().unwrap();
-        let Some(targets) = self
-            .active
-            .and_then(|i| views.get_mut(i))
-            .and_then(|v| v.targets.as_mut())
-        else {
+        let Some(entry) = self.active.and_then(|i| views.get_mut(i)) else {
             return Ok(());
         };
+        let size = entry.size;
+        let targets = entry.targets.get_or_insert_with(|| {
+            let side = self.signal.block.side();
+            let traced = self.signal.traced_size(size);
+            Targets::new(ctx.device, size, traced, side, self.visibility)
+        });
         self.cache.end_frame();
         let device = ctx.device;
         let group = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry<'_>]| {
@@ -716,6 +821,7 @@ impl RenderPass for DenoisePass {
                 texture_entry(1, normal),
                 texture_entry(2, pixels),
                 buffer_entry(3, &k.params),
+                texture_entry(4, visibility_scale),
             ],
         );
         let [ha, hb] = &targets.history;
@@ -872,8 +978,12 @@ impl RenderPass for DenoisePass {
         else {
             return;
         };
-        // The history's A and B are the signal's outputs.
-        for (name, view) in self.signal.outputs.iter().zip(&targets.history) {
+        // The history's A (and B for non-visibility) are the signal's outputs.
+        let count = if self.visibility { 1 } else { 2 };
+        for (name, view) in self.signal.outputs[..count]
+            .iter()
+            .zip(&targets.history[..count])
+        {
             frame.write_texture_binding(*name, view, "Denoise");
         }
     }
@@ -937,5 +1047,28 @@ mod tests {
     fn host_defaults_are_the_default_settings() {
         let host = DenoiseSettings::from_settings(&DENOISE.defaults());
         assert_eq!(host, DenoiseSettings::default());
+    }
+
+    #[test]
+    fn the_visibility_pipeline_specializes_without_extra_b_targets() {
+        let (device, _queue) = wgpu::Device::noop(&Default::default());
+        let signal =
+            Signal::visibility("test_vis", helio_frame_api::denoise::TraceBlock::Four, 0.01);
+        let targets = Targets::new(
+            &device,
+            [64, 64],
+            signal.traced_size([64, 64]),
+            signal.block.side(),
+            true,
+        );
+        // History A+B + 2 lengths + temp A+B + 3 * (records A+B + length) = 15 textures,
+        // where all 5 unused B textures are 1x1 dummies (~8 B each).
+        assert_eq!(targets.textures.len(), 15);
+        let small_b = targets
+            .textures
+            .iter()
+            .filter(|t| t.width() == 1 && t.height() == 1)
+            .count();
+        assert_eq!(small_b, 5);
     }
 }

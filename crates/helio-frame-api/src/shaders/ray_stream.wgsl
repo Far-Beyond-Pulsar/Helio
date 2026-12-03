@@ -193,13 +193,20 @@ fn scene_occlusion_through(hit: SceneHit) -> vec3<f32> {
 }
 
 // Occlusion row `row` once a tracer's geometry let `through` pass of what
-// got by so far: what the row let through times `through`, its light and
-// origin (`a`, `c`) kept. Every tracer writes its answer with this.
-fn scene_occlusion(row: SceneHit, through: vec3<f32>) -> SceneHit {
+// got by so far at blocker distance `distance` (when fully stopped): what the
+// row let through times `through`, its light and origin (`a`, `c`) kept.
+fn scene_occlusion_at(row: SceneHit, through: vec3<f32>, distance: f32) -> SceneHit {
     let left = scene_occlusion_through(row) * through;
     let stopped = vec3<u32>(clamp(1.0 - left, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0 + 0.5);
     let blocked = all(stopped == vec3<u32>(1023u));
-    return SceneHit(select(0.0, 1.0, blocked), row.a, stopped.x | (stopped.y << 10u) | (stopped.z << 20u) | (row.b & SCENE_OCCLUSION_FAR), row.c);
+    return SceneHit(select(0.0, max(distance, 1e-6), blocked), row.a, stopped.x | (stopped.y << 10u) | (stopped.z << 20u) | (row.b & SCENE_OCCLUSION_FAR), row.c);
+}
+
+// Occlusion row `row` once a tracer's geometry let `through` pass of what
+// got by so far: what the row let through times `through`, its light and
+// origin (`a`, `c`) kept. Every tracer writes its answer with this.
+fn scene_occlusion(row: SceneHit, through: vec3<f32>) -> SceneHit {
+    return scene_occlusion_at(row, through, 1.0);
 }
 
 // `SceneHit::b`'s bit 30 of an occlusion row: a far field has answered the

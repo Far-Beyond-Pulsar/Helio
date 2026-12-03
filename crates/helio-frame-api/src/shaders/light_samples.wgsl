@@ -50,6 +50,8 @@ struct LightQuery {
 const LIGHT_QUERY_ANY_SIDE: u32 = 0x80000000u;
 // `LightQuery::space` bit: an "at" query (`light_query_at`).
 const LIGHT_QUERY_AT: u32 = 0x40000000u;
+// `LightQuery::space` bit: skip infinite records flagged `LIGHT_RECORD_DIRECT_INFINITE`.
+const LIGHT_QUERY_NO_DIRECT_INFINITE: u32 = 0x20000000u;
 
 // The query's coordinate space (`SceneRay::space`'s encoding).
 fn light_query_space(q: LightQuery) -> u32 {

@@ -1060,3 +1060,188 @@ fn the_stages_cost_at_1080p() {
         }
     }
 }
+
+fn vis_fixture(gpu: &'static support::Gpu, signal: Signal) -> Fixture {
+    Fixture::new(
+        gpu,
+        SIZE,
+        |env| {
+            history::offer(env, helio_pass_history::publisher());
+            denoise::offer(env, helio_pass_denoise::denoiser());
+            env.insert_setting(DenoiseSettings {
+                max_history: MAX_HISTORY,
+            });
+        },
+        move |build| {
+            let filtered = denoise::filter(build, &signal)?;
+            assert_eq!(filtered.denoiser, Some("helio"));
+            assert_eq!(filtered.textures, signal.outputs);
+            Ok(())
+        },
+    )
+}
+
+fn make_half_tex(
+    gpu: &support::Gpu,
+    size: [u32; 2],
+    label: &str,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    (tex, view)
+}
+
+fn vis_ratio(out0: [f32; 4]) -> f32 {
+    if out0[1] <= 0.0 {
+        1.0
+    } else {
+        (out0[0] / out0[1]).clamp(0.0, 1.0)
+    }
+}
+
+/// `SignalKind::Visibility`: `(S, U)` filtering preserves `S / U` across
+/// arbitrary `U` scale variations (brightness invariance), and falls back to
+/// `1.0` when `U == 0`.
+#[test]
+fn visibility_keeps_ratio_invariant_to_u_scale_and_defaults_to_one_when_u_zero() {
+    let Some(gpu) = support::gpu() else { return };
+    let scene = wall_scene();
+    let view = front_view();
+    for block in [TraceBlock::One, TraceBlock::Four] {
+        let signal = Signal::visibility("test_vis_ratio", block, 0.05);
+        let mut f = vis_fixture(gpu, signal);
+        let traced = signal.traced_size(SIZE);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        let run_vis = |f: &mut Fixture, ratio: f32, u_varying: bool| {
+            f.draw(&scene, &view, DVec3::ZERO);
+            let mut data = Vec::with_capacity((traced[0] * traced[1]) as usize);
+            for by in 0..traced[1] {
+                for bx in 0..traced[0] {
+                    let u = if !u_varying {
+                        0.0
+                    } else {
+                        1.0 + 9.0 * random(by * traced[0] + bx, f.frame as u32) as f32
+                    };
+                    data.push([ratio * u, u, 5.0, 1.0]);
+                }
+            }
+            support::write_half(f.gpu, &tex0, &data);
+            f.run(&[(signal.inputs[0], &view0)]);
+        };
+        converge(&mut f, |f| run_vis(f, 0.35, true));
+        let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
+        let pixels = support::read(gpu, &out[0]);
+        let mut max_err = 0.0f32;
+        for (px, hit) in pixels.iter().zip(hits(&f)) {
+            if hit {
+                max_err = max_err.max((vis_ratio(*px) - 0.35).abs());
+            }
+        }
+        assert!(
+            max_err < 0.02,
+            "{block:?}: visibility ratio drifted from 0.35 by {max_err}"
+        );
+    }
+
+    // Separate fixture where `U == 0.0, S == 0.0`: `S / U -> 1.0` fallback.
+    let signal = Signal::visibility("test_vis_zero_u", TraceBlock::One, 0.05);
+    let mut f = vis_fixture(gpu, signal);
+    let traced = signal.traced_size(SIZE);
+    let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+    f.draw(&scene, &view, DVec3::ZERO);
+    let zeros =
+        vec![[0.0f32, 0.0, denoise::VISIBILITY_MISS, 1.0]; (traced[0] * traced[1]) as usize];
+    support::write_half(gpu, &tex0, &zeros);
+    f.run(&[(signal.inputs[0], &view0)]);
+    let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
+    for (px, hit) in support::read(gpu, &out[0]).iter().zip(hits(&f)) {
+        if hit {
+            assert!(px[1] <= 0.0, "expected U <= 0, got {}", px[1]);
+            assert!((vis_ratio(*px) - 1.0).abs() < 1e-6);
+        }
+    }
+}
+
+/// `SignalKind::Visibility` widens its spatial blur with blocker distance
+/// (`max(2 * d * tan(alpha), RADIUS_MIN_PIXELS * footprint)`): a near contact
+/// edge (`d = 0.02 m`) stays sharp while a far blocker edge (`d = 12.0 m`)
+/// blurs smoothly across neighbouring lit pixels, including via live `signal1`
+/// penumbra scale override.
+#[test]
+fn visibility_penumbra_stays_sharp_near_contact_and_widens_with_distance() {
+    let Some(gpu) = support::gpu() else { return };
+    let scene = wall_scene();
+    let view = front_view();
+    let measure_leak = |static_alpha: f32, live_scale: Option<f32>, blocker_dist: f32| -> f32 {
+        let signal = Signal::visibility("test_vis_penumbra", TraceBlock::One, static_alpha);
+        let mut f = vis_fixture(gpu, signal);
+        let traced = signal.traced_size(SIZE);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        let (tex1, view1) = make_half_tex(gpu, [1, 1], signal.inputs[1]);
+        if let Some(s) = live_scale {
+            support::write_half(gpu, &tex1, &[[s, 1.0, 0.0, 0.0]]);
+        }
+        let half_x = SIZE[0] / 2;
+        for _ in 0..6 {
+            f.draw(&scene, &view, DVec3::ZERO);
+            let mut data = Vec::with_capacity((traced[0] * traced[1]) as usize);
+            for _by in 0..traced[1] {
+                for bx in 0..traced[0] {
+                    if bx < half_x {
+                        data.push([0.0f32, 1.0, blocker_dist, 1.0]);
+                    } else {
+                        data.push([1.0f32, 1.0, denoise::VISIBILITY_MISS, 1.0]);
+                    }
+                }
+            }
+            support::write_half(gpu, &tex0, &data);
+            if live_scale.is_some() {
+                f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+            } else {
+                f.run(&[(signal.inputs[0], &view0)]);
+            }
+        }
+        let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
+        let pixels = support::read(gpu, &out[0]);
+        // Measure shadow darkening (`1 - vis`) in the unoccluded band 2..7 px past the edge.
+        let y = SIZE[1] as usize / 2;
+        let row = &pixels[y * SIZE[0] as usize..(y + 1) * SIZE[0] as usize];
+        let band: Vec<f32> = (half_x as usize + 2..half_x as usize + 7)
+            .map(|x| 1.0 - vis_ratio(row[x]))
+            .collect();
+        band.iter().sum::<f32>() / band.len() as f32
+    };
+
+    let near_leak = measure_leak(0.25, None, 0.02);
+    let far_leak = measure_leak(0.25, None, 12.0);
+    // Static angle 0 overridden by live signal1 = 2 * tan(0.25).
+    let live_far_leak = measure_leak(0.0, Some(2.0 * 0.25f32.tan()), 12.0);
+    println!(
+        "visibility penumbra leak 6..18px past edge: near={near_leak:.4}, far={far_leak:.4}, live_far={live_far_leak:.4}"
+    );
+    assert!(
+        near_leak < 0.02,
+        "near contact shadow leaked too far: {near_leak}"
+    );
+    assert!(
+        far_leak > near_leak + 0.15,
+        "far blocker did not widen penumbra relative to near contact (near={near_leak}, far={far_leak})"
+    );
+    assert!(
+        (live_far_leak - far_leak).abs() < 0.03,
+        "live signal1 penumbra override differed from static angle (far={far_leak}, live={live_far_leak})"
+    );
+}

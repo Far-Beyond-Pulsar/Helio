@@ -164,6 +164,10 @@ pub const QUERY_ANY_SIDE: u32 = 0x8000_0000;
 /// sample's `point`), and the light's sampler answers in the light's own
 /// measure (module docs, "Points on lights").
 pub const QUERY_AT: u32 = 0x4000_0000;
+/// `LightQuery::space` bit: skip infinite records flagged with
+/// [`RECORD_DIRECT_INFINITE`] during light-tree selection (`direct`'s
+/// budgeted infinite lights are sampled directly instead of through ReSTIR).
+pub const QUERY_NO_DIRECT_INFINITE: u32 = 0x2000_0000;
 
 /// How far a directional light is (`LightSample::distance`).
 pub const SAMPLE_FAR: f32 = 1e30;
@@ -173,6 +177,10 @@ pub const RECORD_DELTA: u32 = 1;
 pub const RECORD_TWO_SIDED: u32 = 2;
 pub const RECORD_INFINITE: u32 = 4;
 pub const RECORD_INSTANCE: u32 = 8;
+/// Infinite light handled directly by the direct pass's infinite-light
+/// budget (skipped in light-tree importance when [`QUERY_NO_DIRECT_INFINITE`]
+/// is set on `LightQuery::space`, kept for GI/reflections/unbudgeted queries).
+pub const RECORD_DIRECT_INFINITE: u32 = 16;
 
 /// Words before a sampler's changed records in its changes buffer
 /// ([`LightRecords::changes`]): how many changed, and whether the set
@@ -194,7 +202,8 @@ pub struct LightQuery {
     /// light id).
     pub pick: u32,
     /// Bits 0..16 its coordinate space (`SceneRay::space`'s encoding), bit
-    /// 31 [`QUERY_ANY_SIDE`], bit 30 [`QUERY_AT`].
+    /// 31 [`QUERY_ANY_SIDE`], bit 30 [`QUERY_AT`], bit 29
+    /// [`QUERY_NO_DIRECT_INFINITE`].
     pub space: u32,
 }
 

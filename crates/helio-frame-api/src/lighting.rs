@@ -8,7 +8,7 @@
 //! | [`indirect_occlusion`] | metres, offered at build | GI (its pixels' rays' start off a surface; its probes: twice their spacing) | none: a kind keeps its own reach |
 //! | [`INDIRECT_SPECULAR_LAYERS`] | rgba16f textures, straight alpha, any resolution | SSR (half res), planar reflections | no layer |
 //! | [`ENVIRONMENT_PROBES`] + [`ENVIRONMENT_CUBES`] | probe rows + cube array | reflection captures, bake | sky cube only |
-//! | [`SUN_VISIBILITY`] / [`DIRECTIONAL_VISIBILITY`] | rgba16f, full res | clouds / terrain | fully visible |
+//! | [`SUN_VISIBILITY`] / [`DIRECTIONAL_VISIBILITY`] | rgba16f (`SUN_VISIBILITY` 2D, [`DIRECTIONAL_VISIBILITY`] 2D array + [`DIRECTIONAL_VISIBILITY_LIGHTS`]), full res | clouds / direct infinite lights | fully visible |
 //! | [`sun_transmittance`] | world-space map along the sun + frame | clouds | fully lit |
 //! | [`TRANSMISSION`] | rgba16f, internal res | water caustics | nothing added |
 //! | [`sky`] | sky frame (medium, suns), sky irradiance table, sky radiance table | the sky | no sky |
@@ -379,9 +379,27 @@ pub const ENVIRONMENT_CUBES_SAMPLER: &str = "environment_cubes_sampler";
 /// media's together. Absent: the occluders' [`DIRECTIONAL_VISIBILITY`],
 /// else the sun is unoccluded.
 pub const SUN_VISIBILITY: &str = "sun_visibility";
-/// The occluders' part of the sun's visibility (same form): what media
-/// combine into [`SUN_VISIBILITY`].
+/// The occluders' part of the budgeted infinite lights' visibility
+/// (`texture_2d_array<f32>`, `Rgba16Float`, internal/full resolution): layer
+/// `i` holds `x` = filtered visibility ratio (`S / U` in `[0, 1]`),
+/// `yzw` = unit direction toward light `i`. Layers are ordered by
+/// irradiance bound descending (layer `0` is the brightest), and paired
+/// with [`DIRECTIONAL_VISIBILITY_LIGHTS`].
 pub const DIRECTIONAL_VISIBILITY: &str = "directional_visibility";
+/// Light IDs parallel to [`DIRECTIONAL_VISIBILITY`]'s layers: a storage
+/// buffer `[count, 0, 0, 0, id_0, id_1, ...]` (`u32` words; header word `0`
+/// is the active layer count, followed by 3 padding words, then one
+/// `LightSample::light` ID per active layer). Consumers match their light's
+/// ID (`id != 0 && light_id_local(id) == row`) instead of direction
+/// dot-products.
+pub const DIRECTIONAL_VISIBILITY_LIGHTS: &str = "directional_visibility_lights";
+/// Maximum number of layers in [`DIRECTIONAL_VISIBILITY`] and IDs in
+/// [`DIRECTIONAL_VISIBILITY_LIGHTS`].
+pub const DIRECTIONAL_VISIBILITY_MAX_LIGHTS: usize = 32;
+/// Byte size of the full [`DIRECTIONAL_VISIBILITY_LIGHTS`] buffer (`[u32; 4]`
+/// header + [`DIRECTIONAL_VISIBILITY_MAX_LIGHTS`] IDs).
+pub const DIRECTIONAL_VISIBILITY_LIGHTS_BYTES: u64 =
+    (4 + DIRECTIONAL_VISIBILITY_MAX_LIGHTS) as u64 * 4;
 
 /// Radiance media add at a surface (light focused through water: caustics),
 /// at each internal-resolution pixel: `Rgba16Float`, `rgb` added to the

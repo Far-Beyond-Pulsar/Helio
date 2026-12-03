@@ -73,14 +73,22 @@ struct DenoiseParams {
     max_history: f32,
     // A pixel's width a metre of view depth.
     pixel_scale: f32,
+    // Static penumbra factor `2.0 * tan(alpha)` for `DENOISE_VISIBILITY`.
+    penumbra_scale: f32,
     _pad: vec3<u32>,
 }
+
+// `true` when filtering a single-texture `SignalKind::Visibility` signal
+// `(S, U, 1 / blocker_dist, worth)` with penumbra-scaled spatial radius.
+override DENOISE_VISIBILITY: bool = false;
 
 // The frame's guides at a pixel (`helio_frame_api::history::DEPTH`, `NORMAL`).
 @group(0) @binding(0) var guide_depth: texture_2d<f32>;
 @group(0) @binding(1) var guide_normal: texture_2d<f32>;
 @group(0) @binding(2) var history_pixels: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> params: DenoiseParams;
+// Optional 1x1 `x = 2.0 * tan(alpha), y > 0.0` live penumbra override.
+@group(0) @binding(4) var visibility_scale: texture_2d<f32>;
 
 // temporal
 @group(1) @binding(0) var signal0: texture_2d<f32>;
@@ -182,9 +190,15 @@ fn footprint(g: Guide) -> f32 {
     return params.pixel_scale * g.depth;
 }
 
+fn effective_penumbra_scale() -> f32 {
+    let dyn_scale = textureLoad(visibility_scale, vec2<i32>(0), 0);
+    return select(params.penumbra_scale, dyn_scale.x, dyn_scale.y > 0.0);
+}
+
 // The radius over which the record at `g` (its 1 / hit distance) holds.
 fn record_radius(g: Guide, inverse_hit: f32) -> f32 {
-    return max(1.0 / max(inverse_hit, 1e-12), RADIUS_MIN_PIXELS * footprint(g));
+    let numerator = select(1.0, effective_penumbra_scale(), DENOISE_VISIBILITY);
+    return max(numerator / max(inverse_hit, 1e-12), RADIUS_MIN_PIXELS * footprint(g));
 }
 
 // Whether `q` lies on `p`'s surface: the frame's surface stops, in view
@@ -287,6 +301,9 @@ fn state_add(x: State, y: State) -> State {
 
 fn load_history(t: vec2<i32>, n: vec3<f32>) -> State {
     let a = finite4(textureLoad(hist_a_in, t, 0));
+    if DENOISE_VISIBILITY {
+        return State(vec4<f32>(a.xyz, 0.0), vec3<f32>(0.0));
+    }
     let b = finite4(textureLoad(hist_b_in, t, 0));
     let y = luma_at(a.x, b.xyz, n);
     return State(vec4<f32>(a.x, a.yz * y, b.w), b.xyz);
@@ -299,6 +316,11 @@ fn worth(length: f32) -> f32 {
 }
 
 fn store_temp(p: vec2<i32>, s: State, length: f32, n: vec3<f32>) {
+    if DENOISE_VISIBILITY {
+        textureStore(temp_a_out, p, half4(vec4<f32>(s.a.xyz, worth(length)), p, 0u));
+        textureStore(temp_m_out, p, vec4<f32>(length, 0.0, 0.0, 0.0));
+        return;
+    }
     let chroma = chroma_ratio(s.a.yz, luma_at(s.a.x, s.b, n));
     textureStore(temp_a_out, p, half4(vec4<f32>(s.a.x, chroma, worth(length)), p, 0u));
     textureStore(temp_b_out, p, half4(vec4<f32>(s.b, s.a.w), p, 1u));
@@ -342,7 +364,6 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             continue;
         }
         let s0 = finite4(textureLoad(signal0, block, 0));
-        let s1 = finite4(textureLoad(signal1, block, 0));
         // Within the block's tent by its surface alone: a sample's own ray
         // length goes with the light it found (a near source is short), so
         // a radius from it would weigh the sample by its light; contact
@@ -352,15 +373,22 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         if w <= 0.0 || !seen(p, t, g, gt) {
             continue;
         }
-        let l = denoise_irradiance_linear(s0, s1, gt.n);
-        let y = l.x + dot(l.yzw, g.n);
-        // Chroma as ratios to the sample's own luminance: exact for each
-        // sample of one colour whatever normal it was traced at; carried
-        // times the luminance it scales.
-        let chroma = clamp(s0.yz / max(s0.x, 1e-12), vec2<f32>(-CHROMA_LIMIT), vec2<f32>(CHROMA_LIMIT));
-        fresh = state_add(fresh, State(vec4<f32>(l.x, chroma * max(y, 0.0), inverse_hit(s0.w)) * w, l.yzw * w));
-        confidence += w * select(1.0, saturate(s1.w), (params.flags & 1u) != 0u);
-        weight += w;
+        if DENOISE_VISIBILITY {
+            fresh = state_add(fresh, State(vec4<f32>(s0.x, s0.y, inverse_hit(s0.z), 0.0) * w, vec3<f32>(0.0)));
+            confidence += w * select(1.0, saturate(s0.w), (params.flags & 1u) != 0u);
+            weight += w;
+        } else {
+            let s1 = finite4(textureLoad(signal1, block, 0));
+            let l = denoise_irradiance_linear(s0, s1, gt.n);
+            let y = l.x + dot(l.yzw, g.n);
+            // Chroma as ratios to the sample's own luminance: exact for each
+            // sample of one colour whatever normal it was traced at; carried
+            // times the luminance it scales.
+            let chroma = clamp(s0.yz / max(s0.x, 1e-12), vec2<f32>(-CHROMA_LIMIT), vec2<f32>(CHROMA_LIMIT));
+            fresh = state_add(fresh, State(vec4<f32>(l.x, chroma * max(y, 0.0), inverse_hit(s0.w)) * w, l.yzw * w));
+            confidence += w * select(1.0, saturate(s1.w), (params.flags & 1u) != 0u);
+            weight += w;
+        }
     }
     // The history where the pixel was.
     var history: State;
@@ -409,7 +437,9 @@ fn records(@builtin(global_invocation_id) id: vec3<u32>) {
     let b = vec2<i32>(id.xy);
     let r = representative(b);
     textureStore(rec_a_out, b, textureLoad(rec_temp_a, r, 0));
-    textureStore(rec_b_out, b, textureLoad(rec_temp_b, r, 0));
+    if !DENOISE_VISIBILITY {
+        textureStore(rec_b_out, b, textureLoad(rec_temp_b, r, 0));
+    }
     let length = textureLoad(rec_temp_m, r, 0).x;
     textureStore(rec_n_out, b, vec4<f32>(length, length, 0.0, 0.0));
 }
@@ -430,7 +460,9 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let length = textureLoad(in_n, b, 0).x;
     if g.sky {
         textureStore(out_a, b, vec4<f32>(0.0, 0.0, 0.0, -1.0));
-        textureStore(out_b, b, vec4<f32>(0.0));
+        if !DENOISE_VISIBILITY {
+            textureStore(out_b, b, vec4<f32>(0.0));
+        }
         textureStore(out_n, b, vec4<f32>(length, 0.0, 0.0, 0.0));
         return;
     }
@@ -444,10 +476,14 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     var counted = 0.0;
     for (var j = 0; j < 9; j++) {
         let q = b + vec2<i32>(j % 3 - 1, j / 3 - 1) * step;
-        if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.traced)) || textureLoad(in_a, q, 0).w < 0.0 {
+        if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.traced)) {
             continue;
         }
-        pooled += textureLoad(in_b, q, 0).w;
+        let tap_a = textureLoad(in_a, q, 0);
+        if tap_a.w < 0.0 {
+            continue;
+        }
+        pooled += select(textureLoad(in_b, q, 0).w, tap_a.z, DENOISE_VISIBILITY);
         counted += 1.0;
     }
     let radius = record_radius(g, pooled / max(counted, 1.0));
@@ -466,7 +502,6 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         if fa.w < 0.0 {
             continue;
         }
-        let fb = textureLoad(in_b, q, 0);
         var w = b1(abs(o.x)) * b1(abs(o.y));
         if any(o != vec2<i32>(0)) {
             let rq = representative(q);
@@ -484,26 +519,38 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         // The samples behind the neighbour's estimate: its history's length
         // before the first iteration, what that iteration left after.
         let nq = select(textureLoad(in_n, q, 0).x, textureLoad(in_n, q, 0).y, iteration.x > 0u);
-        let y = luma_at(fa.x, fb.xyz, g.n);
-        sum_a += w * vec4<f32>(fa.x, fa.yz * y, 0.0);
-        sum_luma += w * y;
-        sum_b += w * fb;
+        if DENOISE_VISIBILITY {
+            sum_a += w * vec4<f32>(fa.xyz, 0.0);
+        } else {
+            let fb = textureLoad(in_b, q, 0);
+            let y = luma_at(fa.x, fb.xyz, g.n);
+            sum_a += w * vec4<f32>(fa.x, fa.yz * y, 0.0);
+            sum_luma += w * y;
+            sum_b += w * fb;
+        }
         sum_spread += w * w / max(nq, 1e-6);
         total += w;
     }
     if total <= 0.0 {
         textureStore(out_a, b, vec4<f32>(0.0, 0.0, 0.0, -1.0));
-        textureStore(out_b, b, vec4<f32>(0.0));
+        if !DENOISE_VISIBILITY {
+            textureStore(out_b, b, vec4<f32>(0.0));
+        }
         textureStore(out_n, b, vec4<f32>(length, 0.0, 0.0, 0.0));
         return;
     }
     let inv = 1.0 / total;
     // Rounded without bias: the records reach the history (`reconstruct`).
     let stream = 4u + 2u * iteration.x;
-    let chroma = chroma_ratio(sum_a.yz, sum_luma);
     // A weighted mean of independent estimates of n_q samples each holds
     // (sum w)^2 / sum (w^2 / n_q) samples' worth.
     let samples = total * total / sum_spread;
+    if DENOISE_VISIBILITY {
+        textureStore(out_a, b, half4(vec4<f32>(sum_a.xyz * inv, samples), b, stream));
+        textureStore(out_n, b, vec4<f32>(length, samples, 0.0, 0.0));
+        return;
+    }
+    let chroma = chroma_ratio(sum_a.yz, sum_luma);
     textureStore(out_a, b, half4(vec4<f32>(sum_a.x * inv, chroma, samples), b, stream));
     textureStore(out_b, b, half4(sum_b * inv, b, stream + 1u));
     textureStore(out_n, b, vec4<f32>(length, samples, 0.0, 0.0));
@@ -521,11 +568,16 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
     let g = guide(p);
     if g.sky {
         textureStore(hist_a_out, p, vec4<f32>(0.0, 0.0, 0.0, -1.0));
-        textureStore(hist_b_out, p, vec4<f32>(0.0));
+        if !DENOISE_VISIBILITY {
+            textureStore(hist_b_out, p, vec4<f32>(0.0));
+        }
         return;
     }
     let oa = textureLoad(own_a, p, 0);
-    let ob = textureLoad(own_b, p, 0);
+    var ob = vec4<f32>(0.0);
+    if !DENOISE_VISIBILITY {
+        ob = textureLoad(own_b, p, 0);
+    }
     // The filtered records of the nearest 2x2 blocks (a wider 4x4 where
     // none of them holds this surface: a feature narrower than a block).
     let side = f32(params.side);
@@ -558,19 +610,27 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
             if ra.w < 0.0 {
                 continue;
             }
-            let rb = textureLoad(rec_b, q, 0);
+            var rb = vec4<f32>(0.0);
+            if !DENOISE_VISIBILITY {
+                rb = textureLoad(rec_b, q, 0);
+            }
             let gq = guide(r);
             if gq.sky {
                 continue;
             }
-            w *= geometry_weight(g, gq, record_radius(gq, rb.w));
+            let inv_hit = select(rb.w, ra.z, DENOISE_VISIBILITY);
+            w *= geometry_weight(g, gq, record_radius(gq, inv_hit));
             if w <= 0.0 || !seen(p, r, g, gq) {
                 continue;
             }
-            let y = luma_at(ra.x, rb.xyz, g.n);
-            sa += w * vec4<f32>(ra.x, ra.yz * y, 0.0);
-            luma += w * y;
-            sb += w * rb;
+            if DENOISE_VISIBILITY {
+                sa += w * vec4<f32>(ra.xyz, 0.0);
+            } else {
+                let y = luma_at(ra.x, rb.xyz, g.n);
+                sa += w * vec4<f32>(ra.x, ra.yz * y, 0.0);
+                luma += w * y;
+                sb += w * rb;
+            }
             spread += w * w / max(textureLoad(rec_n, q, 0).y, 1e-6);
             total += w;
         }
@@ -578,35 +638,44 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
     var a = oa;
     var b = ob;
     if total > 0.0 {
-        let chroma_s = chroma_ratio(sa.yz, luma);
-        sa /= total;
-        sb /= total;
-        // The samples' worth the records serve the pixel with: a weighted
-        // mean's, times the share of the pixel's tent their geometry lets
-        // them serve (1 on an open surface; toward 0 at a contact).
         let n_s = min(total, 1.0) * total * total / spread;
-        if oa.w < 0.0 {
-            a = vec4<f32>(sa.x, chroma_s, n_s);
-            b = sb;
+        if DENOISE_VISIBILITY {
+            sa /= total;
+            if oa.w < 0.0 {
+                a = vec4<f32>(sa.xyz, n_s);
+            } else {
+                let t = n_s / (n_s + max(m.x, 1e-6));
+                a = vec4<f32>(mix(oa.xyz, sa.xyz, t), n_s + m.x);
+            }
         } else {
-            // By the samples each rests on: the pixel's own its length, the
-            // records' what the spatial stage left them, as a weighted mean
-            // of them holds, times the share of the pixel's tent their
-            // geometry lets them serve (1 on an open surface; toward 0 at a
-            // contact, where the pixel keeps its own). Neither depends on
-            // the light, so the mix keeps the mean.
-            let t = n_s / (n_s + max(m.x, 1e-6));
-            let y_p = luma_at(oa.x, ob.xyz, g.n);
-            let y_s = luma_at(sa.x, sb.xyz, g.n);
-            let wy_p = (1.0 - t) * y_p;
-            let wy_s = t * y_s;
-            let chroma = select(oa.yz, (wy_p * oa.yz + wy_s * chroma_s) / (wy_p + wy_s), wy_p + wy_s > 0.0);
-            // Two independent estimates mixed by the samples each rests
-            // on hold their sum.
-            a = vec4<f32>(mix(oa.x, sa.x, t), chroma, n_s + m.x);
-            b = mix(ob, sb, t);
+            let chroma_s = chroma_ratio(sa.yz, luma);
+            sa /= total;
+            sb /= total;
+            if oa.w < 0.0 {
+                a = vec4<f32>(sa.x, chroma_s, n_s);
+                b = sb;
+            } else {
+                // By the samples each rests on: the pixel's own its length, the
+                // records' what the spatial stage left them, as a weighted mean
+                // of them holds, times the share of the pixel's tent their
+                // geometry lets them serve (1 on an open surface; toward 0 at a
+                // contact, where the pixel keeps its own). Neither depends on
+                // the light, so the mix keeps the mean.
+                let t = n_s / (n_s + max(m.x, 1e-6));
+                let y_p = luma_at(oa.x, ob.xyz, g.n);
+                let y_s = luma_at(sa.x, sb.xyz, g.n);
+                let wy_p = (1.0 - t) * y_p;
+                let wy_s = t * y_s;
+                let chroma = select(oa.yz, (wy_p * oa.yz + wy_s * chroma_s) / (wy_p + wy_s), wy_p + wy_s > 0.0);
+                // Two independent estimates mixed by the samples each rests
+                // on hold their sum.
+                a = vec4<f32>(mix(oa.x, sa.x, t), chroma, n_s + m.x);
+                b = mix(ob, sb, t);
+            }
         }
     }
     textureStore(hist_a_out, p, half4(a, p, 2u));
-    textureStore(hist_b_out, p, half4(b, p, 3u));
+    if !DENOISE_VISIBILITY {
+        textureStore(hist_b_out, p, half4(b, p, 3u));
+    }
 }

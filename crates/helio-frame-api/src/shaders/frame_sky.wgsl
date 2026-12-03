@@ -47,9 +47,12 @@ struct SkyFrame {
     // Seen from the eye; surfaces take their own sky from the sky table
     // (`sky_table`).
     irradiance: array<vec4<f32>, 9>,
-    // Up to 32 directional lights, each stored as direction, radiance,
-    // then emitter metadata (radius, brightness, texture kind, enabled).
+    // Up to 32 directional lights, each stored as direction, radiance
+    // (w: bitcast<u32> of the light-list row + 1, 0 = none), then emitter
+    // metadata (radius, brightness, texture kind, enabled).
     directional_lights: array<vec4<f32>, 96>,
+    // x: directional count, y: resolved sky sun's light-list row + 1 (0 = none),
+    // z..w: unused.
     directional_light_count: vec4<u32>,
 }
 

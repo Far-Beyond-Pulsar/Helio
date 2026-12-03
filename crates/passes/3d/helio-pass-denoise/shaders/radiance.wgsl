@@ -44,6 +44,7 @@ struct DenoiseParams {
     flags: u32,
     max_history: f32,
     pixel_scale: f32,
+    penumbra_scale: f32,
     _pad: vec3<u32>,
 }
 

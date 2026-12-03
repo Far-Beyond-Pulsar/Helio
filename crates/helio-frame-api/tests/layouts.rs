@@ -301,12 +301,20 @@ fn the_light_sample_rows_have_their_contract_sizes() {
             "LIGHT_QUERY_AT",
             helio_frame_api::rays::light_samples::QUERY_AT,
         ),
+        (
+            "LIGHT_QUERY_NO_DIRECT_INFINITE",
+            helio_frame_api::rays::light_samples::QUERY_NO_DIRECT_INFINITE,
+        ),
     ] {
         assert!(
             source.contains(&format!("const {name}: u32 = 0x{value:08x}u;")),
             "{name} is {value:#x} in WGSL"
         );
     }
+    assert!(source.contains(&format!(
+        "const LIGHT_RECORD_DIRECT_INFINITE: u32 = {}u;",
+        helio_frame_api::rays::light_samples::RECORD_DIRECT_INFINITE
+    )));
     validate(&source);
 }
 
@@ -419,12 +427,13 @@ fn the_radiance_cache_rows_have_their_contract_sizes() {
 /// the history and irradiance snippets validate with what they decode.
 #[test]
 fn the_history_and_denoise_contracts_have_their_sizes() {
-    use helio_frame_api::denoise::IRRADIANCE_SNIPPET;
+    use helio_frame_api::denoise::{IRRADIANCE_SNIPPET, VISIBILITY_SNIPPET};
     use helio_frame_api::history::{HistoryReprojection, SNIPPET};
     let source = helio_core::shader::resolve_with(
         "//!use helio_prelude
          //!use frame_history
          //!use frame_denoise_irradiance
+         //!use frame_denoise_visibility
          @group(0) @binding(0) var<uniform> history: HistoryReprojection;
          @group(0) @binding(1) var pixels: texture_2d<f32>;
          @group(0) @binding(2) var<storage, read_write> out: array<vec4<f32>>;
@@ -439,11 +448,14 @@ fn the_history_and_denoise_contracts_have_their_sizes() {
              let l = denoise_irradiance_linear(input.signal0, input.signal1, vec3<f32>(0.0, 0.0, 1.0));
              let e = denoise_irradiance(vec4<f32>(l.x, 0.0, 0.0, 0.0), vec4<f32>(l.yzw, 0.0), vec3<f32>(0.0, 1.0, 0.0))
                  + denoise_irradiance_input(input.signal0, input.signal1, vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0));
+             let vis = denoise_visibility_ratio(vec4<f32>(0.5, 1.0, 0.25, 4.0))
+                 + denoise_visibility_samples(vec4<f32>(0.5, 1.0, 0.25, 4.0))
+                 + denoise_visibility_input(vec4<f32>(0.0, 0.0, DENOISE_VISIBILITY_MISS, 1.0));
              let px = denoise_traced_pixel(id.xy / 4u, 7u, 4u, vec2<u32>(64u));
-             out[id.x] = vec4<f32>(r.xy + vec2<f32>(at) + vec2<f32>(px), history_taps_weight(t), e.x);
+             out[id.x] = vec4<f32>(r.xy + vec2<f32>(at) + vec2<f32>(px), history_taps_weight(t), e.x + vis);
          }
 ",
-        &[SNIPPET, IRRADIANCE_SNIPPET],
+        &[SNIPPET, IRRADIANCE_SNIPPET, VISIBILITY_SNIPPET],
     );
     validate(&source);
     assert_eq!(
