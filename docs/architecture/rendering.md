@@ -6017,9 +6017,21 @@ radiance cache.
   full), a visible normal of the pixel's GGX lobe; none for surfaces rougher
   than the limit (default 0.5), sky or remapped pixels.
 - **Hits**: the cache's direct and indirect light on the side the ray met,
-  times the hit's albedo, plus its emission. A mirror's hit therefore has
-  its direct light at the cache's resolution; tracing its own light sample
-  (r3's note) is not built. A single read is one cell's flat value, which a
+  as the hit's diffuse lobe reflects it (none for a metal), plus its
+  emission and its specular lobe's light (the split sum, as a pixel's):
+  from a further ray while the hit is smoother than the traced limit and the
+  path has bounces left (`reflection_bounces`, default 0 as each costs up to a ray a traced pixel, at most 3; a
+  stream a bounce, packed on the GPU to the paths that go on and dispatched
+  indirectly, as a wavefront tracer's queues; 32 bytes of path a traced
+  pixel and 84 a bounce), else from the probes
+  along the lobe, blended between the two toward the limit. First built, a
+  hit was Lambertian by its base colour: a reflective surface in a reflection
+  showed no reflection, only the cache's cells tinted by it (seen in the
+  editor as blotches). The diffuse GI rays still take that stand-in. As
+  Lumen's max reflection bounces and a wavefront path tracer's stream a
+  bounce. A mirror's hit has its direct light at the cache's resolution;
+  tracing its own light sample (r3's note) is not built, so no hit shows a
+  light's own specular highlight. A single read is one cell's flat value, which a
   sharp reflection drew as a grid of squares (seen in the editor), so
   reflection hits blend the four cells around the hit across the surface
   (`radiance_cache_filtered`; a neighbour only where its light holds at the
@@ -6048,8 +6060,8 @@ radiance cache.
   (`F0 * a + b`) to every layer, as it did to the probes (it applied the
   roughness Fresnel to layers, too bright on rough surfaces).
 
-Cost scales with traced pixels (a ray, a material evaluation, a cache read
-each) and, in the denoiser, with internal pixels (48 bytes a pixel a view).
+Cost scales with traced pixels and the paths that go on (a ray, a material
+evaluation, a cache read each) and, in the denoiser, with internal pixels (48 bytes a pixel a view).
 Nothing scales with the scene.
 
 **Found measuring an emitter-lit scene in the editor** (a still view, the

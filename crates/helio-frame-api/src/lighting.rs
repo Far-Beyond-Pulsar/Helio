@@ -462,6 +462,15 @@ pub mod sky {
     pub const SKY_TABLE_SNIPPET: helio_core::shader::ShaderSnippet =
         helio_core::wgsl_snippet!(SKY_TABLE_MARKER, "shaders/sky_table.wgsl");
 
+    /// Marker opting a shader into [`SURFACE_AMBIENT_SNIPPET`].
+    pub const SURFACE_AMBIENT_MARKER: &str = "//!use surface_ambient";
+
+    /// The ambient light on a surface (`surface_ambient`): the sky's table
+    /// with an atmosphere, else the environment's ambient hemisphere. With
+    /// [`SKY_SNIPPET`] and [`SKY_TABLE_SNIPPET`] and their two bindings.
+    pub const SURFACE_AMBIENT_SNIPPET: helio_core::shader::ShaderSnippet =
+        helio_core::wgsl_snippet!(SURFACE_AMBIENT_MARKER, "shaders/surface_ambient.wgsl");
+
     /// Graph key of the sky's radiance table (`SKY_RADIANCE_*` in
     /// `frame_sky.wgsl`, a texture view): the sky's radiance by direction
     /// anywhere in the air, by altitude and sun angle, for a unit sun. What

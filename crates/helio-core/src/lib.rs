@@ -248,8 +248,8 @@ pub fn texture_table_binds_partially(features: wgpu::Features) -> bool {
 /// `max_binding_array_elements_per_shader_stage` and capped at
 /// [`TEXTURE_TABLE_LIMIT`]. Without, each texture takes a binding beside the
 /// reader's own sampled inputs ([`TEXTURE_TABLE_RESERVE`]), in one bind group
-/// with the sampler, the entry buffer (virtual ids, `MaterialBindingConfig::entries_binding`)
-/// and two bindings of the reader's, capped at
+/// with the sampler, the entry buffer (virtual ids, `MaterialBindingConfig::entries_binding`),
+/// the graph materials' texture lists and two bindings of the reader's, capped at
 /// [`TEXTURE_TABLE_BINDINGS_LIMIT`].
 pub fn texture_table_capacity(features: wgpu::Features, limits: &wgpu::Limits) -> usize {
     let capacity = if texture_table_uses_binding_arrays(features) {
@@ -257,7 +257,7 @@ pub fn texture_table_capacity(features: wgpu::Features, limits: &wgpu::Limits) -
     } else {
         (limits.max_sampled_textures_per_shader_stage as usize)
             .saturating_sub(TEXTURE_TABLE_RESERVE)
-            .min((limits.max_bindings_per_bind_group as usize).saturating_sub(4))
+            .min((limits.max_bindings_per_bind_group as usize).saturating_sub(5))
             .min(TEXTURE_TABLE_BINDINGS_LIMIT)
     };
     assert!(

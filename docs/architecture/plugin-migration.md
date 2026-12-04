@@ -3591,3 +3591,47 @@ for existing hosts and standalone examples. Kind owners match that slot
 when selecting direct content. The Portals plugin maps camera movement through
 its existing rigid routes using the engine's space producer extension.
 
+### As built: shadows and ambient on forward-lit surfaces
+
+- **One shadow filter.** `//!use shadow_filter` (helio-light-api) holds the
+  face selection, PCF, PCSS, cascade blend and translucent tint that deferred
+  lighting and HLFS each carried a copy of. A reader binds the shadow views,
+  says which atlases a comparison reads, and passes a `ShadowLight` made from
+  whichever light row it holds.
+- **Biases are in texels** (`//!use shadow_atlas`): a receiver is moved along
+  its normal and toward the light by the size of the texel it is compared in,
+  on every face. Every caster face draws into the maps, so single-sided walls
+  cast.
+- **Forward drawers shadow where the device has room.** `light_forward`
+  composes with `light_visibility`: `ForwardShadows` with
+  `FORWARD_SHADOWS_SNIPPET` (bind group 3), or `LIGHT_UNSHADOWED_SNIPPET`.
+  The transparent drawer picks the first when the device's per-stage limits
+  hold one more storage buffer and three more sampled textures than it binds
+  already; at WebGPU's default limits it does not. The forward-lit drawer
+  still composes the unshadowed one.
+- **One ambient.** `//!use surface_ambient` (helio-frame-api) is the sky table
+  with an atmosphere, else the environment's ambient hemisphere. Deferred
+  lighting and the transparent drawer take it from there; the drawer's
+  hard-coded ambient colour is gone. The transparent drawer does not read the
+  indirect diffuse, so under an atmosphere a transparent surface indoors takes
+  the open sky's light where the opaque surface beside it takes GI's.
+
+## As built: contact shadows and shadow tile sizes
+
+- One screen-space contact march, `helio_light_api`'s `contact_shadow`
+  snippet, traces for every lighting pipeline. The many-light shading gives it
+  its per-tile nearest-depth pyramid; deferred lighting marches without one,
+  spreading 32 samples along the segment. The two private marches it replaces
+  are gone.
+- Its reach is the project's `many_lights.contact_shadow_distance`
+  (`ShadowSettings::contact_distance`), for lights with Cast Contact
+  Shadows; the default stays 0.5 m.
+- The shadow views size local lights' tiles from the current render height.
+  They took it from the graph build, so a resized view kept the first size's
+  tiles. A directional light's cascades take the configured maximum whatever
+  the view's height: by height, any view up to 1024 pixels tall had 1024
+  cascades.
+- The update budget still bounds tile sizes (a face's three layers must fit
+  one frame's `update_megatexels`: 2048 texels needs 12), and the shadow
+  views now log it when that is below the configured maximum. The default
+  budget of 4 admits 1024.
