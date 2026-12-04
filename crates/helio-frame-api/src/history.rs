@@ -19,6 +19,12 @@
 //!   instead of keeping its own), and the previous guides,
 //!   [`PREVIOUS_DEPTH`] and [`PREVIOUS_NORMAL`] (last frame's; the two
 //!   swap, nothing is copied).
+//! - [`request`]`(build, Need::Lit)`: that, and [`PREVIOUS_LIT`], the lit
+//!   colour of the view's last frame: what a ray that meets a surface the
+//!   screen showed reads instead of lighting it again (the feedback
+//!   screen-space tracers use; light that had bounced there comes with it).
+//!   A pass keeps it right after the lighting ([`keep_lit`], which
+//!   [`RegisterHistory`] places in the frame).
 //!
 //! The first reader of a graph adds the publisher's passes where it asks
 //! (after the G-buffer, before itself); later readers find them there. A
@@ -43,7 +49,9 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use helio_core::graph::ResourceFormat;
 use helio_core::shader::ShaderSnippet;
-use helio_feature_api::{BuildEnv, FeatureRegistrar, NodeBuild};
+use helio_feature_api::{pass_node, BuildEnv, FeatureRegistrar, NodeBuild};
+
+use crate::{FrameNode, Slot};
 
 /// Marker opting a shader into [`SNIPPET`].
 pub const MARKER: &str = "//!use frame_history";
@@ -95,6 +103,15 @@ pub const PIXELS: &str = "history_pixels";
 pub const PREVIOUS_DEPTH_FORMAT: ResourceFormat = ResourceFormat::R32Float;
 pub const PREVIOUS_NORMAL_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
 pub const PIXELS_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
+
+/// The lit scene-linear colour the view's last frame had once the lighting
+/// had run, before what composites over it (the sky, media, transparency)
+/// (`Rgba16Float`, internal resolution, its pixels those
+/// [`PREVIOUS_DEPTH`] describes; finite and not negative). Published only on
+/// a frame whose view kept one the frame before; a reader declares the read
+/// optional.
+pub const PREVIOUS_LIT: &str = "history_previous_lit";
+pub const PREVIOUS_LIT_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
 
 /// [`PIXELS`]' z: tap `i` of the 2x2 at `floor(previous - 0.5) + (i & 1, i
 /// >> 1)` held the same surface (bit `i`).
@@ -233,17 +250,22 @@ pub enum Need {
     /// [`NORMAL`]) and last frame's ([`PREVIOUS_DEPTH`],
     /// [`PREVIOUS_NORMAL`]).
     Pixels,
+    /// [`Need::Pixels`]'s, and [`PREVIOUS_LIT`].
+    Lit,
 }
 
 /// Adds the publisher's passes for one [`Need`] to the graph being built.
 pub type PublishBuild = Arc<dyn Fn(&mut NodeBuild<'_, '_>) -> Result<(), String> + Send + Sync>;
 
-/// Who publishes the history (the spine): a pass for [`REPROJECTION`] and
-/// one for [`PIXELS`] and the guides, which reads the first.
+/// Who publishes the history (the spine): a pass for [`REPROJECTION`], one
+/// for [`PIXELS`] and the guides, which reads the first, one publishing
+/// [`PREVIOUS_LIT`] and one keeping this frame's lit colour for the next.
 #[derive(Clone)]
 pub struct HistoryPublisher {
     pub reprojection: PublishBuild,
     pub pixels: PublishBuild,
+    pub lit: PublishBuild,
+    pub keep_lit: PublishBuild,
 }
 
 #[derive(Default)]
@@ -251,6 +273,8 @@ struct Publisher {
     publisher: Option<HistoryPublisher>,
     reprojection: bool,
     pixels: bool,
+    lit: bool,
+    kept: bool,
 }
 
 /// What the spine registers its publisher through.
@@ -262,7 +286,37 @@ pub trait RegisterHistory {
 impl RegisterHistory for FeatureRegistrar<'_> {
     fn history(&mut self, publisher: HistoryPublisher) {
         self.prepare(Arc::new(move |env| offer(env, publisher.clone())));
+        self.node(
+            pass_node(
+                "history_keep_lit",
+                "History: Keep Lit Colour",
+                "Passes: Lighting",
+                "Keeps the lit colour for the next frame's readers of it (traced reflections' hits that were on screen). Builds nothing unless one asked.",
+                keep_lit,
+            )
+            .in_slot(Slot::Lighting, KEEP_LIT_ORDER),
+        );
     }
+}
+
+/// The keeping pass's order in [`Slot::Lighting`]: right after the lighting,
+/// before what else writes the lit colour there.
+const KEEP_LIT_ORDER: i32 = -1000;
+
+/// Adds the pass keeping this frame's lit colour for the next, when a node
+/// built before asked for [`Need::Lit`]; call it right after the lighting. A
+/// lighting debug view keeps none: its image is not light.
+pub fn keep_lit(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
+    let debug = crate::lighting::lighting_settings(build.env).debug_mode != 0;
+    let state = build.env.shared(Publisher::default);
+    if debug || !state.lit || state.kept {
+        return Ok(());
+    }
+    let Some(publisher) = state.publisher.clone() else {
+        return Ok(());
+    };
+    state.kept = true;
+    (publisher.keep_lit)(build).map_err(|e| format!("keeping the lit colour: {e}"))
 }
 
 /// Offers `publisher` to the graph being built ([`RegisterHistory`] does it
@@ -291,12 +345,16 @@ pub fn request(build: &mut NodeBuild<'_, '_>, need: Need) -> Result<bool, String
         return Ok(false);
     };
     let add_reprojection = !std::mem::replace(&mut state.reprojection, true);
-    let add_pixels = need == Need::Pixels && !std::mem::replace(&mut state.pixels, true);
+    let add_pixels = need >= Need::Pixels && !std::mem::replace(&mut state.pixels, true);
+    let add_lit = need == Need::Lit && !std::mem::replace(&mut state.lit, true);
     if add_reprojection {
         (publisher.reprojection)(build).map_err(|e| format!("the history's reprojection: {e}"))?;
     }
     if add_pixels {
         (publisher.pixels)(build).map_err(|e| format!("the history's pixels: {e}"))?;
+    }
+    if add_lit {
+        (publisher.lit)(build).map_err(|e| format!("the history's lit colour: {e}"))?;
     }
     Ok(true)
 }
