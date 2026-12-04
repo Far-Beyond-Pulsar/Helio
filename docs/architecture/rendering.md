@@ -5986,8 +5986,8 @@ Nothing gave a surface the light it reflects from off screen. The
 environment probes the lighting reads (reflection captures) have no baker,
 and the screen-space trace, run at the lighting inputs, samples `pre_aa`
 before lighting has drawn it: in the deferred model it reads the background
-pass's clear, so its hits carry no light (not fixed here; it needs the
-previous frame's lit colour through the frame's history). A metal, which has
+pass's clear, so its hits carry no light (not fixed; the history now keeps
+the last frame's lit colour, below, which it does not read yet). A metal, which has
 no diffuse term, was black. A scene lit by glowing surfaces showed them in
 nothing.
 
@@ -6016,7 +6016,31 @@ radiance cache.
 - **Rays** (`gi_reflect.wgsl`): one a traced pixel (half: a 2x2 block;
   full), a visible normal of the pixel's GGX lobe; none for surfaces rougher
   than the limit (default 0.5), sky or remapped pixels.
-- **Hits**: the cache's direct and indirect light on the side the ray met,
+- **Hits the screen showed** (`reflect_seen`; the setting
+  `gi/reflection_screen_hits`, on): where the last frame showed the surface a
+  ray met, the ray takes that pixel's lit colour and its path ends. The
+  history owns it (`history::PREVIOUS_LIT`, `Need::Lit`): a pass right after
+  the lighting (`history_keep_lit`, first in `Slot::Lighting`, so before the
+  sky's composite, media and transparency) keeps the colour for the next
+  frame, one dispatch over the internal pixels and 8 bytes a pixel a view,
+  only in a graph with a reader. A hit is shown where the side it met faces
+  the eye, it projects inside the last frame's image (faded to the hit's own
+  lighting over the outer 4% of the screen) and the previous guides there
+  held its surface (`history_point_taps`: view depth within 1% plus a
+  surface's slope over a pixel, normals within 60 degrees); half the bilinear
+  footprint stands for it in full, less blends with the hit's own lighting.
+  What it gives: a reflection as sharp and as fully lit as the surface was on
+  screen (shadows, direct light at the pixel, glow and reflections of its own,
+  so reflections of reflections without a further ray), for four texture
+  reads in place of a cache read and, from a glossy hit with bounces on,
+  another ray. What it costs in accuracy: the colour is the light toward the
+  camera, not toward the ray, so a glossy surface seen in a reflection shows
+  the camera's glints; accepted for the gain. One frame late. A lighting
+  debug view keeps no colour, so its reflections are lit from the cache.
+  As Lumen reflections' screen traces and hit-lighting reuse of the last
+  frame's scene colour, and UE's and HDRP's screen-space reflections, which
+  read the same.
+- **Hits elsewhere**: the cache's direct and indirect light on the side the ray met,
   as the hit's diffuse lobe reflects it (none for a metal), plus its
   emission and its specular lobe's light (the split sum, as a pixel's):
   from a further ray while the hit is smoother than the traced limit and the
@@ -6087,7 +6111,7 @@ reflections on):
   averaged bursts compare builds.
 
 **Open.** Secondary and forward views and HLFS have no traced reflections; the
-screen-space trace's input (above); a mirror hit's own direct light sample; a
+screen-space trace still reads `pre_aa` unlit (above); a mirror hit's own direct light sample; a
 blue-noise sampling texture; reflections of glass (rays pass through thin
 sheets without their tint); GPU cost not measured on a reference scene.
 

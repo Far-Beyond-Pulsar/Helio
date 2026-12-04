@@ -1,0 +1,261 @@
+//! The lit colour a view keeps from frame to frame
+//! (`helio_frame_api::history::PREVIOUS_LIT`): [`HistoryKeepLitPass`] writes
+//! it right after the lighting, [`HistoryLitPass`] publishes the last frame's
+//! to what reads it before. One texture a view: it is read before this
+//! frame's lighting and overwritten after it.
+//!
+//! **Cost.** One dispatch over the internal pixels (a load and a write each),
+//! 8 bytes a pixel a view; only in a graph with a reader.
+
+use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_frame_api::history::{PREVIOUS_LIT, PREVIOUS_LIT_FORMAT, REPROJECTION};
+
+use super::Shared;
+
+/// A view's kept lit colour at one size.
+pub(crate) struct Lit {
+    size: [u32; 2],
+    view: wgpu::TextureView,
+    texture: wgpu::Texture,
+    /// The view's `frames` when it was last written.
+    written_at: Option<u32>,
+}
+
+impl Lit {
+    fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("History lit colour"),
+            size: wgpu::Extent3d {
+                width: size[0].max(1),
+                height: size[1].max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: PREVIOUS_LIT_FORMAT.to_wgpu(),
+            // Copies: tests read it back.
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        Self {
+            size,
+            view: texture.create_view(&Default::default()),
+            texture,
+            written_at: None,
+        }
+    }
+}
+
+/// Publishes the lit colour the active view kept the frame before.
+pub struct HistoryLitPass {
+    views: Shared,
+    /// This frame has one to publish.
+    valid: bool,
+}
+
+impl HistoryLitPass {
+    pub(crate) fn new(views: Shared) -> Self {
+        Self {
+            views,
+            valid: false,
+        }
+    }
+}
+
+impl RenderPass for HistoryLitPass {
+    fn name(&self) -> &'static str {
+        "HistoryLit"
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        &[REPROJECTION]
+    }
+
+    fn writes(&self) -> &'static [&'static str] {
+        &[PREVIOUS_LIT]
+    }
+
+    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        let mut views = self.views.lock().unwrap();
+        let Some(view) = views.active() else {
+            self.valid = false;
+            return Ok(());
+        };
+        let size = [ctx.width, ctx.height];
+        if view.lit.as_ref().is_none_or(|l| l.size != size) {
+            view.lit = Some(Lit::new(ctx.device, size));
+        }
+        // The reprojection counted this frame already: the frame before
+        // wrote it when it recorded two frames back from the count.
+        let frames = view.frames;
+        self.valid = frames >= 2
+            && view
+                .lit
+                .as_ref()
+                .is_some_and(|l| l.written_at == Some(frames - 2));
+        Ok(())
+    }
+
+    fn execute(&mut self, _ctx: &mut PassContext) -> HelioResult<()> {
+        Ok(())
+    }
+
+    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+        if !self.valid {
+            return;
+        }
+        let mut views = self.views.lock().unwrap();
+        if let Some(lit) = views.active().and_then(|v| v.lit.as_ref()) {
+            frame.write_texture_binding(PREVIOUS_LIT, &lit.view, "HistoryLit");
+        }
+    }
+}
+
+/// Keeps the scene colour as the lighting left it for the active view's next
+/// frame.
+pub struct HistoryKeepLitPass {
+    views: Shared,
+    /// Graph key of the lit scene colour where this pass runs.
+    color: &'static str,
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    cache: helio_core::gpu_cache::GpuCache,
+}
+
+impl HistoryKeepLitPass {
+    pub(crate) fn new(device: &wgpu::Device, views: Shared, color: &'static str) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("History keep lit"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: PREVIOUS_LIT_FORMAT.to_wgpu(),
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let module = helio_core::shader::module_with(
+            device,
+            "History keep lit",
+            helio_core::include_wgsl!("../shaders/history_lit.wgsl"),
+            &[],
+        );
+        let pipeline = helio_core::shader::create_compute_pipeline(
+            device,
+            wgpu::ComputePipelineDescriptor {
+                label: Some("History keep lit"),
+                layout: Some(
+                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("History keep lit"),
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    }),
+                ),
+                module: &module,
+                entry_point: Some("history_keep_lit"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
+        Self {
+            views,
+            color,
+            pipeline,
+            layout,
+            cache: helio_core::gpu_cache::GpuCache::new(),
+        }
+    }
+
+    /// The texture the active view's lit colour is kept in (for tests and
+    /// tools that read it back).
+    pub fn lit_texture(&self) -> Option<wgpu::Texture> {
+        let mut views = self.views.lock().unwrap();
+        views
+            .active()
+            .and_then(|v| v.lit.as_ref())
+            .map(|l| l.texture.clone())
+    }
+}
+
+impl RenderPass for HistoryKeepLitPass {
+    fn name(&self) -> &'static str {
+        "HistoryKeepLit"
+    }
+
+    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
+        builder.read(self.color);
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let mut views = self.views.lock().unwrap();
+        let Some(view) = views.active() else {
+            return Ok(());
+        };
+        let frames = view.frames;
+        let (Some(lit), Some(color)) = (view.lit.as_mut(), ctx.resource_pool.get_view(self.color))
+        else {
+            return Ok(());
+        };
+        self.cache.end_frame();
+        let group = self.cache.bind_group(
+            ctx.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("History keep lit"),
+                layout: &self.layout,
+                entries: &[
+                    super::texture_entry(0, color),
+                    super::texture_entry(1, &lit.view),
+                ],
+            },
+        );
+        let mut cmds = ctx.graphics_cmds();
+        const SCOPE: &str = "History: keep lit";
+        ctx.begin_gpu_scope(&mut cmds, SCOPE);
+        {
+            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(SCOPE),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, Some(&group), &[]);
+            pass.dispatch_workgroups(lit.size[0].div_ceil(8), lit.size[1].div_ceil(8), 1);
+        }
+        ctx.end_gpu_scope(&mut cmds, SCOPE);
+        lit.written_at = Some(frames.wrapping_sub(1));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_shader_validates() {
+        let text = include_str!("../shaders/history_lit.wgsl");
+        let module = wgpu::naga::front::wgsl::parse_str(text)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(text)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(text)));
+    }
+}
