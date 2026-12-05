@@ -1,0 +1,410 @@
+# Fluids: one conserved state for water, air and smoke
+
+Status: design, started 2026-12-05. Nothing in this document is built yet.
+The architecture of `layered-rewrite.md` and `plugin-migration.md` stays:
+Helio knows no object kind, kinds are plugins, kinds meet at frame contracts.
+This document is the design of the fluid system on top of it, the order the
+work follows, and (as phases land) what each phase built.
+
+Goal: water, air, clouds, smoke and fire as one simulated state that
+
+- scales from a poured bucket to a planet of 6371 km radius,
+- conserves what it simulates, exactly,
+- is the same data whether it is simulated or authored,
+- gameplay can read and change through component methods and events,
+- each world type can draw its own way (a smooth surface in a mesh world,
+  cells in a voxel world),
+- looks as good as the best shipped water and clouds.
+
+Rules that hold in every phase:
+
+- **One path.** An authored pool, a painted cloud cover and a fog volume are
+  the same representation as a simulated river, a storm and a smoke plume.
+  A fluid is *static* (its definition is constant), *kinematic* (its
+  definition moves with time and is not solved) or *dynamic* (a solver steps
+  it), as a rigid body is. Renderers and gameplay read one state and cannot
+  tell which it is.
+- **The authoritative state is exact.** Amounts are integers and move
+  between cells as integer fluxes. What leaves a cell enters its neighbour,
+  so a world's total of every substance changes only where a source, a sink
+  or a reaction says so. The kernels use no floats, as the voxel field's do
+  not (`plugins/vendor/voxel/feature/README.md`, "Never introduce floats
+  into a field"), so the state is the same on every machine.
+- **A fluid at rest costs nothing.** Work and memory follow what is moving
+  or was changed, never the size of the world.
+- **Detail is presentation.** Waves shorter than a cell, cloud billows and
+  smoke turbulence are drawn from the authoritative state and carry no mass.
+  Gameplay never depends on them.
+- **Every phase is checked against an analytic case**, as rendering is
+  checked against the reference path tracer: a lake at rest, a dam break,
+  communicating vessels, the Williamson sphere tests, a mass ledger. A
+  design is reasoned from the code and the equations first and validated
+  once on top.
+
+## 1. Where it starts
+
+Read on Pulsar-Native `main` b294ae6d6 and Helio `main` 705350e0.
+
+| Area | What exists | What it cannot do |
+|---|---|---|
+| Water (`plugins/vendor/water`) | A four-cascade FFT ocean (`ocean_fft.rs`), a ripple stencil per volume (`interaction.wgsl`: `v = (v + (avg - h) * spring) * damping`), surface optics, area-ratio caustics, a planar reflection view, an authored shore map | Water is not a quantity: no depth, flow, flooding or draining. Only volume row 0 is drawn (`draw_indexed(.., 0..1)` in `feature/src/lib.rs`); caustics, shafts and spray read row 0 too. Every site assumes a horizontal plane (surface grid, reflection plane, caustics, underwater test, queries, shore map), so it cannot follow a sphere. The ripple grid is solved on a 30 m tile and sampled stretched over the volume's bounds. |
+| Water and gameplay | `WaterVolumeComponent` has no methods (`#[world_component] impl WaterVolumeComponent {}`). Queries, the shore map, the rest height, the spectrum, drops and spray are setters on `WaterSimPass` that only examples call | Gameplay cannot ask for depth, flow or "is this point under water". No buoyancy exists. Nothing calls `set_ocean_rest_height`, so the planar reflection mirrors about Y = 0 whatever the volume's height. |
+| Clouds (`plugins/vendor/sky`) | Noise density (`clouds_common.wgsl`) from the atmosphere row, three noise volumes and a procedural planet weather cube (512 a face, `cloud_planet_weather.wgsl`); a quarter-resolution temporal trace; Beer shadow maps published as the frame's sun transmittance | Density reads no state, so nothing can add or remove cloud. One layer and a cirrus sheet, one atmosphere, the first enabled row. The weather cube is private to the sky plugin: no contract lets another producer write it. |
+| Fog and smoke (`plugins/vendor/fog`) | Global and local media rows integrated in a froxel grid; "smoke" is a noise mode with a fixed drift | No simulation. No sky or GI light on media. |
+| Media contracts (`helio-frame-api`) | `media` (one froxel grid) and `sun_transmittance` (one map, one light) each hold a single `Option`: the last publisher wins | Clouds, fog and the underwater medium are three renderers composed in a fixed order. Fog shadows nothing, media get no GI, ray streams carry no media, the reference path tracer has none. |
+| Wind | `WindComponent` in the foliage plugin: one vector a level, read by foliage and water. Clouds have their own `cloud_wind`, fog smoke a constant, cables a per-component vector, physics an analytic `ForceFieldComponent` | No wind field, and five owners of wind. |
+| Particles (`plugins/vendor/particles`) | Gravity-only unlit sprites | No wind, drag, collision or lighting. |
+| Terrain water data | The voxel planet maps bake oceans, lakes, river segments, discharge and climate (`plugins/vendor/voxel/world/src/planet_maps.rs`) | Nothing in the water or sky plugins reads them. |
+| Physics | Rapier on its own service thread with a fixed-step accumulator (`physics_plugin/src/sim.rs`) | `physics_api` holds only skeletal-rig data: another plugin cannot apply a force or read a body's shape. |
+| Engine | A fixed 1/60 s tick (`pulsar_core::TickMode`), class systems, `helio-tasks` services, component methods and events (`ComponentEventRegistration`), ticket queries (`voxel/world/src/queries.rs`) | "The engine has no gameplay networking layer" (`.agents/ANIMATION.md`). A Helio feature's simulation runs once a renderer at its frame rate and not at all in a headless session. |
+
+The structural faults:
+
+- The only fluid simulation lives inside a renderer, so it differs per
+  viewport, stops when no window draws and is invisible to gameplay.
+- Three media systems and five winds, none of them a shared state.
+- No fluid is a conserved quantity.
+- Simulated and authored fluids would be different systems if simulation
+  were added beside what exists.
+
+## 2. How others do it
+
+### Water
+
+| Who | What | Limits |
+|---|---|---|
+| Unreal Water, Unity HDRP water, Crest | Spectral or Gerstner waves, flow maps, splines; Crest and Niagara add a local shallow-water patch | Water is not a quantity. Gameplay queries evaluate the wave function on the CPU. Nothing floods or drains. |
+| Chentanez and Müller, SCA 2010 | Staggered shallow water with particles where the heightfield fails; 0.75 to 2.19 ms a step on a GTX 480 | Overshoot reduction and solid coupling do not conserve volume; the authors propose a global correction. |
+| Jeschke and Wojtan, SIGGRAPH 2023 | Bulk flow (Stelling and Duinmeijer's conservative staggered scheme) plus FFT Airy waves carried by the flow; exact volume by construction; 512², 1 m cells, about 100 fps on a laptop RTX 2080 | Flicker at the wet and dry threshold near steep walls; splitting not proven stable. The best published real-time surface. |
+| Flood codes (Kurganov and Petrova 2007, Audusse 2004, TRITON, SERGHEI, LISFLOOD-FP) | Well-balanced, positivity-preserving finite volumes; only wet cells processed | About twice a staggered scheme's cost, no dispersion. The source of the lake-at-rest property. |
+| Dwarf Fortress, Oxygen Not Included, Timberborn, Noita | One amount a cell, moved to neighbours by level difference, on the CPU, authoritative for gameplay | Small 2D or layered worlds, rule-based pressure, low visual quality. Each is a pipe-model shallow-water scheme with a quantised display. |
+| Space Engineers 2 (announced) | 3D cells holding mass and velocity "at planetary scale", simulation decoupled from the frame | No solver detail published. |
+| Bruneton, Neyret and Holzschuch 2010 | Ocean detail moved from geometry to normals to a BRDF with distance, to orbit | The published answer for a globe. |
+
+### Weather and clouds
+
+| Who | What | Limits |
+|---|---|---|
+| Nubis (Horizon), Frostbite, Unreal volumetric clouds | A 2D weather map or authored voxels near the player, noise detail, Beer shadows | No conserved state. Nubis³ ships dense compressed bricks with a density-scale channel that keeps cover consistent across detail levels; Guerrilla rejected sparse formats for their indirection cost. |
+| Microsoft Flight Simulator | Forecast data streamed from a server drives cloud layer parameters | The weather is not simulated in the game. |
+| Stormscapes, Weatherscapes, Cyclogenesis, Thunderscapes (SIGGRAPH Asia 2020 to TOG 2025) | Navier-Stokes with moist thermodynamics and Kessler-type microphysics on a regional grid | Offline to interactive: Thunderscapes reports 0.48 s a step at 450 x 301 x 450 on an RTX A6000. Uniform grids, no planet. |
+| Vimont et al., Eurographics 2020 | A stack of 2D layers with exchange between them, upsampled to clouds by type | Layers placed by hand; the domain ends abruptly. |
+| Climate cores (FV3, ICON, Held and Suarez 1994) | Flux-form finite volumes on the cubed sphere conserve mass and tracers exactly; standard tests exist | Built for supercomputers at full physics. At a few layers and coarse cells the cell count is under a million. |
+| Learned emulators (NeuralGCM, ACE2) | Cheap a simulated day | Trained on Earth, no water conservation, gameplay forcing is out of distribution. Not used. |
+
+No shipped game found simulates conserving weather.
+
+### Gas, and gameplay on fluids
+
+| Who | What | Limits |
+|---|---|---|
+| NVIDIA Flow, EmberGen, Dunn (GDC 2015) | Sparse bricks allocated where there is smoke: a 1024³ virtual domain in 6.0 ms and 138 MB on a GTX 980, against 64.7 ms and 2160 MB for a full 384³ | Cosmetic: the GPU state is not what gameplay reads. |
+| HOME-LBM (SIGGRAPH Asia 2023) | Moment-encoded lattice Boltzmann, real time at 196³ on an RTX 4090 | Time step tied to the Mach limit; more memory a cell. |
+| Flow-map methods (2023 to 2025) | Best vorticity preservation | Seconds a step. Not real time. |
+| Counter-Strike 2 | Smoke that fills the space and is cut by bullets | Valve published no method; the flood-fill description comes from recreations. |
+| Breath of the Wild (GDC 2017), Oxygen Not Included, Divinity: Original Sin 2 | Substances and rules as data tables: elements, materials, transitions, reactions | The designs where designers add substances and interactions without engine code. |
+| Barotrauma, Space Engineers, Factorio 2.0 | Rooms, hulls and pipe segments as a graph of volumes joined by openings | The cheap form of a fluid far from the player or inside a machine. |
+| Unreal Niagara Data Channels | A bridge between game code and GPU simulations, a tick late | Readback latency for gameplay checks. |
+
+No published scheme replicates a simulated gas or liquid in multiplayer.
+What the evidence supports is an authoritative coarse state with local
+cosmetic detail.
+
+### What this says
+
+Engines with the best-looking fluids keep them cosmetic and on the GPU.
+Games with fluid gameplay keep an authoritative cell state on the CPU and
+look simple. Nobody ships both, and nobody ships either at planet scale
+with conservation. The design below is the second kind's state at the
+first kind's presentation, in a hierarchy that reaches a planet.
+
+## 3. The design
+
+### 3.1 Two tiers
+
+| | Authoritative tier | Presentation tier |
+|---|---|---|
+| Holds | Amounts of each substance, heat, momentum, at gameplay resolution | Sub-cell detail: waves, billows, turbulence, foam, spray |
+| Arithmetic | Integer, exact, the same on every machine | Float, GPU |
+| Runs | In the world: a `helio-tasks` service stepped by a class system at the tick's fixed delta, as physics is. With or without a renderer | In each renderer, at its frame rate |
+| Read by | Gameplay, physics, saves, a future network layer, and the presentation tier | The eye |
+| Owner | The fluids plugin | Each presenting kind: water, sky, fog, voxel |
+
+The presentation tier is constrained by the authoritative tier: a
+presenter's fine field averages to the authoritative amounts over each
+authoritative cell, and its fine motion follows the authoritative momentum.
+A presenter may add nothing gameplay can observe.
+
+Queries are synchronous. The authoritative state is on the CPU, so
+`depth_at`, `amount_in` and `submerged` return in the call, with the state
+of the last completed step. This removes the readback ring water has today
+and the latency Niagara's bridge has.
+
+Because the kernels are integer, a WGSL mirror computes the same bits. A
+later phase may run the authoritative kernels on a world-owned compute
+context where one exists, checked the way `engine::verify_field` checks the
+voxel field. The CPU path stays the definition.
+
+### 3.2 Substances
+
+A project's substance table is data (an asset): water, vapour, cloud water,
+smoke, steam, dust, and whatever a game adds (lava, oil, fuel, a toxic gas).
+
+| A substance has | For |
+|---|---|
+| Phase behaviour (liquid, gas, aerosol), density, viscosity class, diffusion, decay | The solvers |
+| Heat capacity, transitions at temperature or pressure thresholds (water to vapour, vapour to cloud water, cloud water to rain) | Thermodynamics |
+| Reactions: `A + B (+ heat) -> C + energy` at a rate | Combustion, chemistry, anything a designer writes |
+| Optics: extinction, albedo, phase, emission by temperature, refractive index, foam | Presenters |
+| Tags (free-form: `breathable`, `toxic`, `flammable`) | Gameplay rules |
+
+A cell holds amounts for a few substance slots, a palette mapping its tile's
+slots to table entries (as voxel pages map materials), and heat. A new
+substance or reaction is a table row. No engine code names a substance.
+
+### 3.3 Three discretisations of one state
+
+Fluid lives in *domains*. A domain uses the discretisation that fits its
+shape. All three hold the same things (amounts, heat, momentum where
+resolved) and exchange them as integer fluxes.
+
+| Discretisation | Shape | Used for | Kernel |
+|---|---|---|---|
+| **Columns** | Sparse tiles of columns over a chart (a plane, a cube-sphere face). A column is a short list of segments: floor, ceiling, amounts, horizontal momentum | Liquids under gravity (seas, lakes, rivers, a flooded floor, water in a cave under an overhang). The layered atmosphere (segments are its layers) | A conservative staggered shallow-water scheme (Stelling and Duinmeijer's, the bulk solver of Jeschke and Wojtan 2023) in integer flux form, with hydrostatic reconstruction so a lake at rest produces zero flux |
+| **Cells** | Sparse bricks in a local frame, which may ride a moving coordinate space | Gases at room scale (smoke, fire, breathable air, pressure), and liquid where columns fail | A weakly compressible finite-volume scheme: pressure from amount and temperature, flux by pressure difference, buoyancy and wind, an outflow limit so no cell gives more than it holds |
+| **Graph** | Nodes with a volume and a level, joined by links with a conductance | Ocean basins, lakes and river reaches far from anyone. Tanks, pipes, rooms and hulls joined by openings | Flux by head or pressure difference along each link |
+
+A chart is the small contract between a column domain and the world: where
+a column is, its metric terms, its neighbours across a seam, which way is
+down. A flat level has one plane chart. A planet has six gnomonic faces,
+the faces the voxel planet and the weather cube already use. Nothing above
+the chart knows which it is.
+
+Columns with segments are what makes one representation serve every world:
+a heightfield lake is one segment a column; a flooded cave is a second
+segment under a ceiling; a voxel world's water is the same segments with
+floors and ceilings on voxel steps.
+
+### 3.4 One path: definition, state, activity
+
+Every domain has a *definition*: a function that gives its rest state
+anywhere, at any level of detail, on the CPU and the GPU. A pool's
+definition is "this substance up to this level inside this shape". An
+ocean's is "sea level". A fog volume's is its authored medium. A planet's
+weather definition is the procedural weather the sky plugin generates
+today.
+
+State is stored only where it differs from the definition: sparse tiles
+that exist because something moved or was changed there. When a tile's
+state returns to its definition within a threshold and its fluxes stay zero
+for a number of steps, the tile sleeps and is freed. A sleeping or absent
+tile reads as its definition.
+
+| Kind | What changes it | Cost |
+|---|---|---|
+| Static | Nothing | None |
+| Kinematic | Its definition, as a function of time (drifting procedural weather, an animated tide level) | Evaluating the definition where it is read |
+| Dynamic | A solver, on its awake tiles; the definition is the initial state and the boundary forcing | Awake tiles only |
+
+Static and kinematic fluids need no step, so they show in the editor
+without a play session. A level's fluids can be made dynamic one domain at
+a time, and a dynamic domain with nothing happening costs what a static one
+does.
+
+### 3.5 Scale: the hierarchy and its hand-overs
+
+| Scale | Authoritative form | Resolution | Stepped |
+|---|---|---|---|
+| Planet | Graph of basins, lakes and reaches from the terrain's drainage; the atmosphere as a few layers of columns on the cube sphere | Tens of km | Every several ticks, a slice a tick |
+| Region around each interest | Column tiles in nested levels, coarser with distance; later a 3D cell nest for convection | Metres to km | By level: fine levels every tick, coarse levels less often |
+| Local | Column tiles at the finest level, cell bricks | 0.25 to 2 m, set by the game | Every tick while awake |
+
+An *interest* is a registered point that asks for detail: a player, a
+camera, a probe that requests it. Resolution follows interests, on a server
+as on a client.
+
+Hand-overs conserve exactly because they are defined on amounts:
+
+- **Materialise.** When an interest nears a graph node, the tiles it covers
+  are filled from the node's level and the node keeps the remainder.
+- **Fold back.** When tiles are asleep and match the node's rest state, their
+  amounts return to the node and the tiles are freed.
+- **Between levels.** A coarse cell's amount is the sum of its children's.
+  Refinement distributes with a deterministic remainder.
+- **Between discretisations.** A reach delivers its discharge as inflow at
+  a tile edge; a tile's outflow at a domain edge enters the node or the
+  cells beyond it.
+
+A terrain kind describes its drainage through a contract the fluids api
+owns (basins, spill points, reaches, sea level). The voxel planet maps
+already hold this. A mesh world gets it from authored bodies or a
+priority-flood bake of its heightfield (Barnes, Lehman and Mulla 2014).
+
+### 3.6 Solids
+
+The fluids api owns the question, as water's api owns its terrain seam
+today: "which of these columns or cells are solid, and where are floor and
+ceiling". A kind with geometry answers it for a region at a resolution:
+the voxel world from `Planet::solid`, meshes from their registered
+triangles (`ContentGeometryRegistration`), conservatively voxelised and
+cached a tile. An edit or a moved body invalidates the tiles it touched,
+which wakes them. Water displaced by a new solid is redistributed to
+conserve its amount. No fluid code names a kind.
+
+This replaces `WaterTerrainProvider::elevation_y`, which is a height over a
+plane and returns a wrong depth on a sphere.
+
+### 3.7 Gameplay
+
+Components and their methods are the whole API. The editor calls the
+methods scripts call.
+
+| Component | What it does |
+|---|---|
+| `FluidBody` | An authored fluid: a shape, a substance, a level or an amount, and whether it is static, kinematic or dynamic. A pool, a lake, a fog volume, a room's air |
+| `FluidSource` | Adds or removes a substance at a rate inside a shape, with a temperature. A spring, a drain, a pump, a chimney, a harvester. It counts what it moved, exactly, so an inventory can be built on it |
+| `FluidProbe` | Reads a point or a region: amounts by substance, depth, submerged share, temperature, pressure, velocity. Fires events when a threshold is crossed (`flooded`, `drained`, `substance_above`, `ignited`) |
+| `FluidForce` | Pushes fluid: a fan, an impulse, an explosion |
+| `FluidLink` | A graph link game code opens and closes: a valve, a door, a breach |
+| `Buoyant` (on a physics body) | The body feels buoyancy, drag and wind from the fluid it is in, and displaces it |
+
+World methods cover the same without a component: `sample(point)`,
+`amount_in(region, substance)`, `add`, `remove`, `push`, `heat`. All read
+the last completed step and return in the call.
+
+Reactions and transitions come from the substance table and publish events
+through `ComponentEventRegistration`, so a designer wires "smoke above 5 %
+at a sensor", "this room lost its air" or "water reached the generator"
+without code. Tags let game rules ask "is anything `toxic` here" without
+naming a substance.
+
+Physics coupling needs a contract in `physics_api` that does not exist:
+external force sources and a body's submerged samples. That is a decision
+for the physics plugin and is listed under phase f6.
+
+### 3.8 Presentation
+
+Presenters read the fluids api's field contract: tiles and bricks uploaded
+where they changed, WGSL samplers, and the definition's evaluator.
+
+| Presenter | Owner | Draws |
+|---|---|---|
+| Smooth liquid surface | Water plugin | The column level plus kinematic wave detail: its FFT cascades parameterised by the local wind and depth, on a patch tangent to the chart. Its optics, caustics, foam and planar reflection stay, the reflection plane taken from the patch |
+| Cells | Voxel plugin | The same columns and cells as voxels: a fill level a cell, wave detail sampled at cell centres and stepped to the voxel size. Lit as its voxels are |
+| Clouds | Sky plugin | Cloud water from the atmosphere domain, up-resolved by its noise with a density scale that keeps cover; its trace and lighting stay |
+| Near media | Fog plugin | Gas substances in a froxel grid: smoke, dust, haze, steam |
+| Debug | Fluids plugin | Tiles, bricks, sleep state, fluxes, the ledger |
+
+A domain names how it is presented as data (`smooth`, `cells`). A presenter
+registers for a presentation; the fluids plugin names no presenter. The
+sky's `CloudRepresentation::Voxels`, which quantises its density to a
+planet-fixed lattice, is the precedent for a look chosen by the reader.
+
+Helio gains two kind-agnostic contracts, both with stand-ins:
+
+- **Media sources.** `helio_frame_api::media` holds one publisher's froxel
+  grid today. It becomes a list of sources, each an evaluator of extinction,
+  albedo, phase and emission at a point with bounds, composed by the frame
+  as the direct-light work composes light samplers into a snippet a
+  consumer's kernel calls (`rendering.md`, r6 step 6). One composed medium
+  feeds the froxel integrator, the cloud trace, a transmittance map a
+  light (replacing the one-light `sun_transmittance`), and a transmittance
+  query on ray streams, so media shadow each other, take GI from the probes
+  and appear to the reference path tracer.
+- **Air.** Wind, temperature and humidity at a point, published by the
+  fluids feature from the atmosphere domain; calm air when absent. Foliage,
+  water's wave spectrum, clouds, particles and cables read it. The foliage
+  plugin's `WindComponent`, `cloud_wind`, the fog's `SMOKE_DRIFT` and the
+  cables' private wind go.
+
+### 3.9 Where it lives
+
+A new plugin, `pulsar.fluids` (`plugins/vendor/fluids`, its own repository
+as every plugin).
+
+| Crate | Holds |
+|---|---|
+| `fluids_plugin` (root) | Every registration |
+| `helio-fluid-api` | The field contract (keys, row and tile ABIs, WGSL samplers), the CPU query types, the solids and drainage contracts |
+| `fluids_sim` | Substances, tiles, bricks, the graph, the kernels, the ledger. Pure integer Rust with no engine dependency, so it builds and tests alone in seconds and runs in a headless session |
+| `fluids_component` | The components, their methods and events, the service that steps the world |
+| `helio-pass-fluids` | The feature: uploads of changed tiles, the air contract's publisher, debug views |
+| `fluids_editor`, `fluids-examples` | Editor entries; standalone hosts |
+
+It cannot live lower: Helio defines no components and knows no kind. It
+cannot live in the water, sky or fog plugins: the state is one coupled
+system (evaporation, cloud, rain, river, sea), and splitting it would need
+a contract for every exchange term. Those plugins keep what is theirs, how
+a fluid looks.
+
+### 3.10 What scales with what
+
+| Cost | Scales with | Does not scale with |
+|---|---|---|
+| Authoritative step | Awake tiles and bricks, by their level's rate | World size, authored fluid at rest, renderers |
+| Memory | Tiles and bricks that differ from their definition | Ocean area, atmosphere volume |
+| Upload to a renderer | Tiles changed since its last frame | Tiles that exist |
+| Presentation | Screen size and the presenter's quality setting | The authoritative state's size |
+| Planet atmosphere | Faces x cells x layers (under a million at 128 a face and 8 layers), a slice a tick | Interests |
+| Queries | The cells a query covers | Anything else |
+
+Budgets to measure in f1 before anything is built on them (targets, not
+results): a core steps at least 50 million column-steps a second; a level
+with 100,000 awake columns at 60 Hz uses under a tenth of a core; a
+sleeping level's step is a few list checks.
+
+### 3.11 Risks
+
+| Risk | What decides it |
+|---|---|
+| An integer shallow-water kernel that is stable, well balanced and accurate enough | f1's first step: the kernel alone against the lake, dam-break and vessel cases. If it cannot meet them the design changes here, before anything depends on it |
+| The presentation tier drifting from the authoritative tier, or the constraint flattening its detail | Each presenter's gate compares cell averages of what it draws with the authoritative amounts |
+| A large awake set (a wave crossing a continent) | Coarser levels far from interests; level rates; the GPU mirror in f6 |
+| A coarse planet atmosphere that makes no weather | Held and Suarez and Galewsky as acceptance tests; parameterised convection; the kinematic definition stays as the alternative |
+| Overlap with the direct-light work (r6), which changes the water plugin and touches sky and fog | f1 is new code only. Phases that edit those plugins start after r6 merges |
+| Scope | Each phase ships something usable alone |
+
+## 4. The order
+
+Each phase is a branch `fluids/f<N>-<slug>`, the same name in every
+repository it touches, one PR a repository.
+
+| Phase | What | Why here |
+|---|---|---|
+| f0 | This document | |
+| f1 | The core: substances, tiles, definitions and sleep, the column kernel for liquids on a plane chart, solids, the service, the components and their methods, a debug presenter | Proves exact conservation, one path and the gameplay API on the simplest fluid. New code only |
+| f2 | Liquid presentation: the water plugin draws fluid surfaces; the voxel plugin draws cells. The ripple solver, the pass setters and the row-0 paths go | Makes f1 visible at full quality. After r6 |
+| f3 | The graph and world-scale water: the drainage contract, basins and reaches, materialise and fold back, the cube-sphere chart, the ocean on the globe to orbit | Planet scale for the fluid f1 and f2 made |
+| f4 | Air: the atmosphere domain, the air contract, wind's one owner, cloud water into the sky's clouds, evaporation and rain closing the water cycle with f3 | Needs the chart and the hydrology |
+| f5 | Gas cells and media: smoke, fire, pressure and rooms; reactions; media sources in Helio; fog volumes as fluid bodies | Needs air as its boundary and r6's composed snippets |
+| f6 | Coupling and detail: buoyancy and bodies as boundaries (`physics_api`), particles where columns break, dispersive waves and a convective cloud nest in the presentation tier, the GPU mirror of the authoritative kernels | Refinements over a complete state |
+
+An earlier draft put air first because everything reads wind. The audits
+changed that: the column solver is the smallest proof of the two tiers, the
+water system is the most broken, and a calm-air stand-in serves until f4.
+
+### f1 in steps
+
+Each step is one agent's work, in order, each ending in its gate.
+
+| Step | Build | Gate |
+|---|---|---|
+| 1 | Plugin skeleton. Units: a derivation of the integer amount, heat and momentum units and widths, from the finest cell and the largest reservoir. The substance table and its asset | Layout and table tests; `just arch`; `one_owner` |
+| 2 | The column kernel alone in `fluids_sim`: flux form, hydrostatic reconstruction, wetting and drying, outflow limit, segments | A lake at rest over rough ground: zero flux, bit for bit, for 10,000 steps. Dam break against Ritter's and Stoker's solutions at three resolutions. Two basins joined under a wall equalise. The total is the same integer after every step. Steps a second a core, measured |
+| 3 | Tiles, definitions, sleep and wake, levels and their rates | A static body costs no step. A disturbed lake wakes only the tiles the disturbance reaches and sleeps again. The total is unchanged across refinement, coarsening, sleep and free |
+| 4 | The solids contract and its first two answers (voxel, meshes); edits wake and displace | Digging through a dam drains the lake at the rate the opening allows; filling a pit under water raises the level by the displaced amount |
+| 5 | The service and tick system; `FluidBody`, `FluidSource`, `FluidProbe`, `FluidForce`; world methods; events | A headless session steps the same state as a windowed one. Probe events fire at the step the threshold is crossed. A source's count equals the ledger's change |
+| 6 | The feature: changed-tile uploads and the debug presenter; an example level; docs | Real frames of the example; upload size follows changed tiles; pass lists unchanged with the plugin disabled |
+
+### What later phases delete
+
+| Phase | Goes |
+|---|---|
+| f2 | `water/feature/src/simulation.rs`, `interaction.wgsl` and the sim textures; every setter on `WaterSimPass`; `surface_query.rs`'s pass API and `WaterSurfaceQueryConsumer`; the row-0 draw and its readers; the dead row fields; `GpuWaterVolume::default_*`; `WATER_WORLD_PERIOD`; the authored shore map as an input (the shore fields are derived from the fluid's depth); the voxel plugin's copy of the swash model and its string keys; the legacy `PhysicsComponent` water hitboxes; `meshes/examples/rapier_salva.rs` and its salva dependency |
+| f3 | `WaterTerrainProvider`; the flat surface grid and its 60 km skirt; the Y-up assumptions listed in section 1 |
+| f4 | `WindComponent` in the foliage plugin and water's wind join; `cloud_wind`; the sky's first-row and first-light selections where the atmosphere domain replaces them; the weather cube as a private resource |
+| f5 | The single-publisher `media` and `sun_transmittance`; the fog's smoke noise mode and `SMOKE_DRIFT`; `GlobalFogComponent` and `LocalFogVolumeComponent` as their own rows (they become fluid bodies, with a migration); the underwater pass's private medium; fog's `set_active` and `FogUniforms` |
+
+## 5. As built
+
+Nothing yet.
