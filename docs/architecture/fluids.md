@@ -396,6 +396,21 @@ Each step is one agent's work, in order, each ending in its gate.
 | 5 | The service and tick system; `FluidBody`, `FluidSource`, `FluidProbe`, `FluidForce`; world methods; events | A headless session steps the same state as a windowed one. Probe events fire at the step the threshold is crossed. A source's count equals the ledger's change |
 | 6 | The feature: changed-tile uploads and the debug presenter; an example level; docs | Real frames of the example; upload size follows changed tiles; pass lists unchanged with the plugin disabled |
 
+### Step 3 as designed
+
+Designed after the kernel's gates, not built. It waits for the kernel's
+tile layout and for the graph's storage relation.
+
+| Question | Decision | Why |
+|---|---|---|
+| What is a definition (section 3.4) at column scale | A graph node: a storage relation and a level. A static body is a node nothing changes. A kinematic one is a node whose level is a function of time, booked in the ledger as a reservoir. A dynamic one is a node with an amount | One mechanism for "the authored pool", "the ocean" and "what is not materialised". Materialise takes from the node and fold back returns to it, so sections 3.4 and 3.5 are the same hand-over |
+| When is a tile not stepped | When its last step changed nothing and none of its inputs changed since: its neighbours' border columns, sources, solids, hand-overs. The step is a pure function of those, so skipping is bit-identical to stepping | Exact, and it needs no threshold. A static body and a lake at rest cost no step |
+| The slow tail | A policy on top: a tile under a height and a speed threshold for a number of steps has its velocities and carried fractions set to zero and is skipped until an input changes. Amounts are not touched. The thresholds are settings, with defaults from what a presenter can show | Two basins took 28 simulated minutes to reach exact rest (section 5). Momentum is not ledgered, so dropping it breaks nothing |
+| Coarse levels and shores | A coarse segment carries a storage relation built from the floors of the level below it (subgrid bathymetry: Casulli 2009; the unit catchments of CaMa-Flood). Its level is then the level its children would have | With a prism, a coarse shore cell holds the wrong amount for its level, and each refinement near a shore would start a wave as the view moves. Hiding that with a blend would be a patch. The relation is the graph node's, one owner |
+| Which level owns an area | The finest one present. A level boundary is a set of links between a coarse segment and the fine segments beside it; integer flux crosses it | No double state, and the total stays exact |
+| Rates | Each level steps at a power-of-two rate chosen from its awake tiles' depth and speed (the kernel's step policy). A tick is a fixed sequence of level steps, each a pure function of the state before it. A rate change rescales the Courant velocities by a shift | Deterministic for any thread count; deep water or a fast flow costs substeps only on its level |
+| Non-uniform column areas (a cube-sphere face, f3) | Decided in f3. A storage relation is also how a column whose area is not the unit area gets its head | The same mechanism, so f3 does not add a second one |
+
 ### What later phases delete
 
 | Phase | Goes |
