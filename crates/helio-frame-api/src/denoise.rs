@@ -168,15 +168,27 @@ pub enum SignalKind {
     /// Irradiance as first-order harmonics of luminance and two chroma terms
     /// (module docs).
     Irradiance,
-    /// The radiance along a sampled direction of a specular lobe (module
-    /// docs).
-    Radiance,
+    /// The radiance along a sampled direction or lobe estimate (module docs).
+    Radiance(RadianceSample),
     /// Scalar visibility `(S, U, blocker_distance, confidence)` over a cone of
     /// half-angle `alpha` (module docs).
     Visibility {
         /// Cone half-angle `alpha` in radians stored via `f32::to_bits`.
         angular_radius_bits: u32,
     },
+}
+
+/// How a [`SignalKind::Radiance`] producer generated its direction (`signal1.xyz`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RadianceSample {
+    /// Sample drawn from the surface's own specular lobe (e.g. GI reflections).
+    /// Neighbours reweight via `lobe_density(g, toward) / lobe_density(theirs, wi)`.
+    #[default]
+    Direction,
+    /// Lobe estimate (e.g. ReSTIR DI direct specular): `signal1.xyz` is a light
+    /// direction or zero, not drawn from `lobe_density(theirs, wi)`. Neighbours
+    /// reject below `g`'s horizon and weight by geometric lobe likeness.
+    Lobe,
 }
 
 /// A radiance sample's hit distance where its ray met nothing: the largest a
@@ -293,10 +305,20 @@ impl Signal {
         }
     }
 
-    /// A radiance signal `name` traced at one pixel of each `block`.
+    /// A radiance signal `name` traced at one pixel of each `block` with
+    /// directions drawn from the pixel's specular lobe (`RadianceSample::Direction`).
     pub fn radiance(name: &'static str, block: TraceBlock) -> Self {
         Self {
-            kind: SignalKind::Radiance,
+            kind: SignalKind::Radiance(RadianceSample::Direction),
+            ..Self::irradiance(name, block)
+        }
+    }
+
+    /// A radiance signal `name` traced at one pixel of each `block` as a lobe
+    /// estimate (`RadianceSample::Lobe`, e.g. ReSTIR DI direct specular).
+    pub fn radiance_lobe(name: &'static str, block: TraceBlock) -> Self {
+        Self {
+            kind: SignalKind::Radiance(RadianceSample::Lobe),
             ..Self::irradiance(name, block)
         }
     }
@@ -343,7 +365,7 @@ impl Signal {
     /// The format of input `i` and output `i`.
     pub fn format(&self, _i: usize) -> ResourceFormat {
         match self.kind {
-            SignalKind::Irradiance | SignalKind::Radiance | SignalKind::Visibility { .. } => {
+            SignalKind::Irradiance | SignalKind::Radiance(_) | SignalKind::Visibility { .. } => {
                 ResourceFormat::Rgba16Float
             }
         }
@@ -500,6 +522,24 @@ mod tests {
             "const DENOISE_VISIBILITY_MISS: f32 = {:.1};",
             VISIBILITY_MISS
         )));
+    }
+
+    #[test]
+    fn a_radiance_lobe_signal_distinguishes_its_kind_and_confidence() {
+        let dir = Signal::radiance("refl", TraceBlock::Four);
+        let lobe = Signal::radiance_lobe("direct_specular", TraceBlock::One).with_confidence();
+        assert_eq!(dir.kind, SignalKind::Radiance(RadianceSample::Direction));
+        assert_eq!(lobe.kind, SignalKind::Radiance(RadianceSample::Lobe));
+        assert!(!dir.confidence && lobe.confidence);
+        assert_eq!(
+            lobe.inputs,
+            ["direct_specular_signal0", "direct_specular_signal1"]
+        );
+        assert_eq!(
+            lobe.outputs,
+            ["direct_specular_denoised0", "direct_specular_denoised1"]
+        );
+        assert_eq!(lobe.format(0), ResourceFormat::Rgba16Float);
     }
 
     #[test]

@@ -658,6 +658,13 @@ impl Renderer {
         self.graph.find_pass::<T>()
     }
 
+    pub fn find_pass_matching<T: RenderPass + 'static>(
+        &self,
+        predicate: impl FnMut(&T) -> bool,
+    ) -> Option<&T> {
+        self.graph.find_pass_matching::<T>(predicate)
+    }
+
     /// The CPU payloads the scene's content publishes for the features that
     /// read them ([`helio_core::PayloadContract`]), from the next frame on,
     /// replacing the previous ones: an engine publishes them every frame.

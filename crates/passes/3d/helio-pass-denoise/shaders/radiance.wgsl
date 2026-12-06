@@ -40,7 +40,9 @@ struct DenoiseParams {
     traced: vec2<u32>,
     side: u32,
     frame: u32,
+    // Bit 0: `signal1.w` carries the producer's confidence in [0, 1].
     // Bit 1: the view has history from the previous frame.
+    // Bit 2: lobe estimate (direct specular), not drawn from `lobe_density`.
     flags: u32,
     max_history: f32,
     pixel_scale: f32,
@@ -233,8 +235,10 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     var sum = vec3<f32>(0.0);
     var square = vec3<f32>(0.0);
     var weights = 0.0;
+    var confidence = 0.0;
     var count = 0u;
     var hit = 0.0;
+    let lobe_estimate = (params.flags & 4u) != 0u;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let b = block + vec2<i32>(x, y);
@@ -244,21 +248,40 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             let q = vec2<i32>(denoise_traced_pixel(vec2<u32>(b), params.frame, side, params.size));
             let theirs = guide(q);
             if theirs.sky { continue; }
-            let direction = (params.view_rotation * vec4<f32>(finite4(textureLoad(signal1, b, 0)).xyz, 0.0)).xyz;
-            // What the sample met, seen from this pixel (a miss: the same
-            // direction from anywhere).
-            var toward = direction;
-            if sample.w < MISS { toward = normalize(theirs.x + direction * sample.w - g.x); }
-            let drawn = lobe_density(theirs, direction);
-            if drawn <= 0.0 { continue; }
-            let ratio = min(lobe_density(g, toward) / drawn, RATIO_LIMIT);
-            let w = ratio * surface_stops_weight(g.x, g.nv, theirs.x, theirs.nv, footprint(g))
-                * roughness_weight(g.roughness, theirs.roughness);
+            let s1 = finite4(textureLoad(signal1, b, 0));
+            let direction = (params.view_rotation * vec4<f32>(s1.xyz, 0.0)).xyz;
+            var w = 0.0;
+            if !lobe_estimate {
+                // What the sample met, seen from this pixel (a miss: the same
+                // direction from anywhere).
+                var toward = direction;
+                if sample.w < MISS { toward = normalize(theirs.x + direction * sample.w - g.x); }
+                let drawn = lobe_density(theirs, direction);
+                if drawn <= 0.0 { continue; }
+                let ratio = min(lobe_density(g, toward) / drawn, RATIO_LIMIT);
+                w = ratio * surface_stops_weight(g.x, g.nv, theirs.x, theirs.nv, footprint(g))
+                    * roughness_weight(g.roughness, theirs.roughness);
+            } else {
+                // Lobe estimate: directions are light directions (or zero when
+                // shadowed/unlit), not drawn from `lobe_density(theirs, wi)`.
+                if dot(direction, direction) > 1e-6 {
+                    var toward = direction;
+                    if sample.w < MISS { toward = normalize(theirs.x + normalize(direction) * sample.w - g.x); }
+                    if dot(g.nv, toward) <= 0.0 { continue; }
+                }
+                let lobe_half_angle = max(atan(lobe_alpha(min(g.roughness, theirs.roughness))), 1e-3);
+                let normal_angle = acos(clamp(dot(g.nv, theirs.nv), -1.0, 1.0));
+                let lobe_likeness = saturate(1.0 - normal_angle / (2.0 * lobe_half_angle));
+                w = surface_stops_weight(g.x, g.nv, theirs.x, theirs.nv, footprint(g))
+                    * roughness_weight(g.roughness, theirs.roughness)
+                    * lobe_likeness;
+            }
             if w <= 0.0 { continue; }
             sum += sample.rgb * w;
             square += sample.rgb * sample.rgb * w;
             hit += min(sample.w, MISS) * w;
             weights += w;
+            confidence += w * select(1.0, saturate(s1.w), (params.flags & 1u) != 0u);
             count += 1u;
         }
     }
@@ -300,6 +323,9 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     var radiance = previous.value.rgb;
     let had = previous.weight > 0.0;
     var length_before = select(0.0, previous.value.w, had);
+    if fresh && weights > 0.0 {
+        length_before *= confidence / weights;
+    }
     let moving = smoothstep(MOVING_FROM, MOVING_FULL, previous.travelled);
     if had && fresh && count >= 3u && moving > 0.0 {
         // Held to this frame's spread.

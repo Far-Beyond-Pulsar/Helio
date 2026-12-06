@@ -102,7 +102,9 @@ use std::sync::{Arc, Mutex};
 use bytemuck::{Pod, Zeroable};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 use helio_feature_api::{BuildEnv, Feature, FeatureRegistrar, NodeBuild};
-use helio_frame_api::denoise::{self, Denoiser, RegisterDenoiser, Signal, SignalKind};
+use helio_frame_api::denoise::{
+    self, Denoiser, RadianceSample, RegisterDenoiser, Signal, SignalKind,
+};
 use helio_frame_api::history::{self, Need};
 use helio_settings::{number, Group, Resolved};
 
@@ -185,7 +187,7 @@ pub fn denoiser() -> Denoiser {
         supports: Arc::new(|_, signal| {
             matches!(
                 signal.kind,
-                SignalKind::Irradiance | SignalKind::Radiance | SignalKind::Visibility { .. }
+                SignalKind::Irradiance | SignalKind::Radiance(_) | SignalKind::Visibility { .. }
             )
         }),
         filter: Arc::new(filter),
@@ -209,7 +211,7 @@ fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal) -> Result<(), String> 
         SignalKind::Irradiance | SignalKind::Visibility { .. } => build
             .graph
             .add_pass(Box::new(DenoisePass::new(device, queue, *signal, settings))),
-        SignalKind::Radiance => build.graph.add_pass(Box::new(RadianceDenoisePass::new(
+        SignalKind::Radiance(_) => build.graph.add_pass(Box::new(RadianceDenoisePass::new(
             device, queue, *signal, settings,
         ))),
     }
@@ -255,6 +257,7 @@ impl Params {
         let p = camera.proj;
         // The view matrix's rotation alone (frame space to view space).
         let v = camera.view;
+        let lobe_estimate = matches!(signal.kind, SignalKind::Radiance(RadianceSample::Lobe));
         let penumbra_scale = signal
             .angular_radius()
             .map_or(0.0, |alpha| 2.0 * alpha.clamp(0.0, 1.56).tan());
@@ -270,7 +273,9 @@ impl Params {
             traced: signal.traced_size(size),
             side: signal.block.side(),
             frame: ctx.frame_num as u32,
-            flags: u32::from(signal.confidence) | (u32::from(primed) << 1),
+            flags: u32::from(signal.confidence)
+                | (u32::from(primed) << 1)
+                | (u32::from(lobe_estimate) << 2),
             max_history: settings.max_history,
             // A pixel's width a metre of view depth (the projection's
             // vertical scale: 2 / (P[1][1] h)).

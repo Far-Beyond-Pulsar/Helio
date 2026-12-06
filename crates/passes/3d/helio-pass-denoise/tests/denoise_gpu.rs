@@ -1245,3 +1245,100 @@ fn visibility_penumbra_stays_sharp_near_contact_and_widens_with_distance() {
         "live signal1 penumbra override differed from static angle (far={far_leak}, live={live_far_leak})"
     );
 }
+
+/// `Signal::radiance_lobe(...).with_confidence()` denoises off-peak lobe
+/// estimates (without dividing by `lobe_density`) and honors `signal1.w`
+/// producer confidence for immediate history resets.
+#[test]
+fn radiance_lobe_form_filters_neighbours_and_honors_confidence() {
+    let Some(gpu) = support::gpu() else { return };
+    let scene = wall_scene();
+    let view = front_view();
+    let signal = Signal::radiance_lobe("test_rad_lobe", TraceBlock::One).with_confidence();
+    let mut f = Fixture::new(
+        gpu,
+        SIZE,
+        |env| {
+            history::offer(env, helio_pass_history::publisher());
+            denoise::offer(env, helio_pass_denoise::denoiser());
+            env.insert_setting(DenoiseSettings {
+                max_history: MAX_HISTORY,
+            });
+        },
+        move |build| {
+            let filtered = denoise::filter(build, &signal)?;
+            assert_eq!(filtered.denoiser, Some("helio"));
+            assert_eq!(filtered.textures, signal.outputs);
+            Ok(())
+        },
+    );
+    let traced = signal.traced_size(SIZE);
+    let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+    let (tex1, view1) = make_half_tex(gpu, traced, signal.inputs[1]);
+    let texels = (traced[0] * traced[1]) as usize;
+    // Grazing off-peak direction (+X,+Z normalized) where GGX lobe density is near zero,
+    // yet in the wall's upper hemisphere (`normal = +Z`).
+    let dir = DVec3::new(0.85, 0.0, 0.5267827).normalize();
+    let write_frame = |val: f32, confidence: f32, d: [f32; 3]| {
+        let s0 = vec![[val, val * 0.8, val * 0.5, 2.5f32]; texels];
+        let s1 = vec![[d[0], d[1], d[2], confidence]; texels];
+        support::write_half(gpu, &tex0, &s0);
+        support::write_half(gpu, &tex1, &s1);
+    };
+
+    // Converge 12 frames at 0.2 with confidence = 1.0.
+    for _ in 0..12 {
+        f.draw(&scene, &view, DVec3::ZERO);
+        write_frame(0.2, 1.0, [dir.x as f32, dir.y as f32, dir.z as f32]);
+        f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+    }
+    let out_settled = {
+        let rad_pass = f
+            .graph
+            .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
+            .expect("radiance denoiser built");
+        support::read(gpu, &rad_pass.textures().unwrap()[0])
+    };
+    let mut settled_mean = 0.0f64;
+    let mut hit_count = 0usize;
+    for (px, hit) in out_settled.iter().zip(hits(&f)) {
+        if hit {
+            settled_mean += f64::from(px[0]);
+            hit_count += 1;
+        }
+    }
+    settled_mean /= hit_count as f64;
+    assert!(
+        (settled_mean - 0.2).abs() < 0.02,
+        "lobe radiance converged far from 0.2: {settled_mean}"
+    );
+
+    // Next frame: jump to 1.0 with confidence = 0.0 -> history resets immediately.
+    f.draw(&scene, &view, DVec3::ZERO);
+    write_frame(1.0, 0.0, [dir.x as f32, dir.y as f32, dir.z as f32]);
+    f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+    let out_reset = {
+        let rad_pass = f
+            .graph
+            .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
+            .expect("radiance denoiser built");
+        support::read(gpu, &rad_pass.textures().unwrap()[0])
+    };
+    let mut reset_mean = 0.0f64;
+    let mut max_len = 0.0f32;
+    for (px, hit) in out_reset.iter().zip(hits(&f)) {
+        if hit {
+            reset_mean += f64::from(px[0]);
+            max_len = max_len.max(px[3]);
+        }
+    }
+    reset_mean /= hit_count as f64;
+    assert!(
+        (reset_mean - 1.0).abs() < 0.02,
+        "confidence=0 did not reset lobe radiance to 1.0: got {reset_mean}"
+    );
+    assert!(
+        max_len <= 1.0 + 1e-2,
+        "confidence=0 did not reset lobe history length to ~1: {max_len}"
+    );
+}
