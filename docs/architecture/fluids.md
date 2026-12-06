@@ -599,3 +599,48 @@ still the sum of its children's, exactly. Levels step at rates that follow
 their cell size (step 3), which keeps the gravity constant in range at
 every level.
 
+### f3, started early: the graph, the storage relation, drainage
+
+Built in `fluids_sim` on branch `fluids/f3-graph` of Plugin_Fluids
+(`GRAPH.md` is the derivation). It needed no engine build, so it ran while
+f1 waited. Not merged, and nothing here is wired to tiles or to a terrain
+kind.
+
+| Piece | As built |
+|---|---|
+| Storage relation (`storage.rs`) | Level from amount and amount from level, piecewise linear with integer areas, exact and monotone. A parent's relation is the sum of its children's, exactly. A prism is the one-piece case; a closed body adds a crown with a slot. Its rest rule compares the centre height of the moving unit on each side, which is the kernel's rule for full segments. One owner, two users: graph nodes, and coarse column segments in step 3 |
+| Link law | Local inertial (Bates, Horritt and Fewtrell 2010; CaMa-Flood): gravity, semi-implicit Manning friction that can only shrink a discharge, no advection. Chosen over level-pool routing, kinematic and diffusive waves, the dynamic wave and implicit network solves as the cheapest law with backwater, reversal, lakes and pressurised pipes that is explicit, local and exact in integers. Supercritical flow is its limit, and that is where columns take over |
+| Controls | A weir or sill is a link's floor, an orifice or culvert its ceiling, a valve its opening, which gameplay sets |
+| Rates | Each link steps at the largest power-of-two multiple of the base step its stiffness and its nodes' areas allow. Rates are synchronous and nested. A link delivers at the finest rate of its moving neighbours and steps at most one level coarser than them (the grading rule of local time stepping). A link too stiff for the base step has its gravity scaled down: slower than physical, same steady state |
+| A slice a tick | A step is a sequence of maps over items, so it can be cut into slices of any size with identical bits |
+| Activity | A calendar of moving links. A change to a node's amount wakes its resting links. A resting link's law reads only its two nodes' amounts, so skipping it is exact |
+| Drainage builder | Priority-flood (Barnes 2014) over an abstract cell complex: fill, receivers, accumulation, lakes with their storage relations and spill links, the depression hierarchy, reaches, the sea. Deterministic. An edit rebuilds only the cells and nodes whose fill, receiver or accumulation changed, and the result equals a full build with the total unchanged |
+| Hand-overs | `materialise`, `fold_back`, a reach's discharge into a tile edge and an edge's outflow into a node, as pure functions |
+
+**Gates** (all pass in review's release run; the numbers are the build's):
+
+| Gate | Result |
+|---|---|
+| Rest | 120 nodes of five storage kinds, 306 links, every link forced awake for 10,000 steps: zero flux, bit-identical |
+| Two tanks and a pipe | Frictionless period 33.6311 s against the scheme's 33.6296; amplitude inside its derived bounds |
+| River | Manning's normal depth held within 5e-7 m; outflow equals inflow to 1e-7 over 6 h; the kinematic front within 0.85 % of its celerity; the backwater curve behind a weir within its bound at every reach |
+| Lake | Holds every unit until the spill, then sits at the weir head within 2e-10 m |
+| Drainage | A tilted plane, a crater with its exact volume, nested depressions, a notch, 20 random edits: each incremental result equals a full build |
+| Order, threads, slices | 3,000 nodes, 8,387 links: sequential, shuffled, 2 to 4 threads and slices of 1, 7 and 100 give the same bits |
+| Edits while running | Split, merge, add and remove with the ledger held |
+
+**Scale** (one core, loaded machine): 2^20 reaches at 209 bytes a node and
+115 a link. A law step costs about 2 microseconds. A planet's network
+averages 128 law steps a base step at the rates its reaches take, about
+0.25 ms a tick; a day at rest costs 1 ms. Drainage builds 3 to 5 x 10^5
+cells a second; digging a 5 x 5 pit on a 1024^2 terrain took 280 ms,
+because accumulation changes all the way to the sea.
+
+**For f3 proper.** The law step is `i128` and slow for the same reason the
+kernel was. Reaches are prisms with no floodplain. The builder is
+sequential and has not run on a cube-sphere. An edit should not rebuild
+reaches whose accumulation changed by an amount that changes nothing.
+Stability with mixed rates is gated, not proven. Exact rest takes
+simulated hours (29 in one case), so the graph needs step 3's policy for
+the slow tail as tiles do.
+
