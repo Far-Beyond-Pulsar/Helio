@@ -407,4 +407,71 @@ Each step is one agent's work, in order, each ending in its gate.
 
 ## 5. As built
 
-Nothing yet.
+### f1 step 2: the column kernel (before step 1)
+
+The kernel was the design's first risk (section 3.11), so it was built
+first, alone, in the `fluids_sim` crate (pure integer Rust, no dependency,
+no float token in the library; a test checks that). Its derivation is the
+crate's `KERNEL.md`, its units `UNITS.md`. The plugin repository does not
+exist yet, so the crate is not in a PR.
+
+**What it is.** A staggered scheme: amounts on segments, velocities on the
+links between them.
+
+| Piece | As built |
+|---|---|
+| Units | Heights `i32` in steps of 2^-14 m. One amount unit is 2^-18 m^3 at every level, so hand-overs between levels move integers. Amounts `i64`, totals `i128`. A link's velocity is its Courant number in Q60 |
+| Step | Five phases (heads, momentum, raw flux, outflow limit, apply). Each is a pure function of the arrays the phase before it wrote, and every reduction is an integer sum, so the visiting order and the thread count cannot change a bit |
+| Balance | Hydrostatic reconstruction against each link's floor (Audusse 2004): a lake at rest over any bed, with dry islands, has zero force on every link, exactly |
+| Advection | Momentum conservative on the staggered grid (Stelling and Duinmeijer 2003), as a convex combination of neighbour velocities, so shock speeds are right and no new extremum appears |
+| Flux | `depth x velocity` truncated to an integer, the fraction carried on the link. Each segment counts the fractions on its links as amount in transit when its head is computed. Without that the heads see a one-unit error a step on every face, and a basin's energy grew 60 % in 2,000 steps |
+| Drying | An outflow limiter scales a segment's outgoing fluxes so it gives at most what it holds. Amounts cannot go negative at any step size |
+| Rest | Integer amounts cannot always be level. A face stops when no one-unit transfer across it lowers the potential energy and its kinetic energy is under that of one unit. Every total has a rest state; the slope it can leave is one unit a face (0.24 mm a metre at 0.25 m cells) |
+| Segments | A full segment under a ceiling is a Preissmann slot: its head rises `K` a unit above capacity, with `K = floor(1 / (4 G H))`, the stiffest slot the explicit step can carry. Confined and open flow are the same code |
+| Step policy | The caller picks substeps so `(|u| + sqrt(g h)) dt / dx <= 1/2`; velocities are clamped to a Courant number of 1/2 |
+
+**Gates** (run again in review, release build, same numbers as the build
+reported):
+
+| Gate | Result |
+|---|---|
+| Lake at rest: rough bed, dry islands, submerged caves, a reservoir edge, at levels 0 and 3 | Every flux zero after each of 10,000 steps, state bit-identical |
+| Ledger | The total equals the initial total plus what reservoirs booked, after every step of every test |
+| Dam break, wet bed (Stoker), cells of 1, 0.5 and 0.25 m | L1 error 0.581, 0.406, 0.244 m^2 over a 100 m channel; order 0.63 (a monotone first-order scheme is bound between 1/2 and 1); shock speed within 0.023 m/s of 3.105 |
+| Dam break, dry bed (Ritter), same cells | L1 0.743, 0.514, 0.335 m^2; order 0.58; the front at 0.25 m cells within 0.02 m after 4 s |
+| Sloshing basin | The period matches the scheme's own dispersion relation to 5.7e-5 and the analytic period to 3.8e-5; the amplitude after 8 periods is 0.2496 of 0.25 m. A 1 cm seiche (164 units) runs 3.8e-4 long, from the rest rule at its turning points |
+| Order independence | Reversed, shuffled and tile orders and 2, 3 and 4 threads: identical bits for 400 steps of a scene that reaches wetting, drying, caves, a reservoir, friction and the outflow limiter (130 segment-steps) |
+| Two basins under a wall | The passage fills and pressurises; the basins come to rest 13 units apart (0.8 mm) against a derived bound of 399; the level matches the one the total gives. A sealed chamber keeps its total for 20,000 steps |
+| Throughput, one core, 512 x 512 columns | **Fails.** 4.7 million column-steps a second moving, 5.4 at rest, 1.9 with caves, against a target of 50. Measured while another build held the machine, so a lower bound |
+
+**What this decides.**
+
+- The first risk in section 3.11 is settled for one level on a plane: an
+  integer kernel is conservative, well balanced, order independent and
+  first-order accurate.
+- The throughput target is not met and the design keeps it. The scheme
+  needs a few multiplies and one division a link. Read from the code (not
+  yet profiled), the cost is in the layout: seven passes over a general
+  link graph through index tables, 128-bit intermediates on every path (a
+  128-bit division in the friction term on every moving link), and scratch
+  arrays sized without regard to cache. The next piece of work starts with
+  a profile and is the tile layout step 3 needs
+  anyway: columns with one open segment stored densely with positional
+  neighbours, the phases fused over a tile, arithmetic at the width the
+  bounds allow, and the per-link arithmetic defined once for both the dense
+  links and the links of multi-segment columns.
+- Exact rest comes late: the two basins took 201,471 steps (28 minutes of
+  simulated time) to stop. Quadratic bed friction decays a seiche as
+  `1/t`, so the tail is long. Step 3's sleep cannot wait for it. A tile sleeps when
+  its energy is under a threshold a presenter cannot show, and the
+  amounts it holds stay as they are.
+
+**Limits, by construction.** A slot cannot hold a head below its crown, so
+a siphon does not run. A pressure change crosses a confined region at
+`dx / (2 dt)`, not at the speed of sound. Friction is Chezy; Manning's
+depth dependence comes with substances.
+
+**Not verified.** Throughput on a quiet machine. Coarse levels in a running
+hierarchy (only the level constants and a lake at rest at level 3 are
+tested). Dam breaks in two dimensions. The cost of mirroring Q60 arithmetic
+on a GPU without 64-bit integers.
