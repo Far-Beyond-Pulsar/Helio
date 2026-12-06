@@ -583,7 +583,8 @@ one core, machine loaded, so the ratio is the result):
 The target is 50. The layout was not the main cost: momentum and flux take
 61 ns a column at rest and 227 with every link moving. The cause is the
 units. One amount unit at every level makes a level's head unit
-`delta / 4^L`, so heads reach 2^62, the gravity constant falls to 2^-90,
+`delta / 4^L`, so heads reach 2^62, the gravity constant a unit of head
+falls by 16 a level (2^-18 at level 0, 2^-86 at level 17),
 velocities need Q60, and every product is 128 bits. That cannot be
 vectorised and has no practical mirror on a GPU without 64-bit integers.
 
