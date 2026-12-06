@@ -101,6 +101,12 @@ pub struct ReferenceSettings {
     pub max_depth: u32,
     /// The depth from which Russian roulette ends paths by their throughput.
     pub roulette_depth: u32,
+    /// Whether a path takes a light sample at each surface (weighed with the
+    /// emission its BSDF rays meet by multiple importance sampling); false:
+    /// BSDF sampling alone, every emission at weight 1 (pbrt-v4's
+    /// `simplepath` with `samplelights` off): the image the two techniques
+    /// together must equal (`emitter_mis_box`).
+    pub light_samples: bool,
 }
 
 impl Default for ReferenceSettings {
@@ -110,6 +116,7 @@ impl Default for ReferenceSettings {
             paths_per_frame: 1 << 19,
             max_depth: 6,
             roulette_depth: 3,
+            light_samples: true,
         }
     }
 }
@@ -144,6 +151,14 @@ pub static REFERENCE: Group = Group {
             (1.0, 12.0, 1.0),
             6.0,
             "Surfaces a path meets at most (1: direct light only)",
+        ),
+        number(
+            "light_samples",
+            "Reference Light Samples",
+            "Reference Path Tracer",
+            (0.0, 1.0, 1.0),
+            1.0,
+            "1: a light sample at each surface, weighed with what BSDF rays meet; 0: BSDF sampling alone",
         ),
     ],
 };
@@ -181,6 +196,7 @@ impl ReferenceSettings {
             "resolution_scale" => self.resolution_scale = value as f32,
             "paths_per_frame" => self.paths_per_frame = value as u32,
             "max_depth" => self.max_depth = value as u32,
+            "light_samples" => self.light_samples = value != 0.0,
             _ => panic!("reference.{key} is not a setting"),
         }
     }
@@ -191,6 +207,7 @@ impl ReferenceSettings {
             paths_per_frame: self.paths_per_frame.clamp(64, 1 << 22),
             max_depth: self.max_depth.clamp(1, MAX_DEPTH),
             roulette_depth: self.roulette_depth.max(1),
+            light_samples: self.light_samples,
         }
     }
 }
@@ -739,9 +756,9 @@ fn build_stages(
         )));
     }
     // A stage's uniform: its depth, the samplers its rays meet (its hits'
-    // emission is weighed against them) and those the next stage's rays
-    // meet (its light samples are weighed against the BSDF ray it sends
-    // there; the camera's stage too).
+    // emission is weighed against them), those the next stage's rays meet
+    // (its light samples are weighed against the BSDF ray it sends there;
+    // the camera's stage too) and 1 where paths take no light sample.
     for d in 0..settings.max_depth {
         let d_usize = d as usize;
         let next = met[d_usize + 1];
@@ -749,7 +766,7 @@ fn build_stages(
             build.env.queue,
             &shared.kernels.stages[d_usize],
             0,
-            bytemuck::cast_slice(&[d, met[d_usize], next, 0]),
+            bytemuck::cast_slice(&[d, met[d_usize], next, u32::from(!settings.light_samples)]),
         );
     }
     build.graph.add_pass(Box::new(ReferenceAccumulate {
