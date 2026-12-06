@@ -539,3 +539,62 @@ ring of cells). The fifth-slot extension at scale. Flow energy is outside
 the energy ledger: friction heating and the kinetic and potential energy of
 the flow are not counted (water falling 100 m would warm 0.23 K).
 
+### f1 step 2, second round: tiles
+
+Built on branch `fluids/f1-kernel-tiles` of Plugin_Fluids (`KERNEL.md`
+sections 8 and 9). Not merged: one gate fails and the throughput target is
+not met.
+
+| Piece | As built |
+|---|---|
+| Tiles | 32 x 32 columns. A tile's step is a pure function of the old state of the tile and of the columns within 3 of it. It gathers that into a window (38 x 38, 192 KiB, sized to a 256 KiB L2), runs the phases on shrinking regions, and writes only its own columns. A value near an edge is computed by each tile that needs it, from the same old state, so every copy has the same bits. The halo costs 16 % more link work |
+| Dense and general | A column with one open segment is dense: plain arrays, neighbours by position. Any other column (several segments, a ceiling, a reservoir) is general, in index tables in the same tile. Both run through the same functions in `kernel.rs` |
+| Head in one place | `kernel::head`, and the head change per unit added or removed (`Side::rise`, `Side::fall`), which the rest rule and the slot use. A storage relation enters there |
+| Arithmetic | The 128-bit divisions are gone (a reciprocal from a table and two Newton steps, always from below, so advection stays a convex combination and friction never reverses a flow). Stored state is still `i64`; gravity, flux and outflow products are still `i128` |
+| Summary | Each tile reports whether any flux moved, its largest speed and a kinetic energy measure, for step 3 |
+| Deleted | The single-array `Columns` path and its exact reciprocal |
+
+**Gates** (run again in review, release): 1, 3, 4 and 5 pass with the same
+numbers; gate 5 now also covers tiles of 4, 7, 16, 32 and 40 columns in
+listed, reversed and shuffled orders on 1 to 4 threads, bit for bit. A new
+test covers floors below the datum, where the first kernel overflowed in
+debug builds. The basins of gate 6 rest 7 units apart (bound 399).
+
+**Gate 6's sealed chamber fails.** It reaches rest at step 20,883, past the
+test's 20,000 steps (it was 16,868). A ring of four links between full
+segments passes one unit around; each move leaves the potential energy
+unchanged, so only friction ends it, and quadratic friction decays as
+`1/t`. The arithmetic change moved the rounding by 2^-28 and the run took
+another path. The 20,000 was never derived. The gate has to assert rest by
+a time derived from the friction law, not by a number that happened to
+hold.
+
+**Throughput** (five interleaved rounds against the first kernel, pinned to
+one core, machine loaded, so the ratio is the result):
+
+| Scene | First kernel, M column-steps/s | Tiles | Ratio |
+|---|---|---|---|
+| Moving, 1 thread | 3.5 | 5.1 | 1.47 |
+| At rest, 1 thread | 5.3 | 8.7 | 1.66 |
+| Every link moving, 1 thread | 1.9 | 2.4 | 1.26 |
+| Caves, 1 thread | 1.6 | 1.2 | 0.67 |
+| Moving, 4 threads | 9.2 | 16.9 | 1.62 |
+
+The target is 50. The layout was not the main cost: momentum and flux take
+61 ns a column at rest and 227 with every link moving. The cause is the
+units. One amount unit at every level makes a level's head unit
+`delta / 4^L`, so heads reach 2^62, the gravity constant falls to 2^-90,
+velocities need Q60, and every product is 128 bits. That cannot be
+vectorised and has no practical mirror on a GPU without 64-bit integers.
+
+**Decision: level units and a 32-bit hot path.** At level `L` the kernel
+counts amounts in units of one `delta` of depth over a level-`L` cell
+(`4^L` base units), so floors, heads and amounts are `i32` counts of
+`delta` at every level (131 km of range), velocities are Courant numbers in
+`i32`, and no product on the common path passes 64 bits. A column keeps the
+part of its amount under one level unit as a remainder that the ledger
+counts and hand-overs between levels move, so a coarse column's amount is
+still the sum of its children's, exactly. Levels step at rates that follow
+their cell size (step 3), which keeps the gravity constant in range at
+every level.
+
