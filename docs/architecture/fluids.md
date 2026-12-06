@@ -644,3 +644,55 @@ Stability with mixed rates is gated, not proven. Exact rest takes
 simulated hours (29 in one case), so the graph needs step 3's policy for
 the slow tail as tiles do.
 
+### Substances, second round, and the decision it leads to
+
+Built on `fluids/f1-substances` (commit `6e79f6d`). Review read the report
+and the derivation and did not rerun this round's gates, because the part
+that changed is the part the decision below replaces.
+
+**What the round did.** A dilute substance now moves with the flow: each
+slot carries a rounding remainder per link, and a dye at 1.2e-4 of the
+mixture in a flux of 3 units a step advances 11.2 cells against an exact
+11.0 over 60,000 steps. Storage became tile classes held as arrays:
+uniform (nothing a segment), one substance with heat (28 to 32 bytes), mixed
+(248 bytes).
+
+**What it costs** (pinned to one core, machine 29 to 62 % loaded):
+
+| Class | ns a segment-step |
+|---|---|
+| Uniform | 0 |
+| One substance with heat, one temperature | 47 |
+| One substance with heat, varying | 91 |
+| Mixed, 1 slot | 425 |
+| Mixed, 2 slots | 1,122 |
+| Mixed, 4 slots | 2,161 |
+
+**Why this formulation is rejected.** It keeps the kernel's flux `F` as the
+authority and splits it among the substances afterwards. The split must
+then round a slots-by-links matrix so that every packet sums to `F`, every
+slot's shares sum to what it gives, and nothing is over-drawn. That needs a
+controlled rounding, remainders that outlive their slot as zero-mass ghost
+rows, evictions when a cell is full, and a fallback for the case where no
+valid rounding exists, which the build could not prove never happens. A
+slot costs about 520 ns. Every gas cell of f5 is a mixed cell, so this
+cannot be the path.
+
+**Decision: components, not a split.** Each conserved quantity of a segment
+(each substance's amount, its energy) is moved by the kernel's own flux,
+limit and apply phases, with the same link velocity and its own carried
+remainder: `X_s = a_s x phi + r_s`, where `phi` is the fraction of the
+segment the link carries this step. A segment's volume is the sum of its
+liquid amounts; the total flux is the sum of the component fluxes, not an
+input they must add up to. No matrix is rounded, nothing is coupled, a
+dilute substance moves because its remainder is carried, and a slot costs
+one multiply a link. A single-substance tile is the one-component case,
+which is the kernel as it is. This lands in the kernel after its
+32-bit round.
+
+**Kept from the substances work:** the units (mass and energy quanta), the
+table and its validation, energy content per substance, the enthalpy
+method for transitions, the reaction law, the views, the tile classes as a
+storage idea. **Goes:** `transport.rs`'s split, ghost rows, evictions and
+the relaxation fallback.
+
