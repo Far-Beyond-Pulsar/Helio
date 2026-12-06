@@ -490,3 +490,52 @@ depth dependence comes with substances.
 hierarchy (only the level constants and a lake at rest at level 3 are
 tested). Dam breaks in two dimensions. The cost of mirroring Q60 arithmetic
 on a GPU without 64-bit integers.
+
+### f1 step 1, the simulation half: substances and heat
+
+Built in `fluids_sim` beside the kernel (`SUBSTANCES.md` is the
+derivation), on branch `fluids/f1-substances` of Plugin_Fluids. The asset,
+the plugin's root crate and the wiring into the kernel's tile step are not
+built.
+
+| Piece | As built |
+|---|---|
+| Mass | The conserved quantity across substances, in quanta of 2^-18 g. One unit of a liquid is the kernel's 2^-18 m^3 and weighs its density in g/m^3 quanta, so the kernel keeps unit heights for any liquid. One unit of a gas is 2^-18 m^3 at a reference state, so a gas amount is proportional to moles and pressure is one sum over a cell's slots. An aerosol's unit is authored |
+| Fractions | A conversion that does not divide leaves its fraction of a unit in the cell's slot. It is mass and the ledger counts it |
+| Energy | An integer count of quanta of 2^-18 mJ, chosen so an energy in J/kg and a heat capacity in mJ/(kg K) enter with no rounding. Temperature is a view: energy over the cell's heat capacity |
+| Energies of rows | Each substance has an energy content per kg. A transition's latent heat and a reaction's heat are differences of those, so no cycle of rows can create energy. A row may state its energy; validation refuses a mismatch |
+| Table | Authored in integer units (g/m^3, mK, mJ/(kg K), J/kg, rates in parts per 2^24 a second). Validation refuses, with the row and the reason, unbalanced masses, unknown names, cycles that run without energy, and rates past one e-fold a tick. Tags are interned to bits of one `u128` |
+| Cell | Four slots of 16 bytes inline (substance id, fraction, amount), an energy, and an extension for a fifth substance: nothing is merged or dropped. Substance ids are global `u16`s, not a tile palette: a palette would save a tenth of a slot and add a remap at every tile edge |
+| Uniform tile | A tile of one substance at one temperature stores nothing a cell; its mass and energy follow from the kernel's amounts exactly |
+| Transport | Given a segment's limited outgoing fluxes, a controlled rounding (Bacharach 1966; Cox 1987) of the proportional split: each packet carries exactly its flux, each substance is within one unit of its share, and no slot gives more than it holds. Energy leaves by heat capacity |
+| Transitions, reactions | Transitions by the enthalpy method: the energy past the threshold sets how much converts. Reactions first order in the first reactant, capped by the others, with the rate's fraction carried |
+
+**Gates** (run again in review, release, same numbers):
+
+| Gate | Result |
+|---|---|
+| Mass and energy ledgers | Exact after each of 6,000 random operations (transport, diffusion, processes, sources, heat, boundary temperatures). No slot negative |
+| Transport | 231,498 shares each within one unit of proportional. A uniform mixture under random fluxes deviates 8.6e-6 against a derived bound of 2.3e-2. A tracer front's centroid is at 111.0524 cells against 111.0527. Orders and threads give the same bits |
+| Heating through boiling | Within 1 mK of `T0 + t P / (m c)`. The temperature holds at the threshold. Boiling takes 269,056 steps against `m L / P` = 269,055.3. The vapour's mass is the water's, exactly |
+| Reaction | Proportions exact; energy released is units reacted times the row's energy, exactly; the fuel follows `m0 (1 - k dt)^t` within 0.86 quanta; it stops at the limiting reactant |
+| Validation, widths | Eleven classes of bad row refused. Earth's ocean is 2^99 mass quanta and 2^119 energy quanta in `i128` ledgers |
+
+**What review sends back.**
+
+- A dilute substance does not move in a slow flow. The split's rounding is
+  not carried, so a substance whose share of a flux is under one unit waits
+  in its cell. A trace of dye or toxin in a creeping flow would stay
+  behind. The time integral of each substance's outflow has to be exact to
+  a unit, as the kernel's flux is.
+- Cost. A uniform tile costs nothing, but one substance with its own
+  temperature in each cell, which is any water whose heat matters, costs
+  389 ns a cell-step against the kernel's target of 20, and four slots cost
+  1,492 (measured on a loaded machine, not profiled). The cell is an
+  array-of-structures with a heap pointer; the kernel's tiles need storage
+  classes (uniform, one substance with heat, mixed) as arrays.
+
+**Not verified.** The wiring into the kernel's tile step (tests drive a
+ring of cells). The fifth-slot extension at scale. Flow energy is outside
+the energy ledger: friction heating and the kinetic and potential energy of
+the flow are not counted (water falling 100 m would warm 0.23 K).
+
