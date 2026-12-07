@@ -82,6 +82,7 @@ pub fn required_wgpu_features(adapter_features: wgpu::Features) -> wgpu::Feature
         wgpu::Features::VERTEX_WRITABLE_STORAGE | wgpu::Features::RG11B10UFLOAT_RENDERABLE |
         wgpu::Features::PIPELINE_CACHE | // persistent driver-validated pipeline cache
         wgpu::Features::SHADER_INT64 | // hardware wide multiplies (fixed-point world math)
+        wgpu::Features::SHADER_EARLY_DEPTH_TEST | // conservative depth: early tests for marched depth
         wgpu::Features::POLYGON_MODE_LINE; // wireframe debug view
                                            // Both or neither: a kernel that needs them falls back without them.
     if adapter_features.contains(INT64_ATOMIC_FEATURES) {
