@@ -753,3 +753,103 @@ semi-implicit form the graph already uses, `c / (1 + kappa |c|)`, which is
 stable at any depth and keeps the steady flow. The test for it asserts
 level 0 only until that lands.
 
+
+### f1 step 2, fourth round: components in the kernel, semi-implicit friction
+
+Built on `fluids/f1-core` of the plugin (commits `d5b7324` to `240cff4`),
+which merges the kernel and the substances lines. `SUBSTANCES.md` is
+rewritten for it; `KERNEL.md` section 7 holds the friction law.
+
+**Components.** Every conserved quantity of a segment is a lane the
+kernel's phases C to E move: each substance's amount, and the energy.
+
+| Part | As built |
+|---|---|
+| The fraction a link moves | `phi = x0 / V` (Q30), `x0` the kernel's share of the upwind segment and `V` its liquid volume. Exactly the transport velocity when the opening's floor is the segment's floor and nothing is in transit; otherwise one reciprocal an upwind segment, shared by its links |
+| A lane's flux | `X_s = a_s phi + r_s`, `F_s = trunc(X_s)`, its own remainder a link. Limited against its own amount and applied by the kernel's functions |
+| Volume | The sum of the liquid lanes. A link's volume flux is the sum of their fluxes. Gases and aerosols in a column are carried and are not in the volume |
+| Energy | `E = eps V + rho` plus a part the step does not touch. `eps F` leaves with the volume, exactly; `rho` is a lane at the same fraction. A segment at one temperature moves no division |
+| Storage | Four tile classes: Empty, Uniform (one liquid at one energy: nothing beyond the kernel's arrays), Heat (one liquid, energy a segment: 40 bytes a dense segment), Mixed (`40 + 16 p` bytes with `p` lanes, 24 a lane above level 0). The class follows the contents after every step; a class change moves the same integers between arrays |
+| Ids | Global `u16` substance ids, ascending in a tile's lane list. No tile palette |
+| One liquid | A window of one liquid at one energy runs the kernel's dense step, with no component code in it |
+
+**A lane's remainder when its last unit leaves.** The remainder on the
+link belongs to the units that crossed. On the next step it passes to the
+next link along the same axis, when that link moves the same way out of
+the segment the units entered. Without this a dilute substance left a
+leftover on every link it crossed and moved at a quarter of the flow's
+speed; with it the total of the remainders is kept and the substance's
+centre advances by `phi` a step to within the remainders on the links
+ahead of it. The rule follows the axis, so a remainder at a corner of the
+flow stays where it is and clears when both ends of its link are empty of
+the substance: progress of under one unit is lost there, never mass. The
+plugin's document does not yet say this; it is added in the next round.
+
+**Friction** is now semi-implicit (Bates, Horritt and Fewtrell 2010):
+`c' = c* / (1 + kappa |c_old|)`, in integers of at most 64 bits, with the
+coefficient from each substance's row (a mixture's is the volume-weighted
+mean, a link's the mean of its two segments'). It cannot reverse a flow,
+and its fixed point is the Chezy steady state at any depth. The level-17
+cave that never filled now fills and pressurises. The steady velocity is
+within a bound derived from the run's integers at levels 0, 8 and 17
+(1.8e-6, 1.3e-8 and 6.8e-9 measured against 2.6e-6, 2.8e-8 and 1.0e-8).
+With it the chamber rests at 11,657 steps and the basins at 195,051.
+
+**Gates** (run again in review, release and debug): all pass.
+
+| Gate | Result |
+|---|---|
+| Frictionless scenes against the kernel before components | The same 22 state hashes as `9598ba8`. Review recomputed them on that commit in a separate checkout |
+| Order independence with components (gate 5, mixed scene) | 9 runs of 300 steps identical bits, every class present |
+| Ledgers | Volume, mass and energy exact after every step and edit |
+| Water and dye 1:1 | Equal in every segment after every step |
+| A gas tracer in a uniform flow | Within 2.0 units of exact upwind, against a derived bound of 52 |
+| Dilute tracers (1 to 50 units) | Lag 0.28 to 1.0 cells, against derived bounds of 0.52 to 2.0 |
+| A warm inflow into a cold basin | 305,137.684 mK against an exact 305,137.687 |
+| Boiling, a reaction | 16,816 steps against 16,815.96 predicted; within 0.86 quanta against a bound of 2 |
+
+**Cost** (five interleaved rounds against the kept executable of
+`9598ba8`, pinned, the machine 22 to 69 % loaded at one thread; ns a
+column-step, medians):
+
+| Scene | Before | Now |
+|---|---|---|
+| One liquid, moving front, 1 thread | 74.9 | 89.3 |
+| One liquid, every link moving, 1 thread | 123.5 | 152.6 |
+| One liquid, at rest; caves, 1 thread | 83.5; 353.5 | 82.5; 353.8 |
+| Heat (one liquid, a temperature a segment), 1 thread | | 541.8 |
+| Mixed, 2 lanes and the energy, 1 thread | | 666.7 |
+| Mixed, 4 lanes and the energy, 1 thread | | 855.1 |
+
+Two things are not good enough.
+
+- **One liquid is 16 to 23 % slower where links move.** The build
+  attributes it to the semi-implicit law's second reciprocal (of `1 +
+  tau`), from reading the code, not from a frictionless A/B. The vector
+  momentum round measures it and chooses the form: while `tau` is under
+  2^-8 the factor `tau / (1 + tau)` is `tau - tau^2 + tau^3` to within one
+  count of Q32, with no reciprocal.
+- **The component path has a fixed cost of about three dense steps.** A
+  Heat tile costs 381 ns a column-step in the profile against 124 for the
+  same waves as one liquid at one temperature, and each further lane adds
+  about 50. The lanes are cheap; the path around them is not: its links
+  read their neighbours by index where the dense step reads them by
+  position, and the step allocates vectors on every call. Any water with
+  a temperature field is a Heat tile, so this path is the common one. The
+  next round gives it the dense step's positional form and takes the
+  allocations out; the expected cost is the dense step plus the lanes'
+  share of phases C to E.
+
+**Not built: diffusion.** Lanes that round on their own send unequal
+volumes across a link, which would move a lake at rest. The way to add it
+is one joint rounding of a link's lanes against a zero sum. No gate of
+this phase needs it.
+
+**Not verified:** that the remainder hand-on always finds its giving link
+inside the halo of 3 for links that are not on the grid (segment links in
+caves). Review traced it for grid links; the mixed gate 5 scene has caves
+and passes at tile sizes 4 to 32.
+
+**Deleted:** the split-and-round transport, its ghost rows, evictions and
+relaxation fallback (`transport.rs`, `round.rs`, the old `tile.rs`); the
+explicit friction law; the wide-arithmetic helpers nothing calls.
