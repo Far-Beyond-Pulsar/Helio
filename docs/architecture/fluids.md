@@ -409,6 +409,7 @@ tile layout and for the graph's storage relation.
 | The link between columns and a node or a coarser segment | A general link (the kernel's indexed links, as caves use) owned by the fine tile: one fine face wide, its far end the node or coarse segment, whose head and rise come from its storage relation. It steps with the fine tile, in the fine level's units. The tile writes only its own buffers: what the link moves into or out of the far end leaves the step as a delivery in base units and is applied after the level's step, an integer sum, so the order of tiles does not matter. The outflow limit on the far end is against its true amount, over all its links. The far end has no link of its own on that face | Integer flux crosses, so the total stays exact, and neither side keeps a copy of the other's state. Applying deliveries after the step keeps a tile's step a pure function of its window, which exact skipping and thread independence rest on |
 | When is a tile not stepped | When its last step changed nothing and none of its inputs changed since: its neighbours' border columns, sources, solids, hand-overs. The step is a pure function of those, so skipping is bit-identical to stepping | Exact, and it needs no threshold. A static body and a lake at rest cost no step |
 | The slow tail | Not a scheduling policy (decided after step 3a built one, see section 5). The friction law gets a settle drag: `c' = c* / (1 + kappa |c_old| + lambda)`, with `lambda` nonzero only while the link is slower than a speed setting (what a presenter cannot show), at a rate that is a setting too. Small motion then decays exponentially, link by link, down to the kernel's rest rule; the state is an exact fixed point and exact skipping applies. Both settings belong to the set, are off in the simulation crate, and are chosen by the plugin's service | Chezy friction alone decays an oscillation as `1 / n`: two basins took 54 simulated minutes to reach exact rest. The drag is local and deterministic, needs no threshold on a tile, and a far field of ripples under the speed dies within a distance the rate sets, so it stays asleep beside a moving region. Linear drag at every speed was considered and rejected: at a rate that settles a lake in seconds it exceeds Chezy's at river speeds and would slow rivers. A tile-level policy that forces sleep holds a state that is not a fixed point, so it needs islands and held regions, and a region wakes as a whole while anything beside it moves. A viscous substance's own linear friction (`3 nu u / h^2`) is a different, physical term and comes with the first viscous substance |
+| Thin films | A retention depth: an opening whose upwind depth, counted with the amount in transit, is at or under it carries nothing and its link is at rest, keeping its remainders. Above it the law is unchanged. A setting of the set, zero in the simulation crate (then the law is today's, bit for bit); the plugin's service sets it, and a solid surface may give its own with the solids contract | Every flood model has this threshold (LISFLOOD-FP's depth threshold, HEC-RAS's wet and dry tolerance), and it is physical: a surface holds a film by roughness and surface tension. Without it a film a few units deep never rests: its units are owed in fractions to several links and lanes, none completes one, and its tiles never sleep. Keeping the remainders, where the dry rule clears them, is what makes the retained state a fixed point: clearing would give the film its head back and start it again. The settle drag does not cover this, since gravity drives a film |
 | Coarse levels and shores | A coarse segment carries a storage relation built from the floors of the level below it (subgrid bathymetry: Casulli 2009; the unit catchments of CaMa-Flood). Its level is then the level its children would have | With a prism, a coarse shore cell holds the wrong amount for its level, and each refinement near a shore would start a wave as the view moves. Hiding that with a blend would be a patch. The relation is the graph node's, one owner |
 | Which level owns an area | The finest one present. A level boundary is a set of links between a coarse segment and the fine segments beside it; integer flux crosses it | No double state, and the total stays exact |
 | Rates | Each level steps at a power-of-two rate chosen from its awake tiles' depth and speed (the kernel's step policy). Rates nest and are synchronous, never staggered in phase; neighbouring levels are at most one rate apart; a rate drops at once and rises one step at a time on an aligned step (what the graph tier measured: a staggered phase biased depths, ungraded rates gave a limit cycle). A tick is a fixed sequence of level steps, the coarse step first and then the finer steps of its interval, each a pure function of the state before it. A rate change rescales the Courant velocities by a shift | Deterministic for any thread count; deep water or a fast flow costs substeps only on its level |
@@ -1018,6 +1019,55 @@ puts a moving tile to sleep.
 **Not verified:** throughput on more than one thread with skipping; a
 scene that reaches a limited segment whose state does not change (the
 condition is tested on the comparison itself).
+
+### f1 step 3b: definitions as graph nodes, the whole-node hand-over
+
+The graph tier (built early as f3's proof) is merged onto the current
+line, and a node now holds what a segment holds. `GRAPH.md` sections 2a,
+4a and 11.
+
+| Part | As built |
+|---|---|
+| A node's contents | The tiles' exchange form: the mass of each substance and the sensible energy. The contents are the one authority; the amount the storage relation reads and the node's fluid kind (nothing, one liquid at one energy a unit, or anything else) are derived from them and cannot be set on their own. The volume rule is the tiles' (`Lanes::liquid_units`) |
+| Kinds of definition | Dynamic: a node that links, sources, edits and hand-overs change; one nothing changes costs no step. Held: restored to the contents it was built with after any step that changed it, the difference booked. Level: its amount follows an integer function of the step, the change booked at the node's composition and temperature |
+| Materialise | The columns must cover the node's region exactly and hold nothing. Each column's share is in proportion to its exact volume below the node's exact level; the liquid volume is shared first, then each liquid over what is left of every column's volume, carried substances with the volumes, the energy by heat capacity. Every share comes from one largest-remainder rule (`handover::apportion`, which refinement between levels now calls too), so every mass and the energy sum to the node's. The node is marked materialised and holds nothing; its relation stays as the region's geometry |
+| Fold back | Only columns at rest: every link touching them has no velocity, flux or remainder, so no kinetic energy is lost. What the columns hold adds to the node, whatever class their tiles became, and the tiles become Empty |
+| Links | A link moves fluid only between nodes that hold one liquid at the same energy a unit, or into an empty node. Any other pair is refused with a stated message until f3 gives links the kernel's component rule |
+| The ledger | The graph books volume, mass and energy with the tile set's ledger type; a hand-over books the same integers on both sides, so the world's total does not move |
+| Refused | A partial cover, a column that is a reservoir, a held or level node or one fed by a source being materialised, a node whose links are not at rest, removing a node into a level node |
+
+| Gate | Expected | Measured |
+|---|---|---|
+| Round trip, levels 0, 8 and 17, five kinds of contents, amounts under one level unit included | The node bit for bit; one liquid at one energy stays Uniform | Equal; 8 Uniform tiles, all Empty after fold back |
+| Conservation through a change (pour a second substance and heat, step to rest, fold back) | The node's masses and energy equal before plus booked | Equal at rest after 96,684 steps |
+| A static world | 10,000 ticks visit no node, link or tile | (0, 0, 0) |
+| A level node | Its level is the function's value after every step; booked volume, mass and energy equal the change | Exact for 3,000 steps |
+| Materialise at rest | Heads differ by at most one unit, which the kernel's rest rule holds | 428 columns, no bit changed in 1,000 steps |
+
+A fix the hand-over needed in the tile classes: a tile of one liquid at
+one energy a unit, written through the edit API above level 0, was
+classed Heat, because the test read the energy's parts and not its
+value. Recorded state hashes are unchanged.
+
+**A film that never rests.** Found by this step's conservation gate on
+partly dry ground. A column held 2 units (1 of water, 1 of a second
+liquid) above a lake, with three wet links leaving it. Its links'
+remainders already owed nearly all of it: gravity and the share read the
+head with the amount in transit, 349 parts in 65,536 of a unit, not the
+2-unit depth. The owed fractions are spread over three links and two
+lanes, none can reach a whole unit, so no unit ever leaves. Once the
+share is under the volume the lanes' fraction rounds to zero, the
+remainders stop, gravity balances friction at a small velocity, and the
+static rule, which reads the integer heads, never applies. The links
+move for ever, carry nothing and keep four tiles awake.
+`tests/thin_film_drain.rs` reproduces ten steps of every link bit for
+bit. The kernel's claim that every state comes to rest is false for this
+state. The rule that ends it is decided in the step 3 table (retention)
+and is the momentum round's.
+
+**Not verified:** a node handed over into a region with a reservoir
+(refused), graph links with a materialised end (they rest), whether
+films of one unit drain (only the 2-unit one was traced).
 
 ### f1 step 1, the plugin half: the plugin and the substance table asset
 
