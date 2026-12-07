@@ -921,3 +921,97 @@ the lag is under a cell for anything but a trace of a few units.
 copies of the crate built into the same target directory reused each
 other's output; one test run picked up a probe build. Scratch copies now
 get their own target directory and builds run with the wrapper off.
+
+### f1 step 3a: exact tile skipping
+
+Built on `fluids/f1-skip`, merged into `fluids/f1-core`. `KERNEL.md`
+section 10 holds the argument.
+
+| Part | As built |
+|---|---|
+| The rule | A tile's step is a pure function of its window: the tile and its eight neighbours before the step. When no tile of a window changed in the last step and nothing was written to any of them since, the tile is not stepped, and it holds the state stepping would give |
+| Changed | Exact: the tile's state differs after the step in any bit (amounts, velocities, flux remainders, fluxes, class, every lane and energy array, process remainders), or its base remainders differ, or a flux moved, or a reservoir or a process booked something, or a segment's outflow was limited. With processes the comparison runs after the process pass |
+| The queue | The set keeps the tiles the next step visits: the windows of the tiles that changed or were edited. Building it costs in proportion to those tiles. A step of a world with nothing awake visits no tile |
+| Writes | Every write between steps goes through one function, `edit_tile`, which queues the tile's window. A test steps every edit entry point against a set with skipping off |
+| Start | A new set queues every tile that holds anything; one step shows which are at rest. A change of the level's constants or the table queues them again |
+
+| Gate | Expected | Measured |
+|---|---|---|
+| Same bits as stepping every tile | Equal state hash after every step | Gate 5's two scenes, a dam break, a sloshing basin and the two basins run to exact rest (196,000 steps), at tile sizes 4, 7 and 32, four schedules each |
+| Rest costs nothing | One step of each tile, then none | Every scene, Heat tiles included: zero tile steps for 10,000 steps |
+| Cost follows what is awake | A world with 16 times the tiles steps the same tiles | The same translated tiles for all 67 steps before the disturbance reaches an edge |
+| Wake reaches only where the signal can | After `k` steps, the stepped tiles lie within one tile of the columns within `3 k` of the edit | Held every step; asleep again after 4,511 steps |
+| Ledger through sleep, wake and edits | The total equals initial plus booked after every step | Held |
+
+A moving dam break steps 76 of 256 tiles a step, 41 ns a column-step over
+the whole grid against 92 with every tile stepped. Where every tile moves,
+detecting change costs nothing measurable: the comparison stops at the
+first differing byte.
+
+**A quiesce policy was built and removed.** The step 3 design put a
+tile-level policy on top for the slow tail: under a head and a speed
+threshold for a number of steps, zero the velocities and skip the tile.
+What building it showed:
+
+- As specified it never slept, and when only the quiesced tile was held
+  the ledger broke, because its neighbours had been stepped against
+  velocities that were then zeroed.
+- Holding the whole window, 21 tiles were stepped on every step after an
+  edit, for ever.
+- It slept only with islands (a region quiesces together and is held
+  together). A region then wakes as a whole while anything beside it
+  moves: in a connected body with one lasting disturbance nothing stays
+  asleep, which is the case the policy was for.
+- Its head threshold had to exceed the stiffest pressurised segment's
+  static band, 5 to 7 cm in the test scenes.
+
+The common cause: a quiesced state is not a fixed point of the step, so
+it can only be held by force. The slow tail is therefore the friction
+law's (the settle drag in the step 3 table), and no scheduling policy
+puts a moving tile to sleep.
+
+**Not verified:** throughput on more than one thread with skipping; a
+scene that reaches a limited segment whose state does not change (the
+condition is tested on the comparison itself).
+
+### f1 step 1, the plugin half: the plugin and the substance table asset
+
+Built in a Pulsar worktree on `fluids/f1-core` with the plugin as the
+submodule `plugins/vendor/fluids`.
+
+| Part | As built |
+|---|---|
+| Descriptor and root | `pulsar.fluids`, root crate `fluids_plugin`, the one place that registers. No contract provided or required yet |
+| Crates | `fluids_sim` as a workspace member, unchanged in what it depends on (an optional `serde` feature for the table's rows); `fluids_component`, which owns the table's file format, the union of files and the findings. No api, feature or editor crate until they have content |
+| The file | `<name>.substances.toml`: TOML as Pulsar's other hand-written data, integers in the authored units, a `version` key and a migration chain tied to it at compile time. An unknown key, section or version is refused |
+| A project's table | The union of every substance file of the project and of enabled plugins' folders, in sorted path order, rows in file order, compiled once. A substance's id is its position, so a saved state stores the names in id order and remaps on load (to build with persistence) |
+| The shipped table | Water, water vapour, dry air and smoke, with boiling and condensing, each value with its source. Served read-only from the plugin's folder. It adds to the project's files; a project that wants its own copies it and turns off the project setting that includes it |
+| Errors | The table compiler says which rows an error is about (`RowRef`); the component maps a row to its file. Every error is a finding naming the files and the row, recomputed when a substance file, the plugin set or the setting changes |
+
+Gates passed in the workspace: the table, findings and integration tests,
+`fluids_sim`'s suite, the installed-set and contract tests, `one_owner`,
+the layer gate, fmt and clippy.
+
+**`fluids_sim` alone.** Cargo does not allow a workspace root under a
+workspace member's directory, and the plugin's root crate is a member, so
+`fluids_sim` stays a member of Pulsar's workspace. In a plain clone of
+the plugin's repository `cd sim && cargo test` fails, because the root
+manifest above it names a workspace that is not there. The standalone
+build is a clone that leaves the root `Cargo.toml` out of the working
+tree (a sparse checkout; the plugin's README has the commands). The
+merged line's suite ran that way: 88 tests in release, 76 in debug. A
+standalone build from a plain clone needs the simulation crate in a
+repository of its own; not decided.
+
+**Ice is not shipped.** The simulation has liquid, gas and aerosol
+phases. As a carried aerosol, ice is not in the liquid volume, so a pond
+that froze would lose its head, where floating ice displaces its own mass
+of water. Whether ice is a carried solid counted in the head by displaced
+mass or a solid handed to the solids contract is decided with step 4.
+
+**Not verified:** the running editor (findings in the Problems panel, a
+substance file opening in the TOML editor, reload on save), the plugin
+built as its own library, and packing: nothing loads the table when a
+game starts yet (step 5 calls the component's loader), and a project's
+own substance files are probably not packed, since the packer cooks what
+levels reach.
