@@ -696,3 +696,60 @@ method for transitions, the reaction law, the views, the tile classes as a
 storage idea. **Goes:** `transport.rs`'s split, ghost rows, evictions and
 the relaxation fallback.
 
+### f1 step 2, third round: level units and the 32-bit path
+
+Built on `fluids/f1-kernel-tiles` (commits `67ae145`, `9598ba8`); `UNITS.md`
+and `KERNEL.md` section 9 are rewritten for it.
+
+| Quantity | As built |
+|---|---|
+| Heights, amounts | `i32`. A height is a count of `delta`; an amount at level `L` is a count of level units (`4^L` base units), up to 131 km of depth |
+| Remainder | The part of a column's amount under one level unit, in base units, per column above level 0. The step never touches it. `levels.rs` holds the hand-overs (`split`, `join`, `add` with its carry, `coarsen`, `refine`), exact in base units |
+| Step | A level steps with `dt = 2^L / (60 n)`, so `dt / dx = 1 / (15 n)` and the gravity constant is the same at every level |
+| Velocity | A Q62 accumulator in `i64`, so a force of 2^-16 `delta` of head still registers at 4,096 substeps. Its high word, Q30, is what the flux, friction and the rest rule read |
+| Products | None wider than 64 bits on the step's path; most are 32 x 32. One reciprocal serves advection and friction when they share a denominator |
+| Window | 104 bytes a column (was 136); the tile stays 32 x 32 |
+| GPU mirror | Every product has the shape a 32-bit GPU computes; the 64-bit stored values become pairs of `u32` with carries |
+
+**The chamber gate.** Its bound is now derived: with Chezy friction an
+oscillation's amplitude obeys `dA/dn = -(4 / 3 pi) kappa A^2`, so every face
+is under the rest rule's threshold by `N = 3 pi / (4 kappa c_th)` steps.
+No state rests never, and the rule did not change. The chamber rests at
+19,056 steps and the basins at 198,665. The bound is loose (about 2,000
+times the measured step), because it leaves out advection and the wider
+bands of full segments, so it proves rest and does not predict its time.
+
+**Gates** (run again in review, release; the build reports debug too): all
+pass. The dam-break errors moved in the fourth digit (Stoker 0.58182,
+0.40650, 0.24356; orders unchanged at 0.628 and 0.575). The sloshing
+period at the resolution limit is 4.3e-4 off the scheme's (was 3.8e-4,
+budget 8.2e-3). Gate 5 holds over 31 runs. New tests cover the widths at
+levels 0 and 17, the hand-overs, and the remainders.
+
+**Throughput** (five interleaved rounds, pinned, machine 39 to 65 %
+loaded; M column-steps/s):
+
+| Scene | First kernel | Tiles | Level units |
+|---|---|---|---|
+| Moving, 1 thread | 4.9 | 6.8 | 11.4 |
+| Every link moving, 1 thread | 2.6 | 3.9 | 7.6 |
+| Caves, 1 thread | 1.9 | 1.8 | 2.7 |
+| Moving, 4 threads | 8.7 | 15.8 | 21.9 |
+| Every link moving, 4 threads | 6.4 | 10.4 | 18.2 |
+
+The target of 50 on one core is not met. Momentum and flux are now 70 % of
+a step and bound by instruction count: about 115 cycles a link. The
+compiler does not vectorise that loop. Since every product is 32 x 32, a
+four-lane AVX2 momentum is the next step in speed, with a test that it
+gives the scalar path's bits. It comes after the momentum function stops
+changing (friction, below).
+
+**A defect found: friction freezes coarse levels.** Friction is explicit
+and clamped so it cannot reverse a flow. At a coarse level the friction
+factor per Courant number is large (200 at level 17 in one metre of
+water), the decrement exceeds the velocity, and the clamp sets it to zero
+every step: a cave that should fill never does. The fix is the
+semi-implicit form the graph already uses, `c / (1 + kappa |c|)`, which is
+stable at any depth and keeps the steady flow. The test for it asserts
+level 0 only until that lands.
+
