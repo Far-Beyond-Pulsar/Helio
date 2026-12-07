@@ -404,11 +404,14 @@ tile layout and for the graph's storage relation.
 | Question | Decision | Why |
 |---|---|---|
 | What is a definition (section 3.4) at column scale | A graph node: a storage relation and a level. A static body is a node nothing changes. A kinematic one is a node whose level is a function of time, booked in the ledger as a reservoir. A dynamic one is a node with an amount | One mechanism for "the authored pool", "the ocean" and "what is not materialised". Materialise takes from the node and fold back returns to it, so sections 3.4 and 3.5 are the same hand-over |
+| What a node holds | The conserved quantities a segment holds: the mass of each substance and the energy, as wide integers in the mass and energy quanta (the exchange form the tiles already read and write, `Cell`). The amount its storage relation reads is the volume of the liquid parts. A node is well mixed: materialise gives every column the node's composition and temperature, with each part split by largest remainder so the parts sum exactly, and fold back adds what the columns hold, whatever class their tiles became. Graph links carry amounts only until f3 gives them the kernel's component rule (each part moved at the link's fraction, with its own remainder); until then a link between two nodes whose contents differ is refused | A node that held only a volume could not take back a pond something was poured into, and the totals of mass by substance and of energy would not survive a round trip. Carrying the same quantities at every tier is what makes the hand-over a pure move |
+| Order of building | First nodes with contents and the hand-over when columns cover a node whole (step 3b). Then the boundary link below, which serves both a node covered in part and a level boundary (step 3c) | A node covered in part and a coarse segment beside fine ones are the same case: a segment whose head comes from a storage relation, beside columns |
+| The link between columns and a node or a coarser segment | A general link (the kernel's indexed links, as caves use) owned by the fine tile: one fine face wide, its far end the node or coarse segment, whose head and rise come from its storage relation. It steps with the fine tile, in the fine level's units. The tile writes only its own buffers: what the link moves into or out of the far end leaves the step as a delivery in base units and is applied after the level's step, an integer sum, so the order of tiles does not matter. The outflow limit on the far end is against its true amount, over all its links. The far end has no link of its own on that face | Integer flux crosses, so the total stays exact, and neither side keeps a copy of the other's state. Applying deliveries after the step keeps a tile's step a pure function of its window, which exact skipping and thread independence rest on |
 | When is a tile not stepped | When its last step changed nothing and none of its inputs changed since: its neighbours' border columns, sources, solids, hand-overs. The step is a pure function of those, so skipping is bit-identical to stepping | Exact, and it needs no threshold. A static body and a lake at rest cost no step |
 | The slow tail | Not a scheduling policy (decided after step 3a built one, see section 5). The friction law gets a settle drag: `c' = c* / (1 + kappa |c_old| + lambda)`, with `lambda` nonzero only while the link is slower than a speed setting (what a presenter cannot show), at a rate that is a setting too. Small motion then decays exponentially, link by link, down to the kernel's rest rule; the state is an exact fixed point and exact skipping applies. Both settings belong to the set, are off in the simulation crate, and are chosen by the plugin's service | Chezy friction alone decays an oscillation as `1 / n`: two basins took 54 simulated minutes to reach exact rest. The drag is local and deterministic, needs no threshold on a tile, and a far field of ripples under the speed dies within a distance the rate sets, so it stays asleep beside a moving region. Linear drag at every speed was considered and rejected: at a rate that settles a lake in seconds it exceeds Chezy's at river speeds and would slow rivers. A tile-level policy that forces sleep holds a state that is not a fixed point, so it needs islands and held regions, and a region wakes as a whole while anything beside it moves. A viscous substance's own linear friction (`3 nu u / h^2`) is a different, physical term and comes with the first viscous substance |
 | Coarse levels and shores | A coarse segment carries a storage relation built from the floors of the level below it (subgrid bathymetry: Casulli 2009; the unit catchments of CaMa-Flood). Its level is then the level its children would have | With a prism, a coarse shore cell holds the wrong amount for its level, and each refinement near a shore would start a wave as the view moves. Hiding that with a blend would be a patch. The relation is the graph node's, one owner |
 | Which level owns an area | The finest one present. A level boundary is a set of links between a coarse segment and the fine segments beside it; integer flux crosses it | No double state, and the total stays exact |
-| Rates | Each level steps at a power-of-two rate chosen from its awake tiles' depth and speed (the kernel's step policy). A tick is a fixed sequence of level steps, each a pure function of the state before it. A rate change rescales the Courant velocities by a shift | Deterministic for any thread count; deep water or a fast flow costs substeps only on its level |
+| Rates | Each level steps at a power-of-two rate chosen from its awake tiles' depth and speed (the kernel's step policy). Rates nest and are synchronous, never staggered in phase; neighbouring levels are at most one rate apart; a rate drops at once and rises one step at a time on an aligned step (what the graph tier measured: a staggered phase biased depths, ungraded rates gave a limit cycle). A tick is a fixed sequence of level steps, the coarse step first and then the finer steps of its interval, each a pure function of the state before it. A rate change rescales the Courant velocities by a shift | Deterministic for any thread count; deep water or a fast flow costs substeps only on its level |
 | Non-uniform column areas (a cube-sphere face, f3) | Decided in f3. A storage relation is also how a column whose area is not the unit area gets its head | The same mechanism, so f3 does not add a second one |
 
 ### What later phases delete
@@ -921,6 +924,48 @@ the lag is under a cell for anything but a trace of a few units.
 copies of the crate built into the same target directory reused each
 other's output; one test run picked up a probe build. Scratch copies now
 get their own target directory and builds run with the wrapper off.
+
+### f1 step 2, sixth round: the component step in rows
+
+Three changes to the component step, none of which changes a result:
+every recorded state hash is the same. `SUBSTANCES.md` section 9.3 has
+the tables.
+
+| Change | As built |
+|---|---|
+| The step's energy in 64 bits | A link's volume flux is at most its source's volume, and a segment's `eps V` is at most 2^62 energy level units, so `eps F` is a 64-bit product. A segment's net can pass 64 bits (four sources of 2^62 each) and stays a 128-bit sum. The new energy is checked in `[0, 2^62]` and split by one 64-bit division. A Uniform tile's segments are checked as they enter a component window, since edits change their amounts at one `eps` |
+| The hand-on visits possible givers only | The flux phase records a link and lane whose old remainder is nonzero and whose upwind segment holds none of the lane. The hand-on tests the rest for those, instead of sweeping every link and lane |
+| Lanes as rows | The flux phase computes a row's per-link values once (velocity, share, fraction, upwind side), then each lane's flux over the row without branches. Outflows, limits, nets and the apply run a lane over row slices; a segment's nets are gathered from its four links instead of scattered to both ends. Patches and general links keep the scalar path. Each row form has a test that holds it to the scalar form on the same inputs, and the 64-bit energy one against a 128-bit form at and around 2^62 |
+
+Cycles a column-step on one pinned thread, five interleaved rounds:
+
+| Scene | Before | Energy | + hand-on | + rows | Expected | Rows against hand-on, paired |
+|---|---|---|---|---|---|---|
+| Waves (dense, unchanged code) | 650 | 646 | 630 | 618 | | 0.98 (0.90 to 1.08) |
+| Heat | 2230 | 2107 | 2048 | 1480 | 1450 | 0.72 (0.61 to 0.93) |
+| Mixed, 2 substances | 2647 | 2633 | 2491 | 1815 | 1836 | 0.73 (0.63 to 0.99) |
+| Mixed, 4 substances | 3588 | 3523 | 2962 | 2291 | 2492 | 0.70 (0.65 to 0.98) |
+
+A Heat tile now costs 2.4 dense steps (3.4 before this round on the same
+run). The largest gains are in the limit and apply phases, where the
+link-major form scattered every lane's net. The flux, outflow, net and
+apply loops are packed on the SSE2 baseline; the limit (a division) and
+the 128-bit energy gather are scalar.
+
+**A measurement that compared a build with itself.** The round's first
+cycle runs showed the row form no faster, and slower on mixed tiles. The
+build script extracted each commit with `git archive`, which gives files
+their commit time, into a target directory the copies shared; cargo then
+kept the library already built. The profile builds, which patch the
+library, disagreed with the cycle builds, and two commits built back to
+back gave identical code. The script now touches the copy and cleans the
+package before each build, and the numbers above are from builds made
+that way. A comparison executable is trusted only when it is shown to
+differ from its baseline.
+
+**Not verified:** more than one thread, wall-clock time, runs longer
+than 50 steps, and vectorisation on targets other than the SSE2
+baseline.
 
 ### f1 step 3a: exact tile skipping
 
