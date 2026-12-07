@@ -393,14 +393,29 @@ fn bsdf_sample(s: SurfaceData, wo: vec3<f32>, u: vec3<f32>) -> BsdfSample {
 }
 
 // The specular lobe's directional albedo split into the scale and bias of
-// `f0` (Karis 2013's split sum, Lazarov's analytic fit): what a
-// prefiltered environment's radiance is multiplied by.
+// `f0`: albedo = f0 * scale + bias, what a prefiltered environment's radiance
+// is multiplied by. A degree-4 polynomial in sqrt(cos_o) and roughness fitted
+// (least squares, max error 0.034 in scale + bias) to the Monte Carlo albedo of
+// the lobe the direct light evaluates (GGX, height-correlated Smith, Schlick
+// Fresnel with f90 = 1) over cos_o in [0.02, 1], roughness in [0.04, 1]. The
+// analytic fit it replaces (Lazarov's, as used on mobile) is on average 0.115
+// below that albedo and up to 0.475 off.
 fn bsdf_environment_split_sum(cos_o: f32, roughness: f32) -> vec2<f32> {
-    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
-    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
-    let r = roughness * c0 + c1;
-    let a004 = min(r.x * r.x, exp2(-9.28 * cos_o)) * r.x + r.y;
-    return vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    let x = sqrt(clamp(cos_o, 0.02, 1.0));
+    let r = clamp(roughness, 0.04, 1.0);
+    let sa0 = ((((-0.50892) * r + (5.46649)) * r + (-9.33137)) * r + (5.64159)) * r + (-0.21365);
+    let sa1 = ((((66.89077) * r + (-178.93107)) * r + (155.83845)) * r + (-45.67512)) * r + (0.86448);
+    let sa2 = ((((-261.37431) * r + (639.21486)) * r + (-497.25691)) * r + (112.35942)) * r + (6.90594);
+    let sa3 = ((((330.11537) * r + (-769.90159)) * r + (559.15552)) * r + (-106.42436)) * r + (-12.16777);
+    let sa4 = ((((-131.74287) * r + (297.43864)) * r + (-205.20542)) * r + (33.50452)) * r + (5.64701);
+    let sa = ((((sa4) * x + sa3) * x + sa2) * x + sa1) * x + sa0;
+    let sb0 = ((((5.67392) * r + (-14.42376)) * r + (13.27998)) * r + (-5.52927)) * r + (1.06042);
+    let sb1 = ((((-70.86227) * r + (160.99543)) * r + (-116.79044)) * r + (25.24926)) * r + (1.13779);
+    let sb2 = ((((186.53863) * r + (-403.06924)) * r + (258.95648)) * r + (-28.75303)) * r + (-13.19058);
+    let sb3 = ((((-178.92697) * r + (369.21740)) * r + (-209.20289)) * r + (-0.82079)) * r + (19.35740);
+    let sb4 = ((((57.33620) * r + (-112.13485)) * r + (53.25847)) * r + (10.02422)) * r + (-8.38279);
+    let sb = ((((sb4) * x + sb3) * x + sb2) * x + sb1) * x + sb0;
+    return vec2<f32>(max(sa, 0.0), max(sb, 0.0));
 }
 
 // The specular lobe's total reflectance for light arriving along it: the split

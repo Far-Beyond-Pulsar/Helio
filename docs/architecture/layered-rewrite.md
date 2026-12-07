@@ -667,7 +667,10 @@ As built, step 1 (2026-11-02): features place their own nodes.
 - `VoxelFeature` (helio-pass-voxel-planet): the chunk terrain at `Geometry`
   from a host's `VoxelTerrain` setting (its pass makers). It offers its
   ground through `helio_foliage_api::OfferedGrounds`, and a foliage
-  finisher grows placement on it. `helio_default_passes::with_voxel_terrain`
+  finisher grows placement on it. The meshes offer one too (the
+  `mesh_ground` node of `helio-pass-mesh-rays`: meshes marked
+  `foliage_ground`, answered by ray query against their rows alone);
+  placement grows on the first offered ground that is present. `helio_default_passes::with_voxel_terrain`
   set the terrain and GI's `terrain_traced` together (gone: step 5, then
   r1, where the terrain is a tracer of the frame's ray streams).
 - `graph_parity` compares the whole pass list now (GI and clouds were
