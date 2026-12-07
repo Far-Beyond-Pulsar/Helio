@@ -405,7 +405,7 @@ tile layout and for the graph's storage relation.
 |---|---|---|
 | What is a definition (section 3.4) at column scale | A graph node: a storage relation and a level. A static body is a node nothing changes. A kinematic one is a node whose level is a function of time, booked in the ledger as a reservoir. A dynamic one is a node with an amount | One mechanism for "the authored pool", "the ocean" and "what is not materialised". Materialise takes from the node and fold back returns to it, so sections 3.4 and 3.5 are the same hand-over |
 | When is a tile not stepped | When its last step changed nothing and none of its inputs changed since: its neighbours' border columns, sources, solids, hand-overs. The step is a pure function of those, so skipping is bit-identical to stepping | Exact, and it needs no threshold. A static body and a lake at rest cost no step |
-| The slow tail | Not a scheduling policy (decided after step 3a built one, see section 5). The friction law gets a linear drag term beside Chezy's quadratic one, `c' = c* / (1 + kappa |c_old| + lambda)`, with the coefficient a property of the substance. Small motion then decays exponentially, link by link, down to the kernel's rest rule; the state is an exact fixed point and exact skipping applies | Chezy friction alone decays an oscillation as `1 / n`: two basins took 54 simulated minutes to reach exact rest. Linear bottom friction is the classical law of tidal models. It is local and deterministic, needs no threshold on a tile, and a far field under the rest band stays asleep beside a moving region. A tile-level policy that forces sleep holds a state that is not a fixed point, so it needs islands and held regions, and a region wakes as a whole while anything beside it moves |
+| The slow tail | Not a scheduling policy (decided after step 3a built one, see section 5). The friction law gets a settle drag: `c' = c* / (1 + kappa |c_old| + lambda)`, with `lambda` nonzero only while the link is slower than a speed setting (what a presenter cannot show), at a rate that is a setting too. Small motion then decays exponentially, link by link, down to the kernel's rest rule; the state is an exact fixed point and exact skipping applies. Both settings belong to the set, are off in the simulation crate, and are chosen by the plugin's service | Chezy friction alone decays an oscillation as `1 / n`: two basins took 54 simulated minutes to reach exact rest. The drag is local and deterministic, needs no threshold on a tile, and a far field of ripples under the speed dies within a distance the rate sets, so it stays asleep beside a moving region. Linear drag at every speed was considered and rejected: at a rate that settles a lake in seconds it exceeds Chezy's at river speeds and would slow rivers. A tile-level policy that forces sleep holds a state that is not a fixed point, so it needs islands and held regions, and a region wakes as a whole while anything beside it moves. A viscous substance's own linear friction (`3 nu u / h^2`) is a different, physical term and comes with the first viscous substance |
 | Coarse levels and shores | A coarse segment carries a storage relation built from the floors of the level below it (subgrid bathymetry: Casulli 2009; the unit catchments of CaMa-Flood). Its level is then the level its children would have | With a prism, a coarse shore cell holds the wrong amount for its level, and each refinement near a shore would start a wave as the view moves. Hiding that with a blend would be a patch. The relation is the graph node's, one owner |
 | Which level owns an area | The finest one present. A level boundary is a set of links between a coarse segment and the fine segments beside it; integer flux crosses it | No double state, and the total stays exact |
 | Rates | Each level steps at a power-of-two rate chosen from its awake tiles' depth and speed (the kernel's step policy). A tick is a fixed sequence of level steps, each a pure function of the state before it. A rate change rescales the Courant velocities by a shift | Deterministic for any thread count; deep water or a fast flow costs substeps only on its level |
@@ -853,3 +853,71 @@ and passes at tile sizes 4 to 32.
 **Deleted:** the split-and-round transport, its ghost rows, evictions and
 relaxation fallback (`transport.rs`, `round.rs`, the old `tile.rs`); the
 explicit friction law; the wide-arithmetic helpers nothing calls.
+
+### f1 step 2, fifth round: the component path, and what friction costs
+
+Built on `fluids/f1-core` (commits `a036b29` to `fa40363`). No result
+changed: state hashes of the component path were recorded first, at
+`240cff4`, and every scene keeps them.
+
+| Part | As built |
+|---|---|
+| Layout | `tiles.rs` (3,100 lines) is now `sim/src/tiles/`: the window, the dense step, the component step, classes and settle, scheduling, the edit and read APIs, construction |
+| The component step | The dense step's positional form: grid links read their neighbours by position, the lanes are the inner loop, patches and segment links keep the index path. It gathers only the lanes its window holds |
+| Allocation | A warm step allocates nothing, dense or component (`tests/allocations.rs`, a counting allocator). The one case that does is a lane list growing when a substance first enters a tile; the capacity stays |
+| The remainder hand-on off the grid | Derived for patches and segment links: a hand-on can change a written value only when the downwind segment is within one column of the tile, and every link touching such a segment is computed in each window. A dye through cave links across tile edges gives the same bits at tile sizes 4, 7 and 32 |
+| The float check | `tests/no_floats.rs` walks every file under `src/` (22, 10 of them in `tiles/`) and asserts it read the tile modules. After the split it had been scanning the top level only |
+
+**Cost** (the machine was 60 to 100 % loaded by another build throughout,
+so the firm numbers are thread cycle counts; ns are the earlier quiet
+profile scaled by them):
+
+| Scene | Before, ns a column-step | Expected | Now | Now / before, cycles |
+|---|---|---|---|---|
+| Heat | 381 | 240 | about 330 | 0.86 |
+| Mixed, 2 lanes | 481 | 290 | about 400 | 0.82 |
+| Mixed, 4 lanes | 583 | 395 | about 520 | 0.90 |
+
+The estimate was the dense step plus 51 ns a quantity plus 15 fixed. The
+positional form did remove the index tables (the part of the link phases
+that does not depend on lanes fell to the dense step's). The gap is in
+three places the profile names: a lane's flux costs 26 ns a link where 14
+was assumed (three reads, three branches and two writes through checked
+slices, link by link); the hand-on sweeps every link of the window once
+more; and the energy does a 128-bit multiply a moving link and a 128-bit
+division a segment whose inflow came at another temperature, where the
+values fit 64 bits. A Heat tile is still 2.7 dense steps. The next round
+on this path makes the lane loop run over row slices, builds the hand-on
+list in the flux phase, and takes the energy to 64-bit arithmetic.
+
+**Friction, measured** (cycles a column-step, every link moving, five
+interleaved rounds):
+
+| Build | Cycles |
+|---|---|
+| Before components, explicit friction | 496 |
+| Before components, no friction | 486 |
+| Now, semi-implicit friction | 677 |
+| Now, no friction | 447 |
+| Now, with `tau` in place of `tau / (1 + tau)` (a timing probe; wrong results) | 537 |
+
+Without friction the step is no slower than before components. The
+semi-implicit law is 54 % of a moving step, and the reciprocal of `1 +
+tau` is 140 of its 230 cycles, in each link's dependent chain. So the
+momentum round's first change is the reciprocal-free form while `tau` is
+small, before any vector work.
+
+**A dilute substance around a bend.** The hand-on follows the axis, so
+where a trace's tail turns a corner the remainder on that link stays
+behind. A trace of `A` units lags by at most `n / A` cells a bend, `n` the
+links where its tail turns. It is bounded for one bend and adds up over
+bends, so a trace of a few units in a vortex trails the water that carries
+it; no mass is lost. The rule that would remove it (hand the remainder to
+the downwind segment's outgoing link that moves the most of the
+component, on any axis) keeps order independence and the halo. Not built:
+the lag is under a cell for anything but a trace of a few units.
+
+**Found while measuring:** compiles went through sccache, and scratch
+copies of the crate built into the same target directory reused each
+other's output; one test run picked up a probe build. Scratch copies now
+get their own target directory and builds run with the wrapper off.
