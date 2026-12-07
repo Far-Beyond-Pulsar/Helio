@@ -566,16 +566,76 @@ fn tonemap_lottes(x: vec3<f32>) -> vec3<f32> {
 }
 
 // AgX: scene-linear Rec.709 into its inset working space, log2 encoded over
-// [AGX_MIN_EV, AGX_MAX_EV] around middle grey, through its sigmoid (a
-// polynomial fit), back out and to display-linear (the sigmoid's output is
-// display encoded, gamma 2.2).
+// [AGX_MIN_EV, AGX_MAX_EV], through the contrast curve (a table), back out and
+// to display-linear (the curve's output is display encoded, gamma 2.2).
+//
+// The curve is a table, not a fitted polynomial: the common polynomial fit of
+// AgX's contrast is about 18% brighter than the reference at middle grey
+// (display-linear 0.215 against 0.181) and the punchy look is no plain power of
+// it. The tables are the reference transform itself, sampled on a neutral ramp
+// over the encoding's range (129 steps of the log encoding, display-linear
+// raised to 1/2.2): the base view, and the base with its punchy look, which
+// carries that look's contrast and saturation (per channel through the table,
+// the hue and chroma then come from the inset/outset matrices alone; checked
+// on colours against the reference to a few percent).
 const AGX_MIN_EV: f32 = -12.47393;
 const AGX_MAX_EV: f32 = 4.026069;
+const AGX_LUT_N: u32 = 129u;
+const AGX_BASE_LUT: array<f32, 129> = array<f32, 129>(
+    0.000000, 0.000000, 0.002021, 0.002021, 0.003330, 0.004200, 0.005201, 0.006253,
+    0.007326, 0.008405, 0.009626, 0.010809, 0.012178, 0.013478, 0.014812, 0.016243,
+    0.017742, 0.019226, 0.020809, 0.022516, 0.024173, 0.025920, 0.027854, 0.029749,
+    0.031678, 0.033822, 0.035988, 0.038197, 0.040491, 0.042968, 0.045481, 0.048003,
+    0.050819, 0.053692, 0.056578, 0.059614, 0.062922, 0.066244, 0.069587, 0.073344,
+    0.077185, 0.081042, 0.085159, 0.089615, 0.094076, 0.098568, 0.103743, 0.108953,
+    0.114171, 0.119845, 0.125940, 0.132059, 0.138255, 0.145402, 0.152578, 0.159796,
+    0.167720, 0.176168, 0.184663, 0.193356, 0.203298, 0.213293, 0.223328, 0.234464,
+    0.246219, 0.258007, 0.270207, 0.283931, 0.297697, 0.311530, 0.326822, 0.342709,
+    0.358657, 0.375145, 0.393006, 0.410935, 0.428916, 0.447697, 0.466706, 0.485796,
+    0.504650, 0.522995, 0.541408, 0.559874, 0.577125, 0.594237, 0.611391, 0.627917,
+    0.643536, 0.659187, 0.674854, 0.689021, 0.703136, 0.717259, 0.730668, 0.743312,
+    0.755959, 0.768592, 0.779868, 0.791156, 0.802459, 0.813045, 0.823084, 0.833149,
+    0.843084, 0.852033, 0.860974, 0.869922, 0.878238, 0.886201, 0.894171, 0.901990,
+    0.909094, 0.916187, 0.923301, 0.929870, 0.936208, 0.942565, 0.948753, 0.954425,
+    0.960116, 0.965794, 0.971035, 0.976135, 0.981238, 0.986139, 0.990552, 0.994984,
+    0.999416,
+);
+const AGX_PUNCHY_LUT: array<f32, 129> = array<f32, 129>(
+    0.015548, 0.015627, 0.015705, 0.015784, 0.015939, 0.016015, 0.016092, 0.016168,
+    0.016243, 0.016319, 0.016468, 0.016541, 0.016615, 0.016688, 0.016833, 0.016905,
+    0.016977, 0.017119, 0.017190, 0.017260, 0.017399, 0.017468, 0.017606, 0.017810,
+    0.017944, 0.018209, 0.018470, 0.018726, 0.019040, 0.019410, 0.019830, 0.020298,
+    0.020865, 0.021468, 0.022156, 0.022919, 0.023796, 0.024681, 0.025748, 0.026970,
+    0.028362, 0.029858, 0.031509, 0.033412, 0.035608, 0.038008, 0.040717, 0.043893,
+    0.047362, 0.051447, 0.055864, 0.060756, 0.066174, 0.072058, 0.078448, 0.085018,
+    0.092199, 0.099375, 0.107420, 0.115370, 0.124228, 0.133152, 0.142609, 0.152672,
+    0.162587, 0.173903, 0.185075, 0.196716, 0.209301, 0.221658, 0.234967, 0.248845,
+    0.262492, 0.277176, 0.292352, 0.307251, 0.322785, 0.339117, 0.355167, 0.371351,
+    0.389314, 0.407347, 0.425476, 0.444259, 0.463450, 0.482751, 0.501953, 0.520558,
+    0.539235, 0.557980, 0.575648, 0.593074, 0.610543, 0.627446, 0.643384, 0.659400,
+    0.675434, 0.689893, 0.704347, 0.718840, 0.732405, 0.745391, 0.758410, 0.771109,
+    0.782727, 0.794375, 0.806053, 0.816566, 0.826951, 0.837362, 0.847161, 0.856424,
+    0.865712, 0.874805, 0.883078, 0.891357, 0.899659, 0.907169, 0.914590, 0.922000,
+    0.928976, 0.935612, 0.942251, 0.948737, 0.954677, 0.960635, 0.966613, 0.972011,
+    0.977364,
+);
 
-fn agx_sigmoid(x: vec3<f32>) -> vec3<f32> {
-    let x2 = x * x;
-    let x4 = x2 * x2;
-    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+// The contrast curve at encoded position `t` (0 to 1): Catmull-Rom through
+// the table.
+fn agx_lut_at(i: u32, punchy: bool) -> f32 {
+    if punchy { return AGX_PUNCHY_LUT[i]; }
+    return AGX_BASE_LUT[i];
+}
+
+fn agx_contrast(t: f32, punchy: bool) -> f32 {
+    let x = clamp(t, 0.0, 1.0) * f32(AGX_LUT_N - 1u);
+    let i = min(u32(floor(x)), AGX_LUT_N - 2u);
+    let f = x - f32(i);
+    let p0 = agx_lut_at(max(i, 1u) - 1u, punchy);
+    let p1 = agx_lut_at(i, punchy);
+    let p2 = agx_lut_at(i + 1u, punchy);
+    let p3 = agx_lut_at(min(i + 2u, AGX_LUT_N - 1u), punchy);
+    return p1 + 0.5 * f * (p2 - p0 + f * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + f * (3.0 * (p1 - p2) + p3 - p0)));
 }
 
 fn agx_curve(x: vec3<f32>, punchy: bool) -> vec3<f32> {
@@ -590,13 +650,8 @@ fn agx_curve(x: vec3<f32>, punchy: bool) -> vec3<f32> {
         vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116),
     );
     let encoded = clamp(log2(max(inset * x, vec3<f32>(1e-10))), vec3<f32>(AGX_MIN_EV), vec3<f32>(AGX_MAX_EV));
-    var v = agx_sigmoid((encoded - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV));
-    if punchy {
-        // The punchy look: power 1.35, saturation 1.4 (Rec.709 luma).
-        v = pow(saturate(v), vec3<f32>(1.35));
-        let luma = dot(v, vec3<f32>(0.2126, 0.7152, 0.0722));
-        v = vec3<f32>(luma) + 1.4 * (v - vec3<f32>(luma));
-    }
+    let t = (encoded - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV);
+    let v = vec3<f32>(agx_contrast(t.x, punchy), agx_contrast(t.y, punchy), agx_contrast(t.z, punchy));
     let display = outset * v;
     return pow(saturate(display), vec3<f32>(2.2));
 }

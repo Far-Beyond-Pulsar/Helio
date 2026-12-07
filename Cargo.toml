@@ -81,6 +81,7 @@ helio-xr = { path = "crates/helio-xr" }
 helio-pass-fxaa = { path = "crates/passes/3d/helio-pass-fxaa" }
 helio-pass-buffer-view = { path = "crates/passes/3d/helio-pass-buffer-view" }
 helio-pass-hiz = { path = "crates/passes/3d/helio-pass-hiz" }
+helio-pass-gtao = { path = "crates/passes/3d/helio-pass-gtao" }
 helio-controls = { path = "crates/helio-controls" }
 microfont = "3.7.8"
 

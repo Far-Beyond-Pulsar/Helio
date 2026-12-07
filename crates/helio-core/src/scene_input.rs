@@ -149,7 +149,7 @@ impl<T: std::any::Any + Send + Sync> PayloadContract<T> {
 
 /// What a pipeline build knows of the scene when it starts: a feature's node
 /// reads it as a setting (`BuildEnv::setting::<BuildHints>()`) to start work
-/// that depends on content (a voxel world's pipeline compiles, UE5's PSO
+/// that depends on content (a voxel world's pipeline compiles, engine PSO
 /// precaching at proxy creation) while the graph is still being built, not
 /// when its pass first draws.
 #[derive(Clone, Default)]

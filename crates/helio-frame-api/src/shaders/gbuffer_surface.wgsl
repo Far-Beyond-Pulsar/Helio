@@ -25,6 +25,14 @@ const SURFACE_FLAG_LOW_SPECULAR: u32 = 4u;
 // `subsurface_color` the share that does, by colour (what lies between the
 // light and the surface is the light's visibility).
 const SURFACE_FLAG_TWO_SIDED: u32 = 8u;
+// A sheen layer (cloth, velvet): `subsurface_color` is the sheen colour and
+// `subsurface_radius` its roughness; the lighting adds a Charlie-distribution
+// lobe at grazing angles over the base. Not combined with the two flags above.
+const SURFACE_FLAG_SHEEN: u32 = 16u;
+// A clear coat over the base: `subsurface_color.x` its strength (0 to 1) and
+// `subsurface_radius` its roughness. Not combined with the sheen or the flags
+// above that use those fields.
+const SURFACE_FLAG_CLEARCOAT: u32 = 32u;
 
 struct SurfaceData {
     // Base colour (linear RGB) and coverage (1 where a surface is: a hit,

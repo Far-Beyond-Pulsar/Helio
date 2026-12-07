@@ -313,6 +313,19 @@ fn aerial_distance(slice: f32, range: f32) -> f32 {
     return slice * slice * range;
 }
 
+// How much of the first slice's light a point nearer than that slice's centre
+// takes. `slice` is the point's index in the volume (`aerial_slice(..) *
+// AERIAL_SLICES - 0.5`: slice 0's centre is index 0, the eye is index -0.5).
+// In-scattered light grows with the distance travelled and slices are
+// quadratic in distance, so the share is the squared index distance to the
+// eye: 0 at the eye, 1 at slice 0. A share linear in the index gave half of
+// slice 0's light at the eye itself: every near surface took the same blue
+// haze, a flat tinted floor under every shadow.
+fn aerial_near_fade(slice: f32) -> f32 {
+    let along = clamp(2.0 * slice + 1.0, 0.0, 1.0);
+    return along * along;
+}
+
 // Transmittance from a point `from_camera` (km, relative to the camera)
 // towards the direction `towards`, integrated in a few steps rather than read
 // from the transmittance LUT: passes at their sampled-texture budget (the

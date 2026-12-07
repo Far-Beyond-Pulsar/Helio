@@ -84,7 +84,7 @@ over its own chunk trees.
 
 ### How others do it
 
-- **Unreal, Frostbite, RTXPT:** one ray-tracing scene the renderer builds,
+- **Other large engines, Frostbite, RTXPT:** one ray-tracing scene the renderer builds,
   because the renderer knows every primitive type. Hits run hit groups from
   a shader table (ray-tracing pipelines) or one inline megakernel. Path
   tracers on pipelines need shader execution reordering to get material
@@ -420,7 +420,7 @@ instance lists. Helio pins the wgpu fork branch `helio/as-refit`: refit
   order recorded (a refit submitted after a different build of the same
   structure is rejected at submit).
 
-How it compares: Unreal's ray-tracing geometry keeps static geometry
+How it compares: another engine's ray-tracing geometry keeps static geometry
 fast-trace and compacted through a queue after its build, and updates
 dynamic geometry (skinned, deforming) with fast-build refits and periodic
 full builds (`EAccelerationStructureBuildMode::Update` against `Build`),
@@ -490,10 +490,10 @@ the scene join reads no skin or palette handles (`StaticObjectRow` 252 to
   the GPU) and repacks into a buffer of twice its use once less than a
   quarter is used (never below 16,384 vertices); a repack moves every range,
   so the ray-traced scene re-evaluates those instances.
-- **Why raster moved onto it**: Unreal's GPU skin cache, which its ray tracing
+- **Why raster moved onto it**: another engine's GPU skin cache, which its ray tracing
   requires, is the same split (compute writes positions and tangents and keeps
   the previous positions; the raster and the ray-tracing geometry read them);
-  Frostbite and Decima pre-skin in compute. Unreal budgets the cache's memory
+  Frostbite and Decima pre-skin in compute. Another engine budgets the cache's memory
   and falls back to vertex-shader skinning past it, a second skinning path;
   here every resident instance is in the cache, so there is one path, and the
   lever on memory is a skinned level of detail (open: skeletal meshes load LOD
@@ -518,7 +518,7 @@ normal.
 
 **Culling by distance and angle**: both projections leave out an instance
 whose bounding sphere is past `ray_tracing.culling_radius` (300 m) and spans
-less than `culling_angle` (1 degree) from the eye, as Unreal's ray-tracing
+less than `culling_angle` (1 degree) from the eye, as another engine's ray-tracing
 culling does (`r.RayTracing.Culling.Radius` / `.Angle`); a traced instance
 leaves only past 1.1 times both, so one at a threshold does not flicker. The
 traced instances are tested again when the eye has moved a twentieth of the
@@ -533,8 +533,8 @@ procedural blades and cards and voxel blocks expanded on the GPU each frame
 declares its layers untraced (`untraced_geometry`). Trees and bushes placed as
 meshes are mesh instances, traced like any mesh, their leaves non-opaque
 cut-outs alpha-tested at the ray's footprint (mesh rays' `cut_out_surface`).
-Procedural grass is not traced, as in Unreal (landscape grass is out of its
-ray-tracing scene) and the other engines: its blades are sub-pixel occluders
+Procedural grass is not traced, as in other engines (landscape grass is out of its
+ray-tracing scene) and the another engine: its blades are sub-pixel occluders
 whose shadowing is a contact term: the deferred lighting's screen-space
 contact visibility (`contact_visibility`, half a metre) and the blades' own
 occlusion from their height (`GBUFFER_TAG_OWN_OCCLUSION`); their bounce is the
@@ -627,7 +627,7 @@ ground truth.
 
 ### How others do it
 
-- **Unreal**: a hit runs the material's closest-hit shader from the
+- **Other engines**: a hit runs the material's closest-hit shader from the
   ray-tracing pipeline's shader table, with cheaper variants by ray type
   (ray-tracing material LOD, "simplified" materials for shadow and GI rays,
   `r.RayTracing.*.EnableMaterials`); Lumen lights reflection hits either from
@@ -653,9 +653,9 @@ ground truth.
   instances by an 8-bit instance mask against a ray cull mask (DXR
   `InstanceMask`, Vulkan `mask`), with no other per-instance test before
   any-hit; engines that need more groups than eight bits force candidates
-  to any-hit for the rays that need it (Unreal's per-instance visibility
+  to any-hit for the rays that need it (another engine's per-instance visibility
   for shadow-only and hidden-in-game primitives uses masks first).
-- **G-buffer and hit payload**: Unreal's `FGBufferData` is decoded once
+- **G-buffer and hit payload**: another engine's `FGBufferData` is decoded once
   from the targets and the ray-tracing material payload is encoded and
   decoded to the same struct, so lighting code takes one input; Frostbite
   and Decima pack a surface the same way for their hit lighting.
@@ -1043,11 +1043,12 @@ material's constants) and the projections' texture means are deleted.
 
 **The row and the programs** (`helio-mesh-api`). `RayInstance` lost
 `base_color` and `emissive` (64 to 48 bytes) and names the program its
-material is evaluated by (`program`): an index of the frame's `RayPrograms`,
-a `PayloadContract` (`RAY_PROGRAMS`) both projections publish with the TLAS.
-A program is the drawers' material key without raster flags
-(`RayProgram { template, graph_hash }`); entry 0 is always the table-driven
-evaluation (`RayProgram::TABLE`: the default class, no graph). The engine
+material is evaluated by (`program`): an index of the frame's
+`helio_mats::MaterialPrograms`, a `PayloadContract` (`RAY_PROGRAMS`) both
+projections publish with the TLAS. A program is the drawers' material key
+without raster flags (`MaterialProgram { template, graph_hash }`); entry 0 is
+always the table-driven evaluation (`MaterialProgram::TABLE`: the default
+class, no graph). The engine
 projection reads each instance's resolved row and key through
 `helio_mats::instance::resolved_row` / `resolved_key` (the mirror's CPU
 shadow as an explicit API; it never resolves under the scene lock); the
@@ -1056,8 +1057,12 @@ standalone one from its object rows, and now traces graph materials.
 `mesh_ray_surface` (the pools, triangles, `ray_triangle_tangent`,
 `mesh_ray_normals`) so a pass reading rows alone binds no pool.
 
-**One evaluator, lowered for compute** (`helio-mats`). A hit program is the
-meshes' `HIT_PROGRAM` (`mesh_hit_surface.wgsl`) with the class's template and
+**One evaluator, lowered for compute** (`helio-mats`). Materials evaluated at
+points in compute have one owner, `helio_mats::compute`: the programs and
+their compiles, the sort by program, the material bindings and the indirect
+dispatches. A user gives it a `MaterialKernel` (what a point is, how it names
+its program, what to do with its surface); the ray tracer's is `HIT_KERNEL`.
+A hit program is that kernel (`mesh_hit_surface.wgsl`) with the class's template and
 the graph composed in by `RadiantTemplate::compose`, the drawers' own
 composition, then lowered by `helio_mats::shader::explicit_gradients`: every
 texture read of the evaluator at the gradients the stage sets
@@ -1095,7 +1100,8 @@ is the graph's in GI.
 **Binning** (`helio_pass_mesh_rays::surfaces`). Where the frame's only
 program is the table's (no other present, or none compiled yet) one dispatch
 over the stream's rows shades every meshes hit, the shape of the deleted
-pass. Otherwise three passes bin the hits (`mesh_hit_bins.wgsl`): a count
+pass. Otherwise three passes of `helio_mats::compute` bin the hits
+(`material_bins.wgsl`, the hits read through `mesh_hit_points.wgsl`): a count
 (each hit takes its bin, `remap[program]`, and a rank, from a workgroup-local
 histogram added to the bin once a workgroup, not an atomic a ray), a prefix
 over the bins in one workgroup (an invocation a bin: offsets, indirect
@@ -1107,7 +1113,7 @@ dispatch nothing). This is the wavefront renderers' sort by material (Laine,
 Karras and Aila 2013; Cycles X sorts by shader) and what SER does in
 hardware, as bins: a hit's program is known before shading, the bins are few
 and bounded, so a counting pass beats a radix sort. **Bound and fallback**:
-at most `MAX_HIT_PROGRAMS` (64) bins a frame, bin 0 the table's; a program
+at most `MAX_MATERIAL_BINS` (64) bins a frame, bin 0 the table's; a program
 compiling (`helio_core::compile::Compiling`, started the first frame a row
 names it, never on the frame), one whose graph is not registered yet, one
 that failed, and programs past the bound are evaluated by the table-driven
@@ -1439,7 +1445,7 @@ Open:
 
 **The lights' sampler** (the lights plugin, `helio-pass-light-sampler`,
 registered with `RegisterLightSampler::light_sampler` from the lights'
-feature set). How others choose a light at a point: Unreal's path tracer
+feature set). How others choose a light at a point: another engine's path tracer
 keeps a world-space light grid of per-cell light lists and picks a light in
 the cell by its estimated contribution; RTXDI resamples candidates from a
 world-space grid (ReGIR) or a power-proportional alias table; PBRT-v4 and
@@ -1530,7 +1536,7 @@ two-sided surface turned toward the side a hit sees, as a drawer turns it by
   normals); moving the evaluation must not change it, so it was put back
   (the table below measures each term).
 - **Changed only where it gained energy** (the furnace, below): (1) the
-  grazing reflectance is 0 under 2% F0 (Unreal's `F_Schlick`; F0 0 gained
+  grazing reflectance is 0 under 2% F0 (another engine's `F_Schlick`; F0 0 gained
   4.8% from a grazing specular lobe on a full diffuse one); (2) the diffuse
   lobe is scaled by `1 - bsdf_diffuse_loss`, a bound measured by quadrature
   of this model on what `1 - F(wo.h)` over-counts (1.8% gained at F0 4%,
@@ -2032,7 +2038,7 @@ Read on r2's tree.
 
 ### How others do it
 
-- **Lumen** (UE5; Wright, SIGGRAPH 2021/2022). Lit surfaces live in a
+- **Surface-cache GI** (Wright, SIGGRAPH 2021/2022). Lit surfaces live in a
   surface cache of cards a mesh, final gather through screen probes (an
   octahedral probe each 16 pixels, importance-sampled from last frame's
   lighting, filtered in probe space, interpolated a pixel), a world radiance
@@ -2242,7 +2248,7 @@ representation was. The 1.8 at voxel_craft's sky pixels is that error over
 the part of the sky its camera sees (canopy gaps 20 to 60 degrees up away
 from the sun), with the r2 table's coarser sun columns.
 
-How others give a ray the sky: Unreal's Lumen and path tracer take the
+How others give a ray the sky: a shipping surface-cache GI and path tracer take the
 sky light's cubemap, captured from one point (the camera, or a placed
 capture) each frame or on demand; Hillaire 2020's sky-view LUT is the sky
 from the camera only; Bruneton and Neyret 2008 (and Bruneton 2017) keep a
@@ -2734,7 +2740,7 @@ the input's confidence (`IN_DIFF_CONFIDENCE`) scaling accumulated frames;
 ReBLUR (NRD) is a blur whose radius follows the hit distance and the
 accumulated frames, with the same confidence input; both have an SH mode
 (luminance first-order harmonics plus YCoCg chroma, resolved by the pixel's
-normal) for signals traced below full resolution. UE5's Lumen screen-probe
+normal) for signals traced below full resolution. Surface-cache GI screen-probe
 gather filters in probe space and then temporally, and its denoisers
 (`ScreenSpaceDenoise`) are per signal and private. Ours: the producer's
 confidence plays A-SVGF's gradients and NRD's confidence input (the
@@ -3765,13 +3771,13 @@ denoiser moves more and is the denoiser's (below).
 
 **Against the others** (section 5, "How others do it"):
 
-- **Lumen's final gather** (UE5): an octahedral screen probe each 16x16
+- **Surface-cache GI final gather**: an octahedral screen probe each 16x16
   pixels (8x8 directions, importance-sampled from last frame's lighting and
   the BRDF), filtered in probe space, interpolated to pixels, plus a
   full-resolution short-range AO / bent normal within the probe spacing;
   hits lit from the surface cache (cards) or the world radiance cache.
-  Published cost (Wright, "Lumen: Real-time Global Illumination in Unreal
-  Engine 5", SIGGRAPH 2022): the screen-probe gather about 2 ms at 1080p
+  Published cost (Wright, "Real-time Global Illumination",
+  SIGGRAPH 2022): the screen-probe gather about 2 ms at 1080p
   on a PS5/RTX 2080-class GPU, "High" scalability. Ours keeps the same
   ray budget a pixel at `pixels_16` (one ray a 4x4 block, as one probe
   texel a 16x16 tile's 64 rays) but as reservoirs a traced pixel, whose
@@ -4112,10 +4118,10 @@ changes is r2 as merged: the r2 executables are its baselines).
   0.078 without). 64 bins: 2.69 ms; 8 bins (20,000 hits each): 0.53 ms. One
   pipeline for all 64 bins costs the same as 64 pipelines: the programs are
   not the cost, the serialisation is.
-- *How others do it.* Wavefront renderers and UE5's Nanite compute
+- *How others do it.* Wavefront renderers and virtualized-geometry compute
   materials dispatch a bin a material back to back with no barrier between
   them (D3D12 and Vulkan let an application omit the UAV barrier between
-  independent dispatches: `BeginUAVOverlap` in Unreal's RHI, `SkipBarrier`
+  independent dispatches: `BeginUAVOverlap` in another engine's RHI, `SkipBarrier`
   UAVs in RDG). The other way, one kernel switching on the program
   (Falcor), puts every present program's code and the widest program's
   registers in one module, recompiled whenever the set of programs
@@ -4272,7 +4278,7 @@ frame, so builds shoot the same frames; screenshots are read back without
 waiting for the GPU (a frame that waited for its read let the asynchronous
 parts finish first), and the tour draws no reach outline.
 
-How others light a dense canopy stably: Unreal's foliage takes its sun from
+How others light a dense canopy stably: another engine's foliage takes its sun from
 virtual shadow maps (a depth page per texel at the pixel's footprint, SMRT
 rays over them for soft shadows) plus screen-space contact shadows, and
 light through leaves from the subsurface or two-sided foliage profile (the
@@ -5993,7 +5999,7 @@ nothing.
 
 ### How others do it
 
-- **Lumen reflections** (UE5): rays from a GGX lobe below a roughness limit,
+- **Surface-cache GI reflections**: rays from a GGX lobe below a roughness limit,
   hits lit from the surface cache or at the hit, a spatial reuse and a
   temporal resolve; rougher surfaces reuse the diffuse gather. Its cost is
   the trace and the hit's material; its limit the cache's resolution.
@@ -6134,7 +6140,7 @@ verdict nobody has to argue about.
 
 ### How others do it
 
-- **Unreal's automation framework** (screenshot comparison tests,
+- **Another engine's automation framework** (screenshot comparison tests,
   `FAutomationScreenshotOptions`, the Screenshot Comparison tool): a test
   places a camera in a map and takes a screenshot; ground truth is stored per
   platform and per RHI (`<Project>/Test/Screenshots/<Platform>/...`), compared
@@ -6626,3 +6632,88 @@ plugin's `regression/refs/` diff (`expect.toml`, the PNGs) goes into the same
 pull request with the reason in its description. A tolerance is never
 widened by hand. A phase that adds a technique adds the case that would catch
 its fault (Pulsar `.agents/RENDER_REGRESSION.md`, "Add a case").
+
+## 7. Ambient occlusion: the screen-space term of the indirect light
+
+The indirect diffuse (GI probes, a per-pixel gather, a bake) resolves occlusion
+from `lighting::indirect_occlusion::distance` outward; nearer than that a
+surface's creases, contacts and clumps were lit by nothing that knew about
+them (a probe grid blurs what lies within two of its spacings). The frame
+now has the missing term: `helio-pass-gtao` writes
+`lighting::indirect_occlusion::TEXTURE` (internal resolution, `Rgba8Unorm`:
+the cosine-weighted visibility of the hemisphere and its bent normal) at
+`Slot::LightingInputs`, and the deferred lighting multiplies the indirect
+diffuse by the multi-bounce visibility and the indirect specular by the
+specular occlusion the same texel gives (`shaders/indirect_occlusion.wgsl`,
+the frame's snippet: one owner for the decode and for both formulas).
+
+### How others do it
+
+- Horizon-based ambient occlusion with the cosine-weighted closed form and
+  the bent normal: Jimenez, Wu, Pesce and Jarabo 2016, "Practical Real-Time
+  Strategies for Accurate Indirect Occlusion" (GTAO). Cost: a depth search per
+  pixel (here half resolution, 2 slices of 6 steps a side at Medium); it
+  finds only what the depth buffer shows (a surface behind another is lost).
+- The multi-bounce fit from the albedo (the same paper's eq. 10) and the
+  cone-cone specular occlusion (its specular section): applied where the
+  albedo and roughness are, in the lighting.
+- Spatiotemporal noise and accumulation: interleaved gradient noise (Jimenez
+  2014) rotated per frame, history through the frame's reprojection.
+- Thin occluders: XeGTAO's compensation (a horizon that drops behind a sample
+  falls back toward it).
+
+### The design
+
+- The pass is a Helio feature (`GtaoFeature`, node `ambient_occlusion`,
+  `Slot::LightingInputs`): it reads depth and normals of the G-buffer, so it
+  has no kind in it. Whatever drew a surface (classic meshes, virtual
+  geometry, impostors, foliage) wrote the depth and normal this reads; a
+  surface that has an occlusion of its own (`gbuffer_own_occlusion`: a meadow,
+  a traced terrain) gets none.
+- Half resolution trace, folded into a per-view history through
+  `history::REPROJECTION` (the history's depth and slope tolerances decide
+  which texels held the surface), then a bilateral resolve (a 3x3 of texels
+  stopped by depth and normal) at the internal resolution. The history
+  ping-pongs per view; `settling_frames` is the history length.
+- No occluder darkens a surface twice: the radius is capped by
+  `indirect_occlusion::distance`; GI's per-pixel gather (millimetres) removes
+  the pass.
+- Thin surfaces: a two-sided receiver (`SURFACE_FLAG_TWO_SIDED`) takes the
+  normal that faces the eye, half the occlusion, and a stronger thin-occluder
+  fall-back, so leaf cards are not darkened by the cards of their own crown.
+- Settings: `helio_settings::AMBIENT_OCCLUSION` (quality, radius, intensity),
+  read through `RendererConfig::with_ambient_occlusion`.
+
+### What scales with what
+
+Trace `P / 4 x slices x steps x 2` depth reads; resolve `P x 9` texel reads;
+memory 12 bytes a texel of half resolution (twice) plus 4 bytes a pixel.
+Nothing scales with objects, lights or world size.
+
+### Not wired
+
+The HLFS lighting model keeps its own ambient and does not read the texture
+yet; the pass is built only for the deferred model.
+
+## 8. Lighting realism against Cycles (night 2026-12-06)
+
+A repeatable A/B (Pulsar `tools13`, outside the repository): Blender Cycles on the same glTF, camera, sun
+direction and intensity, exposure and AgX view, against the harness frame, region by region. Calibration: Cycles'
+sun lamp is the level's lux times the sun's atmospheric transmittance (the sun-lit floor matches to 0.98-1.00 in
+every camera), and the sky strength is set so the sky's own radiance matches the engine's sky pass (the sky model is
+not what is measured).
+
+Finding: the median and every lit region matched; the darkest tenth of the frame was 2-5x too bright and
+spatially flat. Cause: the aerial-perspective fade near the eye. The volume's slices hold values at their centres
+and the first is tens of metres out; the composite faded it in with a share linear in the slice index, which is 0.5 at
+the eye itself, so every surface within the first slice took half of that slice's in-scattered light: a constant,
+blue, albedo-independent haze (0.29, 0.58, 1.37)e-3 on everything, shade included (it showed as the "direct" view's
+whole value in shade). In-scatter grows with distance and slices are quadratic in distance, so the share is the
+squared index distance to the eye (`aerial_near_fade` in `frame_sky.wgsl`, used by the composite and the cloud
+trace). No pass, no cost (Atmosphere 0.25 ms before and after).
+
+Result (nave/colonnade/atrium, 4090): darkest-quarter cells' ratio to Cycles 5.2 / 2.5 / 2.1 -> 2.5 / 1.2 / 1.1;
+display-space range of cell luminance (p90/p10, EV +4) 6.5 / 5.3 -> 7.7 / 6.4 stops (Cycles 10.4 / 8.0).
+Left: the project's `gi.quality = probes` leaves the deepest places 2-5x bright (probe leakage), `pixels_16` (the
+plugin default) is within 1.2-2.7x for +1.2 ms; the default post local exposure (shadow contrast 0.7) lifts
+shadows and costs about 2 stops of range (0.5: 3.3 stops).

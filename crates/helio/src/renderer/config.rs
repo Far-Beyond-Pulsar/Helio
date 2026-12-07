@@ -362,6 +362,10 @@ pub struct RendererConfig {
 }
 
 impl RendererConfig {
+    /// The render scale without temporal super resolution unless the host
+    /// chooses one.
+    pub const DEFAULT_RENDER_SCALE: f32 = 0.75;
+
     pub fn new(width: u32, height: u32, surface_format: wgpu::TextureFormat) -> Self {
         Self {
             width: width.max(1),
@@ -369,7 +373,7 @@ impl RendererConfig {
             surface_format,
             background_color: [0.0, 0.0, 0.0, 1.0],
             debug_mode: 0,
-            render_scale: 0.75,
+            render_scale: Self::DEFAULT_RENDER_SCALE,
             perf_overlay_mode: PerfOverlayMode::Disabled,
             enable_ssr: false,
             features: helio_feature_api::FeatureSettings::new(),

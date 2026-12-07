@@ -123,6 +123,14 @@ pub fn create_render_pipeline(
         cache: descriptor.cache.or(cache.as_deref()),
         ..descriptor
     };
+    // TEST (Adreno link failure on Android): name each compile; not for commit.
+    log::info!(
+        target: "helio::pipeline",
+        "compiling render pipeline `{}` vs={:?} fs={:?}",
+        descriptor.label.unwrap_or("unlabelled"),
+        descriptor.vertex.entry_point,
+        descriptor.fragment.as_ref().and_then(|f| f.entry_point),
+    );
     let started = std::time::Instant::now();
     let pipeline = device.create_render_pipeline(&descriptor);
     let took = started.elapsed();
@@ -146,6 +154,13 @@ pub fn create_compute_pipeline(
         cache: descriptor.cache.or(cache.as_deref()),
         ..descriptor
     };
+    // TEST (Adreno link failure on Android): name each compile; not for commit.
+    log::info!(
+        target: "helio::pipeline",
+        "compiling compute pipeline `{}` entry={:?}",
+        descriptor.label.unwrap_or("unlabelled"),
+        descriptor.entry_point,
+    );
     let started = std::time::Instant::now();
     let pipeline = device.create_compute_pipeline(&descriptor);
     let took = started.elapsed();

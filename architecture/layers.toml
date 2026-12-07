@@ -101,6 +101,8 @@ helio-pass-selection-outline = { layer = "feature", group = "debug" }
 helio-pass-reference = { layer = "feature", group = "reference" }
 # The frame's denoiser (helio_frame_api::denoise) over frame contracts alone.
 helio-pass-denoise = { layer = "feature", group = "denoise" }
+# Ground-truth ambient occlusion: the frame's indirect occlusion (helio_frame_api::lighting::indirect_occlusion) from the G-buffer's depth and normals.
+helio-pass-gtao = { layer = "feature", group = "occlusion" }
 
 # renderer
 helio = { layer = "renderer" }

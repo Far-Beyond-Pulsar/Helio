@@ -117,7 +117,7 @@ pub struct Group {
 /// Helio's own groups, in the order a UI lists them. Features of object
 /// kinds Helio does not know describe their own (a voxel world's
 /// residency), and the engines that load them list them too.
-pub static GROUPS: &[&Group] = &[&RENDERER];
+pub static GROUPS: &[&Group] = &[&RENDERER, &AMBIENT_OCCLUSION];
 
 impl Group {
     pub fn setting(&self, key: &str) -> Option<&'static Setting> {
@@ -273,13 +273,18 @@ impl Resolved {
     /// Whether the values a rebuild reads are the same in both: if not, the
     /// host rebuilds the renderer for `self`.
     pub fn same_graph(&self, other: &Resolved) -> bool {
-        std::ptr::eq(self.group, other.group)
-            && self
-                .group
-                .settings
-                .iter()
-                .zip(self.values.iter().zip(&other.values))
-                .all(|(s, (a, b))| s.applies == Applies::Live || a == b)
+        std::ptr::eq(self.group, other.group) && self.rebuild_changes(other).next().is_none()
+    }
+
+    /// The keys of the settings that differ and rebuild the renderer
+    /// ([`Applies::Rebuild`]): what a host names when it says why it rebuilt.
+    pub fn rebuild_changes<'a>(&'a self, other: &'a Resolved) -> impl Iterator<Item = &'static str> + 'a {
+        self.group
+            .settings
+            .iter()
+            .zip(self.values.iter().zip(&other.values))
+            .filter(|(s, (a, b))| s.applies == Applies::Rebuild && a != b)
+            .map(|(s, _)| s.key)
     }
 }
 
@@ -484,6 +489,49 @@ pub static RENDERER: Group = Group {
     ],
 };
 
+/// Ambient occlusion: the screen-space term that darkens the indirect light
+/// of creases, contacts and clumps finer than the indirect diffuse resolves
+/// (`helio-pass-gtao`).
+pub static AMBIENT_OCCLUSION: Group = Group {
+    key: "ambient_occlusion",
+    title: "Ambient Occlusion",
+    description: "Screen-space occlusion of the indirect light (horizon-based, at half resolution)",
+    settings: &[
+        pick(
+            "quality",
+            "Quality",
+            "Quality",
+            &[
+                choice("off", "Off"),
+                choice("low", "Low"),
+                choice("medium", "Medium"),
+                choice("high", "High"),
+                choice("ultra", "Ultra"),
+            ],
+            "medium",
+            "Slices and steps of the horizon search a frame: 1x4, 2x6, 3x8 or 4x12 (the temporal \
+             filter accumulates the rest). Off builds no pass",
+        ),
+        number(
+            "radius",
+            "Radius",
+            "Quality",
+            (0.1, 4.0, 0.05),
+            0.5,
+            "How far from a surface (metres) a surface occludes it. Capped by what the indirect \
+             diffuse already resolves, so no occluder darkens a surface twice",
+        ),
+        number(
+            "intensity",
+            "Intensity",
+            "Quality",
+            (0.0, 2.0, 0.05),
+            1.0,
+            "The exponent of the visibility: 1 is the horizon integral as it is, 0 none, more darker",
+        ),
+    ],
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,5 +638,17 @@ mod tests {
         let c = RENDERER.resolve(|key| (key == "planar_reflections").then_some(Value::Bool(true)));
         assert!(a.same_graph(&b));
         assert!(!a.same_graph(&c));
+    }
+
+    #[test]
+    fn a_rebuild_names_the_settings_that_caused_it() {
+        let a = RENDERER.defaults();
+        let both = RENDERER.resolve(|key| match key {
+            "render_scale" => Some(Value::Number(0.5)),
+            "planar_reflections" => Some(Value::Bool(true)),
+            _ => None,
+        });
+        assert_eq!(a.rebuild_changes(&both).collect::<Vec<_>>(), ["planar_reflections"]);
+        assert_eq!(a.rebuild_changes(&a).count(), 0);
     }
 }

@@ -35,6 +35,7 @@ pub fn default_features() -> FeatureSet {
     FeatureSet::new()
         .with(helio_spine::SpineFeature)
         .with(helio_pass_ssr::SsrFeature)
+        .with(helio_pass_gtao::GtaoFeature)
         .with(helio_pass_planar_reflection::PlanarReflectionFeature)
         .with(helio_pass_fxaa::FxaaFeature)
         .with(helio_pass_buffer_view::BufferViewFeature)
@@ -215,6 +216,7 @@ impl Feature for RendererNodes {
                     Ok(())
                 },
             )
+            .editor_only()
             .drawer(Phase::Overlay, 40),
         );
 

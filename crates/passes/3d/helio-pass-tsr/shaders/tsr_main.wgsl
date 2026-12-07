@@ -42,7 +42,7 @@
 //      static offset between input and history is not a change), against
 //      the measured spread of that difference:
 //      - fine: this frame and history low-passed at the same sample
-//        positions (UE5 TSR compares low-passed input and history);
+//        positions (Karis-style TSR compares low-passed input and history);
 //      - coarse: the mean log luminance of the 4x4 input texels, FSR 2's
 //        shading-change luma, which aliasing on wires and fine texture
 //        barely moves, so a light switching there is still seen. A shading
@@ -57,13 +57,13 @@
 //        aliasing on texel-sized detail and stochastic per-frame lighting
 //        (rotating shadow and sky samples) make single frames disagree with
 //        the converged value far beyond the frame's neighbourhood; history
-//        may oscillate within what the pixel is known to do (UE5 TSR's
+//        may oscillate within what the pixel is known to do (Karis-style TSR's
 //        flicker amplitude and FSR 2's luma instability serve the same end).
 //        Real changes still reject: step 5 forgets the variance first;
 //      - with a stochastic-shading mask (lib.rs STOCHASTIC_MASK), the
 //        neighbourhood's whole range (FSR 2's box on still pixels).
 //      How far outside history was scales its weight down (1/k^2), keeping
-//      at least two samples' worth of the clipped value (UE5 TSR).
+//      at least two samples' worth of the clipped value (Karis-style TSR).
 //   7. Thin features (FSR 2 locks): a ridge seen in the input locks the
 //      pixel for a short lifetime, during which the clip yields to history,
 //      so a sub-pixel wire the jitter missed this frame is not clipped away.
@@ -79,7 +79,7 @@
 //   8. Accumulate as a weighted running mean: history weight vs this frame's
 //      kernel weight, capped at MAX_HISTORY_WEIGHT while still and toward
 //      MOVING_HISTORY_WEIGHT at a pixel per frame of motion, so repeated
-//      reprojection does not blur (UE5 TSR, FSR 2). Blending happens in a
+//      reprojection does not blur (Karis-style TSR, FSR 2). Blending happens in a
 //      reversible max-channel tonemap, so a single bright sample cannot
 //      dominate (Karis).
 // Sharpen: RCAS on the accumulated history. History itself stays
@@ -91,7 +91,7 @@
 //     ffx_fsr2_accumulate.h, _upsample.h, _depth_clip.h,
 //     _postprocess_lock_status.h — dilation, weight accumulation, box scale
 //     on still pixels, luma instability, locks, shading change, RCAS
-//   UE5 TSR — https://dev.epicgames.com/documentation/en-us/unreal-engine/temporal-super-resolution-in-unreal-engine
+//   Karis, "High Quality Temporal Supersampling" (SIGGRAPH 2014, Advances in Real-Time Rendering) and the shipped TSR in large engines
 //     (low-passed shading rejection, flicker detection, rejection keeping
 //     two samples, sample count limited by velocity)
 //   Salvi, "An Excursion in Temporal Supersampling" (GDC 2016): variance clipping
@@ -114,10 +114,10 @@ const KERNEL_SIGMA: f32 = 0.4;
 // and integrate proportionally more of them. Change detection, not this
 // cap, bounds how long stale history survives.
 const MAX_HISTORY_WEIGHT: f32 = 64.0;
-// The cap at a pixel per frame of motion and beyond (UE5 TSR's 4 samples).
+// The cap at a pixel per frame of motion and beyond (Karis-style TSR's 4 samples).
 const MOVING_HISTORY_WEIGHT: f32 = 4.0;
 // What the box rejects keeps at least this much weight (of its clipped
-// value): UE5 TSR's total shading rejection keeps about two samples.
+// value): Karis-style TSR's total shading rejection keeps about two samples.
 const REJECTED_HISTORY_WEIGHT: f32 = 2.0;
 // Rectification box half-size in standard deviations of the neighbourhood...
 const VARIANCE_CLIP_GAMMA: f32 = 1.0;

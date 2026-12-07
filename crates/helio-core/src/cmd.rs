@@ -312,7 +312,7 @@ impl<'a> ComputeCmds<'a> {
     /// validated together (the wgpu fork's `ComputePass::begin_overlap`). The
     /// caller states that no dispatch of the span reads what another of it
     /// writes (disjoint rows: the binned material passes' bins). This is
-    /// D3D12's and Vulkan's omitted UAV barrier (Unreal's `BeginUAVOverlap`,
+    /// D3D12's and Vulkan's omitted UAV barrier (another engine's `BeginUAVOverlap`,
     /// RDG's `SkipBarrier`); a backend without it keeps its barriers.
     pub fn begin_overlap(&mut self) {
         compute!(self, |p| p.begin_overlap())

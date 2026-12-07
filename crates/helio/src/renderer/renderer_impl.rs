@@ -74,7 +74,11 @@ pub struct Renderer {
     pub(crate) depth_view: wgpu::TextureView,
     pub(crate) output_width: u32,
     pub(crate) output_height: u32,
+    /// The scale frames render at ([`Renderer::render_scale`]).
     pub(crate) render_scale: f32,
+    /// The host's scale for frames without temporal super resolution
+    /// ([`Renderer::set_render_scale`]).
+    pub(crate) host_render_scale: f32,
     pub(crate) full_res_depth_texture: Option<wgpu::Texture>,
     pub(crate) full_res_depth_view: Option<wgpu::TextureView>,
     pub(crate) surface_format: wgpu::TextureFormat,

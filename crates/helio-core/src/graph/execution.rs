@@ -1257,8 +1257,12 @@ impl RenderGraph {
 
     /// Propagate a renderer-wide debug mode change to every pass.
     pub fn set_debug_mode(&mut self, mode: u32) {
+        let unlit = self
+            .all_passes()
+            .any(|(_, pass)| pass.debug_view_unlit(mode));
         for pass in self.all_passes_mut() {
             pass.set_debug_mode(mode);
+            pass.set_unlit_debug_view(unlit);
         }
     }
 

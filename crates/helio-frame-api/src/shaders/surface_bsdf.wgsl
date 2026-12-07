@@ -47,7 +47,7 @@
 //
 // 1. **Grazing reflectance**: Schlick's grazing reflectance is 1 for any
 //    real material and none for a reflectance under 2% (`bsdf_fresnel`;
-//    Unreal's `F_Schlick`). The old model gave an F0-0 surface a grazing
+//    another engine's `F_Schlick`). The old model gave an F0-0 surface a grazing
 //    specular lobe on top of its full diffuse one: 4.8% gained.
 // 2. **The diffuse lobe's share**: `1 - F(wo.h)` leaves the diffuse lobe
 //    more than the specular one takes at grazing views of mid-rough
@@ -271,7 +271,13 @@ fn bsdf_eval_prepared(p: BsdfPrepared, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32
     let cos_o = max(dot(n, wo), 0.0);
     let h = normalize(wo + wi);
     let f = bsdf_fresnel(max(dot(h, wo), 0.0), s.specular_f0);
-    let specular = bsdf_specular(p, cos_o, cos_i, h, f);
+    var specular = bsdf_specular(p, cos_o, cos_i, h, f);
+    if (s.flags & SURFACE_FLAG_ANISOTROPIC) == 0u {
+        // The energy a rough lobe loses to single scattering, given back
+        // (Fdez-Aguera; the same factor as `bsdf_environment_lobe`'s).
+        let split = bsdf_environment_split_sum(cos_o, s.roughness);
+        specular = specular * (vec3<f32>(1.0) + s.specular_f0 * (1.0 / max(split.x + split.y, 0.05) - 1.0));
+    }
     let left = (1.0 - f) * (1.0 - s.metallic) * (1.0 - bsdf_diffuse_loss(s, cos_o));
     if (s.flags & SURFACE_FLAG_SUBSURFACE) != 0u {
         // Fix 3: the wrapped lobe normalised over the hemisphere it lights,
@@ -393,6 +399,20 @@ fn bsdf_environment_split_sum(cos_o: f32, roughness: f32) -> vec2<f32> {
     let r = roughness * c0 + c1;
     let a004 = min(r.x * r.x, exp2(-9.28 * cos_o)) * r.x + r.y;
     return vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+}
+
+// The specular lobe's total reflectance for light arriving along it: the split
+// sum plus the energy a rough microfacet surface loses to single scattering
+// and gets back from light bouncing between facets (Fdez-Aguera's
+// multiple-scattering compensation). Without it a rough metal is darker and
+// less saturated than a multiple-scattering GGX reference (Blender's
+// default); a smooth one is unchanged.
+fn bsdf_environment_lobe(cos_o: f32, roughness: f32, f0: vec3<f32>) -> vec3<f32> {
+    let split = bsdf_environment_split_sum(cos_o, roughness);
+    let single = f0 * split.x + split.y;
+    let ems = max(1.0 - (split.x + split.y), 0.0);
+    let f_avg = f0 + (vec3<f32>(1.0) - f0) / 21.0;
+    return single + single * f_avg * ems / (vec3<f32>(1.0) - f_avg * ems);
 }
 
 // Schlick's Fresnel averaged over a rough lobe (for an environment's

@@ -23,7 +23,7 @@ pub const EMISSIVE: &str = "gbuffer_emissive";
 ///
 /// The G-buffer is at WebGPU's limit of eight colour targets, so a feature's
 /// per-pixel extension shares this channel under a declared owner rather
-/// than adding a target (Unreal packs its shading models' data into shared
+/// than adding a target (Another engine packs its shading models' data into shared
 /// custom-data channels the same way).
 pub const SURFACE: &str = "gbuffer_surface";
 
@@ -80,6 +80,14 @@ pub const OUTPUT_MARKER: &str = "//!use gbuffer_output";
 /// `gbuffer_depth_output` fill them from a `SurfaceData`.
 pub const OUTPUT_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!(OUTPUT_MARKER, "shaders/gbuffer_output.wgsl");
+
+/// Marker opting a shader into [`MOTION_SNIPPET`].
+pub const MOTION_MARKER: &str = "//!use frame_motion";
+/// `gbuffer_motion` (`shaders/gbuffer_motion.wgsl`, with the prelude): the
+/// [`VELOCITY`] encoding of a rasterised or marched surface point, so every
+/// drawer of the target encodes it alike.
+pub const MOTION_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!(MOTION_MARKER, "shaders/gbuffer_motion.wgsl");
 
 /// Marker opting a shader into [`SURFACE_SNIPPET`].
 pub const SURFACE_MARKER: &str = "//!use frame_surface";

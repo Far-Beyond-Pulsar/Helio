@@ -108,7 +108,7 @@ pub enum TsrQuality {
     /// 0.67× internal resolution: suitable for mid-range GPUs.
     Balanced,
 
-    /// 0.75× internal resolution, matching UE5 TSR "Quality". **Default.**
+    /// 0.75× internal resolution, matching Karis-style TSR "Quality". **Default.**
     #[default]
     Quality,
 

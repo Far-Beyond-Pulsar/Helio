@@ -39,7 +39,7 @@ pub fn clipped(env: &BuildEnv<'_>) -> bool {
 
 /// The WGSL override constant a drawer's shader gates its clip test on:
 /// `override HELIO_VIEW_CLIP: bool = false;` and
-/// `if HELIO_VIEW_CLIP && helio_view_clipped(camera, world_pos) { discard; }`.
+/// `if HELIO_VIEW_CLIP && helio_view_clipped(camera.view_info.y, camera.clip_plane, world_pos) { discard; }`.
 pub const CLIP_CONSTANT: &str = "HELIO_VIEW_CLIP";
 
 #[cfg(test)]

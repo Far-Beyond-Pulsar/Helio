@@ -332,14 +332,18 @@ The editor's selection outline is a draw phase, so the frame names no kind
   through `helio_mesh_api::STATIC_OBJECT_OWNERS`, written by the scene join
   with the rows' structure. A selection change touches one row per object and
   no join or batch work.
-- **Editor only.** Every pass of it is gated on `RenderPass::set_editor_mode`.
+- **Editor only.** Every pass of it is gated on `RenderPass::set_editor_mode`, and its
+  nodes are `NodeDescriptor::editor_only` (every node of an editor-only phase,
+  `Phase::editor_only`, is), so a graph shipped in a game leaves them out
+  (`helio_graph_asset::without_editor_only`). So do other editor overlays: the editor
+  grid, the portal openings and a host's own (Pulsar's VR overlay).
 
-This is Unreal's custom-depth outline. The difference is that the mask is
+This is another engine's custom-depth outline. The difference is that the mask is
 filled through a phase rather than by a per-primitive flag the renderer reads.
 
 ### Why this shape
 
-- **Unreal** layers RHI → RenderCore (RDG) → Renderer; game-side components
+- **Other engines** layers RHI → RenderCore (RDG) → Renderer; game-side components
   hand the renderer *scene proxies*, plugins hook in through
   `SceneViewExtension`. Its weakness is the monolithic deferred renderer
   every feature edits; that is our `helio-default-passes` today.
@@ -350,7 +354,7 @@ filled through a phase rather than by a per-primitive flag the renderer reads.
   render plugins with graph nodes. Right split of components vs rendering,
   but no layer rules, so render plugins import each other's internals.
 
-Ours takes the Unreal/Bevy split (components are the engine's, the renderer
+Ours takes the other engines/Bevy split (components are the engine's, the renderer
 consumes derived data) with the Frostbite/SRP unit (features own passes),
 and drops the extract step: SceneDB already mirrors rows to the GPU, so the
 contract is a buffer key and a row ABI. Cost scales with the number of

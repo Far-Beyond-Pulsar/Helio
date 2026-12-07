@@ -6,6 +6,7 @@
 //! |---|---|---|---|
 //! | [`INDIRECT_DIFFUSE`] | buffer, 2 words a pixel | GI (its pixels' gather, or its probes' resolve), then a bake's lightmaps | sky/ambient only |
 //! | [`indirect_occlusion`] | metres, offered at build | GI (its pixels' rays' start off a surface; its probes: twice their spacing) | none: a kind keeps its own reach |
+//! | [`indirect_occlusion::TEXTURE`] | rgba8 texture, internal res: visibility and bent normal | the ambient occlusion pass (`helio-pass-gtao`) | unoccluded |
 //! | [`INDIRECT_SPECULAR_LAYERS`] | rgba16f textures, straight alpha, any resolution | SSR (half res), planar reflections | no layer |
 //! | [`ENVIRONMENT_PROBES`] + [`ENVIRONMENT_CUBES`] | probe rows + cube array | reflection captures, bake | sky cube only |
 //! | [`SUN_VISIBILITY`] / [`DIRECTIONAL_VISIBILITY`] | rgba16f, full res | clouds / terrain | fully visible |
@@ -283,7 +284,33 @@ pub const INDIRECT_DIFFUSE: &str = "indirect_diffuse";
 pub mod indirect_occlusion {
     use std::sync::Arc;
 
+    use helio_core::graph::ResourceFormat;
     use helio_feature_api::{BuildEnv, FeatureRegistrar};
+
+    /// What a screen-space term adds for the occlusion nearer than
+    /// [`distance`] (the module docs): a texture at the internal resolution,
+    /// published at [`crate::Slot::LightingInputs`] by the ambient
+    /// occlusion pass, that a lighting model multiplies the indirect diffuse
+    /// and the indirect specular by (`shaders/indirect_occlusion.wgsl`:
+    /// `r` the cosine-weighted visibility of the hemisphere, `gb` the bent
+    /// normal, octahedral). A reader declares the read optional and binds a
+    /// stand-in that reads as nothing occluded
+    /// (`indirect_occlusion_none`) where no pass wrote it. It never holds
+    /// a surface whose occlusion is its own (`gbuffer_own_occlusion`).
+    pub const TEXTURE: &str = "indirect_occlusion";
+    pub const FORMAT: ResourceFormat = ResourceFormat::Rgba8Unorm;
+
+    /// Marker opting a shader into [`SNIPPET`].
+    pub const MARKER: &str = "//!use frame_indirect_occlusion";
+    /// How a [`TEXTURE`] texel is written and read
+    /// (`shaders/indirect_occlusion.wgsl`): `indirect_occlusion_texel` and
+    /// `indirect_occlusion_decode`, the multi-bounce diffuse visibility
+    /// (`indirect_occlusion_diffuse`, Jimenez et al. 2016) and the specular
+    /// occlusion from the visibility, the bent normal and the roughness
+    /// (`indirect_specular_occlusion`: the cone-cone intersection of the
+    /// same paper).
+    pub const SNIPPET: helio_core::shader::ShaderSnippet =
+        helio_core::wgsl_snippet!(MARKER, "shaders/indirect_occlusion.wgsl");
 
     /// What a publisher offers: the distance (metres) at which its indirect
     /// diffuse resolves occlusion in the graph being built, or `None` where

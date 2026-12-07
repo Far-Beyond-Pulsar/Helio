@@ -6,7 +6,7 @@
 //! whose chosen model is not registered gets the spine's `unlit` model, which
 //! draws this pass, so an
 //! engine without the lights still shows its surfaces: the right failure,
-//! as Bevy's `StandardMaterial::unlit` and Unreal's unlit view mode show
+//! as Bevy's `StandardMaterial::unlit` and another engine's unlit view mode show
 //! surfaces without any light. Covered pixels only; the background stays.
 
 use helio_core::graph::ResourceBuilder;

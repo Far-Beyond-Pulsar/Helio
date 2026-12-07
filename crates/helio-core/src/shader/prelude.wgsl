@@ -60,10 +60,12 @@ const HELIO_VIEW_CLIPPED: u32 = 2u;
 
 /// Whether `world_pos` (frame space) is clipped away by the view's plane.
 /// Drawers call it in pipelines built for a clipped view and discard; the
-/// primary view's pipelines never pay for it.
-fn helio_view_clipped(camera: Camera, world_pos: vec3<f32>) -> bool {
-    return (camera.view_info.y & HELIO_VIEW_CLIPPED) != 0u
-        && dot(camera.clip_plane.xyz, world_pos) + camera.clip_plane.w < 0.0;
+/// primary view's pipelines never pay for it. `view_flags` and `clip_plane`
+/// are the camera's `view_info.y` and `clip_plane`: a function taking the
+/// whole `Camera` by value fails to link on Adreno drivers.
+fn helio_view_clipped(view_flags: u32, clip_plane: vec4<f32>, world_pos: vec3<f32>) -> bool {
+    return (view_flags & HELIO_VIEW_CLIPPED) != 0u
+        && dot(clip_plane.xyz, world_pos) + clip_plane.w < 0.0;
 }
 
 // ── Screen space ────────────────────────────────────────────────────────────

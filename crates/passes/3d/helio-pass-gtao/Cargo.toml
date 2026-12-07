@@ -1,0 +1,19 @@
+[package]
+name = "helio-pass-gtao"
+version = "0.1.0"
+edition = "2021"
+description = "Helio render pass: ground-truth ambient occlusion (horizon-based, half resolution, temporal and bilateral filter)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+helio-frame-api = { path = "../../../helio-frame-api" }
+helio-feature-api = { path = "../../../helio-feature-api" }
+helio-settings = { workspace = true }
+helio-core = { workspace = true }
+log = { workspace = true }
+wgpu = { workspace = true }
+glam = { workspace = true }
+bytemuck = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }

@@ -41,6 +41,12 @@ impl TsrSetting {
 }
 
 impl RendererConfig {
+    /// The config with a host's [`helio_settings::AMBIENT_OCCLUSION`] values: the quality, reach and
+    /// strength of the screen-space occlusion of the indirect light.
+    pub fn with_ambient_occlusion(self, settings: &Resolved) -> Self {
+        self.with_feature(helio_pass_gtao::AoSettings::from_settings(settings))
+    }
+
     /// The config with a host's [`helio_settings::RENDERER`] values. The
     /// temporal preset is the host's to resolve ([`TsrSetting`]): this sets
     /// the render scale it uses while TSR is off.

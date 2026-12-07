@@ -173,12 +173,12 @@ const _: () = assert!(std::mem::size_of::<GpuPostProcessUniforms>() == 368);
 const _: () = assert!(std::mem::size_of::<GpuPostProcessUniforms>() % 16 == 0);
 
 // ── Defaults ───────────────────────────────────────────────────────────────────
-
-/// Default local exposure: bright regions keep most of their contrast, shade
-/// is lifted toward middle grey (a region 4 EV under it by 2 EV), and
-/// texture within a region keeps its contrast.
-pub const LOCAL_EXPOSURE_HIGHLIGHT_CONTRAST: f32 = 0.85;
-pub const LOCAL_EXPOSURE_SHADOW_CONTRAST: f32 = 0.5;
+/// Default local exposure: bright regions keep all of their contrast, shade
+/// is lifted toward middle grey (a region 4 EV under it by 1.2 EV), and
+/// texture within a region keeps its contrast. Measured on Sponza and the
+/// forest (night realism experiments): no GPU cost.
+pub const LOCAL_EXPOSURE_HIGHLIGHT_CONTRAST: f32 = 1.0;
+pub const LOCAL_EXPOSURE_SHADOW_CONTRAST: f32 = 0.7;
 pub const LOCAL_EXPOSURE_DETAIL_STRENGTH: f32 = 1.0;
 
 impl Default for GpuPostProcessUniforms {

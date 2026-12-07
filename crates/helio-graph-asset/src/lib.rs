@@ -15,6 +15,7 @@ mod asset;
 pub mod buffers;
 mod compile;
 pub mod core_nodes;
+mod editor_only;
 pub mod layout;
 mod probe;
 pub mod resources;
@@ -29,6 +30,7 @@ pub use asset::{
 };
 pub use compile::build_env;
 pub use compile::{compile, compile_view, GraphAssetPipeline, MakeAsset, MakeViewAsset};
+pub use editor_only::without_editor_only;
 pub use helio_feature_api::{PinDesc, PinKind, PinShape, PinType};
 pub use layout::{auto_layout, LANE_PREFIX};
 pub use probe::{output_pin, probe, Probe, SCENEDB_PREFIX};

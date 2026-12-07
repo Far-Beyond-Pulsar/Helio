@@ -199,6 +199,13 @@ impl Renderer {
             output_width: width,
             output_height: height,
             render_scale,
+            // A config with temporal super resolution carries the preset's
+            // scale, not the host's: the default until the host sets one.
+            host_render_scale: if config.tsr_quality.is_some() {
+                RendererConfig::DEFAULT_RENDER_SCALE
+            } else {
+                render_scale
+            },
             full_res_depth_texture,
             full_res_depth_view,
             surface_format,

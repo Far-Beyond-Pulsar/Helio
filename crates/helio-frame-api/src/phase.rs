@@ -277,6 +277,13 @@ impl Phase {
         })
     }
 
+    /// Whether only an editor runs the phase: its openers, drawers and the
+    /// compute before it are editor-only nodes
+    /// (`NodeDescriptor::editor_only`).
+    pub fn editor_only(self) -> bool {
+        matches!(self, Phase::SelectionMask)
+    }
+
     /// Whether the phase's attachments start cleared by someone else (the
     /// colour phases draw over the lit or background colour), so it needs no
     /// opener.
@@ -324,17 +331,24 @@ impl FrameNode for NodeDescriptor {
     }
 
     fn drawer(self, phase: Phase, order: i32) -> Self {
-        self.at(phase.draw(), order)
-            .with_check(contract_check(phase))
+        of_phase(self.at(phase.draw(), order), phase).with_check(contract_check(phase))
     }
 
     fn opens(self, phase: Phase, order: i32) -> Self {
-        self.at(phase.open(), order)
-            .with_check(contract_check(phase))
+        of_phase(self.at(phase.open(), order), phase).with_check(contract_check(phase))
     }
 
     fn before_phase(self, phase: Phase, order: i32) -> Self {
-        self.at(phase.before(), order)
+        of_phase(self.at(phase.before(), order), phase)
+    }
+}
+
+/// `node` as a member of `phase`: editor-only where the phase is.
+fn of_phase(node: NodeDescriptor, phase: Phase) -> NodeDescriptor {
+    if phase.editor_only() {
+        node.editor_only()
+    } else {
+        node
     }
 }
 

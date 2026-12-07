@@ -45,6 +45,7 @@ impl Feature for SelectionOutlineFeature {
             )
             // Under the sprites, the performance overlay and the debug lines
             // (the gizmo), which are drawn over it.
+            .editor_only()
             .in_slot(Slot::Display, 5),
         );
     }

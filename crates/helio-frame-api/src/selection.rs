@@ -3,7 +3,7 @@
 //! selected geometry into ([`crate::Phase::SelectionMask`]), which the
 //! selection outline composites over the final image.
 //!
-//! How others do it: Unreal draws selected primitives into custom depth (a
+//! How others do it: another engine draws selected primitives into custom depth (a
 //! second depth target holding only them) and its editor composite detects
 //! the mask's edges, dimming the parts the scene's depth hides. The mask here
 //! is that custom depth, filled through a draw phase so the frame names no
