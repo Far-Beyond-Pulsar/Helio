@@ -10,7 +10,7 @@ use crate::{entry, Shared, IMAGE, PATHS, REFERENCE_DIFFUSE_VIEW};
 /// What a stage does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// The density questions about the stage's hits (past depth 0).
+    /// The density and sampler-radiance questions about the stage's hits.
     Ask,
     /// Emission or the sky, a light query a hit, the next ray.
     Shade,
@@ -38,15 +38,18 @@ impl ReferenceStage {
         let (mut reads, mut writes) = (vec![PATHS], vec![PATHS]);
         match step {
             Step::Ask => {
-                reads.extend([s.nearest[d].header, s.nearest[d].hits]);
-                writes.extend([s.pdfs[d].header, s.pdfs[d].queries, s.pdfs[d].densities]);
+                reads.extend([s.nearest[d].header, s.nearest[d].rays, s.nearest[d].hits]);
+                writes.extend([
+                    s.pdfs[d].header,
+                    s.pdfs[d].queries,
+                    s.pdfs[d].densities,
+                    s.pdfs[d].radiances,
+                ]);
             }
             Step::Shade => {
                 reads.extend([s.nearest[d].header, s.nearest[d].rays, s.nearest[d].hits]);
                 reads.extend(s.nearest[d].surfaces);
-                if d > 0 {
-                    reads.push(s.pdfs[d].densities);
-                }
+                reads.extend([s.pdfs[d].densities, s.pdfs[d].radiances]);
                 writes.extend([
                     s.batches[d].header,
                     s.batches[d].queries,

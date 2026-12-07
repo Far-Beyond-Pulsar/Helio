@@ -107,6 +107,10 @@ pub struct ReferenceSettings {
     /// `simplepath` with `samplelights` off): the image the two techniques
     /// together must equal (`emitter_mis_box`).
     pub light_samples: bool,
+    /// Whether BSDF rays hitting sampled lights contribute (with multiple
+    /// importance sampling when `light_samples` is also true; false: light
+    /// sampling alone, suppressing BSDF-hit emission on lights samplers own).
+    pub bsdf_samples: bool,
 }
 
 impl Default for ReferenceSettings {
@@ -117,6 +121,7 @@ impl Default for ReferenceSettings {
             max_depth: 6,
             roulette_depth: 3,
             light_samples: true,
+            bsdf_samples: true,
         }
     }
 }
@@ -160,6 +165,14 @@ pub static REFERENCE: Group = Group {
             1.0,
             "1: a light sample at each surface, weighed with what BSDF rays meet; 0: BSDF sampling alone",
         ),
+        number(
+            "bsdf_samples",
+            "Reference BSDF Samples",
+            "Reference Path Tracer",
+            (0.0, 1.0, 1.0),
+            1.0,
+            "1: BSDF rays sample lights (MIS when light samples are on); 0: light sampling alone",
+        ),
     ],
 };
 
@@ -197,6 +210,7 @@ impl ReferenceSettings {
             "paths_per_frame" => self.paths_per_frame = value as u32,
             "max_depth" => self.max_depth = value as u32,
             "light_samples" => self.light_samples = value != 0.0,
+            "bsdf_samples" => self.bsdf_samples = value != 0.0,
             _ => panic!("reference.{key} is not a setting"),
         }
     }
@@ -208,6 +222,7 @@ impl ReferenceSettings {
             max_depth: self.max_depth.clamp(1, MAX_DEPTH),
             roulette_depth: self.roulette_depth.max(1),
             light_samples: self.light_samples,
+            bsdf_samples: self.bsdf_samples,
         }
     }
 }
@@ -467,6 +482,7 @@ impl Kernels {
             storage(27, false),
             storage(28, false),
             storage(29, true),
+            storage(30, true),
         ]);
         // The sky a miss takes (`sky_radiance_eval`): the radiance table and
         // its sampler.
@@ -603,6 +619,7 @@ impl Shared {
                     entry(27, &b.pdfs.header),
                     entry(28, &b.pdfs.queries),
                     entry(29, &b.pdfs.densities),
+                    entry(30, &b.pdfs.radiances),
                 ],
             },
         )
@@ -725,18 +742,16 @@ fn build_stages(
     build.graph.add_pass(Box::new(ReferenceBegin {
         shared: shared.clone(),
     }));
-    // The samplers whose lights each stage's rays can meet (the density
-    // answers of its hits; the camera's need none).
+    // The samplers whose lights each stage's rays can meet (including depth 0,
+    // so camera rays hitting a light take its sampler's linear `f32` radiance).
     let mut met = vec![0u32; settings.max_depth as usize + 1];
     for d in 0..settings.max_depth {
         let d_usize = d as usize;
         stream::trace(build, &streams.nearest[d_usize])?;
-        if d > 0 {
-            build
-                .graph
-                .add_pass(Box::new(ReferenceStage::new(shared.clone(), d, Step::Ask)));
-            met[d_usize] = light_samples::pdf(build, &streams.pdfs[d_usize])?;
-        }
+        build
+            .graph
+            .add_pass(Box::new(ReferenceStage::new(shared.clone(), d, Step::Ask)));
+        met[d_usize] = light_samples::pdf(build, &streams.pdfs[d_usize])?;
         build.graph.add_pass(Box::new(ReferenceStage::new(
             shared.clone(),
             d,
@@ -757,8 +772,9 @@ fn build_stages(
     }
     // A stage's uniform: its depth, the samplers its rays meet (its hits'
     // emission is weighed against them), those the next stage's rays meet
-    // (its light samples are weighed against the BSDF ray it sends there;
-    // the camera's stage too) and 1 where paths take no light sample.
+    // (its light samples are weighed against the BSDF ray it sends there),
+    // and technique bits (bit 0: no light samples, bit 1: no BSDF light hits).
+    let technique = u32::from(!settings.light_samples) | (u32::from(!settings.bsdf_samples) << 1);
     for d in 0..settings.max_depth {
         let d_usize = d as usize;
         let next = met[d_usize + 1];
@@ -766,7 +782,7 @@ fn build_stages(
             build.env.queue,
             &shared.kernels.stages[d_usize],
             0,
-            bytemuck::cast_slice(&[d, met[d_usize], next, u32::from(!settings.light_samples)]),
+            bytemuck::cast_slice(&[d, met[d_usize], next, technique]),
         );
     }
     build.graph.add_pass(Box::new(ReferenceAccumulate {
@@ -820,7 +836,12 @@ impl RenderPass for ReferenceBegin {
                 s.batches[d].queries,
                 s.batches[d].samples,
             ]);
-            names.extend([s.pdfs[d].header, s.pdfs[d].queries, s.pdfs[d].densities]);
+            names.extend([
+                s.pdfs[d].header,
+                s.pdfs[d].queries,
+                s.pdfs[d].densities,
+                s.pdfs[d].radiances,
+            ]);
         }
         helio_frame_api::static_names(&names)
     }

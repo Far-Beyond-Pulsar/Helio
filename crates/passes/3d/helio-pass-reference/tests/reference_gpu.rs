@@ -568,6 +568,18 @@ fn render(
     depth: u32,
     frames: u32,
 ) -> (Vec<Vec3>, u32) {
+    render_with(gpu, scene, camera, depth, frames, true, true)
+}
+
+fn render_with(
+    gpu: &'static Gpu,
+    scene: Scene,
+    camera: GpuCameraUniforms,
+    depth: u32,
+    frames: u32,
+    light_samples: bool,
+    bsdf_samples: bool,
+) -> (Vec<Vec3>, u32) {
     use wgpu::util::DeviceExt;
     let scene_buffer = gpu
         .device
@@ -606,7 +618,8 @@ fn render(
         paths_per_frame: SIZE * SIZE,
         max_depth: depth,
         roulette_depth: 3,
-        light_samples: true,
+        light_samples,
+        bsdf_samples,
     })
     .with_setting(LightingSettings {
         debug_mode: REFERENCE_VIEW,
@@ -810,4 +823,35 @@ fn the_error_falls_as_one_over_the_square_root_of_the_samples() {
     let ratio = coarse / fine;
     println!("rms error {coarse} at 16 paths a pixel, {fine} at 64: ratio {ratio}");
     assert!((1.6..2.5).contains(&ratio), "ratio {ratio}");
+}
+
+#[test]
+fn reference_technique_settings_parse_and_converge() {
+    let light_only = ReferenceSettings::default().with_choices(|k| match k {
+        "bsdf_samples" => Some("0".to_string()),
+        _ => None,
+    });
+    assert!(light_only.light_samples && !light_only.bsdf_samples);
+    let bsdf_only = ReferenceSettings::default().with_choices(|k| match k {
+        "light_samples" => Some("0".to_string()),
+        _ => None,
+    });
+    assert!(!bsdf_only.light_samples && bsdf_only.bsdf_samples);
+
+    let Some(gpu) = gpu() else { return };
+    let (a, e) = (0.5f32, 1.0f32);
+    let a8 = (a * 255.0).round() / 255.0;
+    let expected = e * (1.0 - a8.powi(3)) / (1.0 - a8);
+    for (name, ls, bs) in [
+        ("light_only", true, false),
+        ("bsdf_only", false, true),
+        ("mis", true, true),
+    ] {
+        let (image, _) = render_with(gpu, furnace(a, e), room_camera(), 3, 32, ls, bs);
+        let mean: f32 = image.iter().map(|c| c.x).sum::<f32>() / image.len() as f32;
+        assert!(
+            (mean - expected).abs() <= 1e-3 * expected,
+            "{name}: {mean} against {expected}"
+        );
+    }
 }

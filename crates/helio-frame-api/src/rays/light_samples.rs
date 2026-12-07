@@ -489,11 +489,15 @@ pub struct LightPdfBatch {
     pub queries: &'static str,
     /// `f32` densities, one a query.
     pub densities: &'static str,
+    /// `vec4<f32>` sampler radiances, one a query (`.xyz` radiance, `.w > 0`
+    /// where a sampler owns the hit light's emission).
+    pub radiances: &'static str,
 }
 
 impl LightPdfBatch {
     /// The batch `name` about `stream`'s hits (its resources
-    /// `<name>_pdf_header`, `<name>_pdf_queries`, `<name>_pdf_densities`).
+    /// `<name>_pdf_header`, `<name>_pdf_queries`, `<name>_pdf_densities`,
+    /// `<name>_pdf_radiances`).
     pub fn new(name: &'static str, capacity: u32, stream: Stream) -> Self {
         let resource = |suffix: &str| crate::static_name(&format!("{name}_{suffix}"));
         Self {
@@ -503,17 +507,19 @@ impl LightPdfBatch {
             header: resource("pdf_header"),
             queries: resource("pdf_queries"),
             densities: resource("pdf_densities"),
+            radiances: resource("pdf_radiances"),
         }
     }
 }
 
 /// A density batch's buffers, made and held by its consumer, which writes
-/// the header and the queries, clears the densities each frame
+/// the header and the queries, clears the densities and radiances each frame
 /// ([`Self::clear`]) and publishes them ([`Self::publish`]).
 pub struct LightPdfBatchBuffers {
     pub header: wgpu::Buffer,
     pub queries: wgpu::Buffer,
     pub densities: wgpu::Buffer,
+    pub radiances: wgpu::Buffer,
 }
 
 impl LightPdfBatchBuffers {
@@ -539,12 +545,14 @@ impl LightPdfBatchBuffers {
                 wgpu::BufferUsages::empty(),
             ),
             densities: buffer("pdf densities", rows * 4, wgpu::BufferUsages::COPY_SRC),
+            radiances: buffer("pdf radiances", rows * 16, wgpu::BufferUsages::COPY_SRC),
         }
     }
 
-    /// Clears the densities: no hit met a sampled light.
+    /// Clears the densities and radiances: no hit met a sampled light.
     pub fn clear(&self, cmds: &mut helio_core::CommandRecorder<'_>) {
         cmds.clear_buffer(&self.densities, 0, None);
+        cmds.clear_buffer(&self.radiances, 0, None);
     }
 
     /// Publishes the buffers under `batch`'s resource names.
@@ -557,6 +565,7 @@ impl LightPdfBatchBuffers {
         frame.write_buffer_binding(batch.header, &self.header, writer);
         frame.write_buffer_binding(batch.queries, &self.queries, writer);
         frame.write_buffer_binding(batch.densities, &self.densities, writer);
+        frame.write_buffer_binding(batch.radiances, &self.radiances, writer);
     }
 }
 
@@ -1664,6 +1673,10 @@ pub fn sample(build: &mut NodeBuild<'_, '_>, batch: &LightBatch) -> Result<usize
 /// When a pass fails to build.
 pub fn pdf(build: &mut NodeBuild<'_, '_>, batch: &LightPdfBatch) -> Result<u32, String> {
     let samplers = supported(build.env);
+    if samplers.iter().any(|(_, sampler)| sampler.pdf.is_some()) {
+        tree(build)
+            .map_err(|error| format!("`{}` asks for light densities: {error}", batch.name))?;
+    }
     let mut met = 0u32;
     for (id, sampler) in &samplers {
         if let Some(pdf) = &sampler.pdf {
@@ -1706,6 +1719,7 @@ mod tests {
         );
         let pdfs = LightPdfBatch::new("test_rays", 8, stream);
         assert_eq!(pdfs.densities, "test_rays_pdf_densities");
+        assert_eq!(pdfs.radiances, "test_rays_pdf_radiances");
         assert_eq!(pdfs.stream, stream);
         let records = LightRecords::of(SamplerId(3));
         assert_eq!(records.records, "light_records_3");

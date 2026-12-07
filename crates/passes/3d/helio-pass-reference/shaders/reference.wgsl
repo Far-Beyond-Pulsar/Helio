@@ -112,16 +112,18 @@ const REFERENCE_REACH: f32 = 1e9;
 @group(0) @binding(23) var<storage, read_write> stats: array<atomic<u32>>;
 // x: this stage's depth; y: the samplers whose lights the stage's rays can
 // meet (`light_samples::pdf`'s answer, a bit a sampler); z: those the next
-// stage's rays can meet (the BSDF rays this stage sends); w: 1 where paths
-// take no light sample (BSDF sampling alone, `ReferenceSettings::light_samples`).
+// stage's rays can meet (the BSDF rays this stage sends); w: technique bits
+// (bit 0: no light samples, bit 1: no BSDF light hits).
 @group(0) @binding(24) var<uniform> stage: vec4<u32>;
 @group(0) @binding(25) var sky_radiance_sampler: sampler;
 // Each path's last light query (where its last BSDF ray left), the density
-// questions about the current stage's hits, and their answers.
+// questions about the current stage's hits, and their answers (`radiances.w > 0`
+// where a light sampler supplies the hit light's linear `f32` radiance).
 @group(0) @binding(26) var<storage, read_write> prev: array<LightPdfQuery>;
 @group(0) @binding(27) var<storage, read_write> pdf_header: array<atomic<u32>, 4>;
 @group(0) @binding(28) var<storage, read_write> pdf_queries: array<LightPdfQuery>;
 @group(0) @binding(29) var<storage, read> densities: array<f32>;
+@group(0) @binding(30) var<storage, read> radiances: array<vec4<f32>>;
 
 override REFERENCE_STAT: u32 = 0u;
 
@@ -206,8 +208,9 @@ fn reference_camera(@builtin(global_invocation_id) id: vec3<u32>) {
     cur_hits[p] = SceneHit(0.0, 0u, 0u, 0u);
 }
 
-// The density questions about a stage's hits (past the camera's): each
-// row's path's last light query, about the row (`densities[r]` answers it).
+// The density and sampler-radiance questions about a stage's hits: at depth 0
+// from the camera ray's origin, past depth 0 from the path's last light query
+// (`densities[r]` and `radiances[r]` answer it).
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn reference_ask(@builtin(global_invocation_id) id: vec3<u32>) {
     let r = ray_stream_row(id);
@@ -220,8 +223,25 @@ fn reference_ask(@builtin(global_invocation_id) id: vec3<u32>) {
         atomicStore(&pdf_header[3], count);
     }
     if r >= count { return; }
-    var q = prev[cur_rows[r]];
-    q.row = r;
+    var q: LightPdfQuery;
+    if stage.x == 0u {
+        let ray = cur_rays[r];
+        q = light_pdf_query_of(
+            light_query_point(
+                ray.origin,
+                0.0,
+                vec3<f32>(0.0, 1.0, 0.0),
+                true,
+                vec2<f32>(0.0),
+                0u,
+                scene_ray_space(ray),
+            ),
+            r,
+        );
+    } else {
+        q = prev[cur_rows[r]];
+        q.row = r;
+    }
     pdf_queries[r] = q;
 }
 
@@ -262,13 +282,25 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             // from that side, as a drawer turns it by `front_facing`.
             let s = bsdf_facing(scene_surface_unpack(row), face, wo);
             let at = ray.origin + ray.dir * hit.t;
-            // Emission, found by the BSDF's sample: weighted against the
-            // light technique at the point the ray left (its density 0: no
-            // sampler samples it, weight 1). The camera's ray took no
-            // light sample.
+            // Emission, found by the ray: take the light sampler's linear `f32`
+            // radiance directly when it owns the hit light (never clamped by
+            // `SceneSurface`'s RGB9E5 emission). Weight BSDF-hit emission
+            // against the light technique at depth > 0 (MIS when both are on,
+            // 0 on sampled lights when BSDF light hits are suppressed, 1 when
+            // BSDF-only or at depth 0).
+            let rad_ans = radiances[r];
+            let emissive = select(s.emissive, rad_ans.xyz, rad_ans.w > 0.0);
             var w = 1.0;
-            if depth > 0u && stage.w == 0u { w = light_mis_power(path.pdf, densities[r]); }
-            add(&path, path.throughput * s.emissive * w, depth);
+            if depth > 0u {
+                if (stage.w & 2u) != 0u {
+                    if rad_ans.w > 0.0 || densities[r] > 0.0 {
+                        w = 0.0;
+                    }
+                } else if (stage.w & 1u) == 0u {
+                    w = light_mis_power(path.pdf, densities[r]);
+                }
+            }
+            add(&path, path.throughput * emissive * w, depth);
             let footprint = scene_ray_footprint(cone_ray(path.cone), hit.t);
             // One light sample at the hit (every kind's samplers'), lit from
             // both sides where light passes through it.
@@ -385,7 +417,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
     var light = vec4<u32>(0u);
     if q < atomicLoad(&batch_header[3]) {
         let sample = samples[q];
-        if light_sample_found(sample) && stage.w == 0u {
+        if light_sample_found(sample) && (stage.w & 1u) == 0u {
             let o = owners[q];
             let ray = cur_rays[o.row];
             let hit = cur_hits[o.row];
@@ -402,10 +434,10 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
             // direction, where the path draws a BSDF sample here (not at
             // the last depth) whose ray can meet this light (its sampler's
             // lights are met by the next stage's rays, the ones this stage's
-            // BSDF samples send); else weight 1, and 1 for a delta light
-            // (density 0).
+            // BSDF samples send) and BSDF light hits are active; else weight 1,
+            // and 1 for a delta light (density 0).
             var w = 1.0;
-            if stage.x < frame.info.w && light_sample_met(sample, stage.z) {
+            if stage.x < frame.info.w && light_sample_met(sample, stage.z) && (stage.w & 2u) == 0u {
                 w = light_mis_power(light_sample_pdf(sample), bsdf_pdf(s, wo, dir));
             }
             let c = o.throughput * bsdf_eval(s, wo, dir) * light_sample_radiance(sample) * w;
