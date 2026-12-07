@@ -241,9 +241,11 @@ fn bsdf_specular(p: BsdfPrepared, cos_o: f32, cos_i: f32, h: vec3<f32>, f: vec3<
         let a2 = a * a;
         let e = cos_h * cos_h * (a2 - 1.0) + 1.0;
         d = a2 / (BSDF_PI * e * e + 0.0001);
-        let r = s.roughness + 1.0;
-        let k = r * r / 8.0;
-        g = cos_o / (cos_o * (1.0 - k) + k + 0.0001) * (cos_i / (cos_i * (1.0 - k) + k + 0.0001));
+        // Height-correlated Smith visibility (the exact lambda form, as the
+        // split sum's fit assumes): the uncorrelated Schlick-Smith product it
+        // replaces is about 20% darker at middle roughness and angles.
+        let v = 0.5 / (cos_i * sqrt(cos_o * cos_o * (1.0 - a2) + a2) + cos_o * sqrt(cos_i * cos_i * (1.0 - a2) + a2) + 0.0001);
+        g = v * 4.0 * cos_o * cos_i;
     }
     return f * (d * g / (4.0 * cos_o * cos_i + 0.0001) * cos_i);
 }
