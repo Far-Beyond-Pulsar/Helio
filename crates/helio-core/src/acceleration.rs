@@ -1045,7 +1045,9 @@ impl TlasManager {
             return Ok(());
         }
 
+        crate::cpu_scope!("TLAS: update");
         let validation = (|| {
+            crate::cpu_scope!("TLAS: validate instances");
             let count =
                 u32::try_from(instances.len()).map_err(|_| AccelerationError::TooManyInstances)?;
             if count > self.device.limits().max_tlas_instance_count {
@@ -1094,6 +1096,7 @@ impl TlasManager {
         let mut moved = 0u64;
         let mut rewritten = false;
         self.last_handles.resize(instances.len(), u64::MAX);
+        let writing = crate::CpuScope::new("TLAS: write changed instances");
         for (i, input) in instances.iter().enumerate() {
             let (blas, handle) = blas_manager
                 .handle(input.geometry_id)
@@ -1130,6 +1133,7 @@ impl TlasManager {
         for i in count as usize..self.populated_slots {
             tlas[i] = None;
         }
+        drop(writing);
         self.populated_slots = count as usize;
         self.last_blas_revision = Some(blas_manager.revision());
         if !(rewritten || membership || self.rebuild_requested) {
@@ -1162,6 +1166,7 @@ impl TlasManager {
             self.counters.scratch_bytes += sizes.update_scratch;
         }
 
+        crate::cpu_scope!("TLAS: record build");
         let tlas_ref: &wgpu::Tlas = &*tlas;
         encoder.build_acceleration_structures(
             std::iter::empty::<&wgpu::BlasBuildEntry<'_>>(),
