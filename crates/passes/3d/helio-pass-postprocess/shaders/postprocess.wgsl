@@ -823,18 +823,38 @@ fn apply_vignette(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
 
 // ── Film grain ─────────────────────────────────────────────────────────────────
 
-fn hash(p: vec2<f32>) -> f32 {
-    let h = dot(p, vec2<f32>(127.1, 311.7));
-    return fract(sin(h) * 43758.5453123);
+// Uniform noise on an integer lattice of cells `grain_size` output pixels
+// wide, a new field each frame. The cells are hashed as integers: a float hash
+// of a screen position (`fract(sin(dot(p, k)))`) loses its low bits at pixel
+// sized arguments and draws diagonal lines. Between cell centres the four
+// nearest values are blended and divided by the weights' length, so the
+// grain's strength is the same everywhere and a fractional size shows no
+// beat; at size 1 each pixel is one cell.
+fn grain_noise(position: vec2<f32>, size: f32, frame: u32) -> f32 {
+    let p = position / size - 0.5;
+    let base = floor(p);
+    let f = p - base;
+    let cell = bitcast<vec2<u32>>(vec2<i32>(base));
+    let seed = helio_pcg(frame);
+    let top = helio_pcg(cell.y + seed);
+    let bottom = helio_pcg(cell.y + 1u + seed);
+    let values = vec4<f32>(vec4<u32>(
+        helio_pcg(cell.x + top),
+        helio_pcg(cell.x + 1u + top),
+        helio_pcg(cell.x + bottom),
+        helio_pcg(cell.x + 1u + bottom),
+    )) * (2.0 / 4294967295.0) - 1.0;
+    let weights = vec4<f32>((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+    return dot(values, weights) / length(weights);
 }
 
-fn apply_grain(color: vec3<f32>, uv: vec2<f32>, dims: vec2<f32>) -> vec3<f32> {
+// `position` is the output pixel (`@builtin(position)`), `frame` the frame
+// index.
+fn apply_grain(color: vec3<f32>, position: vec2<f32>, frame: u32) -> vec3<f32> {
     if postprocess.grain_enabled == 0u { return color; }
-    let gsize = max(postprocess.grain_size, 0.01);
-    let g_uv = uv * dims / gsize;
-    let grain = hash(g_uv) * 2.0 - 1.0;
-    let l = luminance(color);
-    let amount = postprocess.grain_intensity * pow(1.0 - l, postprocess.grain_response);
+    let grain = grain_noise(position, max(postprocess.grain_size, 0.01), frame);
+    // HDR output keeps values above 1, where `1 - l` is negative.
+    let amount = postprocess.grain_intensity * pow(max(1.0 - luminance(color), 0.0), postprocess.grain_response);
     return color + grain * amount;
 }
 
@@ -950,7 +970,7 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     color = apply_vignette(color, uv);
 
     // 7. Film grain
-    color = apply_grain(color, uv, dims);
+    color = apply_grain(color, in.pos.xy, u32(cameras[0].jitter_frame.z));
 
     //%P2
 

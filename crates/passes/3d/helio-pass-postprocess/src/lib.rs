@@ -38,6 +38,8 @@ mod abi_tests;
 #[cfg(test)]
 mod exposure_tests;
 #[cfg(test)]
+mod grain_tests;
+#[cfg(test)]
 mod local_exposure_tests;
 #[cfg(test)]
 mod motion_blur_tests;
