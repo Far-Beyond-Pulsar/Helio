@@ -1033,6 +1033,18 @@ impl TlasManager {
             return Err(AccelerationError::Unsupported);
         }
 
+        // Static scenes commonly call this once per render frame: with the
+        // same instances, masks and BLAS handles as the TLAS holds there is
+        // nothing to validate or write. This comes first, so a still scene
+        // costs one comparison rather than a BLAS lookup per instance.
+        if self.tlas.is_some()
+            && self.last_blas_revision == Some(blas_manager.revision())
+            && self.last_instances == instances
+            && self.last_masks == masks
+        {
+            return Ok(());
+        }
+
         let validation = (|| {
             let count =
                 u32::try_from(instances.len()).map_err(|_| AccelerationError::TooManyInstances)?;
@@ -1062,17 +1074,6 @@ impl TlasManager {
                 .unwrap_or(count)
                 .min(self.device.limits().max_tlas_instance_count);
             self.invalidate();
-        }
-
-        // Static scenes commonly call this once per render frame. Reusing the
-        // existing TLAS avoids re-recording and rebuilding every instance when
-        // neither transforms nor the referenced BLAS handles changed.
-        if self.tlas.is_some()
-            && self.last_blas_revision == Some(blas_manager.revision())
-            && self.last_instances == instances
-            && self.last_masks == masks
-        {
-            return Ok(());
         }
 
         let fresh = self.tlas.is_none();

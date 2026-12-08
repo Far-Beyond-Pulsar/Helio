@@ -1923,7 +1923,13 @@ impl RenderGraph {
             // any pass executes, so producers earlier in the graph can skip
             // outputs nobody needs this frame.
             self.frame_demands.clear();
-            for pass in self.passes.iter_mut() {
+            // A view this graph renders reads what the frame produces once,
+            // so what its passes need is this frame's need too.
+            let view_passes = self
+                .views
+                .values_mut()
+                .flat_map(|slot| slot.graph.passes.iter_mut());
+            for pass in self.passes.iter_mut().chain(view_passes) {
                 let plan_ctx = PrepareContext {
                     device: scene.device(),
                     queue: scene.queue(),
