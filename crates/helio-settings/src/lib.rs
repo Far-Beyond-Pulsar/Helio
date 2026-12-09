@@ -488,7 +488,7 @@ pub static RENDERER: Group = Group {
         ),
         live(toggle(
             "gpu_pass_stepping",
-            "Find GPU Hangs (Pass by Pass)",
+            "Enable Debug Logging for GPU Driver Failures",
             "Advanced",
             false,
             "Diagnostic for GPU timeouts and driver resets: runs each render pass on its own and              names the slow ones in the log. Makes rendering much slower while on",
