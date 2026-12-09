@@ -624,6 +624,14 @@ impl Renderer {
         self.last_submission.clone()
     }
 
+    /// Submit and time each pass of the current graph on its own, naming the
+    /// slow ones in the log ([`RenderGraph::set_pass_stepping`]). A new graph
+    /// starts without it, so a host that wants it asks every frame; asking
+    /// again costs nothing.
+    pub fn set_pass_stepping(&mut self, enabled: bool) {
+        self.graph.set_pass_stepping(enabled);
+    }
+
     /// Per-pass `CommandEncoder::finish` cost for the last frame; see
     /// [`helio_core::RenderGraph::set_finish_breakdown`]. Enable it with the
     /// `HELIO_FINISH_BREAKDOWN` environment variable so rebuilt graphs keep it.

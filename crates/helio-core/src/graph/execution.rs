@@ -8,6 +8,7 @@ use std::any::TypeId;
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
+use super::stepping;
 use super::resource_lifetime::ResourceLifetime;
 use super::scheduling::{compute_parallel_layers, CachedPass, PrePassAction};
 use super::{DebugPassInfo, DebugResourceInfo, FrameDebugData};
@@ -278,6 +279,9 @@ pub struct RenderGraph {
     finish_breakdown_enabled: bool,
     /// The last frame's segments while `finish_breakdown_enabled`.
     finish_breakdown: Vec<FinishSegment>,
+    /// `Some` while passes are submitted one at a time
+    /// ([`Self::set_pass_stepping`]).
+    pass_stepping: Option<stepping::PassStepping>,
     frame_scratch: FrameScratch,
     chain_membership: Vec<bool>,
     /// Previous frame's chain membership, used to detect which passes changed
@@ -458,6 +462,7 @@ impl RenderGraph {
             finish_breakdown_enabled: std::env::var_os(FINISH_BREAKDOWN_ENV)
                 .is_some_and(|value| value != "0"),
             finish_breakdown: Vec::new(),
+            pass_stepping: None,
             frame_scratch: FrameScratch::default(),
             chain_membership: Vec::new(),
             prev_chain_membership: Vec::new(),
@@ -515,6 +520,15 @@ impl RenderGraph {
         self.finish_breakdown_enabled = enabled;
         if !enabled {
             self.finish_breakdown.clear();
+        }
+    }
+
+    /// Submit and wait for each pass on its own, naming the slow ones in the
+    /// log: finds the work a GPU timeout comes from. The command buffers go
+    /// out in their usual order. Stalls every frame; for diagnosis only.
+    pub fn set_pass_stepping(&mut self, enabled: bool) {
+        if enabled != self.pass_stepping.is_some() {
+            self.pass_stepping = enabled.then(Default::default);
         }
     }
 
@@ -1821,8 +1835,11 @@ impl RenderGraph {
         // at every boundary and finishes them here, timed. Either way the
         // frame submits all compute, then all graphics, in recording order —
         // the same order as the two whole encoders.
-        let finish_breakdown = self.finish_breakdown_enabled;
+        // Stepping through passes needs the same per-pass segments.
+        let finish_breakdown = self.finish_breakdown_enabled || self.pass_stepping.is_some();
         self.finish_breakdown.clear();
+        // The segments a mid-frame submission (for views) already sent.
+        let mut submitted_segments = 0usize;
         let finish_segment_budget = self.finish_segment_budget;
         #[cfg(not(target_arch = "wasm32"))]
         let finish_pool = (!finish_breakdown).then(|| {
@@ -2154,13 +2171,28 @@ impl RenderGraph {
                         std::mem::replace(&mut encoder, new_encoder("Render Graph"));
                     let mut recorded: Vec<wgpu::CommandBuffer> = Vec::new();
                     recorded.extend(self.uploads.record_deferred(scene.device()));
+                    let uploads_recorded = !recorded.is_empty();
                     recorded.append(&mut compute_segments);
                     recorded.push(done_compute.finish());
                     recorded.extend(graphics_segments.drain(..).map(|segment| {
                         segment.expect("every graphics segment is finished before submit")
                     }));
                     recorded.push(done_graphics.finish());
-                    scene.queue().submit(recorded);
+                    if let Some(stepping) = &mut self.pass_stepping {
+                        let segments = &self.finish_breakdown[submitted_segments..];
+                        let open = format!("{} before its views", pass.name());
+                        let labels = uploads_recorded
+                            .then(|| "graph uploads".to_owned())
+                            .into_iter()
+                            .chain(stepping::stream_labels(segments, "compute", &open))
+                            .chain(stepping::stream_labels(segments, "graphics", &open))
+                            .collect();
+                        stepping.wait_for_earlier_work(scene.device());
+                        stepping.submit(scene.device(), scene.queue(), labels, recorded);
+                        submitted_segments = self.finish_breakdown.len();
+                    } else {
+                        scene.queue().submit(recorded);
+                    }
                     segment_passes.clear();
                     segment_recording = std::time::Duration::ZERO;
 
@@ -2172,6 +2204,7 @@ impl RenderGraph {
                         frame: &self.view_frame,
                         stats: self.profiler.frame_stats().cloned(),
                         requester: pass.name(),
+                        step_passes: self.pass_stepping.is_some(),
                     };
                     let mut views = crate::ViewContext {
                         device: scene.device(),
@@ -2528,13 +2561,34 @@ impl RenderGraph {
         };
         let mut command_buffers = command_buffers;
         // The passes' writes, copied ahead of everything (as queue writes).
+        let mut uploads_recorded = false;
         if let Some(uploads) = self.uploads.record_deferred(scene.device()) {
             command_buffers.insert(0, uploads);
+            uploads_recorded = true;
         }
         let submission_index = {
             #[cfg(not(target_arch = "wasm32"))]
             profiling::profile_scope!("RenderGraph: queue.submit (graph)");
-            scene.queue().submit(command_buffers.drain(..))
+            if let Some(stepping) = &mut self.pass_stepping {
+                let segments = &self.finish_breakdown[submitted_segments..];
+                let labels = uploads_recorded
+                    .then(|| "graph uploads".to_owned())
+                    .into_iter()
+                    .chain(stepping::stream_labels(segments, "compute", "end of frame"))
+                    .chain(stepping::stream_labels(segments, "graphics", "end of frame"))
+                    .collect();
+                stepping.wait_for_earlier_work(scene.device());
+                let index = stepping.submit(
+                    scene.device(),
+                    scene.queue(),
+                    labels,
+                    command_buffers.drain(..),
+                );
+                stepping.end_frame();
+                index
+            } else {
+                scene.queue().submit(command_buffers.drain(..))
+            }
         };
         segment_passes.clear();
         for groups in &mut reflected_groups {
@@ -3174,6 +3228,8 @@ struct GraphViews<'g> {
     frame: &'g Arc<Mutex<crate::view::ViewFrame>>,
     stats: Option<crate::FrameStats>,
     requester: &'static str,
+    /// Whether the requesting graph steps its passes, for the view's graph.
+    step_passes: bool,
 }
 
 impl crate::view::ViewRunner for GraphViews<'_> {
@@ -3307,6 +3363,7 @@ impl crate::view::ViewRunner for GraphViews<'_> {
         // Frame inputs (the coordinate spaces, a texture table) are the
         // frame's: the view inherits what the primary graph published and
         // publishes none of its own.
+        slot.graph.set_pass_stepping(self.step_passes);
         slot.graph
             .execute_with_registry(&scene, request.target, request.depth, &mut registry)?;
         Ok(true)
