@@ -251,6 +251,10 @@ pub struct BlasPolicy {
     /// transient memory compaction adds. 32 MiB is well under a millisecond
     /// of copy at the bandwidth of hardware with ray queries.
     pub compaction_bytes_per_frame: u64,
+    /// How a static BLAS is built. The default is the platform's
+    /// ([`StaticBuild::platform_default`]), unless the host chose one with
+    /// [`set_default_static_build`].
+    pub static_build: StaticBuild,
 }
 
 impl Default for BlasPolicy {
@@ -258,8 +262,66 @@ impl Default for BlasPolicy {
         Self {
             refits_per_rebuild: 16,
             compaction_bytes_per_frame: 32 << 20,
+            static_build: default_static_build(),
         }
     }
+}
+
+/// The build quality a static BLAS asks the driver for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticBuild {
+    /// `PREFER_FAST_TRACE`: the driver's highest quality builder, the fastest
+    /// rays. On Apple's Metal driver it selects `BVHTopDownBuilder`, whose
+    /// internal compute pipeline fails to create on some GPU and OS versions
+    /// (macOS 15.7 on an M4), which aborts the process.
+    FastTrace,
+    /// `PREFER_FAST_BUILD`: the builder deforming BLASes use. Cheaper to
+    /// build, somewhat slower to trace.
+    FastBuild,
+}
+
+impl StaticBuild {
+    /// [`Self::FastBuild`] on macOS (see [`Self::FastTrace`]), else
+    /// [`Self::FastTrace`].
+    pub const fn platform_default() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::FastBuild
+        } else {
+            Self::FastTrace
+        }
+    }
+
+    fn flag(self) -> wgpu::AccelerationStructureFlags {
+        match self {
+            Self::FastTrace => wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            Self::FastBuild => wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD,
+        }
+    }
+}
+
+/// 0 = the platform's, 1 = FastTrace, 2 = FastBuild.
+static DEFAULT_STATIC_BUILD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// What [`BlasPolicy::default`] builds static BLASes with: the host's choice
+/// ([`set_default_static_build`]), else the platform's.
+pub fn default_static_build() -> StaticBuild {
+    match DEFAULT_STATIC_BUILD.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => StaticBuild::FastTrace,
+        2 => StaticBuild::FastBuild,
+        _ => StaticBuild::platform_default(),
+    }
+}
+
+/// The host's choice for every [`BlasManager`] made after this (`None`: the
+/// platform's). A device-level preference, set once when the host creates
+/// its device, because plugins make their managers from the device alone.
+pub fn set_default_static_build(build: Option<StaticBuild>) {
+    let value = match build {
+        None => 0,
+        Some(StaticBuild::FastTrace) => 1,
+        Some(StaticBuild::FastBuild) => 2,
+    };
+    DEFAULT_STATIC_BUILD.store(value, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A [`BlasManager`]'s memory, from the sizes the backend gave each
@@ -497,7 +559,7 @@ impl BlasManager {
             )
         } else {
             (
-                wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+                self.policy.static_build.flag()
                     | wgpu::AccelerationStructureFlags::ALLOW_COMPACTION,
                 wgpu::AccelerationStructureUpdateMode::Build,
             )

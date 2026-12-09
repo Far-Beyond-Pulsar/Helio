@@ -127,7 +127,8 @@ pub use view::{
 // Re-export managers
 pub use crate::acceleration::{
     AccelerationError, BlasCounters, BlasGeometry, BlasManager, BlasMemory, BlasPolicy,
-    BlasSegment, BlasWork, TlasCounters, TlasInstanceInput, TlasManager, TlasPolicy,
+    BlasSegment, BlasWork, StaticBuild, TlasCounters, TlasInstanceInput, TlasManager, TlasPolicy,
+    default_static_build, set_default_static_build,
 };
 // Re-export core types
 pub use context::{PassContext, PrepareContext};
