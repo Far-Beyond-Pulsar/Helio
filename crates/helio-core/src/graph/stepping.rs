@@ -135,9 +135,8 @@ mod tests {
     #[test]
     fn the_summary_lists_the_slowest_first() {
         let ms = Duration::from_millis;
-        let mut frame: Vec<(String, Duration)> = (1..=7)
-            .map(|i| (format!("pass{i}"), ms(i * 10)))
-            .collect();
+        let mut frame: Vec<(String, Duration)> =
+            (1..=7).map(|i| (format!("pass{i}"), ms(i * 10))).collect();
         let line = slowest(&mut frame);
         assert!(line.starts_with("pass7 70.0 ms, pass6 60.0 ms"), "{line}");
         assert!(!line.contains("pass2"), "{line}");
