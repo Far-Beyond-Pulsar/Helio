@@ -399,6 +399,15 @@ pub static RENDERER: Group = Group {
             0.75,
             "Internal resolution while temporal super resolution is off",
         )),
+        live(number(
+            "camera_fov_y_degrees",
+            "Viewport Field of View",
+            "Quality",
+            (20.0, 120.0, 1.0),
+            45.0,
+            "Vertical field of view of the editor's level viewport, in degrees (a game's cameras have their own). \
+             60 matches the forest reference implementations",
+        )),
         pick(
             "render_mode",
             "Render Mode",

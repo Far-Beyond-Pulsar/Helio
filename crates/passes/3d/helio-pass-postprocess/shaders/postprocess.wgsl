@@ -28,6 +28,7 @@
 //   3. Color grading
 //   4. White balance
 //   5. Tonemapping
+//   5b. Grading LUT, or without one the hue shift and lift/gamma/gain wheels
 //   INJECTION_POINT_1  — user effects (post-tonemap)
 //   6. Vignette
 //   7. Film grain
@@ -738,6 +739,26 @@ fn apply_lut_grade(color: vec3<f32>) -> vec3<f32> {
     return mix(color, sample_lut(color), postprocess.lut_intensity);
 }
 
+// The grading wheels (hue shift, then lift/gamma/gain) are off at their
+// identity values: no hue shift, lift 0, gamma 0 (exponent 1), gain 1.
+fn grading_wheels_active() -> bool {
+    return abs(postprocess.hue_shift) >= 0.001
+        || any(postprocess.lift_color != vec3<f32>(0.0))
+        || any(postprocess.gamma_color != vec3<f32>(0.0))
+        || any(postprocess.gain_color != vec3<f32>(1.0));
+}
+
+// The same grade the LUT bakes (`lut_build.wgsl`: hue shift, then
+// lift/gamma/gain over display-referred [0, 1]), evaluated per pixel when no
+// LUT is bound. Post volumes blend these fields on the GPU, so the CPU never
+// learns when a baked LUT would be stale; the analytic form needs no rebuild
+// and costs a 3x3 multiply and a pow per pixel, only while a wheel is set.
+fn apply_wheel_grade(color: vec3<f32>) -> vec3<f32> {
+    if !grading_wheels_active() { return color; }
+    let graded = apply_lift_gamma_gain(hue_shift_rgb(color, postprocess.hue_shift));
+    return mix(color, graded, postprocess.lut_intensity);
+}
+
 // Scene-linear grading (without a LUT): gain, offset and gamma, contrast in
 // log2 around middle grey (it keeps 0.18 and spreads stops), saturation
 // around luminance (it keeps brightness).
@@ -961,8 +982,13 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     // 5. Tonemapping
     color = apply_tonemap(color);
 
-    // 5b. The grading LUT, on display-referred colour.
-    if postprocess.lut_platform > 0u { color = apply_lut_grade(color); }
+    // 5b. The grading LUT, on display-referred colour; without a LUT the
+    // wheels it would bake, evaluated directly.
+    if postprocess.lut_platform > 0u {
+        color = apply_lut_grade(color);
+    } else {
+        color = apply_wheel_grade(color);
+    }
 
     //%P1
 
