@@ -251,7 +251,9 @@ fn search(px: vec2<i32>, source: vec2<i32>) -> Occlusion {
     if thin {
         visibility = mix(1.0, visibility, THIN_RECEIVER_STRENGTH);
     }
-    visibility = pow(visibility, params.intensity);
+    // pow(0, 0) is NaN in WGSL (exp2(0 * log2 0)); a NaN here would stay in
+    // the history for good, so the base is kept above zero.
+    visibility = pow(max(visibility, 1e-4), params.intensity);
     var bent_normal = N;
     if dot(bent, bent) > 1e-8 {
         bent_normal = normalize(bent);

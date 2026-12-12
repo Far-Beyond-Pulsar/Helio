@@ -33,6 +33,55 @@ const SURFACE_FLAG_SHEEN: u32 = 16u;
 // `subsurface_radius` its roughness. Not combined with the sheen or the flags
 // above that use those fields.
 const SURFACE_FLAG_CLEARCOAT: u32 = 32u;
+// With `SURFACE_FLAG_TWO_SIDED`: the surface stands for a crown of leaves facing
+// every way (an impostor texel), not one leaf. Light through it is a broad
+// lobe of the sun's angle to the crown's normal (`(1 - cos) / 2`, on both
+// sides), not the cosine of one leaf, which lit a crown's far side in hot
+// patches and left its near side without back-light. `subsurface_radius`
+// holds the length of the crown's mean normal (`surface_with_crown_spread`;
+// 0: not given, taken as 1): its front takes the sun as Lambert on the mean
+// normal shortened to that length, the exact mean of the leaves' diffuse,
+// while its light through stays on the unit normal.
+const SURFACE_FLAG_BROAD_TRANSMISSION: u32 = 64u;
+// The surface stands for a crown of glossy leaves facing every way: some leaf always faces the half vector,
+// so its specular is a Fresnel sheen of the view and sun directions alone (`F * 1.05 / (8 pi)`, on both
+// sides), not a lobe on the crown's averaged normal (which vanishes or lights every texel at once).
+const SURFACE_FLAG_CROWN_SHEEN: u32 = 128u;
+// Roughness below which a crown's leaves are glossy (the reference's per-species glossy flag, here the
+// texel's own roughness).
+const CROWN_GLOSSY_MAX_ROUGHNESS: f32 = 0.5;
+
+// A surface that stands for a crown of leaves (an impostor texel, a far plant): its light through is a broad
+// lobe, and its gloss, if it has any, a Fresnel sheen.
+fn surface_as_crown(s: SurfaceData) -> SurfaceData {
+    var out = s;
+    if (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u {
+        out.flags |= SURFACE_FLAG_BROAD_TRANSMISSION;
+        if s.roughness < CROWN_GLOSSY_MAX_ROUGHNESS {
+            out.flags |= SURFACE_FLAG_CROWN_SHEEN;
+        }
+    }
+    return out;
+}
+
+// A crown (`surface_as_crown`) whose normal is the mean of its leaves' normals, `spread` that mean's length:
+// the least kept is a fifth (a crown never goes black on its lit side). A surface that is no crown is unchanged.
+fn surface_with_crown_spread(s: SurfaceData, spread: f32) -> SurfaceData {
+    var out = s;
+    if (s.flags & SURFACE_FLAG_BROAD_TRANSMISSION) != 0u {
+        out.subsurface_radius = clamp(spread, 0.2, 1.0);
+    }
+    return out;
+}
+
+// The share of the sun a crown's front takes on its unit normal: its mean normal's length, 1 when not given
+// and on every other surface.
+fn surface_crown_spread(s: SurfaceData) -> f32 {
+    if (s.flags & SURFACE_FLAG_BROAD_TRANSMISSION) == 0u || s.subsurface_radius <= 0.0 {
+        return 1.0;
+    }
+    return clamp(s.subsurface_radius, 0.2, 1.0);
+}
 
 struct SurfaceData {
     // Base colour (linear RGB) and coverage (1 where a surface is: a hit,
@@ -68,13 +117,21 @@ fn surface_data(albedo: vec3<f32>, normal: vec3<f32>, roughness: f32, metallic: 
                        0u, vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0);
 }
 
+// What a thin surface of colour `albedo` can let through of `through`: what
+// it reflects and what it passes together never exceed what reaches it,
+// `albedo + through <= 1` by colour (a leaf's colour is dark and its light
+// through can be several times it: the bound is energy, not the colour).
+fn surface_transmission_bound(albedo: vec3<f32>, through: vec3<f32>) -> vec3<f32> {
+    return clamp(through, vec3<f32>(0.0), max(vec3<f32>(1.0) - albedo, vec3<f32>(0.0)));
+}
+
 // `s` as a thin two-sided surface that lets `through` of the light behind
-// it pass (by colour; none: `s` as it is).
+// it pass (by colour, within `surface_transmission_bound`; none: `s` as it is).
 fn surface_with_transmission(s: SurfaceData, through: vec3<f32>) -> SurfaceData {
     var out = s;
     if any(through > vec3<f32>(0.0)) {
         out.flags |= SURFACE_FLAG_TWO_SIDED;
-        out.subsurface_color = through;
+        out.subsurface_color = surface_transmission_bound(s.albedo.rgb, through);
     }
     return out;
 }

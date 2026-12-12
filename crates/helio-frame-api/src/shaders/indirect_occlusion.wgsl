@@ -12,6 +12,9 @@
 //        octahedral map (`indirect_occlusion_oct_encode`).
 //   a    1 (spare).
 //
+// The far occlusion (`indirect_occlusion::FAR`, below) is a second texture:
+// the sky beyond the screen-space reach and the light its occluders return.
+//
 // Needs nothing else; opt in with `//!use frame_indirect_occlusion`.
 
 const INDIRECT_OCCLUSION_PI: f32 = 3.14159265359;
@@ -113,11 +116,53 @@ fn indirect_specular_occlusion(o: IndirectOcclusion, reflected: vec3<f32>, rough
     return saturate(area / max(indirect_occlusion_cone_area(spec), 1e-4));
 }
 
+// Whether `pix` reads no publisher's texel of `tex`: outside it, or `tex` is
+// a reader's 1x1 stand-in (whose texel says nothing).
+fn indirect_occlusion_unwritten(tex: texture_2d<f32>, pix: vec2<i32>) -> bool {
+    let size = vec2<i32>(textureDimensions(tex));
+    return all(size <= vec2<i32>(1)) || any(pix < vec2<i32>(0)) || any(pix >= size);
+}
+
 // The occlusion at lighting pixel `pix` of `tex`, or none (facing `normal`)
 // where the texture is the 1x1 stand-in or `pix` is outside it.
 fn indirect_occlusion_load(tex: texture_2d<f32>, pix: vec2<i32>, normal: vec3<f32>) -> IndirectOcclusion {
-    if any(pix < vec2<i32>(0)) || any(pix >= vec2<i32>(textureDimensions(tex))) {
+    if indirect_occlusion_unwritten(tex, pix) {
         return indirect_occlusion_none(normal);
     }
     return indirect_occlusion_decode(textureLoad(tex, pix, 0));
+}
+
+// The far occlusion (`helio_frame_api::lighting::indirect_occlusion::FAR`,
+// `Rgba16Float`, internal resolution): what lies farther than the
+// screen-space term reaches and no indirect diffuse resolves (a forest's
+// crowns over the ground).
+struct IndirectOcclusionFar {
+    // The cosine-weighted share of the sky the far occluders leave open: the
+    // sky's light (diffuse and specular) is multiplied by it, with the near
+    // visibility.
+    visibility: f32,
+    // Irradiance / pi the far occluders send to the surface instead (light
+    // they scatter), in `surface_ambient`'s units: added times the surface's
+    // diffuse reflectance, occluded by the near term alone.
+    returned: vec3<f32>,
+}
+
+// Nothing far: the sky open, nothing returned.
+fn indirect_occlusion_far_none() -> IndirectOcclusionFar {
+    return IndirectOcclusionFar(1.0, vec3<f32>(0.0));
+}
+
+// The texel the far publisher writes.
+fn indirect_occlusion_far_texel(visibility: f32, returned: vec3<f32>) -> vec4<f32> {
+    return vec4<f32>(max(returned, vec3<f32>(0.0)), saturate(visibility));
+}
+
+// The far occlusion at lighting pixel `pix` of `tex`, or none where the
+// texture is the 1x1 stand-in or `pix` is outside it.
+fn indirect_occlusion_far_load(tex: texture_2d<f32>, pix: vec2<i32>) -> IndirectOcclusionFar {
+    if indirect_occlusion_unwritten(tex, pix) {
+        return indirect_occlusion_far_none();
+    }
+    let texel = textureLoad(tex, pix, 0);
+    return IndirectOcclusionFar(texel.a, texel.rgb);
 }

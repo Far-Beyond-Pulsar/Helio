@@ -2120,7 +2120,11 @@ impl RenderGraph {
                             #[cfg(debug_assertions)]
                             chain_transparent: false,
                         };
-                        ctx.apply_reflected_bind_groups();
+                        {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            profiling::profile_scope!("RenderGraph: apply reflected bind groups");
+                            ctx.apply_reflected_bind_groups();
+                        }
                         #[cfg(not(target_arch = "wasm32"))]
                         profiling::profile_scope!(pass.name());
                         let _vram_owner = crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
@@ -2129,7 +2133,13 @@ impl RenderGraph {
 
                     self.profiler.end_gpu_pass(&mut compute_encoder, pass_name);
                     self.profiler.end_gpu_pass(&mut encoder, pass_name);
-                    pass.publish(registry);
+                    {
+                        // Named: a pass's publish is outside its execute scope and was the frame's unnamed time.
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let _publish_scope = profiling::is_profiling_enabled()
+                            .then(|| profiling::ProfileScope::new(format!("{}::publish", pass.name())));
+                        pass.publish(registry);
+                    }
                     let recorded = execute_start.elapsed();
                     segment_recording += recorded;
                     self.profiler
@@ -2332,7 +2342,11 @@ impl RenderGraph {
                             #[cfg(debug_assertions)]
                             chain_transparent: false,
                         };
-                        ctx.apply_reflected_bind_groups();
+                        {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            profiling::profile_scope!("RenderGraph: apply reflected bind groups");
+                            ctx.apply_reflected_bind_groups();
+                        }
                         #[cfg(not(target_arch = "wasm32"))]
                         profiling::profile_scope!(pass.name());
                         let _vram_owner = crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
@@ -2406,7 +2420,11 @@ impl RenderGraph {
                                 #[cfg(debug_assertions)]
                                 chain_transparent: false,
                             };
-                            ctx.apply_reflected_bind_groups();
+                            {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                profiling::profile_scope!("RenderGraph: apply reflected bind groups");
+                                ctx.apply_reflected_bind_groups();
+                            }
                             #[cfg(not(target_arch = "wasm32"))]
                             profiling::profile_scope!(pass.name());
                             let _vram_owner = crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
@@ -2466,7 +2484,11 @@ impl RenderGraph {
                         #[cfg(debug_assertions)]
                         chain_transparent: bridged,
                     };
-                    ctx.apply_reflected_bind_groups();
+                    {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        profiling::profile_scope!("RenderGraph: apply reflected bind groups");
+                        ctx.apply_reflected_bind_groups();
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     profiling::profile_scope!(pass.name());
                     let _vram_owner = crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
@@ -2483,7 +2505,19 @@ impl RenderGraph {
                     self.profiler.end_gpu_pass(&mut encoder, pass_name);
                 }
 
-                pass.publish(registry);
+                {
+
+                    // Named: a pass's publish is outside its execute scope and was the frame's unnamed time.
+
+                    #[cfg(not(target_arch = "wasm32"))]
+
+                    let _publish_scope = profiling::is_profiling_enabled()
+
+                        .then(|| profiling::ProfileScope::new(format!("{}::publish", pass.name())));
+
+                    pass.publish(registry);
+
+                }
                 let recorded = execute_start.elapsed();
                 segment_recording += recorded;
                 self.profiler

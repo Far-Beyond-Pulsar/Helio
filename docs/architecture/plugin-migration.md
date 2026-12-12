@@ -495,6 +495,9 @@ plugins; the Helio repo has none of their crates.
   - `ViewOverscanRegistration`: how much wider than its frame a view
     renders (the lens's `camera_lens_view_overscan`; the renderer called it
     by name, with a TODO asking for this hook).
+  - `ViewFieldOfViewRegistration`: the vertical field of view a view's
+    optics set (the lens's `camera_lens_view_fov`: its focal length on its
+    sensor); the frame camera is built with it before the overscan widens it.
   - `EditorLinesRegistration` / `EditorLines`: world-space line sets the
     editor viewport draws through `debug_set_editor_lines` (the splines'
     `SplineLines`; the renderer no longer names splines).

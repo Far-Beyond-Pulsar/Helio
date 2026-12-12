@@ -6646,6 +6646,12 @@ the cosine-weighted visibility of the hemisphere and its bent normal) at
 diffuse by the multi-bounce visibility and the indirect specular by the
 specular occlusion the same texel gives (`shaders/indirect_occlusion.wgsl`,
 the frame's snippet: one owner for the decode and for both formulas).
+Occlusion beyond the screen-space reach that no indirect diffuse resolves (a
+forest's crowns over its floor) is a second texture,
+`lighting::indirect_occlusion::FAR` (`Rgba16Float`: the far visibility of the
+sky and the irradiance its occluders return); the lighting multiplies the
+sky's light by its visibility, not multi-bounced, and adds the returned light
+occluded by the near term alone.
 
 ### How others do it
 
