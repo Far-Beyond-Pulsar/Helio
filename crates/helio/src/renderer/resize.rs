@@ -67,10 +67,18 @@ impl Renderer {
         self.clear_target_next_frame = true;
 
         // The graph resizes its textures in place and keeps every pass (and
-        // its state); only a configuration change rebuilds it. A rebuild due
-        // this frame builds at the new size, so the old graph is left alone.
-        // (A pipeline change builds the same way.)
-        if !self.pending_rebuild && self.pending_pipeline.is_none() {
+        // its state); only a configuration change rebuilds it. A rebuild that
+        // blocks this frame builds at the new size and replaces the graph
+        // before it draws, so only then is the old graph left alone. A build
+        // off the frame thread (or a pipeline change) leaves the old graph
+        // drawing until it installs, against the depth just made at the new
+        // internal size: it resizes too, or its targets and the depth differ
+        // (a render scale change, such as a new TSR preset, panicked the frame).
+        let replaced_this_frame = self.blocking_builds
+            && self.pending_rebuild
+            && self.pipeline_build.is_none()
+            && self.pending_pipeline.is_none();
+        if !replaced_this_frame {
             self.graph.resize(helio_core::RenderSize::new(
                 [internal_w, internal_h],
                 [width, height],
