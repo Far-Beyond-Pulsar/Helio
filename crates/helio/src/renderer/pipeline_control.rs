@@ -67,12 +67,34 @@ type BuildResult = Result<RenderGraph, PipelineFailure>;
 struct BuildSlot {
     result: Mutex<Option<BuildResult>>,
     done: Condvar,
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl BuildSlot {
-    fn set(&self, result: BuildResult) {
+    fn new(waker: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self {
+            waker,
+            ..Self::default()
+        }
+    }
+
+    fn set(&self, result: BuildResult, cancel: &AtomicBool) {
         *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
         self.done.notify_all();
+        if let Some(wake) = self
+            .waker
+            .as_ref()
+            .filter(|_| !cancel.load(Ordering::Acquire))
+        {
+            wake();
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     /// The result when the build has ended; never waits.
@@ -192,6 +214,24 @@ impl Renderer {
         self.pending_pipeline.is_some() || self.pipeline_build.is_some()
     }
 
+    /// Notify the host after a background pipeline build publishes its result.
+    /// The callback runs on the build worker and must only signal the host.
+    /// With a waker, [`Self::needs_frame`] stops asking for frames while a
+    /// build is waiting for the worker. Install it before starting a build.
+    pub fn set_pipeline_build_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        self.pipeline_build_waker = Some(waker);
+    }
+
+    /// Whether a frame can start a queued pipeline change or apply a result.
+    /// A build still on the worker does not require a frame.
+    pub fn pipeline_update_ready(&self) -> bool {
+        self.pending_pipeline.is_some()
+            || self
+                .pipeline_build
+                .as_ref()
+                .map_or(self.pending_rebuild, |build| build.slot.is_ready())
+    }
+
     /// The id of the pipeline the renderer was last given, whether it built or
     /// not; `None` with no pipeline.
     pub fn pipeline_id(&self) -> Option<&str> {
@@ -270,7 +310,7 @@ impl Renderer {
             inputs.config.height,
             inputs.config.render_scale,
         );
-        let slot = Arc::new(BuildSlot::default());
+        let slot = Arc::new(BuildSlot::new(self.pipeline_build_waker.clone()));
         let cancel = Arc::new(AtomicBool::new(false));
         let again = pipeline.duplicate();
         let started = Instant::now();
@@ -279,7 +319,7 @@ impl Renderer {
             let cancel = Arc::clone(&cancel);
             move || {
                 let device = Arc::clone(&inputs.device);
-                helio_core::shader::set_build_cancel(Some(cancel));
+                helio_core::shader::set_build_cancel(Some(Arc::clone(&cancel)));
                 // Its pipelines compile side by side when the build ends.
                 let built = guard_build(&device, || {
                     Some(helio_core::shader::batched(|| {
@@ -287,7 +327,10 @@ impl Renderer {
                     }))
                 });
                 helio_core::shader::set_build_cancel(None);
-                slot.set(built.expect("a pipeline's build always ends in a result"));
+                slot.set(
+                    built.expect("a pipeline's build always ends in a result"),
+                    &cancel,
+                );
             }
         };
         // No threads on the web: the pipeline builds where it is asked for.
@@ -338,7 +381,7 @@ impl Renderer {
             .pipeline_id
             .clone()
             .unwrap_or_else(|| UNNAMED_PIPELINE.to_owned());
-        let slot = Arc::new(BuildSlot::default());
+        let slot = Arc::new(BuildSlot::new(self.pipeline_build_waker.clone()));
         let cancel = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
         let job = {
@@ -346,7 +389,7 @@ impl Renderer {
             let cancel = Arc::clone(&cancel);
             move || {
                 let device = Arc::clone(&inputs.device);
-                helio_core::shader::set_build_cancel(Some(cancel));
+                helio_core::shader::set_build_cancel(Some(Arc::clone(&cancel)));
                 let built = guard_build(&device, || {
                     Some(helio_core::shader::batched(|| {
                         rebuilder(
@@ -361,7 +404,7 @@ impl Renderer {
                     }))
                 });
                 helio_core::shader::set_build_cancel(None);
-                slot.set(built.expect("a rebuild always ends in a result"));
+                slot.set(built.expect("a rebuild always ends in a result"), &cancel);
             }
         };
         #[cfg(target_arch = "wasm32")]

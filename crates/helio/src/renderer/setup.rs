@@ -254,6 +254,7 @@ impl Renderer {
             pipeline_id: None,
             pending_pipeline: None,
             pipeline_build: None,
+            pipeline_build_waker: None,
             status_hint: super::status_screen::DEFAULT_HINT.to_owned(),
             scene_payloads: Default::default(),
             #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]

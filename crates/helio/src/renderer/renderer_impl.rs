@@ -158,6 +158,7 @@ pub struct Renderer {
     /// The pipeline being built off the frame thread, until a frame boundary
     /// finds it done.
     pub(crate) pipeline_build: Option<super::pipeline_control::PipelineBuild>,
+    pub(crate) pipeline_build_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// How a host says a pipeline is assigned, shown on the status screen.
     pub(crate) status_hint: String,
     /// What the host published for the next frames' features to read
@@ -707,7 +708,9 @@ impl Renderer {
     /// Whether a pass needs more frames to finish what it shows: a host
     /// that renders on demand keeps rendering while this holds.
     pub fn needs_frame(&self) -> bool {
-        self.graph.needs_frame() || self.pipeline_build.is_some()
+        self.graph.needs_frame()
+            || self.pipeline_update_ready()
+            || (self.pipeline_build_waker.is_none() && self.pipeline_build.is_some())
     }
 
     /// The passes' diagnostics lines, for a host's log.
