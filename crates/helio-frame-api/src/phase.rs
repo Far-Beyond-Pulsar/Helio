@@ -74,6 +74,11 @@ pub enum Slot {
     /// After anti-aliasing, before the tone map: effects on the resolved
     /// scene-linear colour (the camera's lens).
     Resolved,
+    /// A 2D world drawn straight into the final image through the host's
+    /// orthographic camera, no scene lighting: only presets that draw a canvas
+    /// run it (the 2D preset), so no 3D frame ever clears or draws here.
+    /// Whatever draws a canvas clears the image itself.
+    Canvas,
     /// After the tone map, over the final image: debug views, 2D overlays.
     Display,
     /// After everything drawn over the final image: consumers of the
@@ -82,7 +87,7 @@ pub enum Slot {
 }
 
 impl Slot {
-    pub const ALL: [Slot; 10] = [
+    pub const ALL: [Slot; 11] = [
         Slot::Prepare,
         Slot::Visibility,
         Slot::Geometry,
@@ -91,6 +96,7 @@ impl Slot {
         Slot::Lighting,
         Slot::Media,
         Slot::Resolved,
+        Slot::Canvas,
         Slot::Display,
         Slot::Output,
     ];
@@ -105,6 +111,7 @@ impl Slot {
             Slot::Lighting => "slot.lighting",
             Slot::Media => "slot.media",
             Slot::Resolved => "slot.resolved",
+            Slot::Canvas => "slot.canvas",
             Slot::Display => "slot.display",
             Slot::Output => "slot.output",
         })
