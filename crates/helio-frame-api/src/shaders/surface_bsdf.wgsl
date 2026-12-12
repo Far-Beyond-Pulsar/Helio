@@ -263,8 +263,22 @@ fn bsdf_eval_prepared(p: BsdfPrepared, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32
     let s = p.s;
     let n = s.normal;
     let cos_i = dot(n, wi);
+    // A crown's light through its leaves: a broad lobe over the whole sphere of
+    // directions (`SURFACE_FLAG_BROAD_TRANSMISSION`), added to what the front
+    // takes.
+    let broad = (s.flags & (SURFACE_FLAG_TWO_SIDED | SURFACE_FLAG_BROAD_TRANSMISSION)) == (SURFACE_FLAG_TWO_SIDED | SURFACE_FLAG_BROAD_TRANSMISSION);
+    // A crown's gloss: a Fresnel sheen of the view and sun directions alone, on both sides of the normal
+    // (`SURFACE_FLAG_CROWN_SHEEN`), 1.05 / (8 pi) of the sun at normal reflection.
+    let sheen_h = wo + wi;
+    let sheen_vdh = select(0.0, max(dot(wo, sheen_h / length(sheen_h)), 0.0), dot(sheen_h, sheen_h) > 1e-12);
+    let sheen_f = 0.04 + 0.96 * pow(1.0 - sheen_vdh, 5.0);
+    let crown_sheen = select(vec3<f32>(0.0), vec3<f32>(1.05 * sheen_f / (8.0 * BSDF_PI)), (s.flags & SURFACE_FLAG_CROWN_SHEEN) != 0u);
+    let through_broad = select(vec3<f32>(0.0), s.subsurface_color / BSDF_PI * (0.5 * (1.0 - cos_i)), broad);
     if cos_i <= 0.0 {
         // From behind: only what a thin two-sided surface lets through.
+        if broad {
+            return through_broad + crown_sheen;
+        }
         if (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u && cos_i < -1e-4 {
             return s.subsurface_color / BSDF_PI * -cos_i;
         }
@@ -272,9 +286,12 @@ fn bsdf_eval_prepared(p: BsdfPrepared, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32
     }
     let cos_o = max(dot(n, wo), 0.0);
     let h = normalize(wo + wi);
+    let sheen_only = (s.flags & SURFACE_FLAG_CROWN_SHEEN) != 0u;
     let f = bsdf_fresnel(max(dot(h, wo), 0.0), s.specular_f0);
     var specular = bsdf_specular(p, cos_o, cos_i, h, f);
-    if (s.flags & SURFACE_FLAG_ANISOTROPIC) == 0u {
+    if sheen_only {
+        specular = crown_sheen;
+    } else if (s.flags & SURFACE_FLAG_ANISOTROPIC) == 0u {
         // The energy a rough lobe loses to single scattering, given back
         // (Fdez-Aguera; the same factor as `bsdf_environment_lobe`'s).
         let split = bsdf_environment_split_sum(cos_o, s.roughness);
@@ -286,9 +303,11 @@ fn bsdf_eval_prepared(p: BsdfPrepared, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32
         // the scattered light out of what the specular lobe leaves.
         let w = bsdf_wrap(s);
         let wrapped = (cos_i + w) / (1.0 + 2.0 * w);
-        return left * mix(s.albedo.rgb, s.subsurface_color, 0.5) / BSDF_PI * wrapped + specular;
+        return left * mix(s.albedo.rgb, s.subsurface_color, 0.5) / BSDF_PI * wrapped + specular + through_broad;
     }
-    return left * s.albedo.rgb / BSDF_PI * cos_i + specular;
+    // A crown's front: Lambert on its mean normal shortened to its length (`surface_crown_spread`, 1 on
+    // every other surface).
+    return left * s.albedo.rgb / BSDF_PI * (cos_i * surface_crown_spread(s)) + specular + through_broad;
 }
 
 // A cosine-distributed local direction about +z.

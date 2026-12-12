@@ -7,6 +7,7 @@
 //! | [`INDIRECT_DIFFUSE`] | buffer, 2 words a pixel | GI (its pixels' gather, or its probes' resolve), then a bake's lightmaps | sky/ambient only |
 //! | [`indirect_occlusion`] | metres, offered at build | GI (its pixels' rays' start off a surface; its probes: twice their spacing) | none: a kind keeps its own reach |
 //! | [`indirect_occlusion::TEXTURE`] | rgba8 texture, internal res: visibility and bent normal | the ambient occlusion pass (`helio-pass-gtao`) | unoccluded |
+//! | [`indirect_occlusion::FAR`] | rgba16f texture, internal res: far visibility and the light its occluders return | a canopy's sky occlusion (the meshes' rays) | unoccluded, nothing returned |
 //! | [`INDIRECT_SPECULAR_LAYERS`] | rgba16f textures, straight alpha, any resolution | SSR (half res), planar reflections | no layer |
 //! | [`ENVIRONMENT_PROBES`] + [`ENVIRONMENT_CUBES`] | probe rows + cube array | reflection captures, bake | sky cube only |
 //! | [`SUN_VISIBILITY`] / [`DIRECTIONAL_VISIBILITY`] | rgba16f, full res | clouds / terrain | fully visible |
@@ -295,10 +296,33 @@ pub mod indirect_occlusion {
     /// `r` the cosine-weighted visibility of the hemisphere, `gb` the bent
     /// normal, octahedral). A reader declares the read optional and binds a
     /// stand-in that reads as nothing occluded
-    /// (`indirect_occlusion_none`) where no pass wrote it. It never holds
-    /// a surface whose occlusion is its own (`gbuffer_own_occlusion`).
+    /// (`indirect_occlusion_none`) where no pass wrote it. The screen-space
+    /// term never holds a surface whose occlusion is its own
+    /// (`gbuffer_own_occlusion`). Occlusion farther than its reach is
+    /// [`FAR`]'s.
     pub const TEXTURE: &str = "indirect_occlusion";
     pub const FORMAT: ResourceFormat = ResourceFormat::Rgba8Unorm;
+
+    /// The occlusion farther than the screen-space term reaches, where no
+    /// indirect diffuse resolves it (a forest's crowns over the ground under
+    /// them), and the light those occluders return: a texture at the internal
+    /// resolution, published at [`crate::Slot::LightingInputs`]
+    /// (`shaders/indirect_occlusion.wgsl`, `indirect_occlusion_far_texel`):
+    /// `a` the cosine-weighted share of the sky the far occluders leave open,
+    /// `rgb` the irradiance / pi they send to the surface instead (light they
+    /// scatter: a lit canopy's undersides), in the units of the sky's
+    /// ambient (`surface_ambient`).
+    ///
+    /// A lighting model multiplies the sky's light (diffuse and specular) by
+    /// `a` alongside [`TEXTURE`]'s visibility, and adds `rgb` times the
+    /// surface's diffuse reflectance, occluded by [`TEXTURE`] alone: the
+    /// returned light is explicit, so the multi-bounce estimate (which stands
+    /// for near occluders' light from the receiver's albedo) does not count
+    /// it again. A reader declares the read optional and binds a stand-in
+    /// that reads as nothing occluded and nothing returned
+    /// (`indirect_occlusion_far_load`). One publisher writes whole texels.
+    pub const FAR: &str = "indirect_occlusion_far";
+    pub const FAR_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
 
     /// Marker opting a shader into [`SNIPPET`].
     pub const MARKER: &str = "//!use frame_indirect_occlusion";
@@ -453,6 +477,24 @@ pub mod sky {
     pub const SKY_VIEW: &str = "sky_view";
     /// The sky-view LUT's texels (`SKY_VIEW_SIZE` in `frame_sky.wgsl`).
     pub const SKY_VIEW_SIZE: [u32; 2] = [256, 108];
+    /// Graph key of the aerial-perspective volume: the air between the eye
+    /// and a surface, a `texture_3d` (rgba16float, `AERIAL_SLICES` cubed in
+    /// `frame_sky.wgsl`) over the main view's screen (uv) and the distance
+    /// (`aerial_slice`): rgb the light the air scatters toward the eye, a its
+    /// mean transmittance. The lit opaque scene takes it in the sky's
+    /// composite; a surface drawn after it (water, a transparent surface)
+    /// applies it itself (`aerial_perspective_at` in `frame_sky.wgsl`, the
+    /// range the sky frame's `sun_illuminance.w`), so it
+    /// is as hazed as the ground behind it. Absent without a sky.
+    pub const SKY_AERIAL: &str = "sky_aerial";
+    /// Graph key of the aerial-perspective volume's transmittance per
+    /// channel: the same `texture_3d` layout as [`SKY_AERIAL`], rgb the
+    /// share of each channel of a surface's light that reaches the eye
+    /// (`aerial_transmittance_at` in `frame_sky.wgsl`). [`SKY_AERIAL`]'s
+    /// alpha is their mean, for consumers that can only scale by one number;
+    /// far land seen through the air needs the three (the air takes blue
+    /// first: at 30 km about 0.76, 0.62 and 0.36 against a mean of 0.58).
+    pub const SKY_AERIAL_TRANSMITTANCE: &str = "sky_aerial_transmittance";
     /// Bytes of `SkyFrame`. The buffer is usable as a uniform as well
     /// as storage: consumers already at the per-stage storage-buffer limit
     /// (the deferred lighting pass) bind it as a uniform.

@@ -326,6 +326,28 @@ fn aerial_near_fade(slice: f32) -> f32 {
     return along * along;
 }
 
+// The air between the eye and a surface at screen `uv` of the main view,
+// `distance` km away, from the aerial-perspective volume (`SKY_AERIAL`; its
+// `range` km is the frame's `sun_illuminance.w`): rgb the light it scatters
+// toward the eye, a its mean transmittance. A surface's radiance seen through
+// it is `radiance * a + rgb`.
+fn aerial_perspective_at(volume: texture_3d<f32>, volume_sampler: sampler, uv: vec2<f32>, distance: f32, range: f32) -> vec4<f32> {
+    let slice = aerial_slice(distance, range) * AERIAL_SLICES - 0.5;
+    let air = textureSampleLevel(volume, volume_sampler,
+        vec3<f32>(uv, (max(slice, 0.0) + 0.5) / AERIAL_SLICES), 0.0);
+    return mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), air, aerial_near_fade(slice));
+}
+
+// The transmittance per channel of the same air (`SKY_AERIAL_TRANSMITTANCE`,
+// rgb): what `aerial_perspective_at`'s alpha averages. A surface's radiance
+// seen through the air is `radiance * this + aerial_perspective_at(..).rgb`.
+fn aerial_transmittance_at(volume: texture_3d<f32>, volume_sampler: sampler, uv: vec2<f32>, distance: f32, range: f32) -> vec3<f32> {
+    let slice = aerial_slice(distance, range) * AERIAL_SLICES - 0.5;
+    let through = textureSampleLevel(volume, volume_sampler,
+        vec3<f32>(uv, (max(slice, 0.0) + 0.5) / AERIAL_SLICES), 0.0).rgb;
+    return mix(vec3<f32>(1.0), through, aerial_near_fade(slice));
+}
+
 // Transmittance from a point `from_camera` (km, relative to the camera)
 // towards the direction `towards`, integrated in a few steps rather than read
 // from the transmittance LUT: passes at their sampled-texture budget (the

@@ -311,6 +311,10 @@ pub mod surface_flags {
     /// A thin two-sided surface: `subsurface` is the share of the light
     /// behind it that passes through, by colour.
     pub const TWO_SIDED: u32 = 8;
+    /// With [`TWO_SIDED`]: a crown of leaves (an impostor texel), whose
+    /// light through it is a broad lobe of the sun's angle, not one leaf's cosine.
+    pub const BROAD_TRANSMISSION: u32 = 64;
+    pub const CROWN_SHEEN: u32 = 128;
 }
 
 impl SceneSurface {
