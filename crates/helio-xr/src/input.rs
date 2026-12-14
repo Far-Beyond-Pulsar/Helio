@@ -43,6 +43,12 @@ pub struct ControllerState {
     pub primary: [bool; 2],
     /// Secondary face button for each hand, in `[left, right]` order.
     pub secondary: [bool; 2],
+    /// How far each trigger is pulled, 0..=1, in `[left, right]` order.
+    pub trigger_value: [f32; 2],
+    /// How hard each grip is squeezed, 0..=1, in `[left, right]` order.
+    pub squeeze_value: [f32; 2],
+    /// Each thumbstick pressed down, in `[left, right]` order.
+    pub stick_click: [bool; 2],
 }
 
 /// Tracked OpenXR poses transformed into application world space.
@@ -63,6 +69,9 @@ pub struct XrInput {
     squeeze: Action<bool>,
     primary: Action<bool>,
     secondary: Action<bool>,
+    trigger_value: Action<f32>,
+    squeeze_value: Action<f32>,
+    stick_click: Action<bool>,
     grip: Action<openxr::Posef>,
     aim: Action<openxr::Posef>,
     left_hand: Path,
@@ -114,6 +123,15 @@ impl XrInput {
         let secondary = action_set
             .create_action::<bool>("secondary", "Secondary Button", &hands)
             .map_err(|e| XrError::Platform(format!("create_action(secondary): {e}")))?;
+        let trigger_value = action_set
+            .create_action::<f32>("trigger_value", "Trigger Pull", &hands)
+            .map_err(|e| XrError::Platform(format!("create_action(trigger_value): {e}")))?;
+        let squeeze_value = action_set
+            .create_action::<f32>("squeeze_value", "Grip Squeeze", &hands)
+            .map_err(|e| XrError::Platform(format!("create_action(squeeze_value): {e}")))?;
+        let stick_click = action_set
+            .create_action::<bool>("stick_click", "Thumbstick Click", &hands)
+            .map_err(|e| XrError::Platform(format!("create_action(stick_click): {e}")))?;
         let grip = action_set
             .create_action::<openxr::Posef>("grip", "Grip Pose", &hands)
             .map_err(|e| XrError::Platform(format!("create_action(grip): {e}")))?;
@@ -130,6 +148,9 @@ impl XrInput {
             squeeze,
             primary,
             secondary,
+            trigger_value,
+            squeeze_value,
+            stick_click,
             grip,
             aim,
             left_hand,
@@ -159,6 +180,9 @@ impl XrInput {
             left_grip: Option<&'static str>,
             right_grip: Option<&'static str>,
             right_aim: Option<&'static str>,
+            /// The profile has `trigger/value`, `squeeze/value` and
+            /// `thumbstick/click` on both hands.
+            analog: bool,
         }
 
         const PROFILES: &[Profile] = &[
@@ -168,12 +192,12 @@ impl XrInput {
                 right_stick: Some("/user/hand/right/input/thumbstick"),
                 click: "/user/hand/right/input/a/click",
                 trigger: Some([
-                    "/user/hand/left/input/trigger/click",
-                    "/user/hand/right/input/trigger/click",
+                    "/user/hand/left/input/trigger/value",
+                    "/user/hand/right/input/trigger/value",
                 ]),
                 squeeze: Some([
-                    "/user/hand/left/input/squeeze/click",
-                    "/user/hand/right/input/squeeze/click",
+                    "/user/hand/left/input/squeeze/value",
+                    "/user/hand/right/input/squeeze/value",
                 ]),
                 primary: Some([
                     "/user/hand/left/input/x/click",
@@ -186,6 +210,7 @@ impl XrInput {
                 left_grip: Some("/user/hand/left/input/grip/pose"),
                 right_grip: Some("/user/hand/right/input/grip/pose"),
                 right_aim: Some("/user/hand/right/input/aim/pose"),
+                analog: true,
             },
             Profile {
                 path: "/interaction_profiles/valve/index_controller",
@@ -197,8 +222,8 @@ impl XrInput {
                     "/user/hand/right/input/trigger/click",
                 ]),
                 squeeze: Some([
-                    "/user/hand/left/input/squeeze/click",
-                    "/user/hand/right/input/squeeze/click",
+                    "/user/hand/left/input/squeeze/value",
+                    "/user/hand/right/input/squeeze/value",
                 ]),
                 primary: Some([
                     "/user/hand/left/input/a/click",
@@ -211,15 +236,18 @@ impl XrInput {
                 left_grip: Some("/user/hand/left/input/grip/pose"),
                 right_grip: Some("/user/hand/right/input/grip/pose"),
                 right_aim: Some("/user/hand/right/input/aim/pose"),
+                analog: true,
             },
             Profile {
                 path: "/interaction_profiles/microsoft/motion_controller",
                 left_stick: Some("/user/hand/left/input/thumbstick"),
                 right_stick: Some("/user/hand/right/input/thumbstick"),
                 click: "/user/hand/right/input/trigger/value",
+                // These have no trigger click: the runtime makes the button
+                // from the trigger's travel.
                 trigger: Some([
-                    "/user/hand/left/input/trigger/click",
-                    "/user/hand/right/input/trigger/click",
+                    "/user/hand/left/input/trigger/value",
+                    "/user/hand/right/input/trigger/value",
                 ]),
                 squeeze: Some([
                     "/user/hand/left/input/squeeze/click",
@@ -236,6 +264,7 @@ impl XrInput {
                 left_grip: Some("/user/hand/left/input/grip/pose"),
                 right_grip: Some("/user/hand/right/input/grip/pose"),
                 right_aim: Some("/user/hand/right/input/aim/pose"),
+                analog: false,
             },
             Profile {
                 path: "/interaction_profiles/khr/simple_controller",
@@ -255,6 +284,7 @@ impl XrInput {
                 left_grip: None,
                 right_grip: None,
                 right_aim: None,
+                analog: false,
             },
         ];
 
@@ -305,8 +335,27 @@ impl XrInput {
                 }
             }
             if let Some(path) = profile.right_aim {
-                if let Ok(path) = instance.string_to_path(path) {
-                    bindings.push(Binding::new(&self.aim, path));
+                // Every profile with a right aim pose has the left one too.
+                for path in [path.to_owned(), path.replace("/hand/right/", "/hand/left/")] {
+                    if let Ok(path) = instance.string_to_path(&path) {
+                        bindings.push(Binding::new(&self.aim, path));
+                    }
+                }
+            }
+            if profile.analog {
+                for hand in ["left", "right"] {
+                    let input = |component: &str| {
+                        instance.string_to_path(&format!("/user/hand/{hand}/input/{component}"))
+                    };
+                    if let Ok(path) = input("trigger/value") {
+                        bindings.push(Binding::new(&self.trigger_value, path));
+                    }
+                    if let Ok(path) = input("squeeze/value") {
+                        bindings.push(Binding::new(&self.squeeze_value, path));
+                    }
+                    if let Ok(path) = input("thumbstick/click") {
+                        bindings.push(Binding::new(&self.stick_click, path));
+                    }
                 }
             }
             if bindings.is_empty() {
@@ -364,7 +413,17 @@ impl XrInput {
             })
         };
 
+        let read_pulls = |action: &Action<f32>| {
+            [self.left_hand, self.right_hand].map(|hand| match action.state(session, hand) {
+                Ok(value) if value.is_active => value.current_state,
+                _ => 0.0,
+            })
+        };
+
         Ok(ControllerState {
+            trigger_value: read_pulls(&self.trigger_value),
+            squeeze_value: read_pulls(&self.squeeze_value),
+            stick_click: read_buttons(&self.stick_click),
             left_stick: read_stick(&self.left_stick, self.left_hand),
             right_stick: read_stick(&self.right_stick, self.right_hand),
             select,
@@ -474,6 +533,36 @@ fn pose_to_mat4(pose: &openxr::Posef) -> glam::Mat4 {
     let q = pose.orientation;
     let p = pose.position;
     // OpenXR quaternions are stored (x, y, z, w); glam uses (x, y, z, w) too.
-    glam::Mat4::from_quat(glam::Quat::from_xyzw(q.x, q.y, q.z, q.w))
-        * glam::Mat4::from_translation(glam::Vec3::new(p.x, p.y, p.z))
+    glam::Mat4::from_rotation_translation(
+        glam::Quat::from_xyzw(q.x, q.y, q.z, q.w),
+        glam::Vec3::new(p.x, p.y, p.z),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pose_turns_about_its_own_position() {
+        let half = std::f32::consts::FRAC_PI_4;
+        let matrix = pose_to_mat4(&openxr::Posef {
+            // A quarter turn about +Y, one metre along +X.
+            orientation: openxr::Quaternionf {
+                x: 0.0,
+                y: half.sin(),
+                z: 0.0,
+                w: half.cos(),
+            },
+            position: openxr::Vector3f {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        });
+        let origin = matrix.transform_point3(glam::Vec3::ZERO);
+        assert!(origin.abs_diff_eq(glam::Vec3::X, 1e-6), "{origin}");
+        let ahead = matrix.transform_point3(glam::Vec3::NEG_Z);
+        assert!(ahead.abs_diff_eq(glam::Vec3::ZERO, 1e-6), "{ahead}");
+    }
 }

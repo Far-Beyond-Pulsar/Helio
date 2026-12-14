@@ -8,6 +8,7 @@ mod resource;
 mod resource_lifetime;
 mod routing;
 mod scheduling;
+mod stepping;
 mod swap;
 
 pub use attachments::{

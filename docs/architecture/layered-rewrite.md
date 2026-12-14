@@ -332,14 +332,18 @@ The editor's selection outline is a draw phase, so the frame names no kind
   through `helio_mesh_api::STATIC_OBJECT_OWNERS`, written by the scene join
   with the rows' structure. A selection change touches one row per object and
   no join or batch work.
-- **Editor only.** Every pass of it is gated on `RenderPass::set_editor_mode`.
+- **Editor only.** Every pass of it is gated on `RenderPass::set_editor_mode`, and its
+  nodes are `NodeDescriptor::editor_only` (every node of an editor-only phase,
+  `Phase::editor_only`, is), so a graph shipped in a game leaves them out
+  (`helio_graph_asset::without_editor_only`). So do other editor overlays: the editor
+  grid, the portal openings and a host's own (Pulsar's VR overlay).
 
-This is Unreal's custom-depth outline. The difference is that the mask is
+This is another engine's custom-depth outline. The difference is that the mask is
 filled through a phase rather than by a per-primitive flag the renderer reads.
 
 ### Why this shape
 
-- **Unreal** layers RHI → RenderCore (RDG) → Renderer; game-side components
+- **Other engines** layers RHI → RenderCore (RDG) → Renderer; game-side components
   hand the renderer *scene proxies*, plugins hook in through
   `SceneViewExtension`. Its weakness is the monolithic deferred renderer
   every feature edits; that is our `helio-default-passes` today.
@@ -350,7 +354,7 @@ filled through a phase rather than by a per-primitive flag the renderer reads.
   render plugins with graph nodes. Right split of components vs rendering,
   but no layer rules, so render plugins import each other's internals.
 
-Ours takes the Unreal/Bevy split (components are the engine's, the renderer
+Ours takes the other engines/Bevy split (components are the engine's, the renderer
 consumes derived data) with the Frostbite/SRP unit (features own passes),
 and drops the extract step: SceneDB already mirrors rows to the GPU, so the
 contract is a buffer key and a row ABI. Cost scales with the number of
@@ -663,7 +667,10 @@ As built, step 1 (2026-11-02): features place their own nodes.
 - `VoxelFeature` (helio-pass-voxel-planet): the chunk terrain at `Geometry`
   from a host's `VoxelTerrain` setting (its pass makers). It offers its
   ground through `helio_foliage_api::OfferedGrounds`, and a foliage
-  finisher grows placement on it. `helio_default_passes::with_voxel_terrain`
+  finisher grows placement on it. The meshes offer one too (the
+  `mesh_ground` node of `helio-pass-mesh-rays`: meshes marked
+  `foliage_ground`, answered by ray query against their rows alone);
+  placement grows on the first offered ground that is present. `helio_default_passes::with_voxel_terrain`
   set the terrain and GI's `terrain_traced` together (gone: step 5, then
   r1, where the terrain is a tracer of the frame's ray streams).
 - `graph_parity` compares the whole pass list now (GI and clouds were

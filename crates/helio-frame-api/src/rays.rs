@@ -20,7 +20,7 @@
 //! receives for indirect purposes is lit once, in the frame's
 //! [`radiance_cache`], and read there by every ray that needs a lit hit.
 //!
-//! How others do it: Unreal's `FRayTracingScene` and Bevy Solari's
+//! How others do it: another engine's `FRayTracingScene` and Bevy Solari's
 //! `RaytracingSceneBindings` are built from the scene's primitives inside the
 //! renderer, which knows every primitive type. Here the renderer knows none:
 //! the builder is the kind's, the TLAS is the frame's, so a second kind of

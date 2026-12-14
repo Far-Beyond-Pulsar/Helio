@@ -26,7 +26,7 @@ How others draw the line:
 - Bevy: `core_pipeline` defines the frame's phases (opaque, alpha mask,
   transparent, shadow) and views; `PbrPlugin` and `MeshPlugin` queue phase
   items and own lights and materials. The render graph knows no mesh.
-- Unreal: the renderer is a closed set of mesh passes fed by primitive
+- Another engine: the renderer is a closed set of mesh passes fed by primitive
   scene proxies; kinds plug in as proxies, but light types and the
   lighting model are built in. That is the coupling we are removing.
 - Unity SRP: the pipeline asset owns everything; renderer features inject
@@ -496,6 +496,9 @@ plugins; the Helio repo has none of their crates.
   - `ViewOverscanRegistration`: how much wider than its frame a view
     renders (the lens's `camera_lens_view_overscan`; the renderer called it
     by name, with a TODO asking for this hook).
+  - `ViewFieldOfViewRegistration`: the vertical field of view a view's
+    optics set (the lens's `camera_lens_view_fov`: its focal length on its
+    sensor); the frame camera is built with it before the overscan widens it.
   - `EditorLinesRegistration` / `EditorLines`: world-space line sets the
     editor viewport draws through `debug_set_editor_lines` (the splines'
     `SplineLines`; the renderer no longer names splines).
@@ -731,7 +734,7 @@ GI and the sky are Pulsar plugins; the Helio repo has none of their crates
   off the screen; the clouds fold the map into `SUN_VISIBILITY` for surfaces,
   as before. Why not the sky plugin's api crate: every reader would then
   depend on the sky, while the map's form (a Beer shadow map, as Hillaire's
-  and Frostbite's clouds and Unreal's cloud shadow on the atmosphere light
+  and Frostbite's clouds and another engine's cloud shadow on the atmosphere light
   use) is any medium's above the scene (a weather or smoke plugin publishes
   the same and fog and GI shade under it unchanged). With it gone,
   helio-sky-api had nothing left (its sky inputs were frame-api's since
@@ -827,7 +830,7 @@ helio-asset-compat, helio-snapshot, the web and Android demos).
     order 0, a kind's argument setup before it, its tests after). The object
     batch is the meshes' (`ObjectBatchFeature`, first in `Slot::Prepare`), as
     are indirect dispatch and occlusion culling (`MeshCulling`), so the
-    spine and the presets name no mesh pass. How others do it: Unreal and
+    spine and the presets name no mesh pass. How others do it: other engines and
     Bevy cull inside the renderer, which knows every primitive type; here the
     pyramid is the frame's and each kind culls its own content against it.
   - **Shadow views vs casters**: the lights keep the views
@@ -835,7 +838,7 @@ helio-asset-compat, helio-snapshot, the web and Android demos).
     (`helio_pass_shadow_matrix::LightDirtyFlags`); what casts decides what
     of its own content made faces stale and draws them (the meshes'
     `ShadowDirtyPass` before the shadow-caster phase, `ShadowPass` opening
-    it). As in Unreal's virtual shadow maps: primitives invalidate the
+    it). As in another engine's virtual shadow maps: primitives invalidate the
     light's cached pages, the light owns them. `helio-pass-shadow-cull` was
     never constructed: deleted.
   - **The frame's ray-traced scene is a payload**
@@ -904,7 +907,7 @@ helio-asset-compat, helio-snapshot, the web and Android demos).
     other kinds' component tests read helio-core's `ENTITY_GENERATIONS_KEY`
     through the object batch; every other kind's example, test and feature
     manifest lost its G-buffer and object-batch dependencies.
-  - How others do it: Unreal's primitive and instance data are one
+  - How others do it: another engine's primitive and instance data are one
     renderer-owned definition every pass includes (`SceneData.ush`); Bevy's
     `MeshUniform` is bevy_pbr's and other crates `#import` its WGSL. Here
     the owner is the meshes plugin and the import is its snippet, so a
@@ -1062,7 +1065,7 @@ crate (helio-pass-light-cull, -shadow-matrix, -deferred-light, -hlfs,
     How others do it: Bevy's deferred lighting node is `bevy_pbr`'s, not
     `core_pipeline`'s (a core pipeline without it shows no lit surfaces);
     Unity SRP's renderer asset brings forward or deferred with its passes;
-    Unreal builds the model in, which is the coupling removed here. A
+    Another engine builds the model in, which is the coupling removed here. A
     light-field model growing into ReSTIR DI or a path-traced model is a
     plugin change, not a frame change. Light-field shading asks for its own
     scene colour format in its preparer.
@@ -1119,7 +1122,7 @@ crate (helio-pass-light-cull, -shadow-matrix, -deferred-light, -hlfs,
   forward light function) and `//!use shadow_atlas` (`LightMatrix`, the cube
   face order, the budgeted atlas's addressing and sampling, the glass tint).
   How others do it: Bevy's `bevy_pbr` exports its light and cluster structs
-  and `#import`able WGSL; Unreal's light data is one renderer-owned
+  and `#import`able WGSL; another engine's light data is one renderer-owned
   definition every shader includes. Here the owner is the plugin and the
   import is its snippet.
   - Copies deleted: GI's `SceneLight` (probe update and mesh tracer) and its
@@ -1271,7 +1274,7 @@ outside its test host. Phase B is done.
     likewise: `TRANSPARENT_DEFAULT` and the meshes'
     `helio_pass_transparent::TRANSPARENT_PROGRAM`. `MaterialInput` (position,
     geometric frame, UV, the view position and the frame) is the material's
-    contract with a drawer, as Unreal's material pixel parameters are with a
+    contract with a drawer, as another engine's material pixel parameters are with a
     vertex factory and Bevy's `PbrInput` with a mesh: templates no longer
     read a drawer's `cameras`/`globals`, so every template works in every
     drawer (custom templates now compile into the forward drawer, which used
@@ -1496,14 +1499,14 @@ rewrite plugins:
 | `physics_plugin` (Plugin_Physics) | physics assets, rigid bodies, colliders, joints, Rapier | `RigidBodyComponent` duplicates the legacy `pulsar_physics::RigidbodyComponent` (still read by `level_migrate`) | Owner of physics; the legacy components go once `level_migrate` stops reading them. No rendering overlap (water hitboxes go through water's api). |
 | `input_plugin`, `ui_editor`, `blueprint_editor`, `code_editor`, `table_editor` | input actions/maps; widgets; blueprints; script editing; SQLite tables | none with the rewrite plugins | Stay. |
 
-How others split these, and why ours: Unreal keeps skeletal meshes,
+How others split these, and why ours: another engine keeps skeletal meshes,
 animation (AnimInstance, Persona) and materials (one HLSL translator the
 Material Editor and the cooker share) as engine modules; Unity splits
 `SkinnedMeshRenderer` from the Animator and has Shader Graph compile through
 the active pipeline's own code; Bevy splits `bevy_animation` from
 `bevy_pbr`'s skinning and has no graph. Ours takes the Bevy/Unity line for
 animation (the animation owner writes palettes, the mesh owner skins) and
-Unreal's for materials (one compiler, the editor is the owner's editor):
+Another engine's for materials (one compiler, the editor is the owner's editor):
 each concept has one owner, an editor is never a second implementation of
 what it edits, and a project that drops the animation plugin still draws
 bind-posed meshes.
@@ -1557,19 +1560,19 @@ appear, and a game built for the project does not link it. All of it is
 Pulsar's; Helio's only change here is this section.
 
 How others do it, and why ours:
-- Unreal: a `.uplugin` describes a plugin (modules by type, `EnabledByDefault`,
-  plugin dependencies); the `.uproject`'s `Plugins` list enables or disables
+- Another engine: a plugin descriptor file describes a plugin (modules by type, `EnabledByDefault`,
+  plugin dependencies); the `project descriptor`'s `Plugins` list enables or disables
   them per project; the editor loads only enabled plugins' module DLLs, and a
-  packaged game links only theirs (UnrealBuildTool generates the module list).
+  packaged game links only theirs (its build tool generates the module list).
 - Bevy: `PluginGroup`s (`DefaultPlugins.build().disable::<T>()`), chosen in
   code per binary; no per-project data, and an editor serving many projects
   would need one build each.
 - Unity: packages in the project manifest; scripts compile per project.
-- Ours is Unreal's model with the list in data, minus DLL loading: one editor
+- Ours is another engine's model with the list in data, minus DLL loading: one editor
   binary serves every project, so the editor links every installed plugin and
   the project's list decides which register (a runtime gate, the same thing
-  Unreal gets from not loading a DLL); a game is built per project, so it
-  links only the enabled plugins (Unreal's packaged build). A kind is decided
+  another engine gets from not loading a DLL); a game is built per project, so it
+  links only the enabled plugins (another engine's packaged build). A kind is decided
   in one place (the project file), never by editing a host's dependencies, and
   the gate is generic: no host, registry or editor panel names a plugin to
   gate it.
@@ -1731,7 +1734,7 @@ like every other registration. All of it is Pulsar's; Helio's only change is
 this section.
 
 How others do it, and why ours:
-- Unreal: the LevelEditor module exposes extensibility managers (menu and
+- Another engine: the LevelEditor module exposes extensibility managers (menu and
   toolbar `FExtender`s), `FEditorModeRegistry`/`UEdMode` for tool modes
   (Landscape and Foliage are plugin modes), the PropertyEditor module's
   per-class detail customizations, placement-mode categories, and
@@ -1745,11 +1748,11 @@ How others do it, and why ours:
   do/undo methods), enabled per project in `project.godot`.
 - Bevy has no first-party editor; ecosystem editors take windows from
   plugins through `App` extension traits, chosen at compile time.
-- Ours: Unreal's dependency direction (each plugin's editor crate depends
+- Ours: another engine's dependency direction (each plugin's editor crate depends
   on the shell's extension points, the shell names no plugin), static
   registration like Bevy's (`inventory`: no assembly scan, no module
   loading, typed at compile time), gated per project as in step 2 (Godot's
-  per-project enable, Unreal's `.uproject`). Each extension point is one
+  per-project enable, another engine's project descriptor). Each extension point is one
   type in `ui_level_editor::extend` (its one owner). Most are data the shell
   renders the same way for every kind (a create entry, a level component's
   section, an environment listing, a preset), so a plugin cannot make a
@@ -1815,7 +1818,7 @@ with its own `locales/`; 214 keys left the shell's 16 locale files):
   the level's terrains), strokes and their undo step, Add Voxel World, the
   save hooks, the generator follow-up, framing.
 - foliage: the foliage palette and brush, now its own **Foliage** mode
-  (Unreal splits Landscape and Foliage the same way; it was a tab of the
+  (Another engine splits Landscape and Foliage the same way; it was a tab of the
   voxel plugin's Terrain panel), the palette as editor data, the global
   wind's Create entry and section.
 - splines: the Spline mode, panel, preview, curve operations and the
@@ -1888,7 +1891,7 @@ only change is this section.
 *Materials.*
 
 How others do it, and why ours:
-- Unreal: a mesh component holds `UMaterialInterface`s (the material
+- Another engine: a mesh component holds `UMaterialInterface`s (the material
   module's interface: `GetRenderProxy`, `GetRelevance`); `UMaterial` and its
   HLSL translator are behind it, so a mesh never sees a graph.
 - Unity: `Renderer.sharedMaterials` are `Material`s, an engine type; Shader
@@ -1896,7 +1899,7 @@ How others do it, and why ours:
 - Bevy: the mesh does not know materials at all; `MeshMaterial3d<M>` is a
   second component on the entity and the material plugin queues the mesh's
   draws.
-- Ours is Unreal's interface line: a mesh slot names a material asset by id
+- Ours is another engine's interface line: a mesh slot names a material asset by id
   (SceneDB's `material` asset kind) and binds the loaded payload as
   `helio_mats::asset::MaterialAsset`, which resolves to the row a section
   draws (`resolve(id, version, scene, fallback)`). The interface is in the
@@ -1943,7 +1946,7 @@ names no kind):
   own files.
 - `asset_source(path)`: the one authored-path normalization (was
   `material_source`).
-How others do it: Unreal's `UFactory`/`UAssetManager` type registry and
+How others do it: another engine's `UFactory`/`UAssetManager` type registry and
 Bevy's `AssetLoader` registered per extension by the plugin that owns the
 type (`app.register_asset_loader`); ours registers by SceneDB asset kind,
 gated per project like every other registration.
@@ -1951,7 +1954,7 @@ gated per project like every other registration.
 **Textures**: images stay core (`texture_assets`, `cooked_texture`,
 `texture_detail` in `helio_component`): sprites, decals and materials all
 read images, and cooking, residency and the scene texture store are not a
-material concept (Unreal's `UTexture` is the engine's, not the material
+material concept (another engine's `UTexture` is the engine's, not the material
 module's). A material graph's texture slots are the material's: the plugin
 asks the image residency for each texture it samples. The texture-store
 upload helper moved into `texture_assets`. Deleted: `material_textures`'s
@@ -2020,7 +2023,7 @@ origin, so a disabled plugin's are skipped):
   the renderer's VG-specific API (`virtual_geometry_runtime`,
   `set_virtual_geometry_settings`, `SceneRendererOptions::virtual_geometry`)
   is gone, and the meshes' `host_part` module has the two helpers. How
-  others do it: Unreal's scene view extensions and per-scene subsystems
+  others do it: another engine's scene view extensions and per-scene subsystems
   (its geometry streaming manager), Bevy's render-world resources plugins
   insert; ours is Bevy's line by registration.
 - `ContentGeometryRegistration` (`helio_renderer::interaction`): a kind's
@@ -2038,7 +2041,7 @@ origin, so a disabled plugin's are skipped):
   (`engine_backend::scene::game_hooks`): the game tick's phase before the
   systems and after the scripts (the skeletal animation phase and notify
   publication), and a headless run's report lines (the meshes' bound
-  count; `HeadlessReport::world` replaces `meshes`). As Unreal's tick groups
+  count; `HeadlessReport::world` replaces `meshes`). As another engine's tick groups
   and Bevy's schedule labels.
 - `ComponentEventsRegistration` (`engine_backend::scene::component_events`):
   events a class raises that its assets declare (a skeletal mesh's notifies,
@@ -2047,7 +2050,7 @@ origin, so a disabled plugin's are skipped):
 - `ImporterRegistration` (`asset_import`): the import service, database and
   options schema (`asset_import::options`, from `mesh_cache`) stay core; each
   format's importer is a plugin's (the meshes' model importer, with
-  `Importer::assign_default_materials` for import companions). As Unreal's
+  `Importer::assign_default_materials` for import companions). As another engine's
   `UFactory` and Bevy's `AssetLoader` registration. `ui_file_manager`'s
   drag and drop asks the registry.
 - `RecordMigrationRegistration` (`pulsar_class::records`): a plugin's legacy
@@ -2055,7 +2058,7 @@ origin, so a disabled plugin's are skipped):
   fold `MaterialOverrideComponent` and turn `props.mesh_asset` into a mesh);
   `RecordMigrations::plugins` reports them. `pulsar_scene`'s second copy of
   the material-override fold is deleted (levels are migrated by
-  `pulsar_class` before it ran). As Unreal's per-class `PostLoad` fix-ups.
+  `pulsar_class` before it ran). As another engine's per-class `PostLoad` fix-ups.
 - `ProjectSettingsRegistration` (`pulsar_settings::project`): a plugin's
   project settings namespace (the meshes' `project.virtual_geometry`, same
   keys, so project files are unchanged).
@@ -2224,17 +2227,17 @@ disk; the first is the primary), so a sky with two suns (Tristan's p10
 multi-sun atmosphere) keeps working: the atmosphere copies the list into its
 frame, GI and water read the primary. Nobody scans the light list.
 
-**How others do it, and why ours**: Unreal's renderer picks the atmosphere
+**How others do it, and why ours**: another engine's renderer picks the atmosphere
 lights once per scene (`FScene::AtmosphereLights`) and every consumer reads
 them; Unity HDRP resolves one sun for the frame; Bevy's atmosphere takes the
 first directional light. Ours is the same one-pick rule, but owned by the
 lights and run on the GPU for any host, which a plugin layout needs: a host
-that never heard of a sky still gets the row the sky reads. Unreal hot-reloads
+that never heard of a sky still gets the row the sky reads. Another engine hot-reloads
 by shader type without rebuilding the renderer's pass setup; ours lets each
-owner say which of its passes are self-contained. Unreal traces SSR at reduced
+owner say which of its passes are self-contained. Another engine traces SSR at reduced
 resolution and upsamples in the reflection composite; ours puts the
 reconstruction in the frame contract so every reader of every layer agrees.
-Unreal's shader-complexity and light-complexity views read what the material
+Another engine's shader-complexity and light-complexity views read what the material
 compiler and the light grid report; ours lets the owners offer the same.
 
 **Voxel requires nothing**: `pulsar.voxel` linked the sky, fog, post,
@@ -2254,7 +2257,7 @@ Now:
   through `pulsar_world_registry::get_component_property`, the scripting
   path. Voxel's descriptor requires nothing; the five crates are its tests'
   dev-dependencies.
-How others do it: Unreal's landscape and sky are independent actors a level
+How others do it: another engine's landscape and sky are independent actors a level
 template composes, and Unity's terrain knows no sky; Bevy plugins meet at
 components another plugin queries by type, which is a link. Ours composes
 by name and method, so a plugin never links another kind's crate, and the
@@ -2310,7 +2313,7 @@ the 60-minute limit on p16); the CPU tests of the same crates still run.
   join keeps `world_phase.zw`); point and spot shadows never darkened (a
   constant NDC bias exceeds forward-perspective depth separation at tens of
   metres: `shadow_receiver_depth` biases local lights two texels toward the
-  light in world space, Unreal's receiver-plane normal offset); the foliage
+  light in world space, another engine's receiver-plane normal offset); the foliage
   coverage threshold measured a 256^2 frame against a 192^2 depth buffer (TSR
   render scale); the whole suite ran out of memory because device-loss
   watching kept every `wgpu::Device` alive (entries now release with their
@@ -2340,10 +2343,10 @@ the 60-minute limit on p16); the CPU tests of the same crates still run.
   rows (no post-process bindings, no `fog_components`); the fog plugin owns
   `FogMode` and requires nothing, and the shader's medium modes are the fog
   row's `fog_mode` constants. A bounded fog pocket is a local fog volume
-  (the cathedral example moved). How others do it: Unreal's Exponential
+  (the cathedral example moved). How others do it: another engine's Exponential
   Height Fog and Local Fog Volumes are their own components, and its post
   process volume carries no fog medium; Unity HDRP's Fog is a volume
-  override, one model owned by the fog. Ours is Unreal's: the post plugin
+  override, one model owned by the fog. Ours is another engine's: the post plugin
   grades a frame, the fog plugin owns every medium, and neither reads the
   other's rows.
 
@@ -2372,7 +2375,7 @@ the 60-minute limit on p16); the CPU tests of the same crates still run.
   meshes, superlinear), which stalled a 50k-mesh scene for minutes. Voxel faces
   that show scene materials (`VoxelMaterialMap`) index the same rows; the
   voxel palette (per-voxel colour, patches, flecks) stays the voxel's own
-  appearance data. How others do it: Unreal keeps one uniform buffer per
+  appearance data. How others do it: another engine keeps one uniform buffer per
   material proxy that components reference; Bevy prepares one bind group per
   material asset handle. Ours is Bevy's sharing with SceneDB entities as the
   handles, so drawers index one table by entity row, the table is written
@@ -2387,7 +2390,7 @@ the 60-minute limit on p16); the CPU tests of the same crates still run.
   (`helio_scene_join::Placement`: `placement_placed`, `placement_write_row`,
   `placement_source_header`, `placement_write`, `placement_request`,
   `placement_range`), compiled into a pipeline per placement and kept in the
-  kind's feature crate. How others do it: Unreal's render proxies place
+  kind's feature crate. How others do it: another engine's render proxies place
   themselves (`CreateSceneProxy`), each primitive type owning its upload;
   ours keeps the one GPU join but lets the owner write its placement, so a
   new kind needs no change to Helio.
@@ -2409,7 +2412,7 @@ the 60-minute limit on p16); the CPU tests of the same crates still run.
   meshes' box); the AI tools' kinds are the structural ones (a lamp is an
   object with a `LightComponent`). `SetMovability` was already generic over a
   `movability` property. How others do it: Unity's GameObject has no type
-  (its icon follows its components); Unreal's actor classes are the kind's
+  (its icon follows its components); another engine's actor classes are the kind's
   module's. Ours is Unity's, so the scene model names no kind.
 - *Every plugin describes itself*: the pre-rewrite plugins (asset viewer,
   code editor, table editor, Matter, animation, physics, UI, input, render
@@ -2442,7 +2445,7 @@ the 60-minute limit on p16); the CPU tests of the same crates still run.
   by `PrefabAsset::load_from_dir`); Blueprint event nodes are the
   animator's, and graphs saved with the mesh's class still compile and
   show their titles. How others do it: Unity's Animator writes the pose a
-  SkinnedMeshRenderer skins with its bind poses; Unreal keeps the
+  SkinnedMeshRenderer skins with its bind poses; another engine keeps the
   `UAnimInstance` inside `USkeletalMeshComponent`. Ours is Unity's split,
   so a skinned mesh needs no animation plugin and an animator drives any
   skinned mesh through the contract. Behaviour is unchanged (the user,
@@ -2518,7 +2521,7 @@ issue (above); views are the next design item, not p17's.
   its open problems stay open. Waits on: the user's animation work.
 - Plugin_SKM: **several meshes per animator**: the owner's `n`-th animator
   drives its `n`-th skinned mesh; a modular character (one animator, several
-  meshes on one skeleton, Unreal's leader pose) needs the animator to drive
+  meshes on one skeleton, another engine's leader pose) needs the animator to drive
   every mesh on its skeleton. Waits on: the animation runtime work.
 - Plugin_SKM + Pulsar-Native (engine_backend): **graph dependency reload**:
   `reload_animation_dependencies` has no caller, so editing a sequence a
@@ -2628,7 +2631,7 @@ lighting inputs; "sky", "shadow", "reflection"). What still names a kind is
 recorded per file and kind in `architecture/kind-names.txt` with what it
 waits on; the list may only shrink, and a line without a reason is an
 error. How others hold the line: Bevy keeps kinds out of
-`bevy_core_pipeline` by crate structure alone, and Unreal's renderer module
+`bevy_core_pipeline` by crate structure alone, and another engine's renderer module
 names every primitive type. A dependency gate cannot see Helio naming a
 kind (Helio never depends on a plugin), so this gate reads the names
 themselves, which also catches a key literal or a WGSL copy that a plugin's
@@ -3012,7 +3015,7 @@ Helio#393's frame owners.
   examples and tests, games) runs them on named std threads. One host per
   process, like rayon's pool and tracing's subscriber: threads are a process
   resource, and the code that starts them (a voxel world's query workers) often
-  runs outside any renderer. UE5 creates every engine thread through
+  runs outside any renderer. Large engines create every engine thread through
   `FRunnableThread::Create` the same way. Moved onto it: the voxel residency
   and sun-pages planners, the component's world builder, WorldQueries'
   workers, helio-core's encoder-finish pool, its shader watcher and its debug
@@ -3030,7 +3033,7 @@ Helio#393's frame owners.
   reason; the frame asks `ready()`, never waits; `compile::in_flight()` counts
   jobs process-wide; `wait()` is for tests and offline tools. The voxel world
   starts its compiles when content arrives (a volume's form and terrain
-  program; the cross-volume passes once a second volume is held: UE5's PSO
+  program; the cross-volume passes once a second volume is held: engine PSO
   precaching at proxy creation) and neither generates nor draws until they are
   ready (`ChunkWorld::pipelines_ready`); `settled()` is false and the pass
   wants frames meanwhile, so tests and on-demand hosts wait on the real
@@ -3074,7 +3077,7 @@ Helio#393's frame owners.
   (`helio_pass_sky::SKY_LAYERS`, `SkyLayersFrame` in `sky_layers.wgsl`,
   `//!use sky_layers`), resolved by its kernel from the same row
   (`AtmosphereRow` = the medium then `SkyLayers`, byte for byte as before) and
-  read only by its passes. Unreal splits SkyAtmosphere and VolumetricCloud the
+  read only by its passes. Another engine splits SkyAtmosphere and VolumetricCloud the
   same way. Layout tests: `helio-frame-api` `the_sky_frame_has_its_contract_size`,
   `helio-pass-sky` `the_atmosphere_row_is_the_medium_then_the_layers`. The
   voxel feature's private `"atmosphere_frame"` key copy is gone. Snippet
@@ -3154,7 +3157,7 @@ Helio#393's frame owners.
     `lens_flare` and `override_lens_flare` are dropped. Override masks are not
     saved (they derive from the switches each load), so there is nothing else to
     rewrite. Idempotent; tested in `post_component::records`.
-  Unreal blends depth of field, vignette and chromatic aberration in volumes
+  another engine blends depth of field, vignette and chromatic aberration in volumes
   and keeps the physical camera on the camera; this is that split. Four
   `kind-names.txt` lines are deleted.
 - **Lighting models are registered (Helio#393 item 3):** verified complete
@@ -3178,7 +3181,7 @@ Helio#393's frame owners.
     half is a payload one feature per graph requests
     (`gbuffer::request_payload(env, SurfacePayload)` in its prepare hook; a
     second, different request panics the build: the channel has one owner). Drawers that can write it ask
-    `gbuffer::payload(env)` when they build. Unreal's GBuffer custom data is
+    `gbuffer::payload(env)` when they build. another engine's GBuffer custom data is
     the same idea: shading models share channels under a declared owner
     instead of adding targets. The openers clear the channel to the plain tag
     (`gbuffer::SURFACE_CLEAR`); a zero clear read as payload (0, 0) on the
@@ -3214,7 +3217,7 @@ Helio#393's frame owners.
     (`Slot::LightingInputs`, order 5) writes the lightmap's irradiance over pi
     into `lighting::INDIRECT_DIFFUSE` at every pixel carrying the payload,
     refining the GI probes' buffer in place (or publishing its own with
-    weight 0 elsewhere when GI is absent). This is Unreal's stationary-light
+    weight 0 elsewhere when GI is absent). This is another engine's stationary-light
     model (Lightmass bakes indirect, lights stay movable for direct and
     shadows): a moved light stays right, and nothing is counted twice. The
     CPU direct-light baker (a copy of the deferred lighting's attenuation) is
@@ -3592,3 +3595,47 @@ for existing hosts and standalone examples. Kind owners match that slot
 when selecting direct content. The Portals plugin maps camera movement through
 its existing rigid routes using the engine's space producer extension.
 
+### As built: shadows and ambient on forward-lit surfaces
+
+- **One shadow filter.** `//!use shadow_filter` (helio-light-api) holds the
+  face selection, PCF, PCSS, cascade blend and translucent tint that deferred
+  lighting and HLFS each carried a copy of. A reader binds the shadow views,
+  says which atlases a comparison reads, and passes a `ShadowLight` made from
+  whichever light row it holds.
+- **Biases are in texels** (`//!use shadow_atlas`): a receiver is moved along
+  its normal and toward the light by the size of the texel it is compared in,
+  on every face. Every caster face draws into the maps, so single-sided walls
+  cast.
+- **Forward drawers shadow where the device has room.** `light_forward`
+  composes with `light_visibility`: `ForwardShadows` with
+  `FORWARD_SHADOWS_SNIPPET` (bind group 3), or `LIGHT_UNSHADOWED_SNIPPET`.
+  The transparent drawer picks the first when the device's per-stage limits
+  hold one more storage buffer and three more sampled textures than it binds
+  already; at WebGPU's default limits it does not. The forward-lit drawer
+  still composes the unshadowed one.
+- **One ambient.** `//!use surface_ambient` (helio-frame-api) is the sky table
+  with an atmosphere, else the environment's ambient hemisphere. Deferred
+  lighting and the transparent drawer take it from there; the drawer's
+  hard-coded ambient colour is gone. The transparent drawer does not read the
+  indirect diffuse, so under an atmosphere a transparent surface indoors takes
+  the open sky's light where the opaque surface beside it takes GI's.
+
+## As built: contact shadows and shadow tile sizes
+
+- One screen-space contact march, `helio_light_api`'s `contact_shadow`
+  snippet, traces for every lighting pipeline. The many-light shading gives it
+  its per-tile nearest-depth pyramid; deferred lighting marches without one,
+  spreading 32 samples along the segment. The two private marches it replaces
+  are gone.
+- Its reach is the project's `many_lights.contact_shadow_distance`
+  (`ShadowSettings::contact_distance`), for lights with Cast Contact
+  Shadows; the default stays 0.5 m.
+- The shadow views size local lights' tiles from the current render height.
+  They took it from the graph build, so a resized view kept the first size's
+  tiles. A directional light's cascades take the configured maximum whatever
+  the view's height: by height, any view up to 1024 pixels tall had 1024
+  cascades.
+- The update budget still bounds tile sizes (a face's three layers must fit
+  one frame's `update_megatexels`: 2048 texels needs 12), and the shadow
+  views now log it when that is below the configured maximum. The default
+  budget of 4 admits 1024.

@@ -25,6 +25,11 @@
 //! bound on anything else. Entries hold what they name, so an id is never
 //! reused while an entry compares against it.
 //!
+//! [`BindGroupSlot`]: the one bind group of a binding site whose resources are
+//! replaced over time, for groups too large to keep old ones of (a texture
+//! table's: on D3D12 each takes the table's whole capacity of the
+//! shader-visible descriptor heap).
+//!
 //! [`ReadbackPool`]: `MAP_READ` buffers handed out by size and returned when
 //! dropped, for readbacks consumed in order.
 
@@ -142,6 +147,78 @@ fn get<K: Hash + Eq, V: Clone>(
     (value, true)
 }
 
+/// What `desc` binds, by identity; `None` over external textures, which are
+/// never kept.
+fn group_key(desc: &wgpu::BindGroupDescriptor<'_>) -> Option<GroupKey> {
+    let binding = |b: &wgpu::BufferBinding<'_>| Binding {
+        buffer: b.buffer.clone(),
+        offset: b.offset,
+        size: b.size,
+    };
+    let entries: Option<Vec<(u32, Bound)>> = desc
+        .entries
+        .iter()
+        .map(|entry| {
+            let bound = match &entry.resource {
+                wgpu::BindingResource::Buffer(b) => Bound::Buffer(binding(b)),
+                wgpu::BindingResource::BufferArray(bs) => {
+                    Bound::Buffers(bs.iter().map(binding).collect())
+                }
+                wgpu::BindingResource::Sampler(s) => Bound::Sampler((*s).clone()),
+                wgpu::BindingResource::SamplerArray(ss) => {
+                    Bound::Samplers(ss.iter().map(|s| (*s).clone()).collect())
+                }
+                wgpu::BindingResource::TextureView(v) => Bound::View((*v).clone()),
+                wgpu::BindingResource::TextureViewArray(vs) => {
+                    Bound::Views(vs.iter().map(|v| (*v).clone()).collect())
+                }
+                wgpu::BindingResource::AccelerationStructure(t) => Bound::Tlas((*t).clone()),
+                wgpu::BindingResource::AccelerationStructureArray(ts) => {
+                    Bound::Tlases(ts.iter().map(|t| (*t).clone()).collect())
+                }
+                // External textures (and anything newer) are not cached.
+                _ => return None,
+            };
+            Some((entry.binding, bound))
+        })
+        .collect();
+    Some(GroupKey {
+        layout: desc.layout.clone(),
+        entries: entries?,
+    })
+}
+
+/// One binding site's bind group: made when what it binds changes, the one it
+/// replaces dropped at once (so it goes as soon as the GPU is done with it).
+#[derive(Default)]
+pub struct BindGroupSlot {
+    held: Mutex<Option<(GroupKey, wgpu::BindGroup)>>,
+}
+
+impl BindGroupSlot {
+    /// The bind group `desc` describes: the held one when it binds the same.
+    pub fn get(
+        &self,
+        device: &wgpu::Device,
+        desc: &wgpu::BindGroupDescriptor<'_>,
+    ) -> wgpu::BindGroup {
+        let Some(key) = group_key(desc) else {
+            return device.create_bind_group(desc);
+        };
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, group)) = held.as_ref().filter(|(bound, _)| *bound == key) {
+            return group.clone();
+        }
+        *held = None;
+        let group = device.create_bind_group(desc);
+        *held = Some((key, group.clone()));
+        group
+    }
+}
+
 impl GpuCache {
     pub fn new() -> Self {
         Self::default()
@@ -161,44 +238,8 @@ impl GpuCache {
         device: &wgpu::Device,
         desc: &wgpu::BindGroupDescriptor<'_>,
     ) -> wgpu::BindGroup {
-        let binding = |b: &wgpu::BufferBinding<'_>| Binding {
-            buffer: b.buffer.clone(),
-            offset: b.offset,
-            size: b.size,
-        };
-        let entries: Option<Vec<(u32, Bound)>> = desc
-            .entries
-            .iter()
-            .map(|entry| {
-                let bound = match &entry.resource {
-                    wgpu::BindingResource::Buffer(b) => Bound::Buffer(binding(b)),
-                    wgpu::BindingResource::BufferArray(bs) => {
-                        Bound::Buffers(bs.iter().map(binding).collect())
-                    }
-                    wgpu::BindingResource::Sampler(s) => Bound::Sampler((*s).clone()),
-                    wgpu::BindingResource::SamplerArray(ss) => {
-                        Bound::Samplers(ss.iter().map(|s| (*s).clone()).collect())
-                    }
-                    wgpu::BindingResource::TextureView(v) => Bound::View((*v).clone()),
-                    wgpu::BindingResource::TextureViewArray(vs) => {
-                        Bound::Views(vs.iter().map(|v| (*v).clone()).collect())
-                    }
-                    wgpu::BindingResource::AccelerationStructure(t) => Bound::Tlas((*t).clone()),
-                    wgpu::BindingResource::AccelerationStructureArray(ts) => {
-                        Bound::Tlases(ts.iter().map(|t| (*t).clone()).collect())
-                    }
-                    // External textures (and anything newer) are not cached.
-                    _ => return None,
-                };
-                Some((entry.binding, bound))
-            })
-            .collect();
-        let Some(entries) = entries else {
+        let Some(key) = group_key(desc) else {
             return device.create_bind_group(desc);
-        };
-        let key = GroupKey {
-            layout: desc.layout.clone(),
-            entries,
         };
         let mut caches = self.lock();
         let frame = caches.frame;
@@ -506,6 +547,35 @@ mod tests {
         };
         assert_eq!(init(&[1, 2, 3, 4]), init(&[1, 2, 3, 4]));
         assert_ne!(init(&[1, 2, 3, 4]), init(&[4, 3, 2, 1]));
+    }
+
+    #[test]
+    fn a_slot_keeps_one_group_until_what_it_binds_changes() {
+        let Some((device, _queue)) = gpu() else {
+            return;
+        };
+        let layout = layout(&device);
+        let (a, b) = (storage(&device, 64), storage(&device, 64));
+        let slot = BindGroupSlot::default();
+        let get = |buffer: &wgpu::Buffer| {
+            slot.get(
+                &device,
+                &wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    }],
+                },
+            )
+        };
+        let first = get(&a);
+        assert_eq!(get(&a), first);
+        let second = get(&b);
+        assert_ne!(second, first);
+        assert_eq!(get(&b), second);
+        assert_ne!(get(&a), first, "the replaced group was not kept");
     }
 
     /// A resource its owner dropped is released a few frames later.

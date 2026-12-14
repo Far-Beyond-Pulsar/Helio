@@ -8,7 +8,7 @@
 //
 // A pixel outside the selection is on the outline when a selected texel lies
 // within `WIDTH` output pixels of it (the line sits outside the silhouette,
-// as Unreal's does). The nearest such selected depth is compared with the
+// as another engine's does). The nearest such selected depth is compared with the
 // scene's at the pixel: in front of it, the line is drawn at full strength;
 // behind it (something in front hides the selected object there), dimmed.
 

@@ -795,6 +795,20 @@ pub trait RenderPass: AsAny + MaybeSend + MaybeSync {
         ""
     }
 
+    /// Whether this pass writes `debug_mode`'s colours into the G-buffer
+    /// albedo, so that lighting shows the albedo as it is. A pass answers for
+    /// the modes it paints, whether or not it lists them in
+    /// [`debug_views`](Self::debug_views).
+    fn debug_view_unlit(&self, _debug_mode: u32) -> bool {
+        false
+    }
+
+    /// Whether the selected debug mode is one some pass paints into the
+    /// G-buffer albedo ([`debug_view_unlit`](Self::debug_view_unlit)); told to
+    /// every pass with [`set_debug_mode`](Self::set_debug_mode). Lighting
+    /// passes override it.
+    fn set_unlit_debug_view(&mut self, _unlit: bool) {}
+
     /// Declares the inter-pass resources this pass reads and writes.
     ///
     /// The graph uses these declarations to:

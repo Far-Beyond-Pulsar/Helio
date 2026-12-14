@@ -74,7 +74,11 @@ pub struct Renderer {
     pub(crate) depth_view: wgpu::TextureView,
     pub(crate) output_width: u32,
     pub(crate) output_height: u32,
+    /// The scale frames render at ([`Renderer::render_scale`]).
     pub(crate) render_scale: f32,
+    /// The host's scale for frames without temporal super resolution
+    /// ([`Renderer::set_render_scale`]).
+    pub(crate) host_render_scale: f32,
     pub(crate) full_res_depth_texture: Option<wgpu::Texture>,
     pub(crate) full_res_depth_view: Option<wgpu::TextureView>,
     pub(crate) surface_format: wgpu::TextureFormat,
@@ -551,6 +555,18 @@ impl Renderer {
         self.graph.profiler().timing_snapshot()
     }
 
+    /// The recently completed GPU frames, oldest first, their scopes in raw
+    /// timestamp ticks: for a host that places every frame on its own clock.
+    /// Reading them polls nothing.
+    pub fn completed_gpu_frames(&self) -> impl Iterator<Item = &helio_core::CompletedGpuFrame> {
+        self.graph.profiler().completed_gpu_frames()
+    }
+
+    /// Nanoseconds per GPU timestamp tick.
+    pub fn gpu_timestamp_period_ns(&self) -> f32 {
+        self.graph.profiler().timestamp_period_ns()
+    }
+
     /// GPU timings of the secondary views the frame rendered
     /// (`helio_core::view`), nested views included: the requesting pass, the
     /// view's key and its graph's own snapshot. [`Self::timing_snapshot`]
@@ -606,6 +622,14 @@ impl Renderer {
     /// obtain an index.
     pub fn last_submission(&self) -> Option<wgpu::SubmissionIndex> {
         self.last_submission.clone()
+    }
+
+    /// Submit and time each pass of the current graph on its own, naming the
+    /// slow ones in the log ([`RenderGraph::set_pass_stepping`]). A new graph
+    /// starts without it, so a host that wants it asks every frame; asking
+    /// again costs nothing.
+    pub fn set_pass_stepping(&mut self, enabled: bool) {
+        self.graph.set_pass_stepping(enabled);
     }
 
     /// Per-pass `CommandEncoder::finish` cost for the last frame; see

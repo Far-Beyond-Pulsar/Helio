@@ -12,7 +12,9 @@ crate-type = ["dylib"]
 # One copy of each, from their own libraries.
 wgpui_dylib = { git = "https://github.com/Far-Beyond-Pulsar/WGPUI" }
 profiling_api = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling" }
-scenedb_api = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "fd12fc8ea14b98b3f87c7cb7fd885fb90eee26a8", features = ["gpu"] }
+# This library links the UI framework's (for wgpu), so the reflection below it must take wgpu from there too.
+reflection_dylib = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection", features = ["gpui"] }
+scenedb_api = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "f9be685fecb483a6f10edd49f01636063ad592ae", features = ["gpu"] }
 helio = { path = "../helio" }
 helio-core = { path = "../helio-core" }
 helio-tasks = { path = "../helio-tasks" }

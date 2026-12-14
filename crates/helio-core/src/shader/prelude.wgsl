@@ -60,10 +60,24 @@ const HELIO_VIEW_CLIPPED: u32 = 2u;
 
 /// Whether `world_pos` (frame space) is clipped away by the view's plane.
 /// Drawers call it in pipelines built for a clipped view and discard; the
-/// primary view's pipelines never pay for it.
-fn helio_view_clipped(camera: Camera, world_pos: vec3<f32>) -> bool {
-    return (camera.view_info.y & HELIO_VIEW_CLIPPED) != 0u
-        && dot(camera.clip_plane.xyz, world_pos) + camera.clip_plane.w < 0.0;
+/// primary view's pipelines never pay for it. `view_flags` and `clip_plane`
+/// are the camera's `view_info.y` and `clip_plane`: a function taking the
+/// whole `Camera` by value fails to link on Adreno drivers.
+fn helio_view_clipped(view_flags: u32, clip_plane: vec4<f32>, world_pos: vec3<f32>) -> bool {
+    return (view_flags & HELIO_VIEW_CLIPPED) != 0u
+        && dot(clip_plane.xyz, world_pos) + clip_plane.w < 0.0;
+}
+
+// ── Hashing ─────────────────────────────────────────────────────────────────
+
+/// PCG hash (Jarzynski and Olano, "Hash Functions for GPU Rendering", 2020):
+/// 32 well mixed bits from 32. Integer math, so it is the same at any
+/// magnitude and on every GPU; nest it to hash several values
+/// (`helio_pcg(x + helio_pcg(y))`).
+fn helio_pcg(v: u32) -> u32 {
+    let s = v * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
 }
 
 // ── Screen space ────────────────────────────────────────────────────────────

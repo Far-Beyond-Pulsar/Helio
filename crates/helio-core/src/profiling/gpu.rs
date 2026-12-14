@@ -85,6 +85,9 @@ use std::{
 
 const QUERY_CAPACITY: u32 = 512;
 const READBACK_SLOT_COUNT: usize = 3;
+/// Completed frames whose scopes are kept for a host to publish. Several can
+/// complete between two of its looks (one poll delivers every finished map).
+const COMPLETED_HISTORY: usize = READBACK_SLOT_COUNT * 2;
 const MAP_PENDING: u8 = 0;
 const MAP_SUCCEEDED: u8 = 1;
 const MAP_FAILED: u8 = 2;
@@ -112,6 +115,10 @@ pub struct GpuProfiler {
     pending_queries: VecDeque<QueryRange>,
     next_index: u32,
     last_timings: Vec<GpuTimestamp>,
+    /// The newest completed frames' scopes with their raw ticks, oldest
+    /// first, at most [`COMPLETED_HISTORY`]: what a host needs to place them
+    /// on its own clock.
+    completed: VecDeque<CompletedGpuFrame>,
     last_completed_frame: Option<u64>,
     dropped_readbacks: u64,
     query_overflows: u64,
@@ -227,6 +234,7 @@ impl GpuProfiler {
             pending_queries: VecDeque::new(),
             next_index: 0,
             last_timings: Vec::new(),
+            completed: VecDeque::with_capacity(COMPLETED_HISTORY),
             last_completed_frame: None,
             dropped_readbacks: 0,
             query_overflows: 0,
@@ -491,6 +499,29 @@ impl GpuProfiler {
             };
 
             let timestamps: &[u64] = bytemuck::cast_slice(&data);
+            // The frame falling out of the history lends its allocation.
+            let mut spans = if self.completed.len() >= COMPLETED_HISTORY {
+                self.completed
+                    .pop_front()
+                    .map_or_else(Vec::new, |frame| frame.spans)
+            } else {
+                Vec::new()
+            };
+            spans.clear();
+            spans
+                .extend(self.readback_slots[index].queries.iter().filter_map(
+                    |&(name, begin, end)| {
+                        Some(GpuSpanTicks {
+                            name,
+                            begin: *timestamps.get(begin as usize)?,
+                            end: *timestamps.get(end as usize)?,
+                        })
+                        // A scope that never ended has no span.
+                        .filter(|_| end != 0)
+                    },
+                ));
+            self.completed
+                .push_back(CompletedGpuFrame { frame_index, spans });
             let samples = self.readback_slots[index].queries.iter().filter_map(
                 |&(name, start_index, end_index)| {
                     if (end_index as usize) < timestamps.len()
@@ -515,6 +546,18 @@ impl GpuProfiler {
             self.readback_slots[index].queries.clear();
             self.readback_slots[index].state = ReadbackState::Idle;
         }
+    }
+
+    /// The recently completed frames, oldest first. A host that publishes
+    /// every frame takes those newer than the last it took; reading only the
+    /// newest would lose frames that completed together.
+    pub fn completed_frames(&self) -> impl Iterator<Item = &CompletedGpuFrame> {
+        self.completed.iter()
+    }
+
+    /// Nanoseconds per timestamp tick.
+    pub const fn timestamp_period(&self) -> f32 {
+        self.timestamp_period
     }
 
     /// Get last recorded timings (non-blocking)
@@ -544,6 +587,25 @@ impl GpuProfiler {
     pub const fn query_overflows(&self) -> u64 {
         self.query_overflows
     }
+}
+
+/// One frame whose GPU timestamps were read back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedGpuFrame {
+    /// The frame index [`GpuProfiler::resolve_queries`] was given.
+    pub frame_index: u64,
+    /// Its scopes in the order they began, one per scope (not summed by
+    /// label).
+    pub spans: Vec<GpuSpanTicks>,
+}
+
+/// One timed scope of a frame as the GPU saw it, in timestamp ticks of the
+/// queue's clock ([`GpuProfiler::timestamp_period`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuSpanTicks {
+    pub name: &'static str,
+    pub begin: u64,
+    pub end: u64,
 }
 
 /// GPU timestamp result.

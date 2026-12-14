@@ -21,7 +21,7 @@ pub use helio_core::stats;
 pub use helio_core::wgpu_instance_descriptor;
 pub use helio_core::{
     DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop, Entity, Error, FrameStats,
-    GpuCameraUniforms, GpuTimingAvailability, Movability, RenderGraph, RenderPass,
+    GpuCameraUniforms, CompletedGpuFrame, GpuSpanTicks, GpuTimingAvailability, Movability, RenderGraph, RenderPass,
     RenderPassTiming, RenderTimingSnapshot, Result, RoutingIssue, RoutingSeverity, StatSlot,
     StatsSnapshot,
 };

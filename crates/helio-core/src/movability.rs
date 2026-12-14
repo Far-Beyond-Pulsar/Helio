@@ -1,4 +1,4 @@
-/// Mobility of a scene object, following Unreal Engine's mobility model
+/// Mobility of a scene object, following the mobility model of common game engines
 /// (Static / Stationary / Movable) plus `Dynamic` for deforming geometry.
 ///
 /// Mobility is a promise the author makes about what will change at runtime.

@@ -21,6 +21,7 @@ helio-settings = { workspace = true }
 helio-feature-api = { path = "../helio-feature-api" }
 helio-pass-postprocess = { workspace = true }
 helio-pass-tsr = { workspace = true }
+helio-pass-gtao = { workspace = true }
 # The status screen's pass (no pipeline, or an invalid one).
 helio-pass-status-screen = { workspace = true }
 log = { workspace = true }

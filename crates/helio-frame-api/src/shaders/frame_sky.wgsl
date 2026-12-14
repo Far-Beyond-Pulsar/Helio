@@ -316,6 +316,41 @@ fn aerial_distance(slice: f32, range: f32) -> f32 {
     return slice * slice * range;
 }
 
+// How much of the first slice's light a point nearer than that slice's centre
+// takes. `slice` is the point's index in the volume (`aerial_slice(..) *
+// AERIAL_SLICES - 0.5`: slice 0's centre is index 0, the eye is index -0.5).
+// In-scattered light grows with the distance travelled and slices are
+// quadratic in distance, so the share is the squared index distance to the
+// eye: 0 at the eye, 1 at slice 0. A share linear in the index gave half of
+// slice 0's light at the eye itself: every near surface took the same blue
+// haze, a flat tinted floor under every shadow.
+fn aerial_near_fade(slice: f32) -> f32 {
+    let along = clamp(2.0 * slice + 1.0, 0.0, 1.0);
+    return along * along;
+}
+
+// The air between the eye and a surface at screen `uv` of the main view,
+// `distance` km away, from the aerial-perspective volume (`SKY_AERIAL`; its
+// `range` km is the frame's `sun_illuminance.w`): rgb the light it scatters
+// toward the eye, a its mean transmittance. A surface's radiance seen through
+// it is `radiance * a + rgb`.
+fn aerial_perspective_at(volume: texture_3d<f32>, volume_sampler: sampler, uv: vec2<f32>, distance: f32, range: f32) -> vec4<f32> {
+    let slice = aerial_slice(distance, range) * AERIAL_SLICES - 0.5;
+    let air = textureSampleLevel(volume, volume_sampler,
+        vec3<f32>(uv, (max(slice, 0.0) + 0.5) / AERIAL_SLICES), 0.0);
+    return mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), air, aerial_near_fade(slice));
+}
+
+// The transmittance per channel of the same air (`SKY_AERIAL_TRANSMITTANCE`,
+// rgb): what `aerial_perspective_at`'s alpha averages. A surface's radiance
+// seen through the air is `radiance * this + aerial_perspective_at(..).rgb`.
+fn aerial_transmittance_at(volume: texture_3d<f32>, volume_sampler: sampler, uv: vec2<f32>, distance: f32, range: f32) -> vec3<f32> {
+    let slice = aerial_slice(distance, range) * AERIAL_SLICES - 0.5;
+    let through = textureSampleLevel(volume, volume_sampler,
+        vec3<f32>(uv, (max(slice, 0.0) + 0.5) / AERIAL_SLICES), 0.0).rgb;
+    return mix(vec3<f32>(1.0), through, aerial_near_fade(slice));
+}
+
 // Transmittance from a point `from_camera` (km, relative to the camera)
 // towards the direction `towards`, integrated in a few steps rather than read
 // from the transmittance LUT: passes at their sampled-texture budget (the

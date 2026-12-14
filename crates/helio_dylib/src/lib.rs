@@ -12,6 +12,7 @@
 // Linked, not just depended on: a crate this library shares with another shared library must
 // come from that library, or it would be in both (rustc: "only shows up once").
 use profiling_api as _;
+use reflection_dylib as _;
 use scenedb_api as _;
 use wgpui_dylib as _;
 

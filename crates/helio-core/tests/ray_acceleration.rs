@@ -912,6 +912,7 @@ fn churn_never_traces_stale_geometry_and_memory_adds_up() {
     blas.set_policy(BlasPolicy {
         refits_per_rebuild: 2,
         compaction_bytes_per_frame: 1,
+        ..BlasPolicy::default()
     });
     let mut tlas = TlasManager::new(gpu.device.clone(), 1);
     let mut rng = Lcg(7);

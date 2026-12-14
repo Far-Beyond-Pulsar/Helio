@@ -52,6 +52,13 @@ pub enum Slot {
     /// After the G-buffer phase, before decals: what reads the complete
     /// G-buffer (GI's tracers).
     Geometry,
+    /// After the opaque geometry and what reads the complete G-buffer, before
+    /// the lighting inputs: low-resolution re-draws of what is visible, for
+    /// whatever measures the scene from the surfaces' own shaders (a kind's
+    /// texture feedback pass: which mip each texture is read at). A kind that
+    /// draws with materials registers its pass here beside its shading
+    /// drawer; the frame's depth is final and nothing here writes the frame.
+    Feedback,
     /// After decals, before the lighting model: what lighting reads that is
     /// not the G-buffer (indirect diffuse and specular, the sun's
     /// visibility, transmission).
@@ -67,6 +74,11 @@ pub enum Slot {
     /// After anti-aliasing, before the tone map: effects on the resolved
     /// scene-linear colour (the camera's lens).
     Resolved,
+    /// A 2D world drawn straight into the final image through the host's
+    /// orthographic camera, no scene lighting: only presets that draw a canvas
+    /// run it (the 2D preset), so no 3D frame ever clears or draws here.
+    /// Whatever draws a canvas clears the image itself.
+    Canvas,
     /// After the tone map, over the final image: debug views, 2D overlays.
     Display,
     /// After everything drawn over the final image: consumers of the
@@ -75,14 +87,16 @@ pub enum Slot {
 }
 
 impl Slot {
-    pub const ALL: [Slot; 9] = [
+    pub const ALL: [Slot; 11] = [
         Slot::Prepare,
         Slot::Visibility,
         Slot::Geometry,
+        Slot::Feedback,
         Slot::LightingInputs,
         Slot::Lighting,
         Slot::Media,
         Slot::Resolved,
+        Slot::Canvas,
         Slot::Display,
         Slot::Output,
     ];
@@ -92,10 +106,12 @@ impl Slot {
             Slot::Prepare => "slot.prepare",
             Slot::Visibility => "slot.visibility",
             Slot::Geometry => "slot.geometry",
+            Slot::Feedback => "slot.feedback",
             Slot::LightingInputs => "slot.lighting_inputs",
             Slot::Lighting => "slot.lighting",
             Slot::Media => "slot.media",
             Slot::Resolved => "slot.resolved",
+            Slot::Canvas => "slot.canvas",
             Slot::Display => "slot.display",
             Slot::Output => "slot.output",
         })
@@ -268,6 +284,13 @@ impl Phase {
         })
     }
 
+    /// Whether only an editor runs the phase: its openers, drawers and the
+    /// compute before it are editor-only nodes
+    /// (`NodeDescriptor::editor_only`).
+    pub fn editor_only(self) -> bool {
+        matches!(self, Phase::SelectionMask)
+    }
+
     /// Whether the phase's attachments start cleared by someone else (the
     /// colour phases draw over the lit or background colour), so it needs no
     /// opener.
@@ -315,17 +338,24 @@ impl FrameNode for NodeDescriptor {
     }
 
     fn drawer(self, phase: Phase, order: i32) -> Self {
-        self.at(phase.draw(), order)
-            .with_check(contract_check(phase))
+        of_phase(self.at(phase.draw(), order), phase).with_check(contract_check(phase))
     }
 
     fn opens(self, phase: Phase, order: i32) -> Self {
-        self.at(phase.open(), order)
-            .with_check(contract_check(phase))
+        of_phase(self.at(phase.open(), order), phase).with_check(contract_check(phase))
     }
 
     fn before_phase(self, phase: Phase, order: i32) -> Self {
-        self.at(phase.before(), order)
+        of_phase(self.at(phase.before(), order), phase)
+    }
+}
+
+/// `node` as a member of `phase`: editor-only where the phase is.
+fn of_phase(node: NodeDescriptor, phase: Phase) -> NodeDescriptor {
+    if phase.editor_only() {
+        node.editor_only()
+    } else {
+        node
     }
 }
 

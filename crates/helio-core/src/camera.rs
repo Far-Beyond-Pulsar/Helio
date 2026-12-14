@@ -94,6 +94,24 @@ impl GpuCameraUniforms {
         }
     }
 
+    /// The rectangle of the world's XY plane an orthographic camera looking
+    /// along -Z shows, as its centre and half extent in frame space (X right,
+    /// Y up). Unprojects the corners of the clip volume, so it holds for any
+    /// zoom and aspect, and needs no knowledge of how the host set the camera
+    /// up. For a perspective camera the result is only the rectangle at the
+    /// unprojected depth: callers use it for 2D views.
+    pub fn orthographic_xy_rect(&self) -> ([f32; 2], [f32; 2]) {
+        let inverse = Mat4::from_cols_array(&self.inv_view_proj);
+        let corner = |x: f32, y: f32| {
+            let world = inverse * glam::Vec4::new(x, y, 0.5, 1.0);
+            glam::Vec2::new(world.x, world.y) / world.w
+        };
+        let (low, high) = (corner(-1.0, -1.0), corner(1.0, 1.0));
+        let centre = (low + high) * 0.5;
+        let half = (high - low).abs() * 0.5;
+        ([centre.x, centre.y], [half.x, half.y])
+    }
+
     /// This camera with clip plane `plane` (frame space; see
     /// [`Self::clip_plane`]).
     pub fn with_clip_plane(mut self, plane: glam::Vec4) -> Self {

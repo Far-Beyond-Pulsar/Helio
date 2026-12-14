@@ -103,6 +103,7 @@ pub fn run_scene_derivations(
     });
     let mut recorded = false;
     for derivation in derivations.iter_mut() {
+        crate::cpu_scope!(derivation.name());
         let _vram_owner = crate::vram::derivation(derivation.name());
         let output = derivation.derive(
             &SceneDerivationContext {
@@ -121,5 +122,8 @@ pub fn run_scene_derivations(
             projection.set_flushed_rows(key, rows);
         }
     }
-    recorded.then(|| encoder.finish())
+    recorded.then(|| {
+        crate::cpu_scope!("scene derivations: encoder.finish");
+        encoder.finish()
+    })
 }

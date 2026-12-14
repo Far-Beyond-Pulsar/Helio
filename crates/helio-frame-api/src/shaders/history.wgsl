@@ -74,6 +74,60 @@ fn history_taps(p: HistoryPixel) -> HistoryTaps {
     return HistoryTaps(vec2<i32>(base), bilinear * valid);
 }
 
+// A point of this frame that no pixel need hold (a ray's hit) in the previous
+// frame: its position on the previous raster in pixels and its previous view
+// depth. `depth` below zero: it was not in front of a camera, or the view has
+// no previous frame.
+struct HistoryPoint {
+    previous: vec2<f32>,
+    depth: f32,
+}
+
+// Frame point `point`, seen through this frame's view-projection (`view_proj`,
+// jittered), on a previous raster of `size` pixels. Taken as still: a surface
+// that moved since is told apart by the previous guides
+// (`history_point_taps`).
+fn history_point(h: HistoryReprojection, view_proj: mat4x4<f32>, point: vec3<f32>, size: vec2<f32>) -> HistoryPoint {
+    let none = HistoryPoint(vec2<f32>(0.0), -1.0);
+    let clip = view_proj * vec4<f32>(point, 1.0);
+    if h.info.x == 0u || abs(clip.w) < 1e-5 { return none; }
+    let c = clip.xyz / clip.w;
+    let r = history_reproject(h, helio_ndc_to_uv(c.xy), c.z);
+    if r.z <= 0.0 || r.w <= 0.0 { return none; }
+    return HistoryPoint(r.xy * size, r.w);
+}
+
+// How far, as a share of its view depth, a point's depth may be from what the
+// previous frame held and still be that surface: what a ray's hit differs
+// from the raster by (proxy geometry, rounding), and for each pixel's width a
+// metre of view depth (`pixel`) as much as a surface turned 76 degrees from
+// the view moves in depth over a pixel.
+const HISTORY_POINT_DEPTH: f32 = 0.01;
+const HISTORY_POINT_SLOPE: f32 = 4.0;
+// The least cosine between the point's shading normal and the previous
+// frame's: two mips of one normal map differ by less; another surface meeting
+// this one turns further.
+const HISTORY_POINT_NORMAL: f32 = 0.5;
+
+// The bilinear footprint of `at` on the previous raster, the taps kept where
+// the previous guides held the surface of `at`, of unit normal `n`.
+fn history_point_taps(at: HistoryPoint, n: vec3<f32>, pixel: f32, depths: texture_2d<f32>, normals: texture_2d<f32>) -> HistoryTaps {
+    var t = history_taps(HistoryPixel(at.previous, 0xfu, 0u));
+    let size = vec2<i32>(textureDimensions(depths));
+    let tolerance = at.depth * (HISTORY_POINT_DEPTH + HISTORY_POINT_SLOPE * pixel);
+    for (var i = 0u; i < 4u; i++) {
+        let q = history_tap(t, i);
+        var same = false;
+        if at.depth > 0.0 && all(q >= vec2<i32>(0)) && all(q < size) {
+            let d = textureLoad(depths, q, 0).r;
+            same = d > 0.0 && abs(d - at.depth) <= tolerance
+                && dot(n, textureLoad(normals, q, 0).xyz) > HISTORY_POINT_NORMAL;
+        }
+        if !same { t.weights[i] = 0.0; }
+    }
+    return t;
+}
+
 fn history_taps_weight(t: HistoryTaps) -> f32 {
     return dot(t.weights, vec4<f32>(1.0));
 }

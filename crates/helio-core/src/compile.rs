@@ -5,7 +5,7 @@
 //! A feature whose pipelines depend on content (a voxel world's form and
 //! terrain program, known when the volume arrives) starts their compile
 //! here when the content arrives and draws the content once they are ready,
-//! never waiting for them in a frame. This is UE5's PSO precaching at proxy
+//! never waiting for them in a frame. This is engine PSO precaching at proxy
 //! creation; the driver's pipeline cache (`shader::create_*_pipeline`, kept
 //! across runs with `PULSAR_PIPELINE_CACHE`) makes the next run's compiles
 //! cheap, as DX12 pipeline libraries and `VkPipelineCache` do.
@@ -263,7 +263,7 @@ type Job<'a> = Box<dyn FnOnce() -> Result<(), String> + Send + 'a>;
 /// A pipeline's compile is the backend's shader compiler at work: seconds for
 /// a long kernel, and a bundle holds dozens. One after another they keep a
 /// bundle's content from the frame for the sum of them; side by side, for about
-/// the longest one (the same shape as UE5's parallel PSO precache). `SideBySide`
+/// the longest one (the same shape as common parallel PSO precache). `SideBySide`
 /// collects a bundle's pipelines as they are named ([`add`](Self::add)) and
 /// compiles them together ([`compile`](Self::compile)) on the host's compute
 /// lanes ([`helio_tasks::parallel`]), inside the bundle's own compile job

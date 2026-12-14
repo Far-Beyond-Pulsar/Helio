@@ -34,7 +34,7 @@ pub mod session;
 pub mod swapchain;
 
 pub use camera::{view_to_world_matrix, xr_view_to_camera, ViewPose};
-pub use context::{create_wgpu_device, create_wgpu_instance};
+pub use context::{create_wgpu_device, create_wgpu_device_for, create_wgpu_instance};
 pub use error::XrError;
 pub use graphics::WgpuGraphics;
 pub use input::{ControllerState, TrackingState, XrInput};

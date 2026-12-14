@@ -353,6 +353,10 @@ pub struct NodeDescriptor {
     /// secondary views leave it out and read what it published
     /// (`helio_core::view`). Every other node runs per view.
     pub once_per_frame: bool,
+    /// The node is the editor's: it draws what only an editor shows. A graph
+    /// shipped in a game leaves it out
+    /// (`helio_graph_asset::without_editor_only`), so a game need not have it.
+    pub editor_only: bool,
     pins: PinsFn,
     build: BuildFn,
     checks: Vec<CheckFn>,
@@ -379,6 +383,7 @@ impl NodeDescriptor {
             unsupported: None,
             placement: None,
             once_per_frame: false,
+            editor_only: false,
             pins: Arc::new(|_| NodePins::default()),
             build: Arc::new(build),
             checks: Vec::new(),
@@ -434,6 +439,12 @@ impl NodeDescriptor {
     /// renders ([`Self::once_per_frame`]).
     pub fn once_per_frame(mut self) -> Self {
         self.once_per_frame = true;
+        self
+    }
+
+    /// Marks the node as the editor's ([`Self::editor_only`]).
+    pub fn editor_only(mut self) -> Self {
+        self.editor_only = true;
         self
     }
 

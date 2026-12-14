@@ -110,7 +110,9 @@ fn graphics_compute_reads_current_frame_with_previous_frame_negative_control() {
             compilation_options: Default::default(),
             cache: None,
         });
-        for ordered in [false, true] {
+        // Stepping through the passes one submission at a time (the GPU hang
+        // diagnostic) keeps the order, so both give the same values.
+        for (ordered, stepped) in [(false, false), (true, false), (false, true), (true, true)] {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: wgpu::Extent3d {
@@ -147,6 +149,7 @@ fn graphics_compute_reads_current_frame_with_previous_frame_negative_control() {
                 ordered,
             }));
             graph.lock(1, 1);
+            graph.set_pass_stepping(stepped);
             let mut scene = support::SceneInputAdapter::new(device.clone(), queue.clone());
             for frame in 0..4 {
                 scene.frame_count = frame;
@@ -168,7 +171,7 @@ fn graphics_compute_reads_current_frame_with_previous_frame_negative_control() {
                 assert_eq!(
                     value,
                     (frame + u64::from(ordered)) as f32,
-                    "ordered={ordered}, frame={frame}"
+                    "ordered={ordered}, stepped={stepped}, frame={frame}"
                 );
             }
         }

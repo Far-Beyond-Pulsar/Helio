@@ -106,7 +106,7 @@ mod cpu;
 mod gpu;
 
 pub use cpu::{CpuProfiler, ScopeGuard};
-pub use gpu::{GpuProfiler, GpuTimestamp};
+pub use gpu::{CompletedGpuFrame, GpuProfiler, GpuSpanTicks, GpuTimestamp};
 
 /// Combined CPU/GPU profiler with automatic feature-gating.
 ///
@@ -326,6 +326,17 @@ impl Profiler {
     /// Get CPU timings
     pub fn get_cpu_timings(&self) -> &std::collections::HashMap<&'static str, std::time::Duration> {
         self.cpu.get_timings()
+    }
+
+    /// The recently completed frames' GPU scopes with their raw ticks, oldest
+    /// first ([`GpuProfiler::completed_frames`]).
+    pub fn completed_gpu_frames(&self) -> impl Iterator<Item = &CompletedGpuFrame> {
+        self.gpu.completed_frames()
+    }
+
+    /// Nanoseconds per GPU timestamp tick.
+    pub const fn timestamp_period_ns(&self) -> f32 {
+        self.gpu.timestamp_period()
     }
 
     /// Get last GPU timings (non-blocking)

@@ -15,7 +15,7 @@
 //! compute lanes ([`helio_tasks::parallel`]) when the build ends, or at the first
 //! use of a pipeline whose compile was not started yet. Outside a batch the
 //! pipeline compiles on the spot, so a caller that is not part of a build
-//! behaves as before. This is UE5's parallel PSO precompile and Unity's
+//! behaves as before. This is the parallel PSO precompile and Unity's
 //! asynchronous shader compilation, with a deterministic end: [`batched`] returns
 //! when every queued pipeline is built or has failed.
 //!

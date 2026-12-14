@@ -1,7 +1,8 @@
 //! The frame's pixel history (`helio_frame_api::history`), as the spine
 //! publishes it: [`HistoryReprojectionPass`] (the reprojection uniform, CPU
 //! only) and [`HistoryPixelsPass`] (where each pixel was, and the guides the
-//! next frame compares against). [`publisher`] is what the spine registers;
+//! next frame compares against), and the lit colour a view keeps from frame
+//! to frame for what asks ([`lit`]). [`publisher`] is what the spine registers;
 //! a reader asks through `history::request`, and only a graph with a reader
 //! schedules either.
 //!
@@ -18,7 +19,10 @@
 //! texel into workgroup memory (an 8x8 tile and its ring), four reads of each
 //! previous guide, three writes. Memory: 4 + 8 bytes a pixel of guides,
 //! twice (this frame's and the previous), and 8 of pixels: 32 bytes a pixel
-//! a view (66 MB at 1920x1080).
+//! a view (66 MB at 1920x1080). A view that keeps its lit colour: one more
+//! dispatch over the internal pixels and 8 bytes a pixel (17 MB).
+
+pub mod lit;
 
 use std::sync::{Arc, Mutex};
 
@@ -46,6 +50,7 @@ struct View {
     /// Frames it has rendered (saturating).
     frames: u32,
     guides: Option<Guides>,
+    lit: Option<lit::Lit>,
 }
 
 /// A view's guides at one size: this frame's and the previous frame's
@@ -143,6 +148,7 @@ impl Views {
             previous_origin: glam::DVec3::ZERO,
             frames: 0,
             guides: None,
+            lit: None,
         });
         self.views.len() - 1
     }
@@ -176,6 +182,20 @@ pub fn publisher() -> HistoryPublisher {
         pixels: Arc::new(|build| {
             let views = shared(build);
             let pass = HistoryPixelsPass::new(build.env.device, views);
+            build.graph.add_pass(Box::new(pass));
+            Ok(())
+        }),
+        lit: Arc::new(|build| {
+            let views = shared(build);
+            build
+                .graph
+                .add_pass(Box::new(lit::HistoryLitPass::new(views)));
+            Ok(())
+        }),
+        keep_lit: Arc::new(|build| {
+            let views = shared(build);
+            let color = helio_frame_api::color::current(build.env);
+            let pass = lit::HistoryKeepLitPass::new(build.env.device, views, color);
             build.graph.add_pass(Box::new(pass));
             Ok(())
         }),
@@ -448,6 +468,7 @@ impl RenderPass for HistoryPixelsPass {
         // Guides of the old size describe nothing at the new one.
         for view in &mut self.views.lock().unwrap().views {
             view.guides = None;
+            view.lit = None;
         }
     }
 

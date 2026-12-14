@@ -251,6 +251,10 @@ pub struct BlasPolicy {
     /// transient memory compaction adds. 32 MiB is well under a millisecond
     /// of copy at the bandwidth of hardware with ray queries.
     pub compaction_bytes_per_frame: u64,
+    /// How a static BLAS is built. The default is the platform's
+    /// ([`StaticBuild::platform_default`]), unless the host chose one with
+    /// [`set_default_static_build`].
+    pub static_build: StaticBuild,
 }
 
 impl Default for BlasPolicy {
@@ -258,8 +262,66 @@ impl Default for BlasPolicy {
         Self {
             refits_per_rebuild: 16,
             compaction_bytes_per_frame: 32 << 20,
+            static_build: default_static_build(),
         }
     }
+}
+
+/// The build quality a static BLAS asks the driver for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticBuild {
+    /// `PREFER_FAST_TRACE`: the driver's highest quality builder, the fastest
+    /// rays. On Apple's Metal driver it selects `BVHTopDownBuilder`, whose
+    /// internal compute pipeline fails to create on some GPU and OS versions
+    /// (macOS 15.7 on an M4), which aborts the process.
+    FastTrace,
+    /// `PREFER_FAST_BUILD`: the builder deforming BLASes use. Cheaper to
+    /// build, somewhat slower to trace.
+    FastBuild,
+}
+
+impl StaticBuild {
+    /// [`Self::FastBuild`] on macOS (see [`Self::FastTrace`]), else
+    /// [`Self::FastTrace`].
+    pub const fn platform_default() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::FastBuild
+        } else {
+            Self::FastTrace
+        }
+    }
+
+    fn flag(self) -> wgpu::AccelerationStructureFlags {
+        match self {
+            Self::FastTrace => wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            Self::FastBuild => wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD,
+        }
+    }
+}
+
+/// 0 = the platform's, 1 = FastTrace, 2 = FastBuild.
+static DEFAULT_STATIC_BUILD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// What [`BlasPolicy::default`] builds static BLASes with: the host's choice
+/// ([`set_default_static_build`]), else the platform's.
+pub fn default_static_build() -> StaticBuild {
+    match DEFAULT_STATIC_BUILD.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => StaticBuild::FastTrace,
+        2 => StaticBuild::FastBuild,
+        _ => StaticBuild::platform_default(),
+    }
+}
+
+/// The host's choice for every [`BlasManager`] made after this (`None`: the
+/// platform's). A device-level preference, set once when the host creates
+/// its device, because plugins make their managers from the device alone.
+pub fn set_default_static_build(build: Option<StaticBuild>) {
+    let value = match build {
+        None => 0,
+        Some(StaticBuild::FastTrace) => 1,
+        Some(StaticBuild::FastBuild) => 2,
+    };
+    DEFAULT_STATIC_BUILD.store(value, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A [`BlasManager`]'s memory, from the sizes the backend gave each
@@ -497,7 +559,7 @@ impl BlasManager {
             )
         } else {
             (
-                wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+                self.policy.static_build.flag()
                     | wgpu::AccelerationStructureFlags::ALLOW_COMPACTION,
                 wgpu::AccelerationStructureUpdateMode::Build,
             )
@@ -1033,7 +1095,21 @@ impl TlasManager {
             return Err(AccelerationError::Unsupported);
         }
 
+        // Static scenes commonly call this once per render frame: with the
+        // same instances, masks and BLAS handles as the TLAS holds there is
+        // nothing to validate or write. This comes first, so a still scene
+        // costs one comparison rather than a BLAS lookup per instance.
+        if self.tlas.is_some()
+            && self.last_blas_revision == Some(blas_manager.revision())
+            && self.last_instances == instances
+            && self.last_masks == masks
+        {
+            return Ok(());
+        }
+
+        crate::cpu_scope!("TLAS: update");
         let validation = (|| {
+            crate::cpu_scope!("TLAS: validate instances");
             let count =
                 u32::try_from(instances.len()).map_err(|_| AccelerationError::TooManyInstances)?;
             if count > self.device.limits().max_tlas_instance_count {
@@ -1064,17 +1140,6 @@ impl TlasManager {
             self.invalidate();
         }
 
-        // Static scenes commonly call this once per render frame. Reusing the
-        // existing TLAS avoids re-recording and rebuilding every instance when
-        // neither transforms nor the referenced BLAS handles changed.
-        if self.tlas.is_some()
-            && self.last_blas_revision == Some(blas_manager.revision())
-            && self.last_instances == instances
-            && self.last_masks == masks
-        {
-            return Ok(());
-        }
-
         let fresh = self.tlas.is_none();
         let tlas = self.tlas.get_or_insert_with(|| {
             self.device.create_tlas(&wgpu::CreateTlasDescriptor {
@@ -1093,6 +1158,7 @@ impl TlasManager {
         let mut moved = 0u64;
         let mut rewritten = false;
         self.last_handles.resize(instances.len(), u64::MAX);
+        let writing = crate::CpuScope::new("TLAS: write changed instances");
         for (i, input) in instances.iter().enumerate() {
             let (blas, handle) = blas_manager
                 .handle(input.geometry_id)
@@ -1129,6 +1195,7 @@ impl TlasManager {
         for i in count as usize..self.populated_slots {
             tlas[i] = None;
         }
+        drop(writing);
         self.populated_slots = count as usize;
         self.last_blas_revision = Some(blas_manager.revision());
         if !(rewritten || membership || self.rebuild_requested) {
@@ -1161,6 +1228,7 @@ impl TlasManager {
             self.counters.scratch_bytes += sizes.update_scratch;
         }
 
+        crate::cpu_scope!("TLAS: record build");
         let tlas_ref: &wgpu::Tlas = &*tlas;
         encoder.build_acceleration_structures(
             std::iter::empty::<&wgpu::BlasBuildEntry<'_>>(),

@@ -67,10 +67,18 @@ impl Renderer {
         self.clear_target_next_frame = true;
 
         // The graph resizes its textures in place and keeps every pass (and
-        // its state); only a configuration change rebuilds it. A rebuild due
-        // this frame builds at the new size, so the old graph is left alone.
-        // (A pipeline change builds the same way.)
-        if !self.pending_rebuild && self.pending_pipeline.is_none() {
+        // its state); only a configuration change rebuilds it. A rebuild that
+        // blocks this frame builds at the new size and replaces the graph
+        // before it draws, so only then is the old graph left alone. A build
+        // off the frame thread (or a pipeline change) leaves the old graph
+        // drawing until it installs, against the depth just made at the new
+        // internal size: it resizes too, or its targets and the depth differ
+        // (a render scale change, such as a new TSR preset, panicked the frame).
+        let replaced_this_frame = self.blocking_builds
+            && self.pending_rebuild
+            && self.pipeline_build.is_none()
+            && self.pending_pipeline.is_none();
+        if !replaced_this_frame {
             self.graph.resize(helio_core::RenderSize::new(
                 [internal_w, internal_h],
                 [width, height],
@@ -126,31 +134,44 @@ impl Renderer {
         }
     }
 
+    /// The host's render scale: what frames render at while temporal super
+    /// resolution is off. While it is on its preset decides the scale, and
+    /// this one is kept for when it is turned off. A host may set both every
+    /// frame; only a change does anything.
     pub fn set_render_scale(&mut self, scale: f32) {
-        let scale = scale.clamp(0.25, 1.0);
-        if (self.render_scale - scale).abs() < f32::EPSILON {
-            return;
-        }
-        self.render_scale = scale;
-        self.pending_resize = Some((self.output_width, self.output_height));
+        self.host_render_scale = scale.clamp(0.25, 1.0);
+        self.apply_render_scale();
     }
 
     /// Change temporal resolve when scene content becomes available after the
     /// renderer was constructed. Rebuild even if the window size is unchanged:
     /// the pass set and internal attachment sizes both depend on this choice.
     pub fn set_tsr_quality(&mut self, quality: Option<helio_pass_tsr::TsrQuality>) {
-        let scale = quality.map_or(0.75, helio_pass_tsr::TsrQuality::render_scale);
-        if self.tsr_quality == quality && (self.render_scale - scale).abs() < f32::EPSILON {
+        if self.tsr_quality == quality {
             return;
         }
         self.tsr_quality = quality;
-        self.render_scale = scale;
-        self.pending_resize = Some((self.output_width, self.output_height));
         self.pending_rebuild = true;
+        self.apply_render_scale();
     }
 
+    /// The scale frames render at: the TSR preset's, else the host's
+    /// ([`Self::set_render_scale`]).
     pub fn render_scale(&self) -> f32 {
         self.render_scale
+    }
+
+    /// The one place the effective scale is decided; resizes when it changed.
+    fn apply_render_scale(&mut self) {
+        let scale = self.tsr_quality.map_or(
+            self.host_render_scale,
+            helio_pass_tsr::TsrQuality::render_scale,
+        );
+        if (self.render_scale - scale).abs() < f32::EPSILON {
+            return;
+        }
+        self.render_scale = scale;
+        self.pending_resize = Some((self.output_width, self.output_height));
     }
 }
 

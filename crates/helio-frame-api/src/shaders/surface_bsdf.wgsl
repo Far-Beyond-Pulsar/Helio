@@ -76,8 +76,7 @@
 //   horizon, where the specular lobe has no albedo to share, and is not
 //   reciprocal in any case.
 // - **Through a thin two-sided surface** (`SURFACE_FLAG_TWO_SIDED`): light
-//   from behind passes as `subsurface_color / pi` (Lambert on the far side),
-//   no share taken (as before).
+//   from behind passes as `subsurface_color / pi` (Lambert on the far side).
 //
 // Sampling: the diffuse and through lobes by the cosine, the specular lobe
 // by GGX's visible normals (Heitz 2018; spherical caps, Dupuy and Benyoub
@@ -294,6 +293,8 @@ fn bsdf_diffuse_light_share(s: SurfaceData, cos_i: f32) -> vec3<f32> {
 struct BsdfPrepared {
     s: SurfaceData,
     frame: BsdfFrame,
+    // World/frame-space view direction (`wo`, unit, toward the eye).
+    wo: vec3<f32>,
     // `wo` in the frame, above its horizon (`bsdf_local_view`).
     lo: vec3<f32>,
     alpha: vec2<f32>,
@@ -313,7 +314,7 @@ fn bsdf_prepare(s: SurfaceData, wo: vec3<f32>) -> BsdfPrepared {
     if (s.flags & SURFACE_FLAG_SUBSURFACE) == 0u {
         diffuse *= bsdf_diffuse_normalisation(alpha, s.specular_f0);
     }
-    return BsdfPrepared(s, frame, lo, alpha, bsdf_compensation(e, s.specular_f0), diffuse);
+    return BsdfPrepared(s, frame, wo, lo, alpha, bsdf_compensation(e, s.specular_f0), diffuse);
 }
 
 // GGX's specular lobe times the cosine, `F D V cos_i`, from local `lo` (the
@@ -344,27 +345,49 @@ fn bsdf_eval(s: SurfaceData, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
     return bsdf_eval_prepared(bsdf_prepare(s, wo), wi);
 }
 
+// A crown's gloss: a Fresnel sheen of the view and sun directions alone, on
+// both sides of the normal (`SURFACE_FLAG_CROWN_SHEEN`), 1.05 / (8 pi) at
+// normal reflection.
+fn bsdf_crown_sheen(s: SurfaceData, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
+    if (s.flags & SURFACE_FLAG_CROWN_SHEEN) == 0u {
+        return vec3<f32>(0.0);
+    }
+    let sheen_h = wo + wi;
+    let sheen_vdh = select(0.0, max(dot(wo, sheen_h / length(sheen_h)), 0.0), dot(sheen_h, sheen_h) > 1e-12);
+    let sheen_f = 0.04 + 0.96 * pow(1.0 - sheen_vdh, 5.0);
+    return vec3<f32>(1.05 * sheen_f / (8.0 * BSDF_PI));
+}
+
 fn bsdf_eval_prepared(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
     let s = p.s;
     let li = bsdf_to_local(p.frame, wi);
     let cos_i = li.z;
+    // A crown's light through its leaves: a broad lobe over the whole sphere of
+    // directions (`SURFACE_FLAG_BROAD_TRANSMISSION`), added to what the front
+    // takes.
+    let broad = (s.flags & (SURFACE_FLAG_TWO_SIDED | SURFACE_FLAG_BROAD_TRANSMISSION)) == (SURFACE_FLAG_TWO_SIDED | SURFACE_FLAG_BROAD_TRANSMISSION);
+    let crown_sheen = bsdf_crown_sheen(s, p.wo, wi);
+    let through_broad = select(vec3<f32>(0.0), s.subsurface_color / BSDF_PI * (0.5 * (1.0 - cos_i)), broad);
     if cos_i <= 0.0 {
-        // From behind: only what a thin two-sided surface lets through.
-        if (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u && cos_i < -1e-4 {
-            return s.subsurface_color / BSDF_PI * -cos_i;
+        // From behind: only what a thin two-sided surface lets through, plus crown sheen.
+        if broad {
+            return through_broad + crown_sheen;
         }
-        return vec3<f32>(0.0);
+        if (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u && cos_i < -1e-4 {
+            return s.subsurface_color / BSDF_PI * -cos_i + crown_sheen;
+        }
+        return crown_sheen;
     }
-    let specular = bsdf_specular_lobe(p, li);
+    let specular = select(bsdf_specular_lobe(p, li), crown_sheen, (s.flags & SURFACE_FLAG_CROWN_SHEEN) != 0u);
     if (s.flags & SURFACE_FLAG_SUBSURFACE) != 0u {
         // The wrapped lobe normalised over the hemisphere it lights.
         let w = bsdf_wrap(s);
-        return p.diffuse * ((cos_i + w) / (1.0 + 2.0 * w)) + specular;
+        return p.diffuse * ((cos_i + w) / (1.0 + 2.0 * w)) + specular + through_broad;
     }
     // The reciprocal lobe's light side: what the specular lobe leaves of
-    // light arriving from `wi`.
+    // light arriving from `wi`, scaled on a crown's front by `surface_crown_spread`.
     let e = bsdf_albedo(cos_i, p.alpha);
-    return p.diffuse * (1.0 - bsdf_reflected(e, s.specular_f0)) * cos_i + specular;
+    return p.diffuse * (1.0 - bsdf_reflected(e, s.specular_f0)) * (cos_i * surface_crown_spread(s)) + specular + through_broad;
 }
 
 // `bsdf_eval_prepared`'s specular lobe alone (compensated, times the
@@ -372,6 +395,9 @@ fn bsdf_eval_prepared(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
 // specular light apart from its diffuse light (the lights' direct pass)
 // takes, the diffuse lobe being the rest.
 fn bsdf_eval_specular(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
+    if (p.s.flags & SURFACE_FLAG_CROWN_SHEEN) != 0u {
+        return bsdf_crown_sheen(p.s, p.wo, wi);
+    }
     let li = bsdf_to_local(p.frame, wi);
     if li.z <= 0.0 {
         return vec3<f32>(0.0);

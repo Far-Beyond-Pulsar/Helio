@@ -71,6 +71,12 @@ impl XrInstance {
         // Optional runtime query for the active HMD display cadence. Keep it
         // optional so SteamVR runtimes without the FB extension still work.
         extensions.fb_display_refresh_rate = supported.fb_display_refresh_rate;
+        // To put the runtime's times beside the host's (a profiler's).
+        #[cfg(windows)]
+        {
+            extensions.khr_win32_convert_performance_counter_time =
+                supported.khr_win32_convert_performance_counter_time;
+        }
 
         // ── API version negotiation ──────────────────────────────────────────
         //
@@ -136,6 +142,28 @@ impl XrInstance {
             requirements,
             debug_messenger,
         })
+    }
+
+    /// `time` as a `QueryPerformanceCounter` reading, where the runtime
+    /// converts it (`XR_KHR_win32_convert_performance_counter_time`).
+    #[cfg(windows)]
+    pub fn performance_counter(&self, time: openxr::Time) -> Option<i64> {
+        let extension = self
+            .instance
+            .exts()
+            .khr_win32_convert_performance_counter_time
+            .as_ref()?;
+        let mut counter = 0_i64;
+        // SAFETY: the extension was enabled on this live instance, and
+        // `counter` is the LARGE_INTEGER it writes.
+        let result = unsafe {
+            (extension.convert_time_to_win32_performance_counter)(
+                self.instance.as_raw(),
+                time,
+                &mut counter,
+            )
+        };
+        (result.into_raw() >= 0).then_some(counter)
     }
 
     /// Whether the debug-utils messenger is active.

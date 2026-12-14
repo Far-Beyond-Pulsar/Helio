@@ -20,6 +20,10 @@ pub use helio_core::{
     SceneDerivationOutput,
 };
 
+/// Every component instance's owner link (`ComponentOwner`, [`OWNER_ROW_BYTES`] a
+/// row, keyed by the instance entity): the rows SceneDB publishes and every join
+/// and selection drawer reads. The one place the key is spelled.
+pub const COMPONENT_OWNERS_KEY: BufferKey = BufferKey::of("component_owners");
 /// An owner row: `entity index`, `generation`, `owner index` (`u32` each).
 pub const OWNER_ROW_BYTES: u64 = 12;
 /// One `u32` generation per entity index.
@@ -34,6 +38,12 @@ pub const TRANSFORM_ROW_BYTES: u64 = 48;
 /// attached to an owner (rows keyed like the owners'), whichever kind
 /// publishes them; a placement bounded by its owner's content reads them.
 pub const OWNER_BOUNDS_ROW_BYTES: u64 = 16;
+
+/// The shared join rows as a snippet (`//!use scene_join_common`) for a shader
+/// that is not a join but reads them (owner links, transforms), so it never
+/// declares a copy.
+pub const SCENE_JOIN_COMMON_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use scene_join_common", "../shaders/scene_join_common.wgsl");
 
 /// A join shader with the shared join WGSL (row layouts, transforms) before
 /// it.

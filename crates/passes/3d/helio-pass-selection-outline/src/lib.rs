@@ -12,10 +12,10 @@
 //!   the selected surface is in front of the scene, dimmed where the scene
 //!   hides it.
 //!
-//! How others do it: Unreal draws selected primitives into custom depth and
+//! How others do it: another engine draws selected primitives into custom depth and
 //! its editor composite finds the mask's edges, comparing against scene depth
 //! to dim occluded parts; Unity's scene view draws selected renderers into a
-//! mask and blurs its edge. This is Unreal's approach with the mask filled
+//! mask and blurs its edge. This is another engine's approach with the mask filled
 //! through a draw phase, so the outline knows no kind.
 //!
 //! What it costs: the clear and the outline are one screen-sized pass each,
@@ -91,6 +91,10 @@ pub struct SelectionOutlinePass {
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: Option<wgpu::BindGroup>,
     bind_group_key: Option<(wgpu::TextureView, wgpu::TextureView)>,
+    /// Whether any object is selected (the host's selection rows, read back
+    /// asynchronously; live until known): the outline draws nothing otherwise.
+    liveness: helio_core::SceneBufferLiveness,
+    idle: bool,
 }
 
 impl SelectionOutlinePass {
@@ -158,6 +162,10 @@ impl SelectionOutlinePass {
             bind_group_layout,
             bind_group: None,
             bind_group_key: None,
+            liveness: helio_core::SceneBufferLiveness::with_row_predicate(|row| {
+                row.get(0..4).is_some_and(|word| word != [0, 0, 0, 0])
+            }),
+            idle: false,
         }
     }
 }
@@ -165,6 +173,20 @@ impl SelectionOutlinePass {
 impl RenderPass for SelectionOutlinePass {
     fn name(&self) -> &'static str {
         "SelectionOutline"
+    }
+
+    fn scene_buffers(&self) -> &'static [&'static str] {
+        &["object_selected"]
+    }
+
+    fn prepare(&mut self, ctx: &helio_core::PrepareContext) -> HelioResult<()> {
+        let rows = ctx
+            .scene_buffers
+            .get(helio_frame_api::selection::OBJECT_SELECTED.key());
+        self.liveness.update(ctx.device, ctx.queue, rows);
+        // No selection rows published: nothing can be selected.
+        self.idle = rows.map_or(true, |handle| !self.liveness.maybe_live(handle));
+        Ok(())
     }
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
@@ -182,7 +204,7 @@ impl RenderPass for SelectionOutlinePass {
         _resources: &'a helio_core::ResourceRegistry<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        if !self.editor {
+        if !self.editor || self.idle {
             return None;
         }
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
@@ -206,7 +228,7 @@ impl RenderPass for SelectionOutlinePass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        if !self.editor {
+        if !self.editor || self.idle {
             return Ok(());
         }
         let Some(mask) = ctx

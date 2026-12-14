@@ -129,7 +129,8 @@ fn agx_keeps_grey_and_the_hue_of_bright_colours() {
 }
 
 /// AgX's punchy look keeps greys neutral and rising, and gives a sky blue
-/// and a green more saturation than base AgX.
+/// and a green more saturation than base AgX (by 0.07 to 0.09 in the
+/// reference-matched tables, so at least 0.05).
 #[test]
 #[ignore = "requires a GPU"]
 fn agx_punchy_saturates_and_keeps_grey() {
@@ -162,7 +163,7 @@ fn agx_punchy_saturates_and_keeps_grey() {
     );
     for n in 3..5 {
         assert!(
-            saturation(punchy[n]) > saturation(base[n]) + 0.1,
+            saturation(punchy[n]) > saturation(base[n]) + 0.05,
             "{:?} vs {:?}",
             punchy[n],
             base[n]
