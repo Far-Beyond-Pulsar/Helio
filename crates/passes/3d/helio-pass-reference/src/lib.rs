@@ -279,6 +279,7 @@ impl Streams {
             // meet against its light samples.
             let mut s = Stream::new(name(format!("reference_d{d}")), RayClass::Nearest, capacity)
                 .with_detail(SurfaceDetail::Full)
+                .with_origins()
                 .meeting_lights();
             if d == 0 {
                 // Every camera ray leaves the eye: one run.
@@ -483,6 +484,8 @@ impl Kernels {
             storage(28, false),
             storage(29, true),
             storage(30, true),
+            storage(31, false),
+            storage(32, false),
         ]);
         // The sky a miss takes (`sky_radiance_eval`): the radiance table and
         // its sampler.
@@ -577,6 +580,14 @@ impl Shared {
             .surfaces
             .as_ref()
             .expect("nearest streams have surfaces");
+        let cur_origins = b.rays[cur]
+            .origins
+            .as_ref()
+            .expect("reference streams have origins");
+        let next_origins = b.rays[next]
+            .origins
+            .as_ref()
+            .expect("reference streams have origins");
         self.cache.bind_group(
             device,
             &wgpu::BindGroupDescriptor {
@@ -620,6 +631,8 @@ impl Shared {
                     entry(28, &b.pdfs.queries),
                     entry(29, &b.pdfs.densities),
                     entry(30, &b.pdfs.radiances),
+                    entry(31, cur_origins),
+                    entry(32, next_origins),
                 ],
             },
         )
@@ -830,6 +843,7 @@ impl RenderPass for ReferenceBegin {
         for d in 0..s.nearest.len() {
             names.extend([s.nearest[d].header, s.nearest[d].rays, s.nearest[d].hits]);
             names.extend(s.nearest[d].surfaces);
+            names.extend(s.nearest[d].origins);
             names.extend([s.shadows[d].header, s.shadows[d].rays, s.shadows[d].hits]);
             names.extend([
                 s.batches[d].header,

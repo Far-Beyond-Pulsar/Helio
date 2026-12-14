@@ -263,6 +263,15 @@ fn bsdf_diffuse_reflectance(s: SurfaceData, cos_o: f32) -> vec3<f32> {
     return bsdf_diffuse_albedo(s) * (1.0 - bsdf_reflected(e, s.specular_f0));
 }
 
+// The directional albedo reflected into view angle `cos_o` (`bsdf_albedo`
+// over `s`): diffuse plus specular directional albedo, non-zero even for
+// black-albedo metals/mirrors with specular_f0 > 0.
+fn bsdf_directional_albedo(s: SurfaceData, cos_o: f32) -> vec3<f32> {
+    let e = bsdf_albedo(cos_o, bsdf_alphas(s));
+    let spec = bsdf_reflected(e, s.specular_f0);
+    return bsdf_diffuse_albedo(s) * (1.0 - spec) + spec;
+}
+
 // The diffuse lobe's share of light arriving at `cos_i` (n.wi) against
 // light from every direction: `(1 - E_c(cos_i)) / (1 - E_c_avg)`, 1 on
 // average over cosine-distributed light; 1 for a wrapped lobe.

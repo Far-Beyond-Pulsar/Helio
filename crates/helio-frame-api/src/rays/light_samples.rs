@@ -871,7 +871,7 @@ fn intern_evaluation_wgsl(
             .iter()
             .map(|(id, name, eval)| SamplerKey {
                 id: id.0,
-                name: *name,
+                name,
                 prefix: eval.prefix,
                 source: eval.source,
                 bindings: eval

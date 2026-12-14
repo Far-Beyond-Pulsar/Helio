@@ -124,6 +124,8 @@ const REFERENCE_REACH: f32 = 1e9;
 @group(0) @binding(28) var<storage, read_write> pdf_queries: array<LightPdfQuery>;
 @group(0) @binding(29) var<storage, read> densities: array<f32>;
 @group(0) @binding(30) var<storage, read> radiances: array<vec4<f32>>;
+@group(0) @binding(31) var<storage, read_write> cur_origins: array<u32>;
+@group(0) @binding(32) var<storage, read_write> next_origins: array<u32>;
 
 override REFERENCE_STAT: u32 = 0u;
 
@@ -206,6 +208,7 @@ fn reference_camera(@builtin(global_invocation_id) id: vec3<u32>) {
     cur_rows[p] = p;
     cur_rays[p] = SceneRay(frame.eye.xyz, REFERENCE_REACH, dir, cone);
     cur_hits[p] = SceneHit(0.0, 0u, 0u, 0u);
+    cur_origins[p] = 0u;
 }
 
 // The density and sampler-radiance questions about a stage's hits: at depth 0
@@ -381,6 +384,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
         next_rows[n] = p;
         next_rays[n] = next;
         next_hits[n] = SceneHit(0.0, 0u, 0u, 0u);
+        next_origins[n] = scene_hit_origin(cur_hits[r]);
     }
     if live { paths[p] = path; }
 }

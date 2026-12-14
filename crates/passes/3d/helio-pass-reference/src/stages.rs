@@ -57,6 +57,7 @@ impl ReferenceStage {
                 ]);
                 if let Some(next) = s.nearest.get(d + 1) {
                     writes.extend([next.header, next.rays, next.hits]);
+                    writes.extend(next.origins);
                 }
             }
             Step::Shadow => {

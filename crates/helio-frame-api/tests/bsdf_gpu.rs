@@ -647,3 +647,65 @@ fn the_specular_lobe_is_ggx() {
 
 /// `the_specular_lobe_is_ggx`'s views.
 const VIEWS_GGX: u32 = 4;
+
+const DIRECTIONAL_ALBEDO_KERNEL: &str = r#"
+//!use frame_hash
+//!use frame_surface
+//!use frame_bsdf
+
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x != 0u { return; }
+    // 0: black dielectric (albedo = 0, metallic = 0, specular_f0 = 0.04)
+    var black_dielectric = SurfaceData(
+        vec4<f32>(0.0, 0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, 1.0), 1.0, 0.05, 0.0,
+        vec3<f32>(0.04), vec3<f32>(0.0), 1.0, 0u, vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0,
+    );
+    let bd = bsdf_directional_albedo(black_dielectric, 0.8);
+    out[0] = bd.x;
+    out[1] = bd.y;
+    out[2] = bd.z;
+    // 1: pure black metal (albedo = 0, metallic = 1, specular_f0 = 0.0)
+    var black_metal = black_dielectric;
+    black_metal.metallic = 1.0;
+    black_metal.specular_f0 = vec3<f32>(0.0);
+    let bm = bsdf_directional_albedo(black_metal, 0.8);
+    out[3] = bm.x;
+    out[4] = bm.y;
+    out[5] = bm.z;
+    // 2: coloured dielectric (diffuse + specular) vs manual diff + spec terms
+    var coloured = black_dielectric;
+    coloured.albedo = vec4<f32>(0.6, 0.3, 0.1, 1.0);
+    coloured.roughness = 0.35;
+    let cd = bsdf_directional_albedo(coloured, 0.5);
+    let spec_only = bsdf_reflected(bsdf_albedo(0.5, bsdf_alphas(coloured)), coloured.specular_f0);
+    let diff_only = bsdf_diffuse_reflectance(coloured, 0.5);
+    out[6] = cd.x - (diff_only.x + spec_only.x);
+    out[7] = cd.y - (diff_only.y + spec_only.y);
+    out[8] = cd.z - (diff_only.z + spec_only.z);
+}
+"#;
+
+#[test]
+fn directional_albedo_includes_specular_fresnel_on_black_dielectrics() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU: skipped");
+        return;
+    };
+    let values = dispatch(&device, &queue, DIRECTIONAL_ALBEDO_KERNEL, 9);
+    assert!(
+        values[0] > 0.03 && values[1] > 0.03 && values[2] > 0.03,
+        "black dielectric must keep non-zero directional albedo from specular_f0: {:?}",
+        &values[0..3]
+    );
+    assert_eq!(
+        &values[3..6],
+        &[0.0, 0.0, 0.0],
+        "pure black metal has zero albedo"
+    );
+    for (c, &err) in values[6..9].iter().enumerate() {
+        assert!(err.abs() < 1e-6, "channel {c} mismatch: {err}");
+    }
+}

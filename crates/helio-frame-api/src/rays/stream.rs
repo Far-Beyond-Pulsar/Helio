@@ -543,6 +543,9 @@ pub struct Stream {
     pub hits: &'static str,
     /// [`SceneSurface`] rows, one a ray ([`RayClass::Nearest`] only).
     pub surfaces: Option<&'static str>,
+    /// Optional per-ray surface origin ids (`u32` rows, [`SceneHit::ORIGIN_SURFACE`]
+    /// or `0`), enabled by [`Self::with_origins`] for [`RayClass::Nearest`].
+    pub origins: Option<&'static str>,
 }
 
 impl Stream {
@@ -561,7 +564,18 @@ impl Stream {
             rays: resource("rays"),
             hits: resource("hits"),
             surfaces: (class == RayClass::Nearest).then(|| resource("surfaces")),
+            origins: None,
         }
+    }
+
+    /// Enables a per-ray surface-origin buffer (`<name>_origins`, 4 B/row) for
+    /// a [`RayClass::Nearest`] stream so tracers recognize rays leaving a
+    /// surface they cannot name ([`SceneHit::ORIGIN_SURFACE`]).
+    pub fn with_origins(mut self) -> Self {
+        if self.class == RayClass::Nearest {
+            self.origins = Some(crate::static_name(&format!("{}_origins", self.name)));
+        }
+        self
     }
 
     /// A stream whose rays come in runs of `run` consecutive rows, from row
@@ -613,6 +627,7 @@ pub struct StreamBuffers {
     pub rays: wgpu::Buffer,
     pub hits: wgpu::Buffer,
     pub surfaces: Option<wgpu::Buffer>,
+    pub origins: Option<wgpu::Buffer>,
 }
 
 impl StreamBuffers {
@@ -641,6 +656,9 @@ impl StreamBuffers {
                     wgpu::BufferUsages::COPY_SRC,
                 )
             }),
+            origins: stream
+                .origins
+                .map(|_| buffer("origins", rows * 4, wgpu::BufferUsages::empty())),
         }
     }
 
@@ -660,6 +678,9 @@ impl StreamBuffers {
     /// through. The generator records it before the tracers run.
     pub fn clear(&self, cmds: &mut helio_core::CommandRecorder<'_>) {
         cmds.clear_buffer(&self.hits, 0, None);
+        if let Some(origins) = &self.origins {
+            cmds.clear_buffer(origins, 0, None);
+        }
     }
 
     /// Publishes the buffers under `stream`'s resource names.
@@ -674,6 +695,9 @@ impl StreamBuffers {
         frame.write_buffer_binding(stream.hits, &self.hits, writer);
         if let (Some(name), Some(surfaces)) = (stream.surfaces, &self.surfaces) {
             frame.write_buffer_binding(name, surfaces, writer);
+        }
+        if let (Some(name), Some(origins)) = (stream.origins, &self.origins) {
+            frame.write_buffer_binding(name, origins, writer);
         }
     }
 }
@@ -1090,8 +1114,12 @@ mod tests {
         assert_eq!(nearest.hits, "test_probe_hits");
         assert_eq!(nearest.header, "test_probe_ray_header");
         assert_eq!(nearest.surfaces, Some("test_probe_surfaces"));
+        assert_eq!(nearest.origins, None);
+        let with_origins = nearest.with_origins();
+        assert_eq!(with_origins.origins, Some("test_probe_origins"));
         let occlusion = Stream::new("test_shadow", RayClass::Occlusion, 128);
         assert_eq!(occlusion.surfaces, None);
+        assert_eq!(occlusion.with_origins().origins, None);
         // The same stream declared twice names the same resources.
         assert_eq!(Stream::new("test_probe", RayClass::Nearest, 128), nearest);
         // No runs unless the consumer says so; a run is at least one ray.
