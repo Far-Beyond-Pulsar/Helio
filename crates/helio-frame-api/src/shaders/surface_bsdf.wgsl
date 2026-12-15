@@ -193,13 +193,17 @@ fn bsdf_fresnel(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (bsdf_f90(f0) - f0) * bsdf_pow5(clamp(1.0 - cos_theta, 0.0, 1.0));
 }
 
-// The specular lobe's albedo seen at `cos` (`bsdf_albedo_fit`: `x` with
-// `F = 1`, `y` Schlick's share) for widths `alpha`. An anisotropic lobe
-// reads the isotropic one of `sqrt(ax ay)` (the same area of slopes): no fit
-// of an anisotropic lobe's albedo, which depends on the view's azimuth.
-// Against quadrature over widths 0.002 to 1, views and azimuths it is up to
-// 0.09 below (0.002 by 0.15) and 0.47 above (0.002 by 1) the lobe's, 0.03
-// below and 0.08 above at widths 2:1.
+// The specular lobe's albedo seen along local direction `lo` (above the
+// horizon, `bsdf_albedo_aniso_fit`: `x` with `F = 1`, `y` Schlick's share)
+// for widths `alpha`. Short-circuits to `bsdf_albedo_fit` when isotropic;
+// when anisotropic, evaluates the two-curve azimuth-aware fit (within
+// `BSDF_ALBEDO_ANISO_FIT_ERROR` across aspect ratios up to 500:1).
+fn bsdf_albedo_dir(lo: vec3<f32>, alpha: vec2<f32>) -> vec2<f32> {
+    return bsdf_albedo_aniso_fit(lo, alpha);
+}
+
+// The specular lobe's albedo seen at polar cosine `cos` when only the angle
+// (not the view's azimuth) is available: isotropic fit at `sqrt(ax ay)`.
 fn bsdf_albedo(cos: f32, alpha: vec2<f32>) -> vec2<f32> {
     return bsdf_albedo_fit(cos, sqrt(alpha.x * alpha.y));
 }
@@ -227,7 +231,7 @@ fn bsdf_reflected(e: vec2<f32>, f0: vec3<f32>) -> vec3<f32> {
 // `E_c = (1 - f0) E_s + f0 E_s / E` and `E_s / E = f0 (1 - B / E) + f90 B /
 // E`, each linear in a mean.
 fn bsdf_diffuse_normalisation(alpha: vec2<f32>, f0: vec3<f32>) -> vec3<f32> {
-    let m = bsdf_albedo_average_fit(sqrt(alpha.x * alpha.y));
+    let m = bsdf_albedo_average_aniso_fit(alpha);
     let f90 = bsdf_f90(f0);
     let mean = (1.0 - f0) * (f0 * (m.x - m.y) + f90 * m.y) + f0 * (f0 * (1.0 - m.z) + f90 * m.z);
     return 1.0 / max(1.0 - mean, vec3<f32>(1e-4));
@@ -305,11 +309,24 @@ struct BsdfPrepared {
     diffuse: vec3<f32>,
 }
 
+// Azimuth-aware diffuse reflectance seen from world/frame direction `wo`:
+// uses `bsdf_albedo_dir` in the surface's tangent frame so anisotropic
+// surfaces match `bsdf_eval`'s diffuse lobe integral at every view azimuth.
+fn bsdf_diffuse_reflectance_dir(s: SurfaceData, wo: vec3<f32>) -> vec3<f32> {
+    let alpha = bsdf_alphas(s);
+    if alpha.x == alpha.y {
+        return bsdf_diffuse_reflectance(s, max(dot(s.normal, wo), 1e-4));
+    }
+    let lo = bsdf_local_view(bsdf_frame(s), wo);
+    let e = bsdf_albedo_dir(lo, alpha);
+    return bsdf_diffuse_albedo(s) * (1.0 - bsdf_reflected(e, s.specular_f0));
+}
+
 fn bsdf_prepare(s: SurfaceData, wo: vec3<f32>) -> BsdfPrepared {
     let frame = bsdf_frame(s);
     let lo = bsdf_local_view(frame, wo);
     let alpha = bsdf_alphas(s);
-    let e = bsdf_albedo(lo.z, alpha);
+    let e = bsdf_albedo_dir(lo, alpha);
     var diffuse = bsdf_diffuse_albedo(s) * (1.0 - bsdf_reflected(e, s.specular_f0)) / BSDF_PI;
     if (s.flags & SURFACE_FLAG_SUBSURFACE) == 0u {
         diffuse *= bsdf_diffuse_normalisation(alpha, s.specular_f0);
@@ -386,7 +403,7 @@ fn bsdf_eval_prepared(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
     }
     // The reciprocal lobe's light side: what the specular lobe leaves of
     // light arriving from `wi`, scaled on a crown's front by `surface_crown_spread`.
-    let e = bsdf_albedo(cos_i, p.alpha);
+    let e = bsdf_albedo_dir(li, p.alpha);
     return p.diffuse * (1.0 - bsdf_reflected(e, s.specular_f0)) * (cos_i * surface_crown_spread(s)) + specular + through_broad;
 }
 
@@ -525,6 +542,9 @@ fn bsdf_sample(s: SurfaceData, wo: vec3<f32>, u: vec3<f32>) -> BsdfSample {
 // of the lobe, relative to the lobe's albedo `E` (so of `E_s` at any f0
 // and f90 too), over n.wo 0.02 to 1 and every alpha from the floor to 1.
 const BSDF_ALBEDO_FIT_ERROR: f32 = 0.0048;
+// The largest relative error of `bsdf_albedo_aniso_fit` over the
+// anisotropic check grid (up to 500:1 aspect ratio, all azimuths).
+const BSDF_ALBEDO_ANISO_FIT_ERROR: f32 = 0.0252;
 
 fn bsdf_albedo_fit(cos_o: f32, alpha: f32) -> vec2<f32> {
     let mu = clamp(cos_o, 0.02, 1.0);
@@ -589,8 +609,232 @@ fn bsdf_albedo_fit(cos_o: f32, alpha: f32) -> vec2<f32> {
     return vec2<f32>(e, b);
 }
 
+fn bsdf_albedo_aniso_fit(lo: vec3<f32>, alpha: vec2<f32>) -> vec2<f32> {
+    let ax = max(alpha.x, BSDF_MIN_ALPHA);
+    let ay = max(alpha.y, BSDF_MIN_ALPHA);
+    if ax == ay {
+        return bsdf_albedo_fit(lo.z, ax);
+    }
+    let mu = clamp(lo.z, 0.02, 1.0);
+    let xy2 = lo.x * lo.x + lo.y * lo.y;
+    let sin2 = max(1.0 - mu * mu, 0.0);
+    let xy_scale = select(0.0, sin2 / xy2, xy2 > 1e-12);
+    let lx2 = lo.x * lo.x * xy_scale;
+    let ly2 = lo.y * lo.y * xy_scale;
+    let a2_xy = ax * ax * lx2 + ay * ay * ly2;
+    let a2_yx = ay * ay * lx2 + ax * ax * ly2;
+    let a_o = max(sqrt(a2_xy + ax * ay * mu * mu), BSDF_MIN_ALPHA);
+    let a_p = max(sqrt(a2_yx + ax * ay * mu * mu), BSDF_MIN_ALPHA);
+    let bo = bsdf_albedo_fit(mu, a_o);
+    let bp = bsdf_albedo_fit(mu, a_p);
+    let g = (2.0 * mu / (mu + sqrt(a2_xy + mu * mu)) - 0.5) * 2;
+    let s = (sqrt(mu) - 0.5707107) * 2.329432;
+    let rx = sqrt(ax);
+    let ry = sqrt(ay);
+    let dr = abs(rx - ry);
+    let r = (0.5 * (rx + ry) - 0.5225) * 2.094241;
+    let d = dr * 2.0 - 1.0;
+    let c = (lx2 - ly2) * select(-1.0, 1.0, rx >= ry);
+    let g1 = g;
+    let g2 = g1 * g;
+    let g3 = g2 * g;
+    let s1 = s;
+    let s2 = s1 * s;
+    let s3 = s2 * s;
+    let r1 = r;
+    let r2 = r1 * r;
+    let r3 = r2 * r;
+    let d1 = d;
+    let d2 = d1 * d;
+    let d3 = d2 * d;
+    var ae0 = 0.0;
+    ae0 += (6.598553e-1 + c * (-2.2263397e-1 + c * (9.455748e-3 + c * (1.8578479e-2))));
+    ae0 += d1 * (-5.071247e-1 + c * (6.567486e-2 + c * (5.17179e-2)));
+    ae0 += d2 * (9.4423026e-2 + c * (8.687916e-2));
+    ae0 += d3 * (9.8385895e-3);
+    ae0 += r1 * (-9.994435e-1 + c * (4.762215e-2 + c * (-6.0965035e-2)));
+    ae0 += r1 * d1 * (-2.905314e-1 + c * (2.7124178e-1));
+    ae0 += r1 * d2 * (1.3101134e-1);
+    ae0 += r2 * (4.2551035e-1 + c * (7.748015e-2));
+    ae0 += r2 * d1 * (6.2064403e-1);
+    ae0 += r3 * (-2.8478622e-1);
+    ae0 += s1 * (1.9807992e0 + c * (-3.6241543e-1 + c * (-7.008886e-3)));
+    ae0 += s1 * d1 * (-4.8241398e-1 + c * (9.445253e-2));
+    ae0 += s1 * d2 * (2.3774436e-1);
+    ae0 += s1 * r1 * (-1.1610292e0 + c * (-3.212016e-1));
+    ae0 += s1 * r1 * d1 * (-1.3211247e0);
+    ae0 += s1 * r2 * (1.219236e0);
+    ae0 += s2 * (1.136587e0 + c * (-9.9730015e-2));
+    ae0 += s2 * d1 * (1.9642685e-2);
+    ae0 += s2 * r1 * (-6.6181624e-1);
+    ae0 += s3 * (8.688125e-3);
+    ae0 += g1 * (-1.8545417e0 + c * (3.199335e-1 + c * (6.8565734e-2)));
+    ae0 += g1 * d1 * (3.7537336e-1 + c * (4.451971e-2));
+    ae0 += g1 * d2 * (-1.6897637e-1);
+    ae0 += g1 * r1 * (1.069736e0 + c * (4.8944464e-1));
+    ae0 += g1 * r1 * d1 * (1.3174262e0);
+    ae0 += g1 * r2 * (-1.0509875e0);
+    ae0 += g1 * s1 * (-3.351088e0 + c * (1.0729635e-1));
+    ae0 += g1 * s1 * d1 * (-2.55789e-2);
+    ae0 += g1 * s1 * r1 * (1.778349e0);
+    ae0 += g1 * s2 * (-1.4976528e0);
+    ae0 += g2 * (1.4413549e0 + c * (2.1106459e-1));
+    ae0 += g2 * d1 * (3.427223e-1);
+    ae0 += g2 * r1 * (-2.1487416e-1);
+    ae0 += g2 * s1 * (1.3863891e0);
+    ae0 += g3 * (-2.8353018e-1);
+    var ae1 = 0.0;
+    ae1 += (1.3110112e0 + c * (-4.9723592e-1 + c * (4.751579e-2 + c * (1.54958125e-2))));
+    ae1 += d1 * (-1.2846262e0 + c * (8.849031e-2 + c * (2.1739267e-2)));
+    ae1 += d2 * (-3.229814e-3 + c * (-4.708128e-2));
+    ae1 += d3 * (-1.6768987e-1);
+    ae1 += r1 * (-1.01543e0 + c * (-7.1230495e-1 + c * (2.537319e-1)));
+    ae1 += r1 * d1 * (3.5700017e-1 + c * (-8.112357e-2));
+    ae1 += r1 * d2 * (3.3523515e-1);
+    ae1 += r2 * (-6.082205e-1 + c * (1.0973862e0));
+    ae1 += r2 * d1 * (-9.493805e-2);
+    ae1 += r3 * (1.8509578e-2);
+    ae1 += s1 * (3.1078055e0 + c * (-5.065649e-1 + c * (-6.1310385e-3)));
+    ae1 += s1 * d1 * (-6.452325e-1 + c * (1.9925192e-1));
+    ae1 += s1 * d2 * (2.3951681e-1);
+    ae1 += s1 * r1 * (-1.4275471e0 + c * (-1.5844667e0));
+    ae1 += s1 * r1 * d1 * (-3.263555e-1);
+    ae1 += s1 * r2 * (-2.4794675e-1);
+    ae1 += s2 * (1.3661473e0 + c * (4.870908e-1));
+    ae1 += s2 * d1 * (-1.9926542e-2);
+    ae1 += s2 * r1 * (-1.6122463e-1);
+    ae1 += s3 * (2.65239e-1);
+    ae1 += g1 * (-2.5211248e0 + c * (-2.2781578e-1 + c * (1.2318189e-1)));
+    ae1 += g1 * d1 * (7.812396e-1 + c * (-1.3849822e-1));
+    ae1 += g1 * d2 * (-1.03359334e-1);
+    ae1 += g1 * r1 * (-5.699421e-2 + c * (1.9001304e0));
+    ae1 += g1 * r1 * d1 * (4.0534994e-1);
+    ae1 += g1 * r2 * (1.0179312e0);
+    ae1 += g1 * s1 * (-2.746408e0 + c * (-7.332298e-1));
+    ae1 += g1 * s1 * d1 * (-3.898311e-2);
+    ae1 += g1 * s1 * r1 * (4.0927657e-1);
+    ae1 += g1 * s2 * (-5.314435e-1);
+    ae1 += g2 * (1.5002768e-1 + c * (7.300797e-1));
+    ae1 += g2 * d1 * (9.249045e-1);
+    ae1 += g2 * r1 * (1.8156079e0);
+    ae1 += g2 * s1 * (-1.1249996e0);
+    ae1 += g3 * (1.2322088e0);
+    var ab0 = 0.0;
+    ab0 += (-8.5781306e-2 + c * (1.3333748e-2 + c * (4.8768774e-2 + c * (-3.1160794e-2))));
+    ab0 += d1 * (4.2284615e-2 + c * (1.9557877e-2 + c * (-3.8982981e-3)));
+    ab0 += d2 * (-1.841691e-2 + c * (2.8182993e-2));
+    ab0 += d3 * (1.1312216e-2);
+    ab0 += r1 * (9.9345155e-2 + c * (1.3338838e-3 + c * (-1.8087747e-2)));
+    ab0 += r1 * d1 * (-3.563514e-2 + c * (1.0184952e-1));
+    ab0 += r1 * d2 * (4.185309e-2);
+    ab0 += r2 * (-2.01135e-2 + c * (7.1077935e-2));
+    ab0 += r2 * d1 * (2.5195722e-2);
+    ab0 += r3 * (8.473364e-3);
+    ab0 += s1 * (-2.8429595e-1 + c * (2.2493204e-2 + c * (2.8676044e-2)));
+    ab0 += s1 * d1 * (5.4662307e-3 + c * (-4.43939e-2));
+    ab0 += s1 * d2 * (-4.367928e-2);
+    ab0 += s1 * r1 * (4.874846e-2 + c * (-5.4661073e-2));
+    ab0 += s1 * r1 * d1 * (-6.731979e-2);
+    ab0 += s1 * r2 * (-8.711575e-2);
+    ab0 += s2 * (-1.5898941e-1 + c * (8.636767e-3));
+    ab0 += s2 * d1 * (-2.3451628e-2);
+    ab0 += s2 * r1 * (2.9998394e-2);
+    ab0 += s3 * (1.2663917e-3);
+    ab0 += g1 * (2.1859442e-1 + c * (3.604864e-2 + c * (-6.710078e-2)));
+    ab0 += g1 * d1 * (-6.720021e-3 + c * (5.998971e-2));
+    ab0 += g1 * d2 * (5.593658e-2);
+    ab0 += g1 * r1 * (-7.1261905e-2 + c * (1.250515e-1));
+    ab0 += g1 * r1 * d1 * (1.073764e-1);
+    ab0 += g1 * r2 * (1.5230274e-1);
+    ab0 += g1 * s1 * (3.509898e-1 + c * (-3.7845213e-2));
+    ab0 += g1 * s1 * d1 * (-1.1631922e-2);
+    ab0 += g1 * s1 * r1 * (-2.527974e-1);
+    ab0 += g1 * s2 * (1.7088445e-1);
+    ab0 += g2 * (-1.1813391e-1 + c * (-1.1467186e-2));
+    ab0 += g2 * d1 * (1.8150064e-3);
+    ab0 += g2 * r1 * (1.4001381e-1);
+    ab0 += g2 * s1 * (-1.3860033e-1);
+    ab0 += g3 * (3.7963063e-2);
+    var ab1 = 0.0;
+    ab1 += (-3.40511e-1 + c * (2.2010776e-1 + c * (1.0043456e-1 + c * (-3.7525136e-3))));
+    ab1 += d1 * (1.4665633e-1 + c * (-7.259865e-2 + c * (-1.1804157e-2)));
+    ab1 += d2 * (1.5617628e-1 + c * (-1.4939195e-1));
+    ab1 += d3 * (-4.64231e-2);
+    ab1 += r1 * (4.093892e-1 + c * (-2.3337117e-1 + c * (-5.341868e-2)));
+    ab1 += r1 * d1 * (-4.4349933e-1 + c * (3.957258e-1));
+    ab1 += r1 * d2 * (1.6218962e-1);
+    ab1 += r2 * (8.860618e-1 + c * (-3.302713e-1));
+    ab1 += r2 * d1 * (-1.7621331e-1);
+    ab1 += r3 * (6.479419e-2);
+    ab1 += s1 * (-2.917636e-1 + c * (2.4517491e-1 + c * (1.6173549e-1)));
+    ab1 += s1 * d1 * (1.2256643e-1 + c * (-2.3888826e-1));
+    ab1 += s1 * d2 * (8.850976e-2);
+    ab1 += s1 * r1 * (-4.1504222e-1 + c * (-1.7155065e-1));
+    ab1 += s1 * r1 * d1 * (-3.8169888e-1);
+    ab1 += s1 * r2 * (5.976681e-1);
+    ab1 += s2 * (6.132006e-1 + c * (1.6712995e-1));
+    ab1 += s2 * d1 * (2.6621277e-2);
+    ab1 += s2 * r1 * (-1.6999808e-1);
+    ab1 += s3 * (2.2254702e-1);
+    ab1 += g1 * (4.4181216e-1 + c * (-2.2351491e-1 + c * (-5.9089176e-2)));
+    ab1 += g1 * d1 * (-2.2071525e-1 + c * (1.9663236e-1));
+    ab1 += g1 * d2 * (-5.951379e-2);
+    ab1 += g1 * r1 * (4.124598e-1 + c * (-8.6878866e-2));
+    ab1 += g1 * r1 * d1 * (5.443122e-1);
+    ab1 += g1 * r2 * (-3.625528e-1);
+    ab1 += g1 * s1 * (-2.8098876e-2 + c * (-3.0954823e-1));
+    ab1 += g1 * s1 * d1 * (-4.1086176e-1);
+    ab1 += g1 * s1 * r1 * (2.46963e-1);
+    ab1 += g1 * s2 * (-9.434291e-2);
+    ab1 += g2 * (1.0964605e-1 + c * (-3.8147229e-3));
+    ab1 += g2 * d1 * (2.8660557e-1);
+    ab1 += g2 * r1 * (-4.108383e-1);
+    ab1 += g2 * s1 * (2.1704473e-1);
+    ab1 += g3 * (-1.0157042e-2);
+    return vec2<f32>(clamp(bo.x + dr * ae0 + (bp.x - bo.x) * ae1, 1e-4, 1.0), clamp(bo.y + dr * ab0 + (bp.y - bo.y) * ab1, 0.0, 1.0));
+}
+
 fn bsdf_albedo_average_fit(alpha: f32) -> vec3<f32> {
     let r = sqrt(max(alpha, BSDF_MIN_ALPHA));
     return vec3<f32>(1.0002542e0, 4.6559487e-2, 4.6985175e-2) + r * (vec3<f32>(-6.7448174e-3, 3.0418068e-2, 1.3577564e-2) + r * (vec3<f32>(6.2386364e-2, -2.169039e-1, -1.5259889e-2) + r * (vec3<f32>(-5.392124e-1, -3.95758e-1, -1.017293e0) + r * (vec3<f32>(-2.6468532e0, 1.6996605e0, 2.5629537e0) + r * (vec3<f32>(4.0279646e0, -1.759829e0, -2.3310714e0) + r * (vec3<f32>(-1.4887158e0, 5.987317e-1, 7.453129e-1)))))));
+}
+
+fn bsdf_albedo_average_aniso_fit(alpha: vec2<f32>) -> vec3<f32> {
+    let ax = max(alpha.x, BSDF_MIN_ALPHA);
+    let ay = max(alpha.y, BSDF_MIN_ALPHA);
+    let base = bsdf_albedo_average_fit(sqrt(ax * ay));
+    if ax == ay {
+        return base;
+    }
+    let rx = sqrt(ax);
+    let ry = sqrt(ay);
+    let d_a = abs(rx - ry) / (rx + ry);
+    let r = (sqrt(rx * ry) - 0.5225) * 2.094241;
+    let d = d_a * 2.0 - 1.0;
+    let r1 = r;
+    let r2 = r1 * r;
+    let r3 = r2 * r;
+    let r4 = r3 * r;
+    let d1 = d;
+    let d2 = d1 * d;
+    let d3 = d2 * d;
+    let d4 = d3 * d;
+    var am = vec3<f32>(0.0);
+    am += vec3<f32>(-8.4014815e-1, -2.5471877e-2, -1.7696513e-2);
+    am += d1 * vec3<f32>(-1.274858e-1, 6.0133226e-3, 2.2689162e-3);
+    am += d2 * vec3<f32>(1.8155947e-1, 7.143601e-3, 5.711738e-3);
+    am += d3 * vec3<f32>(-1.3351879e0, 3.812146e-2, 7.057097e-2);
+    am += d4 * vec3<f32>(-1.6590209e0, 2.5125027e-2, 4.1928343e-2);
+    am += r1 * vec3<f32>(-1.279583e0, 4.272917e-2, 5.9508525e-2);
+    am += r1 * d1 * vec3<f32>(1.4968868e0, -8.789458e-3, -4.903267e-2);
+    am += r1 * d2 * vec3<f32>(2.023036e-2, 6.685566e-2, 7.111095e-2);
+    am += r1 * d3 * vec3<f32>(-3.4158912e0, 1.0788678e-1, 1.8470338e-1);
+    am += r2 * vec3<f32>(1.2721336e0, -1.5848909e-2, -3.4996938e-2);
+    am += r2 * d1 * vec3<f32>(3.7333908e0, -1.0447858e-1, -2.0309763e-1);
+    am += r2 * d2 * vec3<f32>(-2.1929577e-1, 6.856059e-2, 9.582107e-2);
+    am += r3 * vec3<f32>(3.1830137e0, -1.8092072e-1, -2.7810106e-1);
+    am += r3 * d1 * vec3<f32>(2.5903027e0, -1.1370761e-1, -1.8411136e-1);
+    am += r4 * vec3<f32>(1.5635473e0, -9.373746e-2, -1.6771285e-1);
+    return base + (d_a * d_a) * am;
 }
 // END helio-bsdf-fit

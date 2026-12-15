@@ -297,6 +297,7 @@ fn test_kind(kind: Shared) -> LightSampler {
         },
         resolve: None,
         pdf: None,
+        met_by_surface_rays: false,
         content: Arc::new(|_| true),
     }
 }
@@ -971,6 +972,49 @@ fn the_tree_is_built_refitted_and_shifted_as_its_lights_change() {
     assert_eq!(grown.info.builds, 3);
     assert_eq!(grown.info.records, count + 300);
     check_sums(&grown, (count + 300) as usize, &points);
+}
+
+/// A heavily skewed light set (one bright light + many faint ones across
+/// several octaves) exercises the single-uniform rescaling's precision
+/// refresh (`scale < 1e-4`) and still matches `light_tree_probability`.
+#[test]
+fn skewed_tree_descent_remains_unbiased() {
+    let Some(gpu) = gpu() else { return };
+    let mut set = Vec::with_capacity(65);
+    for i in 0..65u32 {
+        let angle = (i as f32) * std::f32::consts::TAU / 65.0;
+        let radius = 8.0 + (i % 7) as f32 * 4.0;
+        let at = Vec3::new(radius * angle.cos(), 4.0, radius * angle.sin());
+        let power = if i == 0 {
+            1.0e5
+        } else if i <= 8 {
+            10.0
+        } else {
+            1.0
+        };
+        set.push(Raw {
+            lo: at.to_array(),
+            power,
+            hi: at.to_array(),
+            range: 100.0,
+            axis: [0.0, -1.0, 0.0],
+            cos_o: -1.0,
+            cos_e: 0.0,
+            local: i,
+            flags: 0,
+            slot: 0,
+        });
+    }
+    let pts = vec![Point {
+        at: Vec3::ZERO,
+        normal: Vec3::Y,
+        space: 1,
+        any_side: false,
+    }];
+    let samples = 200_000;
+    let mut h = Harness::new(gpu, set, pts.clone(), samples);
+    let tree = h.frame();
+    check_choice(&tree, 65, &pts, samples);
 }
 
 fn check_sums(tree: &Tree, records: usize, points: &[Point]) {

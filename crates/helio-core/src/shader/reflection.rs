@@ -613,6 +613,160 @@ pub fn reflect_entry(source: &str, entry: &str) -> Result<Vec<ReflectedBinding>,
     Ok(bindings)
 }
 
+/// Verifies that every `@group(g) @binding(b)` resource statically used by
+/// `entry` in `source` is present in `groups` with a compatible `wgpu::BindingType`
+/// (matching uniform vs storage + `read_only`, sampler comparison mode, texture
+/// view dimension & sample type, and storage texture format/access).
+///
+/// Passes with hand-written `BindGroupLayoutEntry` descriptors call this in unit
+/// tests so WGSL binding edits cannot silently drift from Rust layouts.
+pub fn verify_entry_layout(
+    source: &str,
+    entry: &str,
+    groups: &[(u32, &[wgpu::BindGroupLayoutEntry])],
+) -> Result<(), String> {
+    let used = reflect_entry(source, entry).map_err(|e| format!("{entry}: {e}"))?;
+    for binding in &used {
+        let Some((_, entries)) = groups.iter().find(|(g, _)| *g == binding.group) else {
+            return Err(format!(
+                "{entry}: uses @group({}) @binding({}) `{}` ({:?}) but group {} is missing from layout",
+                binding.group, binding.binding, binding.name, binding.layout, binding.group
+            ));
+        };
+        let Some(actual) = entries.iter().find(|e| e.binding == binding.binding) else {
+            return Err(format!(
+                "{entry}: uses @group({}) @binding({}) `{}` ({:?}) but binding {} is missing from group {}",
+                binding.group, binding.binding, binding.name, binding.layout, binding.binding, binding.group
+            ));
+        };
+        if !layout_matches(binding.layout, actual.ty) {
+            return Err(format!(
+                "{entry}: @group({}) @binding({}) `{}` expects {:?}, but layout has {:?}",
+                binding.group, binding.binding, binding.name, binding.layout, actual.ty
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn layout_matches(expected: ReflectedLayout, actual: wgpu::BindingType) -> bool {
+    use wgpu::{
+        BindingType, BufferBindingType, SamplerBindingType, StorageTextureAccess,
+        TextureSampleType, TextureViewDimension,
+    };
+    let dim_matches = |d: naga::ImageDimension, arrayed: bool, view: TextureViewDimension| {
+        matches!(
+            (d, arrayed, view),
+            (naga::ImageDimension::D1, false, TextureViewDimension::D1)
+                | (naga::ImageDimension::D2, false, TextureViewDimension::D2)
+                | (naga::ImageDimension::D2, true, TextureViewDimension::D2Array)
+                | (naga::ImageDimension::D3, _, TextureViewDimension::D3)
+                | (naga::ImageDimension::Cube, false, TextureViewDimension::Cube)
+                | (
+                    naga::ImageDimension::Cube,
+                    true,
+                    TextureViewDimension::CubeArray
+                )
+        )
+    };
+    match (expected, actual) {
+        (
+            ReflectedLayout::UniformBuffer,
+            BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                ..
+            },
+        ) => true,
+        (
+            ReflectedLayout::StorageBuffer { read_only: exp_ro },
+            BindingType::Buffer {
+                ty: BufferBindingType::Storage { read_only: act_ro },
+                ..
+            },
+        ) => exp_ro == act_ro,
+        (
+            ReflectedLayout::Sampler { comparison: true },
+            BindingType::Sampler(SamplerBindingType::Comparison),
+        ) => true,
+        (
+            ReflectedLayout::Sampler { comparison: false },
+            BindingType::Sampler(
+                SamplerBindingType::Filtering | SamplerBindingType::NonFiltering,
+            ),
+        ) => true,
+        (
+            ReflectedLayout::SampledTexture {
+                dimension,
+                arrayed,
+                multisampled,
+                kind,
+            },
+            BindingType::Texture {
+                sample_type,
+                view_dimension,
+                multisampled: act_ms,
+            },
+        ) => {
+            dim_matches(dimension, arrayed, view_dimension)
+                && multisampled == act_ms
+                && match (kind, sample_type) {
+                    (naga::ScalarKind::Sint, TextureSampleType::Sint) => true,
+                    (naga::ScalarKind::Uint, TextureSampleType::Uint) => true,
+                    (
+                        naga::ScalarKind::Float,
+                        TextureSampleType::Float { .. } | TextureSampleType::Depth,
+                    ) => true,
+                    _ => false,
+                }
+        }
+        (
+            ReflectedLayout::DepthTexture {
+                dimension,
+                arrayed,
+                multisampled,
+            },
+            BindingType::Texture {
+                sample_type: TextureSampleType::Depth,
+                view_dimension,
+                multisampled: act_ms,
+            },
+        ) => dim_matches(dimension, arrayed, view_dimension) && multisampled == act_ms,
+        (
+            ReflectedLayout::StorageTexture {
+                dimension,
+                arrayed,
+                access,
+                ..
+            },
+            BindingType::StorageTexture {
+                access: act_access,
+                view_dimension,
+                ..
+            },
+        ) => {
+            dim_matches(dimension, arrayed, view_dimension)
+                && match act_access {
+                    StorageTextureAccess::ReadWrite => {
+                        access.contains(naga::StorageAccess::LOAD)
+                            && access.contains(naga::StorageAccess::STORE)
+                    }
+                    StorageTextureAccess::ReadOnly => {
+                        access.contains(naga::StorageAccess::LOAD)
+                            && !access.contains(naga::StorageAccess::STORE)
+                    }
+                    StorageTextureAccess::WriteOnly => {
+                        access.contains(naga::StorageAccess::STORE)
+                            && !access.contains(naga::StorageAccess::LOAD)
+                    }
+                    _ => false,
+                }
+        }
+        (ReflectedLayout::Other, BindingType::AccelerationStructure { .. }) => true,
+        (ReflectedLayout::Other, _) => true,
+        _ => false,
+    }
+}
+
 fn parse_and_validate(
     source: &str,
 ) -> Result<(naga::Module, naga::valid::ModuleInfo), ReflectionError> {

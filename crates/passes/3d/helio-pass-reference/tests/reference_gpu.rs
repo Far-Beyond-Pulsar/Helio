@@ -501,6 +501,7 @@ fn sampler(scene: wgpu::Buffer) -> LightSampler {
         },
         resolve: None,
         pdf: None,
+        met_by_surface_rays: false,
         content: Arc::new(|_| true),
     }
 }

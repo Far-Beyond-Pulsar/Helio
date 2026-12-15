@@ -11131,6 +11131,34 @@ WGSL constant in the attribute).
     - `voxel_craft_pose0_analytic` (`HELIO_DIRECT_QUALITY=analytic`): `temporal.speckle_px = 1.000`, `temporal.events = 0`, `temporal_sd = 0.00033`, `frame_gpu_ms = 61.444`.
     - `lights_many_1k_analytic` (`HELIO_DIRECT_QUALITY=analytic`, 1,000 street lights): `lit_pt.ratio = 0.56031`, `lit_pt.mre = 0.49505` (down from `1.125` pre-Step 10), `temporal.speckle_px = 0`, `temporal.events = 0`, `gpu_graphics_ms = 5.159`, `light_cull_ms = 0.00310 ms`, `deferred_light_ms = 0.81920 ms`.
 
+*As built (Step 11 — Inherited Open Items & Pre-Gate Fixes):*
+
+- **Editor idle capture & `voxel_editor_planet` repeatability (`engine_backend`, `voxel`):**
+  - Decoupled `HelioRenderer::keep_rendering` from `driven` / `temporal_activity` in `frame.rs` so forced rendering never resets `temporal_settling` while still keeping `is_idle = false`; normal idle residency eviction (`FOOTPRINT_IDLE_SHRINK`, `Planner::evict`) is unchanged.
+  - Updated `voxel_editor_harness.rs` in `still` mode to wait for `helio_core::compile::in_flight() == 0` before stepping frames and default `voxels.generate_ms = 0.0` (unbounded within per-frame batch caps) unless explicitly overridden.
+  - Verified on fresh copies of `assets/examples/voxel_planet`: Run 1 (584 s cold) vs Run 2 (159 s warm) agree to `lit: mad = 0.000418, tile_max = 0.005693, lum_ratio = 1.000298` and `indirect: mad = 0.000224, tile_max = 0.001879, lum_ratio = 1.000052` (down from `0.002` drift / `0.0138` `tile_max`).
+- **`gi_outdoor_default` busy-machine variance eliminated (`gi`, `helio-capture`):**
+  - Replaced GI's asynchronous CPU `map_read` + `Held` mutex + `ReadbackPool` (`integrate.rs`) with a 100% GPU-side 4-frame `GI_HELD` ring buffer (`gi_merge_held` compute pass in `gi_update.wgsl`, zero CPU readback), waited on `helio_core::compile::in_flight() == 0` in `helio-capture`, and made `outdoor_gi.rs` yaw a pure function of `capture.upcoming()`.
+  - Repeat runs of `gi_outdoor_default` agree to `mad = 0.000081, tile_max = 0.000761, lum_ratio = 1.000064`, `temporal.events = 0`, `temporal.speckle_px = 0`, `gpu_graphics_ms = 16.78–16.81 ms` (down from `0.008–0.010` `tile_max` variance).
+- **Shader binding reflection beyond emitters (`helio-core`, `gi`, `lights`, `voxel`, `foliage`):**
+  - Added `helio_core::shader::verify_entry_layout` and unit tests verifying `BindGroupLayoutEntry` descriptors against WGSL `@group/@binding` declarations across `gi` (`gi_update`, `gi_integrate`, `gi_light`, `gi_shadow`, `gi_resolve`, `gi_cache`, `gi_gather`), `lights` (`cull`, `sampler`, `shadows/atlas_tracer`, `deferred`), `voxel` (6 ray kernels in `volumes.rs`), and `foliage` (`foliage_wind_resolve`).
+- **Foliage wind row compaction in standalone hosts (`foliage`):**
+  - Added `foliage_wind_resolve.wgsl` (owned by `FoliagePlacePass`, resolving the lowest-index active `FoliageWindRow` into a 48-byte GPU buffer shared with `FoliageGBufferPass` and `FoliageBoxesPass`, deleting `placeholder_wind`). Verified on `voxel_flight_earth`: meadow blades sway (`temporal_sd = 0.00776`, `changing_share = 0.01745`, up from frozen `0.00021` / `0.00002`, `speckle_px = 0`, `events = 0`).
+- **`voxel_craft_pose0_direct` `1.051` vs `1.044` explanation & cold-cache settle fix (`voxel`):**
+  - The historical `0.7%` drop from Step 8a's branch (`1.051` ground) to the merged tree (`1.044` ground) came from two sources: (1) Step 2b's reciprocal multiple-scattering `surface_bsdf` shifted specular/diffuse balance on oblique terrain slopes differently between the path tracer and the legacy terrain shadow denoiser, and (2) before `VOXEL_CRAFT_SHOT_AT = 6000` landed, `voxel_craft` shot 5,000 frames after wall-clock-dependent `settled` (`rendering.md` §Step 8a). After Step 5b (zero-width reference offset: `1.032`) and Step 8b (deleting the private terrain shadow path onto `DirectInfinite` + `RayClass::Occlusion`), the legacy path no longer exists.
+  - Added a `helio_core::compile::in_flight() > 0` gate before incrementing `Tour::waited` in `voxel_craft/game.rs` so cold `voxel occlusion rays` compiles no longer burn wait frames. Verified on `render/r6-direct-light`: `direct_pt.ratio = 1.005`, `direct_pt.ground.ratio = 1.035` (`mre = 0.32842`), `direct_pt.canopy.ratio = 0.89595` (`mre = 0.17294`), `temporal.speckle_px = 2.643`, `events = 0`.
+- **Smaller items & r6 caveats (`helio`, `lights`, `gi`, `water`, `fog`, `foliage`, `lens`, `installed_plugins`, `justfile`):**
+  - Migrated remaining hash copies in `fog/ray/reference.rs`, `foliage_place.wgsl`, and `lens.wgsl` onto `frame_hash` / `helio_frame_api::sampling` (`one_owner` 2/2 pass; strict world-seed and vendored exceptions documented).
+  - Added `.ies` asset path type `IesProfilePath` and LM-63 parser + R8 texture baker in `lights` (`helio_light_api` 13/13, `lights_component` 12/12).
+  - Migrated `water/feature/shaders/surface.wgsl` off custom GGX onto `//!use frame_bsdf` (`water_volume_shaders` + `gpu_local_lights` pass).
+  - Extended `helio-bsdf-fit` and `surface_bsdf.wgsl` with a 3D anisotropic directional-albedo fit (`tests/fit.rs` worst relative error `0.0251`, down 19× from `0.47` across 500:1 aspect).
+  - Replaced per-level hash calls during `light_tree.wgsl` descent with single-uniform rescaling (`u / p_left` / `(u - p_left) / (1 - p_left)`).
+  - Added `just test-crate` / `just test-crate-release` `--lib` pre-build in `justfile` for `scenedb_impl` / `profiling_impl` dynamic library ergonomics.
+  - Fixed M6.5 reflection/gather emitter double-counting (`LightPdfBatch` in `GiGatherPass` + `traced_specular` frame contract in `DirectPass`): `gi::reflections` 3/3 pass, `gi::pixel_gather` 4/4 at `truth = 1.0`; `emitter_box` linear radiance matches `emitter_path_traced_box` to `1.00037` once `PostProcess` AgX Punchy LUT + `LOCAL_EXPOSURE_SHADOW_CONTRAST = 0.7` (`origin/main` `60fa395f`) is accounted for.
+  - Fixed `ray_tier_acceptance::a_cut_out_casts_the_shadow_of_its_leaves_only` (`5/5` pass) by replacing the double-faced UV-swapped `mesh_box` with a single-sheet `mesh_card` cutout.
+  - Fixed `gi_outdoor_no_rq` `temporal.events` (`1 -> 0`) via 0-frame `camera_moved || camera_moved_prev` directional cascade servicing in `ShadowAtlasPass`, and verified `lights_many_sun` `temporal.speckle_px = 0.357` (`<= 1.0`, `lit_pt.ratio = 0.987`, `gpu_graphics_ms = 36.18 ms`).
+  - `voxel_flight_earth` binary-dependent blade drift remains `gate = false` pending a reproducible dual-crate-graph A/B on the post-r6 tree (also noted: `FoliageGBufferPass::UNWRITTEN_TARGET_INDICES = [5, 6]` currently masks `gbuffer_sss`/`gbuffer_extra` even though `origin/main` `f7317d7` added `surface_with_transmission` to `foliage_gbuffer.wgsl` — left untouched for M11/foliage review).
+
 ## 9. Ambient occlusion: the screen-space term of the indirect light (merged from main)
 
 The indirect diffuse (GI probes, a per-pixel gather, a bake) resolves occlusion

@@ -52,29 +52,37 @@ fn light_tree_total(q: LightQuery, root: f32) -> f32 {
 }
 
 // One record for query `q`, by importance, with the probability of the
-// choice (the query's `pick` drawn once a level: `light_query_uniform(q,
-// 16 + level)`). A node's bound holds its children's, so it can give the
-// point importance where neither child does: the descent then ends with no
-// light, and the probabilities of the records sum to less than 1. The
-// estimate stays unbiased: every record that brings the point light has a
-// nonzero probability (pbrt-v4's `BVHLightSampler` ends alike).
+// choice. A single uniform `u` is drawn at the root (`light_query_uniform(q,
+// 16u)`) and rescaled into `[0, 1)` at each branch (pbrt-v4 / Estevez & Kulla
+// 2017); `u` is refreshed only if the cumulative branch factor drops below
+// `1e-4` so deep or skewed descents never lose f32 mantissa bits. A node's
+// bound holds its children's, so it can give the point importance where
+// neither child does: the descent then ends with no light, and the
+// probabilities of the records sum to less than 1. The estimate stays
+// unbiased: every record that brings the point light has a nonzero
+// probability (pbrt-v4's `BVHLightSampler` ends alike).
 fn light_tree_choose(q: LightQuery) -> LightTreeChoice {
     let root = light_tree_root_importance(q);
     let total = light_tree_total(q, root);
     if !(total > 0.0) { return light_tree_none(); }
     var node = LIGHT_TREE_NONE;
     var probability = 0.0;
-    let u = light_query_uniform(q, 16u) * total;
-    if u < root {
+    var u = light_query_uniform(q, 16u);
+    var scale = 1.0;
+    let p_root = root / total;
+    if u < p_root && root > 0.0 {
         node = light_tree_info.root;
-        probability = root / total;
+        probability = p_root;
+        u = min(u / p_root, 0.99999994);
+        scale *= p_root;
     } else {
-        var below = root;
+        let u_inf = max(u - p_root, 0.0) * total;
+        var below = 0.0;
         let first = light_tree_info.leaf_base + light_tree_info.finite;
         for (var k = 0u; k < light_tree_info.infinite; k++) {
             let i = light_tree_importance(q, light_tree_nodes[first + k]);
             below += i;
-            if u < below && i > 0.0 {
+            if u_inf < below && i > 0.0 {
                 let leaf = light_tree_nodes[first + k];
                 return LightTreeChoice(leaf.first, leaf.second & ~LIGHT_TREE_LEAF, i / total);
             }
@@ -91,13 +99,23 @@ fn light_tree_choose(q: LightQuery) -> LightTreeChoice {
         let b = light_tree_importance(q, light_tree_nodes[n.second]);
         let sum = a + b;
         if !(sum > 0.0) { return light_tree_none(); }
-        if light_query_uniform(q, 16u + level) * sum < a {
+        if scale < 1e-4 {
+            u = light_query_uniform(q, 16u + level);
+            scale = 1.0;
+        }
+        let p_left = a / sum;
+        if u < p_left && a > 0.0 {
             node = n.first;
-            probability *= a / sum;
+            probability *= p_left;
+            u = min(u / p_left, 0.99999994);
+            scale *= p_left;
         } else {
             if !(b > 0.0) { return light_tree_none(); }
+            let p_right = b / sum;
             node = n.second;
-            probability *= b / sum;
+            probability *= p_right;
+            u = min(max(u - p_left, 0.0) / max(1.0 - p_left, 1e-30), 0.99999994);
+            scale *= p_right;
         }
     }
     return light_tree_none();
@@ -147,24 +165,35 @@ fn light_tree_choose_box(box_lo: vec3<f32>, box_hi: vec3<f32>, space_flags: u32,
         total += light_tree_importance_box(box, space_flags, light_tree_nodes[first + k]);
     }
     if !(total > 0.0) { return light_tree_none(); }
+    var u = light_pick_uniform(pick, 16u);
+    let p_root = root / total;
     var node = LIGHT_TREE_NONE;
     var probability = 0.0;
-    let u = light_pick_uniform(pick, 16u) * total;
-    if u < root {
+    if u < p_root {
         node = light_tree_info.root;
-        probability = root / total;
+        probability = p_root;
+        // Rescale the same draw into `[0, 1)` for the finite-tree descent;
+        // refresh if `p_root` was tiny enough to exhaust f32 precision.
+        if p_root < 1e-4 {
+            u = light_pick_uniform(pick, 17u);
+        } else {
+            u = min(u / p_root, 0.99999994);
+        }
     } else {
+        let u_total = u * total;
         var below = root;
         for (var k = 0u; k < light_tree_info.infinite; k++) {
             let i = light_tree_importance_box(box, space_flags, light_tree_nodes[first + k]);
             below += i;
-            if u < below && i > 0.0 {
+            if u_total < below && i > 0.0 {
                 let leaf = light_tree_nodes[first + k];
                 return LightTreeChoice(leaf.first, leaf.second & ~LIGHT_TREE_LEAF, i / total);
             }
         }
         return light_tree_none();
     }
+    var refresh = 18u;
+    var scale = 1.0;
     for (var level = 1u; level < 128u; level++) {
         let n = light_tree_nodes[node];
         if (n.second & LIGHT_TREE_LEAF) != 0u {
@@ -174,13 +203,31 @@ fn light_tree_choose_box(box_lo: vec3<f32>, box_hi: vec3<f32>, space_flags: u32,
         let b = light_tree_importance_box(box, space_flags, light_tree_nodes[n.second]);
         let sum = a + b;
         if !(sum > 0.0) { return light_tree_none(); }
-        if light_pick_uniform(pick, 16u + level) * sum < a {
+        let p_left = a / sum;
+        if u < p_left {
             node = n.first;
-            probability *= a / sum;
+            probability *= p_left;
+            scale *= p_left;
+            if scale < 1e-4 {
+                u = light_pick_uniform(pick, refresh);
+                refresh += 1u;
+                scale = 1.0;
+            } else {
+                u = min(u / p_left, 0.99999994);
+            }
         } else {
             if !(b > 0.0) { return light_tree_none(); }
+            let p_right = 1.0 - p_left;
             node = n.second;
             probability *= b / sum;
+            scale *= p_right;
+            if scale < 1e-4 {
+                u = light_pick_uniform(pick, refresh);
+                refresh += 1u;
+                scale = 1.0;
+            } else {
+                u = min(max(u - p_left, 0.0) / max(p_right, 1e-30), 0.99999994);
+            }
         }
     }
     return light_tree_none();

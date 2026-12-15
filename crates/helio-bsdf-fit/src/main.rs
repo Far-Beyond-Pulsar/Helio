@@ -24,10 +24,12 @@ fn main() {
     let started = Instant::now();
     let fit = helio_bsdf_fit::fit();
     println!(
-        "fit in {:.1} s: bound {} ({} terms each, means degree {})",
+        "fit in {:.1} s: iso bound {} ({} terms), aniso bound {} ({} terms), means degree {}",
         started.elapsed().as_secs_f64(),
         fit.bound,
         helio_bsdf_fit::terms().len(),
+        fit.aniso_bound,
+        helio_bsdf_fit::aniso_terms().len(),
         helio_bsdf_fit::AVERAGE_DEGREE
     );
     let text = std::fs::read_to_string(&file).expect("reading surface_bsdf.wgsl");

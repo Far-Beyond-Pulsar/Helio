@@ -2,7 +2,8 @@
 //! quadrature of the lobe it fits.
 
 use helio_bsdf_fit::{
-    alpha_of, averages, check_grid, parse, region, table, wgsl, worst_errors, QUADRATURE,
+    alpha_of, aniso_check_points, averages, averages_aniso, check_grid, parse, region, table,
+    table_aniso, wgsl, worst_aniso_errors, worst_errors, ANISO_QUADRATURE, QUADRATURE,
 };
 
 const COMMITTED: &str = include_str!("../../helio-frame-api/src/shaders/surface_bsdf.wgsl");
@@ -71,6 +72,38 @@ fn the_committed_fit_is_within_its_bound() {
             assert!(
                 err <= bound,
                 "roughness {r}: mean {k} {} against {}",
+                fitted[k],
+                exact[k]
+            );
+        }
+    }
+
+    let aniso_bound = f64::from(fit.aniso_bound);
+    assert!(
+        aniso_bound < 0.03,
+        "anisotropic bound {aniso_bound} is not under 0.03"
+    );
+    let aniso_pts = aniso_check_points();
+    let aniso_truth = table_aniso(&aniso_pts, ANISO_QUADRATURE);
+    let aniso_worst = worst_aniso_errors(&fit, &aniso_pts, &aniso_truth);
+    println!(
+        "aniso E within {:.5}, B within {:.5} (relative to E), bound {aniso_bound}",
+        aniso_worst[0], aniso_worst[1]
+    );
+    assert!(
+        aniso_worst[0] <= aniso_bound && aniso_worst[1] <= aniso_bound,
+        "aniso {aniso_worst:?} past {aniso_bound}"
+    );
+    for (ry, rx) in [(0.045, 0.4), (0.15, 0.6), (0.3, 0.9), (0.045, 1.0)] {
+        let ax = alpha_of(rx);
+        let ay = alpha_of(ry);
+        let exact = averages_aniso(ax, ay, 48);
+        let fitted = fit.aniso_averages_f32(ax as f32, ay as f32);
+        for k in 0..3 {
+            let err = (f64::from(fitted[k]) - exact[k]).abs();
+            assert!(
+                err <= aniso_bound,
+                "aniso ({rx}, {ry}): mean {k} {} against {}",
                 fitted[k],
                 exact[k]
             );

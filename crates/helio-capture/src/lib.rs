@@ -161,6 +161,13 @@ impl SurfaceCapture {
         if self.path.is_none() {
             return renderer.render_window_frame(camera, surface);
         }
+        // Do not advance the renderer while deferred pipeline compiles are in
+        // flight: otherwise a busy machine runs extra frames before frame 1
+        // and shifts temporal/GI state relative to an idle machine.
+        if helio_core::compile::in_flight() > 0 {
+            std::thread::yield_now();
+            return Ok(());
+        }
         let output = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,

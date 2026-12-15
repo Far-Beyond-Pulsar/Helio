@@ -53,20 +53,15 @@ use helio_frame_api::sampling::HASH_SNIPPET;
 const THREADS: u32 = 64 * 64;
 const SAMPLES: u32 = 512;
 /// Configurations (`config` in the kernel) and view angles.
-const CONFIGS: u32 = 26;
+const CONFIGS: u32 = 28;
 const VIEWS: u32 = 5;
 /// Per thread, configuration and view: sum and sum of squares of the
 /// uniform estimate (luminance), of the sampled weight, the pdf's uniform
 /// estimate, the largest weight, the pdf estimate's squares; sum and sum of
-/// squares of the diffuse lobe's uniform estimate, `bsdf_diffuse_reflectance`
+/// squares of the diffuse lobe's uniform estimate, `bsdf_diffuse_reflectance_dir`
 /// (luminance), the fitted albedo `E` at the view, the fit's bound.
 const STATS: usize = 12;
 
-/// An anisotropic lobe's albedo against the isotropic fit's at widths 2:1
-/// (`bsdf_albedo`, measured by quadrature): the fit up to this much below
-/// it (a white surface gains) and above it (a white metal loses).
-const ANISO_BELOW: f64 = 0.03;
-const ANISO_ABOVE: f64 = 0.08;
 /// What reflectance 0.999 keeps back of a white metal's compensated lobe:
 /// `1 - E_c = 0.001 (1 - E)` at most.
 const METAL_KEPT: f64 = 0.001;
@@ -125,10 +120,28 @@ fn surface(config: u32) -> SurfaceData {
             s.specular_f0 = vec3<f32>(0.02);
             return s;
         }
-        default: {
+        case 25u: {
             var s = surface_data(vec3<f32>(1.0), n, 0.5, 0.0, vec3<f32>(0.0));
             s.flags = SURFACE_FLAG_SUBSURFACE;
             s.subsurface_color = vec3<f32>(1.0);
+            return s;
+        }
+        case 26u: {
+            // Extreme anisotropy (10:1 metal, rotated): verifies the anisotropic albedo fit.
+            var s = surface_data(vec3<f32>(1.0), n, 0.5, 1.0, vec3<f32>(0.0));
+            s.flags = SURFACE_FLAG_ANISOTROPIC;
+            s.roughness_aniso_x = 0.05;
+            s.roughness_aniso_y = 0.50;
+            s.aniso_rotation = 0.4;
+            return s;
+        }
+        default: {
+            // Extreme anisotropy (20:1 dielectric, rotated).
+            var s = surface_data(vec3<f32>(1.0), n, 0.5, 0.0, vec3<f32>(0.0));
+            s.flags = SURFACE_FLAG_ANISOTROPIC;
+            s.roughness_aniso_x = 0.02;
+            s.roughness_aniso_y = 0.40;
+            s.aniso_rotation = 1.1;
             return s;
         }
     }
@@ -136,7 +149,7 @@ fn surface(config: u32) -> SurfaceData {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    for (var config = 0u; config < 26u; config++) {
+    for (var config = 0u; config < 28u; config++) {
         let s = surface(config);
         for (var view = 0u; view < 5u; view++) {
             let c = array<f32, 5>(1.0, 0.5, 0.2, 0.05, 0.02)[view];
@@ -146,11 +159,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             var specular_only = s;
             specular_only.albedo = vec4<f32>(0.0, 0.0, 0.0, s.albedo.a);
             specular_only.subsurface_color = vec3<f32>(0.0);
-            stats[9] = luminance(bsdf_diffuse_reflectance(s, c));
-            stats[10] = bsdf_albedo(c, bsdf_alphas(s)).x;
-            stats[11] = BSDF_ALBEDO_FIT_ERROR;
+            let alpha = bsdf_alphas(s);
+            let lo = bsdf_local_view(bsdf_frame(s), wo);
+            stats[9] = luminance(bsdf_diffuse_reflectance_dir(s, wo));
+            stats[10] = bsdf_albedo_dir(lo, alpha).x;
+            stats[11] = select(BSDF_ALBEDO_FIT_ERROR, BSDF_ALBEDO_ANISO_FIT_ERROR, alpha.x != alpha.y);
             for (var k = 0u; k < 512u; k++) {
-                let r = ((id.x * 512u + k) * 26u + config) * 5u + view;
+                let r = ((id.x * 512u + k) * 28u + config) * 5u + view;
                 // A uniform direction over the sphere.
                 let z = h(r * 8u) * 2.0 - 1.0;
                 let phi = h(r * 8u + 1u) * 6.2831853;
@@ -170,7 +185,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 stats[6] += density * density;
                 stats[5] = max(stats[5], max(sample.weight.r, max(sample.weight.g, sample.weight.b)));
             }
-            let at = ((id.x * 26u + config) * 5u + view) * 12u;
+            let at = ((id.x * 28u + config) * 5u + view) * 12u;
             for (var j = 0u; j < 12u; j++) { out[at + j] = stats[j]; }
         }
     }
@@ -334,15 +349,12 @@ fn the_bsdf_conserves_energy_and_its_sampler_matches_it() {
             );
             let noise = 5.0 * sampled[1] + 1e-4;
             let energy = sampled[0];
-            let metal = config < 20 && config % 2 == 1;
-            let aniso = config < 20 && config % 4 >= 2;
-            // A white metal returns `E / E_fit` of what it receives.
+            let metal = (config < 20 && config % 2 == 1) || config == 26;
+            // A white metal returns `E / E_fit` of what it receives, within
+            // `bound / (1 - bound)` for isotropic (`BSDF_ALBEDO_FIT_ERROR`) and
+            // anisotropic (`BSDF_ALBEDO_ANISO_FIT_ERROR`) alike.
             let fitted = bound / (1.0 - bound);
-            let (above, below) = if aniso {
-                (fitted + ANISO_BELOW / albedo, fitted + ANISO_ABOVE / albedo)
-            } else {
-                (fitted, fitted)
-            };
+            let (above, below) = (fitted, fitted);
             if config == 20 {
                 // A white Lambertian surface reflects all it receives.
                 assert!((energy - 1.0).abs() <= 1e-3, "{label}: {energy}");
@@ -440,10 +452,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let scale = max(max(d_oi.r, max(d_oi.g, d_oi.b)), 1e-6);
             let d = max(abs(d_oi - d_io) - rounding, vec3<f32>(0.0)) / scale;
             worst.x = max(worst.x, max(d.r, max(d.g, d.b)));
-            // `f(wo, wi) - f(wi, wo) = f_s(wo, wi) (1 - c(n.wi) / c(n.wo))`.
+            // `f(wo, wi) - f(wi, wo) = f_s(wo, wi) (1 - c(wi) / c(wo))`.
             let alpha = bsdf_alphas(s);
-            let c_o = bsdf_compensation(bsdf_albedo(wo.z, alpha), s.specular_f0);
-            let c_i = bsdf_compensation(bsdf_albedo(wi.z, alpha), s.specular_f0);
+            let frame = bsdf_frame(s);
+            let c_o = bsdf_compensation(bsdf_albedo_dir(bsdf_local_view(frame, wo), alpha), s.specular_f0);
+            let c_i = bsdf_compensation(bsdf_albedo_dir(bsdf_local_view(frame, wi), alpha), s.specular_f0);
             let expected = s_oi * (1.0 - c_i / c_o);
             let whole = abs((f_oi - f_io) - expected) / max(max(f_oi.r, max(f_oi.g, f_oi.b)), 1e-6);
             worst.y = max(worst.y, max(whole.r, max(whole.g, whole.b)));

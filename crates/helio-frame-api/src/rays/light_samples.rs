@@ -739,6 +739,10 @@ pub struct LightSampler {
     /// times the density of the point on the light its evaluation would
     /// draw, as a solid angle.
     pub pdf: Option<PdfBuild>,
+    /// Whether normal geometry rays (`Stream::meets_lights == false`, such as
+    /// GI reflection rays) still hit this sampler's lights as scene geometry
+    /// (`true` for emissive meshes, `false` for analytic lights).
+    pub met_by_surface_rays: bool,
     /// Whether the scene holds any of its lights (asked once a frame, as a
     /// pass's membership is): a consumer whose points only lights light (the
     /// lights' direct pass) is dormant while no sampler holds one
@@ -1694,6 +1698,19 @@ pub fn pdf(build: &mut NodeBuild<'_, '_>, batch: &LightPdfBatch) -> Result<u32, 
     Ok(met)
 }
 
+/// Bitmask of supported samplers whose lights normal surface rays
+/// (`Stream::meets_lights == false`) hit directly (`LightSampler::met_by_surface_rays`),
+/// matching `light_sample_met(s, mask)` in WGSL.
+pub fn surface_met_samplers(env: &mut BuildEnv<'_>) -> u32 {
+    let mut mask = 0u32;
+    for (id, sampler) in supported(env) {
+        if sampler.met_by_surface_rays {
+            mask |= 1 << id.0;
+        }
+    }
+    mask
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1792,6 +1809,7 @@ mod tests {
             },
             resolve: None,
             pdf: None,
+            met_by_surface_rays: false,
             content: Arc::new(move |_| supported),
         }
     }
