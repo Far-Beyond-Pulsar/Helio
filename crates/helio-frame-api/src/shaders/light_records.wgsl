@@ -164,12 +164,17 @@ fn light_sin_sub_clamped(sin_a: f32, cos_a: f32, sin_b: f32, cos_b: f32) -> f32 
     return sin_a * cos_b - cos_a * sin_b;
 }
 
-// Whether query `q`'s space sees anything below a node of space mask `spaces`.
-fn light_tree_sees(q: LightQuery, spaces: vec2<u32>) -> bool {
-    let space = light_query_space(q);
+// Whether a query space word sees anything below a node of space mask `spaces`.
+fn light_tree_sees_space(space_flags: u32, spaces: vec2<u32>) -> bool {
+    let space = space_flags & 0xffffu;
     if space == SCENE_SPACE_ANY { return true; }
     let bits = light_tree_space_bits(space - 1u);
     return any((spaces & bits) != vec2<u32>(0u));
+}
+
+// Whether query `q`'s space sees anything below a node of space mask `spaces`.
+fn light_tree_sees(q: LightQuery, spaces: vec2<u32>) -> bool {
+    return light_tree_sees_space(q.space, spaces);
 }
 
 // The importance query `q` gives a node (a bound of lights): an upper bound
@@ -235,6 +240,79 @@ fn light_tree_importance(q: LightQuery, n: LightTreeNode) -> f32 {
         importance *= max(light_cos_sub_clamped(sin_i, cos_i, sin_b, cos_b), 0.0);
     }
     return max(importance, 0.0);
+}
+
+// Precomputed receiver AABB quantities shared across every node visited during
+// one `light_tree_choose_box` descent (avoids recomputing box centre/radius
+// per tree level).
+struct LightTreeBox {
+    lo: vec3<f32>,
+    r_b: f32,
+    hi: vec3<f32>,
+    floor_d2: f32,
+    centre: vec3<f32>,
+    slack: f32,
+}
+
+fn light_tree_box(box_lo: vec3<f32>, box_hi: vec3<f32>) -> LightTreeBox {
+    let centre = 0.5 * (box_lo + box_hi);
+    let half = 0.5 * (box_hi - box_lo);
+    let r_b2 = dot(half, half);
+    let r_b = sqrt(r_b2);
+    let b_l1 = dot(abs(centre), vec3<f32>(1.0));
+    return LightTreeBox(box_lo, r_b, box_hi, 0.25 * r_b2, centre, 1e-4 + 1e-5 * b_l1);
+}
+
+// Conservative importance of node `n` over an entire receiver AABB `b`
+// (for screen-tile presampling): no receiver normal culling (orientation bound
+// = 1.0), exact AABB-to-AABB minimum distance for range culling, and emission
+// cone widened by both the light node's and the receiver box's bounding-sphere
+// radii. Strictly positive whenever any light below `n` can illuminate any
+// point inside `[b.lo, b.hi]`.
+fn light_tree_importance_box(b: LightTreeBox, space_flags: u32, n: LightTreeNode) -> f32 {
+    if !(n.power > 0.0) || !light_tree_sees_space(space_flags, n.spaces) { return 0.0; }
+    let flags = light_record_flags(n.info);
+    if (flags & LIGHT_RECORD_INFINITE) != 0u {
+        if (space_flags & LIGHT_QUERY_NO_DIRECT_INFINITE) != 0u
+            && (flags & LIGHT_RECORD_DIRECT_INFINITE) != 0u
+        {
+            return 0.0;
+        }
+        return n.power;
+    }
+    let gap = max(max(n.lo - b.hi, b.lo - n.hi), vec3<f32>(0.0));
+    let min_d2 = dot(gap, gap);
+    if min_d2 > n.range * n.range { return 0.0; }
+    let n_half = 0.5 * (n.hi - n.lo);
+    let r_n2 = dot(n_half, n_half);
+    // Floor denominator by node radius^2 and 0.25 * tile radius^2 so a light
+    // inside a tile's AABB cannot starve neighbouring lights of candidates.
+    let denom = max(min_d2, max(r_n2, b.floor_d2)) + 1e-4;
+    // Fast path: omnidirectional node (point/sphere lights and wide internal
+    // cones with cos_o <= -1) has emission bound cos_p == 1.0 identically.
+    let cos_o = light_record_cos_o(n.cones);
+    if cos_o <= -1.0 {
+        return n.power / denom;
+    }
+    let n_centre = 0.5 * (n.lo + n.hi);
+    let to_box = b.centre - n_centre;
+    let d2 = dot(to_box, to_box);
+    let n_l1 = dot(abs(n_centre), vec3<f32>(1.0));
+    let r_sum = (sqrt(r_n2) + b.r_b) * 1.0001 + max(b.slack, 1e-4 + 1e-5 * n_l1);
+    let r_sum2 = r_sum * r_sum;
+    var cos_b = -1.0;
+    if d2 > r_sum2 { cos_b = sqrt(max(1.0 - r_sum2 / d2, 0.0)); }
+    let sin_b = sqrt(max(1.0 - cos_b * cos_b, 0.0));
+    let wi = to_box * inverseSqrt(max(d2, 1e-30));
+    let sin_o = sqrt(max(1.0 - cos_o * cos_o, 0.0));
+    var cos_w = dot(scene_unpack_unit(n.axis), wi);
+    if (flags & LIGHT_RECORD_TWO_SIDED) != 0u { cos_w = abs(cos_w); }
+    let sin_w = sqrt(max(1.0 - cos_w * cos_w, 0.0));
+    let cos_x = light_cos_sub_clamped(sin_w, cos_w, sin_o, cos_o);
+    let sin_x = light_sin_sub_clamped(sin_w, cos_w, sin_o, cos_o);
+    let cos_p = light_cos_sub_clamped(sin_x, cos_x, sin_b, cos_b);
+    if cos_p <= light_record_cos_e(n.cones) { return 0.0; }
+    return n.power * max(cos_p, 1e-4) / denom;
 }
 
 // The angle between unit vectors `a` and `b`, without acos's loss near 0

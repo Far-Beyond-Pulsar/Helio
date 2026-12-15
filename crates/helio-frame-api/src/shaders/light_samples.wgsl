@@ -109,11 +109,17 @@ fn light_luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+// Uniform number `k` in [0, 1) from a 32-bit pick seed (`k`: 0 the first,
+// then the tree's levels from 16).
+fn light_pick_uniform(pick: u32, k: u32) -> f32 {
+    let bits = select(pick, frame_hash(pick ^ (k * 0x9e3779b9u)), k != 0u);
+    return f32(bits >> 8u) / 16777216.0;
+}
+
 // Uniform number `k` of query `q` in [0, 1) for a choice (`k`: 0 the first,
 // then the tree's levels from 16), from its `pick`.
 fn light_query_uniform(q: LightQuery, k: u32) -> f32 {
-    let bits = select(q.pick, frame_hash(q.pick ^ (k * 0x9e3779b9u)), k != 0u);
-    return f32(bits >> 8u) / 16777216.0;
+    return light_pick_uniform(q.pick, k);
 }
 
 // The query's two uniform numbers for where on a light.

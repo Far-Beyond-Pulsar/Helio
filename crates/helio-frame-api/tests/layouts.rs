@@ -236,7 +236,8 @@ fn the_light_sample_rows_have_their_contract_sizes() {
              let i = ray_stream_row(id);
              if i >= header.count { return; }
              let c = light_tree_choose(queries[i]);
-             samples[i] = LightSample(vec3<f32>(0.0), 0.0, 0u, c.probability, c.record, c.light);
+             let b = light_tree_choose_box(queries[i].position - vec3<f32>(1.0), queries[i].position + vec3<f32>(1.0), queries[i].space, queries[i].pick);
+             samples[i] = LightSample(vec3<f32>(b.probability), 0.0, 0u, c.probability, c.record, c.light);
          }
          @compute @workgroup_size(RAY_STREAM_GROUP)
          fn evaluate(@builtin(global_invocation_id) id: vec3<u32>) {

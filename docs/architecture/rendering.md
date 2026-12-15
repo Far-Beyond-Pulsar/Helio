@@ -11070,6 +11070,36 @@ WGSL constant in the attribute).
     - `voxel_craft_pose12`: `pose 12 swing start at 5989 frames, settled true for 5000 frames`, `shot 12 at 6019 frames`, `temporal.speckle_px = 6.000 <= 20.0` (down from `12.786`), `events = 0`, `lit.lum_ratio = 0.75879` (AgX Punchy LUT + settled swing frame vs stale 10029-frame ref).
     - `voxel_flight_moon`: `temporal.speckle_px = 1.286` (pass), `temporal_sd = 0.00035`, `events = 0` (pass), `lit.lum_ratio = 1.064` (stale pre-Step 7/8b ref).
     - Pose 11 at 1080p (`VOXEL_CRAFT_FROM=11 VOXEL_CRAFT_POSES=12 VOXEL_CRAFT_SIZE=1920x1080 VOXEL_CRAFT_TIMINGS=240`, settled 240-frame window): `VoxelChunks` total `4.906 ms` (`draw 3.020`, **`shade 0.366 + denoise 0.353 + sun occlusion 0.099 = 0.818 ms`** <= `1.58 ms` target, down from `1.44–1.76 ms`); `DirectInfinite` at `TraceBlock::One` adds `VoxelRays direct_infinite 3.116 ms` (`DirectInfinitePrepare 0.301`, `MeshRays 0.131`, `Resolve 0.125`, `Pack 0.047`; total GPU `39.894 ms`).
+
+*As built (Step 9 — Cost, Measured, Then the Fallback: Screen-Tile Presampled Candidate Sets & `light_shapes.wgsl` Basis Deduplication):*
+
+- **Trigger:** Piece 5 (`m4-base.json`) measured `DirectCandidates` dominating frame time at `87–92%` on many-light scenes (`35.755 ms` at `1k`, `72.666 ms` at `10k`, `215.891 ms` at `50k` lights; `1.016 ms` on `gi_cathedral_direct`), with `LightSample` adding another `2.115 / 5.882 / 15.192 ms` on `direct_exact` `"at"` queries.
+- **Conservative box light-tree sampling (`helio-frame-api`):**
+  - Factored `light_pick_uniform` (`light_samples.wgsl`) and `light_tree_sees_space` (`light_records.wgsl`), and added precomputed `LightTreeBox` + `light_tree_importance_box` (`light_records.wgsl`) and `light_tree_choose_box` (`light_tree.wgsl`).
+  - Strict unbiasedness: zero receiver normal culling (orientation bound `1.0`), exact IEEE-monotone AABB-to-AABB minimum distance for range culling, emission cone widened by both node and receiver-box bounding radii (with f32 scale slack), fast-path `n.power / denom` for omnidirectional nodes (`cos_o <= -1.0`), and denominator floored by `max(r_n^2, 0.25 * r_b^2)` so a light inside a tile's AABB cannot starve neighbouring lights.
+  - Skipped dead `light_tree_probability` walks on delta-light `"at"` queries (`d.density <= 0.0`) in `light_evaluate_sample` (`light_samples.rs`), preserving bit-exact `LightSample::pdf == 0.0`.
+- **Screen-tile presampling in `DirectPass` (`plugins/vendor/lights/feature/direct`):**
+  - Split `Stage::Candidates` into two compute dispatches inside the existing `DirectCandidates` pass (no new graph pass or topology change): `direct_tile_presample` over `8x8` traced-texel tiles (`16x16` screen pixels at default `block = 4`; `TILE_SIDE = 8`, `TILE_STRIDE = 65` = `520 B/tile`, `~1.8 MB` at 720p `block = 4`) and `direct_candidates` loading its tile's presampled set into `var<workgroup>` shared memory.
+  - Across depth discontinuities (`max_z > 1.5 * min_z` with `min_z > 1e-4`), splits the tile at `z_split = sqrt(min_z * max_z)` into tight near/far AABBs (`32` presampled lights on warp 0 + `32` on warp 1); unsplit tiles presample `32` lights on warp 0 only. Each pixel draws `C` guaranteed-distinct i.i.d. entries via an odd-strided permutation `(start + k * stride) & 31u`, keeping exact `q = p_tile * p_shape` and per-pixel bottom-level emitter evaluation.
+- **Area-light basis deduplication (`plugins/vendor/lights/api/src/shaders/light_shapes.wgsl`):**
+  - Added `axis` to `LightRectFrame` and shared single-basis encode/decode helpers (`light_{rect,disk,tube,sphere}_{word,point}_of`, `light_tube_draw_with`) across `light_shape_word`, `light_shape_point`, `light_shape_at_width`, `light_shape_draw`, and `light_sample_evaluate_width`.
+  - `light_sample_evaluate_width` checks flat-facing and range radiance upfront and constructs each shape's frame/view/spherical-rectangle (`light_rect_spherical`, `light_tube_view`, `light_sphere_basis`) once instead of 2–4x while preserving exact lattice-quantized parity with `light_shape_at_width`.
+- **Stage timings & quality (`render_regress`, RTX 3060, `1280x720`, `block = 4`, `C = 8`; before = Piece 5 `m4-base.json`, after = Step 9 `s9-regress-final`; note `lit` refs predate `origin/main` AgX Punchy LUT & Step 7 `light_arrival_at` merge, re-bless deferred to Step 11):**
+
+| case | DirectCandidates before -> after | LightSample before -> after | __graph_graphics before -> after | ratio (`lit_pt` / `direct_pt`) | mre (`lit_pt` / `direct_pt`) | `speckle_px` |
+|---|---:|---:|---:|---:|---:|---:|
+| `lights_many_1k` | `35.755 -> 3.485 ms` (**10.3x**) | `2.115 -> 0.045 ms` (**47.0x**) | `41.207 -> 11.508 ms` (**3.6x**) | `0.60837` (vs `0.68970` pre-AgX) | `0.68288` (down from `1.125`) | `0` |
+| `lights_many_10k` | `72.666 -> 6.486 ms` (**11.2x**) | `5.882 -> 0.045 ms` (**130.7x**) | `82.039 -> 18.241 ms` (**4.5x**) | `0.56710` (vs `0.81950` pre-AgX) | `0.45714` (down from `0.732`) | `0.286` |
+| `lights_many_50k` | `215.891 -> 16.789 ms` (**12.9x**) | `15.192 -> 0.051 ms` (**297.9x**) | `235.057 -> 21.568 ms` (**10.9x**) | `0.56817` (vs `0.85820` pre-AgX) | `0.46449` (down from `0.606`) | `0` |
+| `lights_many_sun` | `— -> 7.937 ms` | `— -> 7.574 ms` | `111.540 -> 27.812 ms` (**4.0x**) | `0.98568` (vs `1.119` pre-AgX) | `0.20795` (down from `0.388`) | `1.143` |
+| `gi_cathedral_direct` | `1.016 -> 0.328 ms` (**3.1x**) | `0.239 -> 0.287 ms` | `13.515 -> 12.759 ms` | `1.117` (ref `1.115`; `direct.lum_ratio = 1.002`) | `0.04973` (ref `0.04046`) | `n/a` |
+| `emitter_box` | `— -> 1.522 ms` (`tile presample 0.103 ms`) | `— -> 0.547 ms` | `10.529 -> 24.571 ms` (`PostProcess 13.073 ms`) | `0.89400` (vs `1.232` pre-AgX/Step 7) | `0.11777` (down from `0.253`) | `0` |
+
+- **Step 9 verification (release, RTX 3060):**
+  - Unit/CPU/ownership tests: `one_owner` (2/2), `helio-light-api` (`lib` 8/8, `layouts` 4/4), `helio-pass-light-direct` (`lib` 3/3 including `reflect_entry` & `value_array_copies` on all 6 entry points), `helio-pass-light-sampler` (`lib` 2/2).
+  - GPU tests: `shapes_gpu` (5/5), `sampler_gpu` (8/8), `light_rays_gpu` (6/6, 1 ignored), `direct_gpu` (6/6 including new `tile_presampling_matches_brute_force_across_opposing_normals_and_depth_discontinuity` verifying exact brute-force unbiasedness within 5 SE across all 36 `8x8` tiles with opposing `+X`/`-X` normals + 11x depth discontinuity in tile 14 plus a 0-light check).
+  - Static checks: `rustfmt --check --edition 2021` clean on all touched Rust files, `cargo clippy --no-deps --tests -p helio-pass-light-direct -- -D warnings` zero warnings, `scripts/no-pulsar-native-git-deps.sh` clean.
+
 ## 9. Ambient occlusion: the screen-space term of the indirect light (merged from main)
 
 The indirect diffuse (GI probes, a per-pixel gather, a bake) resolves occlusion

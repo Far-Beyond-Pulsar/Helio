@@ -131,3 +131,57 @@ fn light_tree_probability(q: LightQuery, record: u32) -> f32 {
     }
     return probability;
 }
+
+// One record for an entire receiver AABB `[box_lo, box_hi]` (space and query
+// flags in `space_flags`, RNG seed `pick`), by conservative box importance
+// (`light_tree_importance_box`), with the exact PMF of the choice.
+fn light_tree_choose_box(box_lo: vec3<f32>, box_hi: vec3<f32>, space_flags: u32, pick: u32) -> LightTreeChoice {
+    let box = light_tree_box(box_lo, box_hi);
+    var root = 0.0;
+    if light_tree_info.finite != 0u {
+        root = light_tree_importance_box(box, space_flags, light_tree_nodes[light_tree_info.root]);
+    }
+    var total = root;
+    let first = light_tree_info.leaf_base + light_tree_info.finite;
+    for (var k = 0u; k < light_tree_info.infinite; k++) {
+        total += light_tree_importance_box(box, space_flags, light_tree_nodes[first + k]);
+    }
+    if !(total > 0.0) { return light_tree_none(); }
+    var node = LIGHT_TREE_NONE;
+    var probability = 0.0;
+    let u = light_pick_uniform(pick, 16u) * total;
+    if u < root {
+        node = light_tree_info.root;
+        probability = root / total;
+    } else {
+        var below = root;
+        for (var k = 0u; k < light_tree_info.infinite; k++) {
+            let i = light_tree_importance_box(box, space_flags, light_tree_nodes[first + k]);
+            below += i;
+            if u < below && i > 0.0 {
+                let leaf = light_tree_nodes[first + k];
+                return LightTreeChoice(leaf.first, leaf.second & ~LIGHT_TREE_LEAF, i / total);
+            }
+        }
+        return light_tree_none();
+    }
+    for (var level = 1u; level < 128u; level++) {
+        let n = light_tree_nodes[node];
+        if (n.second & LIGHT_TREE_LEAF) != 0u {
+            return LightTreeChoice(n.first, n.second & ~LIGHT_TREE_LEAF, probability);
+        }
+        let a = light_tree_importance_box(box, space_flags, light_tree_nodes[n.first]);
+        let b = light_tree_importance_box(box, space_flags, light_tree_nodes[n.second]);
+        let sum = a + b;
+        if !(sum > 0.0) { return light_tree_none(); }
+        if light_pick_uniform(pick, 16u + level) * sum < a {
+            node = n.first;
+            probability *= a / sum;
+        } else {
+            if !(b > 0.0) { return light_tree_none(); }
+            node = n.second;
+            probability *= b / sum;
+        }
+    }
+    return light_tree_none();
+}
