@@ -798,10 +798,21 @@ pub struct Tracer {
     pub surface: TracerBuild,
 }
 
-/// The offered tracers in registration order, each marked whether its
-/// every surface is a light's ([`RegisterRayTracer::light_tracer`]).
+/// What kind of stream a registered tracer answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TracerKind {
+    /// Full geometry tracer: answers both `Nearest` and `Occlusion` streams.
+    Geometry,
+    /// Light surfaces only: answers `Nearest` streams with `meets_lights`.
+    Lights,
+    /// Occlusion-only tracer (e.g., shadow-atlas fallback on no-RQ hardware):
+    /// answers `Occlusion` streams only, never `Nearest`.
+    Occlusion,
+}
+
+/// The offered tracers in registration order, each tagged by [`TracerKind`].
 #[derive(Default)]
-struct Tracers(Vec<(Tracer, bool)>);
+struct Tracers(Vec<(Tracer, TracerKind)>);
 
 /// What a feature registers its kind's tracer through.
 pub trait RegisterRayTracer {
@@ -815,6 +826,13 @@ pub trait RegisterRayTracer {
     /// and a consumer whose rays only it could answer builds nothing
     /// ([`traced`] does not count it).
     fn light_tracer(&mut self, tracer: Tracer);
+
+    /// Registers an occlusion-only tracer (for example, a shadow-atlas
+    /// occlusion fallback active when hardware ray queries are unavailable).
+    /// It answers [`RayClass::Occlusion`] streams only and does not count
+    /// toward [`traced`] (which measures full nearest-hit geometry tracers);
+    /// occlusion consumers check [`traced_occlusion`].
+    fn occlusion_tracer(&mut self, tracer: Tracer);
 }
 
 impl RegisterRayTracer for FeatureRegistrar<'_> {
@@ -825,6 +843,12 @@ impl RegisterRayTracer for FeatureRegistrar<'_> {
     fn light_tracer(&mut self, tracer: Tracer) {
         self.prepare(Arc::new(move |env| offer_light_tracer(env, tracer.clone())));
     }
+
+    fn occlusion_tracer(&mut self, tracer: Tracer) {
+        self.prepare(Arc::new(move |env| {
+            offer_occlusion_tracer(env, tracer.clone())
+        }));
+    }
 }
 
 /// Offers `tracer` to the graph being built ([`RegisterRayTracer`] does it
@@ -834,7 +858,7 @@ impl RegisterRayTracer for FeatureRegistrar<'_> {
 ///
 /// Past [`MAX_TRACERS`] tracers.
 pub fn offer(env: &mut BuildEnv<'_>, tracer: Tracer) {
-    push(env, tracer, false);
+    push(env, tracer, TracerKind::Geometry);
 }
 
 /// Offers a tracer of lights' surfaces ([`RegisterRayTracer::light_tracer`]).
@@ -843,27 +867,35 @@ pub fn offer(env: &mut BuildEnv<'_>, tracer: Tracer) {
 ///
 /// Past [`MAX_TRACERS`] tracers.
 pub fn offer_light_tracer(env: &mut BuildEnv<'_>, tracer: Tracer) {
-    push(env, tracer, true);
+    push(env, tracer, TracerKind::Lights);
 }
 
-fn push(env: &mut BuildEnv<'_>, tracer: Tracer, lights: bool) {
+/// Offers an occlusion-only tracer ([`RegisterRayTracer::occlusion_tracer`]).
+///
+/// # Panics
+///
+/// Past [`MAX_TRACERS`] tracers.
+pub fn offer_occlusion_tracer(env: &mut BuildEnv<'_>, tracer: Tracer) {
+    push(env, tracer, TracerKind::Occlusion);
+}
+
+fn push(env: &mut BuildEnv<'_>, tracer: Tracer, kind: TracerKind) {
     let tracers = &mut env.shared(Tracers::default).0;
     assert!(
         tracers.len() < MAX_TRACERS,
         "a frame holds at most {MAX_TRACERS} ray tracers"
     );
-    tracers.push((tracer, lights));
+    tracers.push((tracer, kind));
 }
 
-/// The tracers that can run in this graph, each with its id and whether
-/// it traces lights' surfaces alone.
-fn supported_all(env: &mut BuildEnv<'_>) -> Vec<(TracerId, Tracer, bool)> {
+/// The tracers that can run in this graph, each with its id and kind.
+fn supported_all(env: &mut BuildEnv<'_>) -> Vec<(TracerId, Tracer, TracerKind)> {
     let tracers = env.shared(Tracers::default).0.clone();
     tracers
         .into_iter()
         .enumerate()
         .filter(|(_, (tracer, _))| (tracer.supported)(env))
-        .map(|(index, (tracer, lights))| (TracerId(index as u32 + 1), tracer, lights))
+        .map(|(index, (tracer, kind))| (TracerId(index as u32 + 1), tracer, kind))
         .collect()
 }
 
@@ -871,15 +903,26 @@ fn supported_all(env: &mut BuildEnv<'_>) -> Vec<(TracerId, Tracer, bool)> {
 fn supported(env: &mut BuildEnv<'_>) -> Vec<(TracerId, Tracer)> {
     supported_all(env)
         .into_iter()
-        .filter(|(_, _, lights)| !lights)
+        .filter(|(_, _, kind)| *kind == TracerKind::Geometry)
         .map(|(id, tracer, _)| (id, tracer))
         .collect()
 }
 
-/// How many tracers of geometry would answer a stream in this graph: a
-/// consumer whose rays nothing can trace builds nothing.
+/// How many tracers of geometry would answer a [`RayClass::Nearest`] stream
+/// in this graph: a consumer whose nearest-hit rays nothing can trace builds
+/// nothing.
 pub fn traced(env: &mut BuildEnv<'_>) -> usize {
     supported(env).len()
+}
+
+/// How many tracers would answer a [`RayClass::Occlusion`] stream in this
+/// graph (full geometry tracers plus occlusion-only tracers such as a shadow
+/// atlas fallback).
+pub fn traced_occlusion(env: &mut BuildEnv<'_>) -> usize {
+    supported_all(env)
+        .into_iter()
+        .filter(|(_, _, kind)| matches!(kind, TracerKind::Geometry | TracerKind::Occlusion))
+        .count()
 }
 
 /// The id the tracer registered as `name` writes into its hits in this
@@ -904,12 +947,18 @@ pub fn tracer_names(env: &mut BuildEnv<'_>) -> Vec<&'static str> {
 /// Adds every tracer's passes for `stream`, after the consumer's generator
 /// pass and before whatever reads the hits: each tracer's trace passes in
 /// registration order (the lights' surfaces' only for a stream that meets
-/// lights), then (for [`RayClass::Nearest`]) each one's surface passes.
-/// Returns how many tracers of geometry answer.
+/// lights; occlusion-only tracers only for [`RayClass::Occlusion`]), then
+/// (for [`RayClass::Nearest`]) each one's surface passes.
+/// Returns how many tracers answered (`Geometry` for `Nearest`,
+/// `Geometry | Occlusion` for `Occlusion`).
 pub fn trace(build: &mut NodeBuild<'_, '_>, stream: &Stream) -> Result<usize, String> {
-    let tracers: Vec<(TracerId, Tracer, bool)> = supported_all(build.env)
+    let tracers: Vec<(TracerId, Tracer, TracerKind)> = supported_all(build.env)
         .into_iter()
-        .filter(|(_, _, lights)| !lights || stream.meets_lights)
+        .filter(|(_, _, kind)| match kind {
+            TracerKind::Geometry => true,
+            TracerKind::Lights => stream.meets_lights && stream.class == RayClass::Nearest,
+            TracerKind::Occlusion => stream.class == RayClass::Occlusion,
+        })
         .collect();
     for (id, tracer, _) in &tracers {
         (tracer.trace)(build, stream, *id)
@@ -922,7 +971,10 @@ pub fn trace(build: &mut NodeBuild<'_, '_>, stream: &Stream) -> Result<usize, St
             })?;
         }
     }
-    Ok(tracers.iter().filter(|(_, _, lights)| !lights).count())
+    Ok(tracers
+        .iter()
+        .filter(|(_, _, kind)| *kind != TracerKind::Lights)
+        .count())
 }
 
 #[cfg(test)]
@@ -1165,5 +1217,25 @@ mod tests {
         assert_eq!(pocket.origin, world.origin);
         // The highest slot (255) still encodes.
         assert!(ray.in_space(space_of_slot(255)).sees_space(255));
+    }
+
+    #[test]
+    fn occlusion_only_tracer_answers_occlusion_without_counting_as_geometry() {
+        crate::test_env::with_env(|env| {
+            let noop: TracerBuild = Arc::new(|_, _, _| Ok(()));
+            offer_occlusion_tracer(
+                env,
+                Tracer {
+                    name: "atlas_occlusion",
+                    supported: Arc::new(|_| true),
+                    trace: noop.clone(),
+                    surface: noop,
+                },
+            );
+            assert_eq!(traced(env), 0);
+            assert_eq!(traced_occlusion(env), 1);
+            assert!(tracer_names(env).is_empty());
+            assert!(id_of(env, "atlas_occlusion").is_some());
+        });
     }
 }

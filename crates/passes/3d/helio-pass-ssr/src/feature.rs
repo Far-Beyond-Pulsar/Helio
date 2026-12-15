@@ -32,12 +32,13 @@ fn enabled(env: &BuildEnv<'_>) -> bool {
 fn add_trace(build: &mut NodeBuild<'_, '_>) -> Option<&'static str> {
     let layer = claim_specular_layer(build.env)?;
     let (iw, ih) = build.env.internal_size();
-    let pass = SsrPass::new(
+    let pass = SsrPass::new_with_ray_queries(
         build.env.device,
         build.env.queue,
         build.env.camera_buffer,
         iw,
         ih,
+        helio_feature_api::ray_queries_supported(build.env),
     )
     .with_output(layer);
     build.graph.add_pass(Box::new(pass));

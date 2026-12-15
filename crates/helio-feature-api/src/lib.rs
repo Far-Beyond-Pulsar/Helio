@@ -14,8 +14,9 @@ mod settings;
 pub use feature::{ContractUse, Feature, FeatureRegistrar, FeatureSet};
 pub use pins::{PinDesc, PinKind, PinShape, PinType, FRAME_RESOURCE};
 pub use registry::{
-    missing, pass_kind, pass_node, BuildEnv, BuildFn, CheckFn, ExtensionPoint, FinishFn, FrameDesc,
-    MarkerFn, NodeBuild, NodeDescriptor, NodePins, NodeRegistry, ParamDesc, ParamType, Params,
-    PinTable, PinsFn, PlannedNodes, PrepareFn, SceneColorFormat, DEFAULT_SCENE_FORMAT,
+    missing, pass_kind, pass_node, ray_queries_supported, BuildEnv, BuildFn, CheckFn,
+    ExtensionPoint, FinishFn, FrameDesc, HardwareRayQueries, MarkerFn, NodeBuild, NodeDescriptor,
+    NodePins, NodeRegistry, ParamDesc, ParamType, Params, PinTable, PinsFn, PlannedNodes,
+    PrepareFn, SceneColorFormat, DEFAULT_SCENE_FORMAT,
 };
 pub use settings::FeatureSettings;

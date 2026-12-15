@@ -261,7 +261,11 @@ impl Renderer {
         }
     }
 
-    fn start_pipeline_build(&mut self, NamedPipeline { id, pipeline }: NamedPipeline, announce: bool) {
+    fn start_pipeline_build(
+        &mut self,
+        NamedPipeline { id, pipeline }: NamedPipeline,
+        announce: bool,
+    ) {
         let inherit =
             self.pipeline_status.is_ready() && self.pipeline_id.as_deref() == Some(id.as_str());
         let inputs = self.build_inputs();
@@ -404,7 +408,13 @@ impl Renderer {
                     running.started.elapsed().as_secs_f64() * 1000.0
                 );
                 self.pipeline_build = None;
-                self.start_pipeline_build(NamedPipeline { id, pipeline: again }, false);
+                self.start_pipeline_build(
+                    NamedPipeline {
+                        id,
+                        pipeline: again,
+                    },
+                    false,
+                );
                 true
             }
             BuildKind::Rebuild => {
@@ -473,7 +483,9 @@ impl Renderer {
                 self.pipeline_status = PipelineStatus::Ready;
                 self.resize_to_current(build.built_for);
             }
-            (BuildKind::Pipeline { .. }, Err(failure)) => self.show_invalid(build.id.clone(), failure),
+            (BuildKind::Pipeline { .. }, Err(failure)) => {
+                self.show_invalid(build.id.clone(), failure)
+            }
             (BuildKind::Rebuild, Ok(replacement)) => {
                 self.install_replacement_graph(replacement);
                 self.clear_target_next_frame = true;
@@ -494,8 +506,10 @@ impl Renderer {
                 ((self.output_width as f32 * self.render_scale).ceil() as u32).max(1),
                 ((self.output_height as f32 * self.render_scale).ceil() as u32).max(1),
             ];
-            self.graph
-                .resize(RenderSize::new(internal, [self.output_width, self.output_height]));
+            self.graph.resize(RenderSize::new(
+                internal,
+                [self.output_width, self.output_height],
+            ));
         }
     }
 

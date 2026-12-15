@@ -573,14 +573,18 @@ impl Nodes<'_> {
     /// the spine's (its frame would show stale pixels).
     fn phase(&mut self, phase: Phase) {
         let openers = self.registry.placed(phase.open()).len();
-        let drawers = self.registry.placed(phase.draw()).len();
         let spine_clears = phase == Phase::GBuffer && openers == 0;
         if phase.needs_opener() {
             assert!(
-                openers <= 1 && (drawers == 0 || openers == 1 || spine_clears),
-                "phase `{}` has {drawers} drawers and {openers} openers; it needs exactly one",
+                openers <= 1,
+                "phase `{}` has {openers} openers; it needs at most one",
                 phase.name()
             );
+            if openers == 0 && !spine_clears {
+                // No opener plugin is installed for this phase (e.g. `lights`
+                // disabled while `meshes` still registers its shadow drawer).
+                return;
+            }
         }
         self.at(phase.before());
         if spine_clears {

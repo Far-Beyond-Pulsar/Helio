@@ -194,6 +194,12 @@ impl Feature for RendererNodes {
             });
             env.insert_setting(crate::convert_perf_mode(config.perf_overlay_mode));
             env.insert_setting(config.motion_blur);
+            env.insert_setting(helio_feature_api::HardwareRayQueries(
+                config.hardware_ray_queries,
+            ));
+            env.insert_setting(helio_frame_api::view::CapturesEnabled(
+                config.enable_planar_reflections,
+            ));
         }));
 
         registrar.node(antialiasing_node());
