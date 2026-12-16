@@ -8,11 +8,35 @@
 // for workgroups this size (`RAY_STREAM_GROUP` in Rust).
 const RAY_STREAM_GROUP: u32 = 64u;
 
-// A stream's header: the indirect dispatch that covers its rays (x groups
-// of `RAY_STREAM_GROUP`, then 1, 1), and how many rays it holds this frame.
+// Workgroups a dispatch over rows lays along x before it wraps into y
+// (`ROW_GROUPS` in Rust): a dispatch's x is at most 65,535 groups, so rows
+// past 4,194,240 (a ray a pixel at 4K is 8.3 M) need a second dimension.
+// A row of y is a fixed 2,097,152 rows, so a row's index is
+// `ray_stream_row`'s and every kernel over a stream's or a light batch's rows
+// takes it from there.
+const RAY_STREAM_ROW_GROUPS: u32 = 32768u;
+
+// A stream's header: the indirect dispatch that covers its rays
+// (`ray_stream_groups` of its count), and how many rays it holds this frame.
 struct RayStreamHeader {
     groups: vec3<u32>,
     count: u32,
+}
+
+// The dispatch over `count` rows of a kernel of `RAY_STREAM_GROUP`
+// invocations a workgroup reading its row by `ray_stream_row`: what a header
+// written on the GPU holds (`StreamHeader::of` on the CPU).
+fn ray_stream_groups(count: u32) -> vec3<u32> {
+    let groups = (count + RAY_STREAM_GROUP - 1u) / RAY_STREAM_GROUP;
+    let y = (groups + RAY_STREAM_ROW_GROUPS - 1u) / RAY_STREAM_ROW_GROUPS;
+    return vec3<u32>(min(groups, RAY_STREAM_ROW_GROUPS), max(y, 1u), 1u);
+}
+
+// The row an invocation of a dispatch of `ray_stream_groups` answers, from its
+// `global_invocation_id` (past the count in the last groups: the kernel checks
+// the row against the count, as before).
+fn ray_stream_row(id: vec3<u32>) -> u32 {
+    return id.y * (RAY_STREAM_ROW_GROUPS * RAY_STREAM_GROUP) + id.x;
 }
 
 // A ray, 32 bytes: its origin and the most distance it travels (0 or less:
@@ -115,7 +139,18 @@ fn scene_ray_mask(ray: SceneRay) -> u32 {
 // tracer's own (what it needs to find the surface again: a triangle and its
 // barycentrics, a voxel and its face). Of an occlusion stream: `t` above 0
 // once nothing gets through, and in `b` the share of light stopped so far
-// (`scene_occlusion_through`).
+// (`scene_occlusion_through`, bits 0..30) and whether a far field answered
+// it (`SCENE_OCCLUSION_FAR`); `a` and `c` are the consumer's, which the
+// tracers keep as they are (`scene_occlusion`). In `c` the light the ray
+// asks about (`LightSample::light`; 0 names no light, a light's id holding
+// its sampler's number from 1 in bits 28..32), in `a` the surface the ray
+// leaves as a nearest hit names it (`scene_hit_origin`: its tracer in bits
+// 28..32 and that tracer's payload, read back with `scene_hit_tracer` and
+// `scene_hit_payload`; `SCENE_ORIGIN_SURFACE`: a surface the consumer
+// cannot name, a pixel's; 0: not said), so one stream's rays can serve many
+// lights and many askers and a tracer can tell a ray leaving its own
+// surface. A consumer seeds them as it writes the row
+// (`scene_occlusion_ask`); a cleared row says neither.
 struct SceneHit {
     t: f32,
     a: u32,
@@ -157,13 +192,88 @@ fn scene_occlusion_through(hit: SceneHit) -> vec3<f32> {
     return 1.0 - stopped;
 }
 
-// The row of an occlusion stream that lets `through` pass: a tracer
-// multiplies what the row let through by what its own geometry does and
-// writes this.
-fn scene_occlusion(through: vec3<f32>) -> SceneHit {
-    let stopped = vec3<u32>(clamp(1.0 - through, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0 + 0.5);
+// Occlusion row `row` once a tracer's geometry let `through` pass of what
+// got by so far at blocker distance `distance` (when fully stopped): what the
+// row let through times `through`, its light and origin (`a`, `c`) kept.
+fn scene_occlusion_at(row: SceneHit, through: vec3<f32>, distance: f32) -> SceneHit {
+    let left = scene_occlusion_through(row) * through;
+    let stopped = vec3<u32>(clamp(1.0 - left, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0 + 0.5);
     let blocked = all(stopped == vec3<u32>(1023u));
-    return SceneHit(select(0.0, 1.0, blocked), 0u, stopped.x | (stopped.y << 10u) | (stopped.z << 20u), 0u);
+    return SceneHit(select(0.0, max(distance, 1e-6), blocked), row.a, stopped.x | (stopped.y << 10u) | (stopped.z << 20u) | (row.b & SCENE_OCCLUSION_FAR), row.c);
+}
+
+// Occlusion row `row` once a tracer's geometry let `through` pass of what
+// got by so far: what the row let through times `through`, its light and
+// origin (`a`, `c`) kept. Every tracer writes its answer with this.
+fn scene_occlusion(row: SceneHit, through: vec3<f32>) -> SceneHit {
+    return scene_occlusion_at(row, through, 1.0);
+}
+
+// `SceneHit::b`'s bit 30 of an occlusion row: a far field has answered the
+// ray. A tracer whose far part is one shared answer for all its geometry
+// (a depth map of the occluders past a walked band, as the voxel terrain's
+// sun pages are for every volume) multiplies it in once a ray, however many
+// of its volumes or instances the ray crosses: the first to answer sets the
+// bit (`scene_occlusion_far`), the others see it
+// (`scene_occlusion_far_answered`). `scene_occlusion` keeps it.
+const SCENE_OCCLUSION_FAR: u32 = 0x40000000u;
+
+fn scene_occlusion_far_answered(row: SceneHit) -> bool {
+    return (row.b & SCENE_OCCLUSION_FAR) != 0u;
+}
+
+// Occlusion row `row` once a far field let `through` pass, marked answered.
+fn scene_occlusion_far(row: SceneHit, through: vec3<f32>) -> SceneHit {
+    var out = scene_occlusion(row, through);
+    out.b |= SCENE_OCCLUSION_FAR;
+    return out;
+}
+
+// The origin word of the surface at nearest hit `hit` (its tracer and
+// payload, without `SCENE_HIT_INSIDE`): what an occlusion ray leaving that
+// surface carries in `a` (`scene_occlusion_ask`).
+fn scene_hit_origin(hit: SceneHit) -> u32 {
+    return hit.a & ~SCENE_HIT_INSIDE;
+}
+
+// An occlusion row before the tracers run: nothing stopped yet, asking about
+// light `light` (`LightSample::light`, 0: none) for a ray leaving surface
+// `origin` (`scene_hit_origin`, 0: none).
+fn scene_occlusion_ask(light: u32, origin: u32) -> SceneHit {
+    return SceneHit(0.0, origin & ~SCENE_HIT_INSIDE, 0u, light);
+}
+
+// The light occlusion row `row` asks about (0: none said).
+fn scene_occlusion_light(row: SceneHit) -> u32 {
+    return row.c;
+}
+
+// The origin word (`scene_occlusion_ask`) of a ray leaving a surface its
+// consumer cannot name by a tracer: a G-buffer pixel's (the G-buffer holds a
+// kind tag, never the tracer that drew it). Tracer 0 (no tracer is 0) and
+// payload 1, so no tracer takes it for one of its own hits' words; 0 says no
+// surface (a radiance cache cell's point, a probe).
+//
+// A ray that names its surface (this word, or a hit's `scene_hit_origin`)
+// is started `scene_surface_offset(p, w)` off it along the surface's normal,
+// `w` the width it is sent with; so its origin lies offset x |n . a| from a
+// face of normal a, plus the point's own error, which the offset's ulp term
+// already bounds, and a tracer takes an origin within twice that offset of
+// its own surface as on it. What a tracer may then do: a surface it lights
+// by a normal other than its geometry's (a filtered normal: a slope standing
+// for steps) has that geometry's shadowing of itself in its normal, so the
+// tracer answers the ray for everything except that geometry (it passes the
+// steps the normal stands for), judging the normal at the footprint the ray
+// carries, the one the surface was shaded at. A ray that names no surface
+// is answered against all geometry.
+const SCENE_ORIGIN_SURFACE: u32 = 1u;
+
+// How far off the surface it leaves, at frame point `p`, a ray as wide as
+// `width` starts: 2 mm, a few ulps of f32 at the point, and a hundredth of
+// the footprint (a tracer resolves geometry about as fine as the footprint;
+// a terrain then a level of cells about that wide).
+fn scene_surface_offset(p: vec3<f32>, width: f32) -> f32 {
+    return 0.002 + 4e-6 * max(abs(p.x), max(abs(p.y), abs(p.z))) + 0.01 * width;
 }
 
 // The surface at a nearest hit is a `SceneSurface` row

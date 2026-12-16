@@ -5,8 +5,9 @@
 //! background, the G-buffer's clear of last resort, the depth pyramid), the
 //! lighting model's unlit stand-in, TSR and the tone map, plus the host
 //! inputs they read. It publishes the frame's pixel history
-//! (`helio_frame_api::history`, `helio_pass_history`) for the graphs whose
-//! readers ask for it. Everything else joins at the frame's slots and draw
+//! (`helio_frame_api::history`, `helio_pass_history`) and the frame's
+//! sampling masks (`helio_frame_api::sampling`, [`sampling`]) for the graphs
+//! whose readers ask for them. Everything else joins at the frame's slots and draw
 //! phases (`helio_frame_api`): an object kind's batches, culling and drawers
 //! register from its own crates (a meshes plugin's object batch in
 //! `Slot::Prepare`, its culling around the pyramid in `Slot::Visibility`,
@@ -22,6 +23,7 @@
 use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar, ParamDesc};
 use helio_frame_api::history::{self, Need, RegisterHistory};
 use helio_frame_api::lighting::{model, LightingModel, RegisterLightingModel, Shading};
+use helio_frame_api::sampling::RegisterSampling;
 use helio_frame_api::{color, host_input, FrameNode, Slot};
 use helio_pass_hiz::HiZBuildPass;
 use helio_pass_postprocess::PostProcessPass;
@@ -29,6 +31,7 @@ use helio_pass_tsr::{TsrPass, TsrQuality};
 
 mod background;
 mod gbuffer_clear;
+pub mod sampling;
 mod unlit;
 pub use background::BackgroundPass;
 pub use gbuffer_clear::GBufferClearPass;
@@ -89,6 +92,7 @@ impl Feature for SpineFeature {
             registrar.node(host_input(name));
         }
         registrar.history(helio_pass_history::publisher());
+        registrar.sampling(sampling::publisher());
         register_scene_prep(registrar);
         register_lighting(registrar);
         register_post(registrar);

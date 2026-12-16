@@ -269,6 +269,11 @@ impl RadianceDenoisePass {
         }
     }
 
+    /// The signal this pass filters.
+    pub fn signal(&self) -> &Signal {
+        &self.signal
+    }
+
     /// The active view's outputs (for tests and tools that read them back).
     pub fn textures(&self) -> Option<[wgpu::Texture; 2]> {
         let views = self.views.lock().unwrap();

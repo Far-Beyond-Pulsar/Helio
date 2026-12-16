@@ -188,9 +188,9 @@ pub use hot::ShaderFile;
 pub use reflection::{
     create_bind_group_layouts, create_pipeline_layout, create_reflected_bind_groups,
     create_reflected_bind_groups_with_layouts, create_reflected_pipeline, layout_entries,
-    populate_bind_group_entries, reflect, reuse_or_create_reflected_bind_groups, BindingKind,
-    CachedBindGroup, CachedReflectedGroup, ReflectedBinding, ReflectedLayout, ReflectedPipeline,
-    ReflectedShader, ReflectionError,
+    populate_bind_group_entries, reflect, reflect_entry, reuse_or_create_reflected_bind_groups,
+    verify_entry_layout, BindingKind, CachedBindGroup, CachedReflectedGroup, ReflectedBinding,
+    ReflectedLayout, ReflectedPipeline, ReflectedShader, ReflectionError,
 };
 pub use value_arrays::value_array_copies;
 
@@ -412,14 +412,13 @@ pub(crate) fn expanded_lines_from(
     snippets: &[ShaderSnippet],
     text: &dyn TextSource,
 ) -> usize {
+    let active: Vec<&ShaderSnippet> = snippets.iter().filter(|s| s.used_by(source)).collect();
     let mut lines = 0;
-    if uses_prelude(source) {
+    if uses_prelude(source) || active.iter().any(|s| uses_prelude(&text.snippet(s))) {
         lines += text.prelude().lines().count() + 1;
     }
-    for snippet in snippets {
-        if snippet.used_by(source) {
-            lines += text.snippet(snippet).lines().count() + 1;
-        }
+    for snippet in active {
+        lines += text.snippet(snippet).lines().count() + 1;
     }
     lines
 }
@@ -461,8 +460,8 @@ pub(crate) fn resolve_from<'a>(
     snippets: &[ShaderSnippet],
     text: &dyn TextSource,
 ) -> Cow<'a, str> {
-    let prelude = uses_prelude(source);
     let active: Vec<&ShaderSnippet> = snippets.iter().filter(|s| s.used_by(source)).collect();
+    let prelude = uses_prelude(source) || active.iter().any(|s| uses_prelude(&text.snippet(s)));
     if !prelude && active.is_empty() {
         return Cow::Borrowed(source);
     }

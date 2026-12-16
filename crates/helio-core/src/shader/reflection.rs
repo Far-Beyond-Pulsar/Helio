@@ -578,109 +578,294 @@ pub fn create_reflected_bind_groups<'a>(
 /// Binding names are retained for the default name-matching contract; callers
 /// can apply `BindingOverrideBuilder` for exceptional mappings.
 pub fn reflect(source: &str) -> Result<Vec<ReflectedBinding>, ReflectionError> {
+    let (module, _) = parse_and_validate(source)?;
+    let mut bindings: Vec<ReflectedBinding> = module
+        .global_variables
+        .iter()
+        .filter_map(|(_, global)| describe(&module, global))
+        .collect();
+    bindings.sort_by_key(|binding| (binding.group, binding.binding));
+    Ok(bindings)
+}
+
+/// The resource globals entry point `entry` of a WGSL module (after Helio
+/// include expansion) uses, directly or through the functions it calls, as
+/// [`reflect`] describes them: what the pipeline layout of a pipeline made
+/// for that entry point must hold (wgpu takes a layout that holds more). A
+/// kernel whose layout is written by hand checks it against this in its
+/// shader test, so a binding the kernel reads that its layout does not list
+/// fails there and not first at a graph's pipeline build.
+pub fn reflect_entry(source: &str, entry: &str) -> Result<Vec<ReflectedBinding>, ReflectionError> {
+    let (module, info) = parse_and_validate(source)?;
+    let index = module
+        .entry_points
+        .iter()
+        .position(|point| point.name == entry)
+        .ok_or_else(|| ReflectionError::Validation(format!("no entry point `{entry}`")))?;
+    let uses = info.get_entry_point(index);
+    let mut bindings: Vec<ReflectedBinding> = module
+        .global_variables
+        .iter()
+        .filter(|(handle, _)| !uses[*handle].is_empty())
+        .filter_map(|(_, global)| describe(&module, global))
+        .collect();
+    bindings.sort_by_key(|binding| (binding.group, binding.binding));
+    Ok(bindings)
+}
+
+/// Verifies that every `@group(g) @binding(b)` resource statically used by
+/// `entry` in `source` is present in `groups` with a compatible `wgpu::BindingType`
+/// (matching uniform vs storage + `read_only`, sampler comparison mode, texture
+/// view dimension & sample type, and storage texture format/access).
+///
+/// Passes with hand-written `BindGroupLayoutEntry` descriptors call this in unit
+/// tests so WGSL binding edits cannot silently drift from Rust layouts.
+pub fn verify_entry_layout(
+    source: &str,
+    entry: &str,
+    groups: &[(u32, &[wgpu::BindGroupLayoutEntry])],
+) -> Result<(), String> {
+    let used = reflect_entry(source, entry).map_err(|e| format!("{entry}: {e}"))?;
+    for binding in &used {
+        let Some((_, entries)) = groups.iter().find(|(g, _)| *g == binding.group) else {
+            return Err(format!(
+                "{entry}: uses @group({}) @binding({}) `{}` ({:?}) but group {} is missing from layout",
+                binding.group, binding.binding, binding.name, binding.layout, binding.group
+            ));
+        };
+        let Some(actual) = entries.iter().find(|e| e.binding == binding.binding) else {
+            return Err(format!(
+                "{entry}: uses @group({}) @binding({}) `{}` ({:?}) but binding {} is missing from group {}",
+                binding.group, binding.binding, binding.name, binding.layout, binding.binding, binding.group
+            ));
+        };
+        if !layout_matches(binding.layout, actual.ty) {
+            return Err(format!(
+                "{entry}: @group({}) @binding({}) `{}` expects {:?}, but layout has {:?}",
+                binding.group, binding.binding, binding.name, binding.layout, actual.ty
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn layout_matches(expected: ReflectedLayout, actual: wgpu::BindingType) -> bool {
+    use wgpu::{
+        BindingType, BufferBindingType, SamplerBindingType, StorageTextureAccess,
+        TextureSampleType, TextureViewDimension,
+    };
+    let dim_matches = |d: naga::ImageDimension, arrayed: bool, view: TextureViewDimension| {
+        matches!(
+            (d, arrayed, view),
+            (naga::ImageDimension::D1, false, TextureViewDimension::D1)
+                | (naga::ImageDimension::D2, false, TextureViewDimension::D2)
+                | (naga::ImageDimension::D2, true, TextureViewDimension::D2Array)
+                | (naga::ImageDimension::D3, _, TextureViewDimension::D3)
+                | (naga::ImageDimension::Cube, false, TextureViewDimension::Cube)
+                | (
+                    naga::ImageDimension::Cube,
+                    true,
+                    TextureViewDimension::CubeArray
+                )
+        )
+    };
+    match (expected, actual) {
+        (
+            ReflectedLayout::UniformBuffer,
+            BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                ..
+            },
+        ) => true,
+        (
+            ReflectedLayout::StorageBuffer { read_only: exp_ro },
+            BindingType::Buffer {
+                ty: BufferBindingType::Storage { read_only: act_ro },
+                ..
+            },
+        ) => exp_ro == act_ro,
+        (
+            ReflectedLayout::Sampler { comparison: true },
+            BindingType::Sampler(SamplerBindingType::Comparison),
+        ) => true,
+        (
+            ReflectedLayout::Sampler { comparison: false },
+            BindingType::Sampler(
+                SamplerBindingType::Filtering | SamplerBindingType::NonFiltering,
+            ),
+        ) => true,
+        (
+            ReflectedLayout::SampledTexture {
+                dimension,
+                arrayed,
+                multisampled,
+                kind,
+            },
+            BindingType::Texture {
+                sample_type,
+                view_dimension,
+                multisampled: act_ms,
+            },
+        ) => {
+            dim_matches(dimension, arrayed, view_dimension)
+                && multisampled == act_ms
+                && match (kind, sample_type) {
+                    (naga::ScalarKind::Sint, TextureSampleType::Sint) => true,
+                    (naga::ScalarKind::Uint, TextureSampleType::Uint) => true,
+                    (
+                        naga::ScalarKind::Float,
+                        TextureSampleType::Float { .. } | TextureSampleType::Depth,
+                    ) => true,
+                    _ => false,
+                }
+        }
+        (
+            ReflectedLayout::DepthTexture {
+                dimension,
+                arrayed,
+                multisampled,
+            },
+            BindingType::Texture {
+                sample_type: TextureSampleType::Depth,
+                view_dimension,
+                multisampled: act_ms,
+            },
+        ) => dim_matches(dimension, arrayed, view_dimension) && multisampled == act_ms,
+        (
+            ReflectedLayout::StorageTexture {
+                dimension,
+                arrayed,
+                access,
+                ..
+            },
+            BindingType::StorageTexture {
+                access: act_access,
+                view_dimension,
+                ..
+            },
+        ) => {
+            dim_matches(dimension, arrayed, view_dimension)
+                && match act_access {
+                    StorageTextureAccess::ReadWrite => {
+                        access.contains(naga::StorageAccess::LOAD)
+                            && access.contains(naga::StorageAccess::STORE)
+                    }
+                    StorageTextureAccess::ReadOnly => {
+                        access.contains(naga::StorageAccess::LOAD)
+                            && !access.contains(naga::StorageAccess::STORE)
+                    }
+                    StorageTextureAccess::WriteOnly => {
+                        access.contains(naga::StorageAccess::STORE)
+                            && !access.contains(naga::StorageAccess::LOAD)
+                    }
+                    _ => false,
+                }
+        }
+        (ReflectedLayout::Other, BindingType::AccelerationStructure { .. }) => true,
+        (ReflectedLayout::Other, _) => true,
+        _ => false,
+    }
+}
+
+fn parse_and_validate(
+    source: &str,
+) -> Result<(naga::Module, naga::valid::ModuleInfo), ReflectionError> {
     let module = naga::front::wgsl::parse_str(source)
         .map_err(|error| ReflectionError::Parse(error.emit_to_string(source)))?;
-    naga::valid::Validator::new(
+    let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::all(),
     )
     .validate(&module)
     .map_err(|error| ReflectionError::Validation(format!("{error:?}")))?;
+    Ok((module, info))
+}
 
-    let mut bindings = Vec::new();
-    for (_, global) in module.global_variables.iter() {
-        let Some(resource) = global.binding else {
-            continue;
-        };
-        let (kind, layout) = match global.space {
-            naga::AddressSpace::Uniform => {
-                (BindingKind::UniformBuffer, ReflectedLayout::UniformBuffer)
-            }
-            naga::AddressSpace::Storage { access } => (
-                BindingKind::StorageBuffer,
-                ReflectedLayout::StorageBuffer {
-                    read_only: !access.contains(naga::StorageAccess::STORE),
+/// A resource global as a binding (`None`: not a resource).
+fn describe(module: &naga::Module, global: &naga::GlobalVariable) -> Option<ReflectedBinding> {
+    let resource = global.binding.as_ref()?;
+    let (kind, layout) = match global.space {
+        naga::AddressSpace::Uniform => (BindingKind::UniformBuffer, ReflectedLayout::UniformBuffer),
+        naga::AddressSpace::Storage { access } => (
+            BindingKind::StorageBuffer,
+            ReflectedLayout::StorageBuffer {
+                read_only: !access.contains(naga::StorageAccess::STORE),
+            },
+        ),
+        naga::AddressSpace::Handle => match &module.types[global.ty].inner {
+            naga::TypeInner::Sampler { comparison } => (
+                BindingKind::Sampler,
+                ReflectedLayout::Sampler {
+                    comparison: *comparison,
                 },
             ),
-            naga::AddressSpace::Handle => match &module.types[global.ty].inner {
-                naga::TypeInner::Sampler { comparison } => (
-                    BindingKind::Sampler,
-                    ReflectedLayout::Sampler {
-                        comparison: *comparison,
-                    },
-                ),
-                naga::TypeInner::Image { class, .. } => match class {
-                    naga::ImageClass::Storage { format, access } => {
-                        if let naga::TypeInner::Image { dim, arrayed, .. } =
-                            &module.types[global.ty].inner
-                        {
-                            (
-                                BindingKind::StorageTexture,
-                                ReflectedLayout::StorageTexture {
-                                    dimension: *dim,
-                                    arrayed: *arrayed,
-                                    format: *format,
-                                    access: *access,
-                                },
-                            )
-                        } else {
-                            unreachable!()
-                        }
+            naga::TypeInner::Image { class, .. } => match class {
+                naga::ImageClass::Storage { format, access } => {
+                    if let naga::TypeInner::Image { dim, arrayed, .. } =
+                        &module.types[global.ty].inner
+                    {
+                        (
+                            BindingKind::StorageTexture,
+                            ReflectedLayout::StorageTexture {
+                                dimension: *dim,
+                                arrayed: *arrayed,
+                                format: *format,
+                                access: *access,
+                            },
+                        )
+                    } else {
+                        unreachable!()
                     }
-                    naga::ImageClass::Sampled { kind, multi } => {
-                        if let naga::TypeInner::Image { dim, arrayed, .. } =
-                            &module.types[global.ty].inner
-                        {
-                            (
-                                BindingKind::SampledTexture,
-                                ReflectedLayout::SampledTexture {
-                                    dimension: *dim,
-                                    arrayed: *arrayed,
-                                    multisampled: *multi,
-                                    kind: *kind,
-                                },
-                            )
-                        } else {
-                            unreachable!()
-                        }
+                }
+                naga::ImageClass::Sampled { kind, multi } => {
+                    if let naga::TypeInner::Image { dim, arrayed, .. } =
+                        &module.types[global.ty].inner
+                    {
+                        (
+                            BindingKind::SampledTexture,
+                            ReflectedLayout::SampledTexture {
+                                dimension: *dim,
+                                arrayed: *arrayed,
+                                multisampled: *multi,
+                                kind: *kind,
+                            },
+                        )
+                    } else {
+                        unreachable!()
                     }
-                    naga::ImageClass::Depth { multi } => {
-                        if let naga::TypeInner::Image { dim, arrayed, .. } =
-                            &module.types[global.ty].inner
-                        {
-                            (
-                                BindingKind::DepthTexture,
-                                ReflectedLayout::DepthTexture {
-                                    dimension: *dim,
-                                    arrayed: *arrayed,
-                                    multisampled: *multi,
-                                },
-                            )
-                        } else {
-                            unreachable!()
-                        }
+                }
+                naga::ImageClass::Depth { multi } => {
+                    if let naga::TypeInner::Image { dim, arrayed, .. } =
+                        &module.types[global.ty].inner
+                    {
+                        (
+                            BindingKind::DepthTexture,
+                            ReflectedLayout::DepthTexture {
+                                dimension: *dim,
+                                arrayed: *arrayed,
+                                multisampled: *multi,
+                            },
+                        )
+                    } else {
+                        unreachable!()
                     }
-                    naga::ImageClass::External => {
-                        (BindingKind::SampledTexture, ReflectedLayout::Other)
-                    }
-                },
-                _ => (BindingKind::Other, ReflectedLayout::Other),
+                }
+                naga::ImageClass::External => (BindingKind::SampledTexture, ReflectedLayout::Other),
             },
             _ => (BindingKind::Other, ReflectedLayout::Other),
-        };
-        bindings.push(ReflectedBinding {
-            name: global
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("group{}_binding{}", resource.group, resource.binding)),
-            group: resource.group,
-            binding: resource.binding,
-            kind,
-            layout,
-        });
-    }
-    bindings.sort_by_key(|binding| (binding.group, binding.binding));
-    Ok(bindings)
+        },
+        _ => (BindingKind::Other, ReflectedLayout::Other),
+    };
+    Some(ReflectedBinding {
+        name: global
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("group{}_binding{}", resource.group, resource.binding)),
+        group: resource.group,
+        binding: resource.binding,
+        kind,
+        layout,
+    })
 }
 
 /// Builds deterministic bind-group layout entries for one reflected group.
@@ -768,6 +953,40 @@ mod tests {
             .layout
             .to_layout_entry(2, wgpu::ShaderStages::FRAGMENT)
             .is_some());
+    }
+
+    /// An entry point's bindings are the globals it reaches, through the
+    /// functions it calls too, and no other's.
+    #[test]
+    fn an_entry_point_reflects_the_bindings_it_uses() {
+        let source = r#"
+            @group(0) @binding(0) var<uniform> params: vec4<u32>;
+            @group(0) @binding(1) var<storage, read> input: array<u32>;
+            @group(0) @binding(2) var<storage, read_write> output: array<u32>;
+            @group(0) @binding(3) var<storage, read> other: array<u32>;
+            fn read_input(i: u32) -> u32 { return input[i]; }
+            @compute @workgroup_size(1) fn first(@builtin(global_invocation_id) id: vec3<u32>) {
+                output[id.x] = read_input(id.x) + params.x;
+            }
+            @compute @workgroup_size(1) fn second(@builtin(global_invocation_id) id: vec3<u32>) {
+                output[id.x] = other[id.x];
+            }
+        "#;
+        let used = |entry: &str| -> Vec<(u32, ReflectedLayout)> {
+            reflect_entry(source, entry)
+                .unwrap()
+                .into_iter()
+                .map(|b| (b.binding, b.layout))
+                .collect()
+        };
+        let read = ReflectedLayout::StorageBuffer { read_only: true };
+        let write = ReflectedLayout::StorageBuffer { read_only: false };
+        assert_eq!(
+            used("first"),
+            vec![(0, ReflectedLayout::UniformBuffer), (1, read), (2, write)]
+        );
+        assert_eq!(used("second"), vec![(2, write), (3, read)]);
+        assert!(reflect_entry(source, "third").is_err());
     }
 
     #[test]

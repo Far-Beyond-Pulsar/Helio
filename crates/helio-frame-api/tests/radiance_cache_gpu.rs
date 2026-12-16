@@ -289,9 +289,7 @@ impl Gpu {
 }
 
 fn h(x: u32) -> f32 {
-    let mut v = x.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
-    v = ((v >> ((v >> 28) + 4)) ^ v).wrapping_mul(277_803_737);
-    ((v >> 22) ^ v) as f32 / u32::MAX as f32
+    helio_frame_api::sampling::hash(x) as f32 / u32::MAX as f32
 }
 
 /// Points about the eye within `within` metres (frame space), every side,

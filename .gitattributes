@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# The frame's sampling masks (raw bytes the spine uploads).
+/crates/helio-spine/assets/*.bin binary

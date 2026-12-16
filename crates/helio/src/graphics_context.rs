@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use crate::{
-    required_experimental_features, required_wgpu_features, required_wgpu_limits,
+    required_experimental_features_with, required_wgpu_features_with, required_wgpu_limits,
     usable_adapter_features, Camera, Renderer, RendererBuilder, RendererConfig,
 };
 
@@ -25,6 +25,8 @@ pub struct HelioGraphicsConfig {
     pub surface_usage: wgpu::TextureUsages,
     /// Adapter power preference for desktop fallback.
     pub power_preference: wgpu::PowerPreference,
+    /// Allow hardware ray queries when requesting the desktop device. Default `true`.
+    pub hardware_ray_queries: bool,
 }
 
 impl Default for HelioGraphicsConfig {
@@ -35,6 +37,7 @@ impl Default for HelioGraphicsConfig {
             present_mode: wgpu::PresentMode::Fifo,
             surface_usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             power_preference: wgpu::PowerPreference::HighPerformance,
+            hardware_ray_queries: true,
         }
     }
 }
@@ -218,9 +221,15 @@ impl<'window> HelioGraphicsContext<'window> {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Helio Device"),
-                required_features: required_wgpu_features(adapter_features),
+                required_features: required_wgpu_features_with(
+                    adapter_features,
+                    config.hardware_ray_queries,
+                ),
                 required_limits: required_wgpu_limits(adapter.limits()),
-                experimental_features: required_experimental_features(adapter_features),
+                experimental_features: required_experimental_features_with(
+                    adapter_features,
+                    config.hardware_ray_queries,
+                ),
                 ..Default::default()
             })
             .await

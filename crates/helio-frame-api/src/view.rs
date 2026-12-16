@@ -37,6 +37,17 @@ pub fn clipped(env: &BuildEnv<'_>) -> bool {
     view_of(env).clipped
 }
 
+/// Whether the renderer configuration expects secondary capture views (for
+/// example, planar reflections) that read the primary frame's shared
+/// resources (such as the shadow atlas). Set by the graph builder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CapturesEnabled(pub bool);
+
+/// Whether secondary capture views are enabled in this graph build.
+pub fn captures_enabled(env: &BuildEnv<'_>) -> bool {
+    env.setting::<CapturesEnabled>().is_some_and(|flag| flag.0)
+}
+
 /// The WGSL override constant a drawer's shader gates its clip test on:
 /// `override HELIO_VIEW_CLIP: bool = false;` and
 /// `if HELIO_VIEW_CLIP && helio_view_clipped(camera.view_info.y, camera.clip_plane, world_pos) { discard; }`.

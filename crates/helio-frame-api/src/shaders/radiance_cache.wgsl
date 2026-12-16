@@ -251,6 +251,10 @@ fn radiance_cache_level(p: vec3<f32>) -> u32 {
 // The level a reader whose ray is `footprint` wide at frame point `p` reads
 // there: the surface's (`radiance_cache_level`), or the footprint's, the
 // nearest power of two, where that is coarser.
+fn radiance_cache_footprint_level(footprint: f32) -> i32 {
+    return i32(round(log2(max(footprint, 1e-30)))) - i32(RADIANCE_CACHE_FINEST);
+}
+
 fn radiance_cache_level_at(p: vec3<f32>, footprint: f32) -> u32 {
     let l = round(log2(max(footprint, 1e-30))) - f32(RADIANCE_CACHE_FINEST);
     return max(radiance_cache_level(p), u32(clamp(l, 0.0, f32(RADIANCE_CACHE_LEVELS - 1u))));

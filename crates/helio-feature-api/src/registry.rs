@@ -281,6 +281,27 @@ pub const DEFAULT_SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba1
 #[derive(Clone, Copy, Debug)]
 pub struct SceneColorFormat(pub wgpu::TextureFormat);
 
+/// Renderer-level gate for hardware ray queries (`RendererConfig::hardware_ray_queries`).
+/// When absent, defaults to `true` (follow the device's capabilities). Read via
+/// [`ray_queries_supported`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HardwareRayQueries(pub bool);
+
+/// Whether this graph build may use hardware ray queries: both the device
+/// supports `EXPERIMENTAL_RAY_QUERY` with a non-zero TLAS limit AND the
+/// renderer configuration has not opted out via [`HardwareRayQueries(false)`].
+pub fn ray_queries_supported(env: &BuildEnv<'_>) -> bool {
+    let allowed = env
+        .setting::<HardwareRayQueries>()
+        .map_or(true, |flag| flag.0);
+    allowed
+        && env
+            .device
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        && env.device.limits().max_tlas_instance_count > 0
+}
+
 /// The kind of the node that builds pass `name`: `helio.pass.<name>`.
 pub fn pass_kind(name: &str) -> String {
     format!("helio.pass.{name}")

@@ -89,9 +89,11 @@ fn indirect_occlusion_cone_angle(v: f32) -> f32 {
     return asin(sqrt(saturate(v)));
 }
 
-// The solid angle of a cone of half-angle `a`, over 2 pi.
+// The solid angle of a cone of half-angle `a`, over 2 pi (`1 - cos(a) = 2 sin^2(a / 2)`
+// avoids f32 cancellation for narrow mirror cones).
 fn indirect_occlusion_cone_area(a: f32) -> f32 {
-    return 1.0 - cos(a);
+    let s = sin(0.5 * a);
+    return 2.0 * s * s;
 }
 
 // The share of the specular lobe around `reflected` that sees the sky the
@@ -112,8 +114,11 @@ fn indirect_specular_occlusion(o: IndirectOcclusion, reflected: vec3<f32>, rough
     let reach = abs(open - spec);
     let t = saturate((between - reach) / max(open + spec - reach, 1e-4));
     let overlap = 1.0 - smoothstep(0.0, 1.0, t);
-    let area = indirect_occlusion_cone_area(small) * overlap;
-    return saturate(area / max(indirect_occlusion_cone_area(spec), 1e-4));
+    if spec <= 1e-6 {
+        return select(overlap, 0.0, open <= 1e-6);
+    }
+    let ratio = sin(0.5 * small) / sin(0.5 * spec);
+    return saturate(ratio * ratio * overlap);
 }
 
 // Whether `pix` reads no publisher's texel of `tex`: outside it, or `tex` is

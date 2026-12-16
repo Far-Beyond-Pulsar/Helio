@@ -55,10 +55,24 @@ pub struct SsrPass {
 impl SsrPass {
     pub fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera_buf: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let use_rt = device
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+        Self::new_with_ray_queries(device, queue, camera_buf, width, height, use_rt)
+    }
+
+    pub fn new_with_ray_queries(
+        device: &wgpu::Device,
         _queue: &wgpu::Queue,
         camera_buf: &wgpu::Buffer,
         width: u32,
         height: u32,
+        hardware_ray_queries: bool,
     ) -> Self {
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("SSR Linear Sampler"),
@@ -71,9 +85,10 @@ impl SsrPass {
             ..Default::default()
         });
 
-        let use_rt = device
-            .features()
-            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+        let use_rt = hardware_ray_queries
+            && device
+                .features()
+                .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
 
         // Zero-initialized header disables transmission when metadata is absent.
         let transmission_fallback = device.create_buffer(&wgpu::BufferDescriptor {

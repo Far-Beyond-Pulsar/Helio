@@ -52,7 +52,7 @@ Before adding anything (a struct, WGSL function, constant, key, buffer, pass, se
 - Look for an existing seam before inventing one. Seams that exist include:
   - feature registrar methods;
   - scene derivations;
-  - extension points (`GBufferContributor`, `ShadowCaster`, `RayProxySource`, `LightingContributor`, `ParticipatingMedia`, `PostEffect`, `SurfaceQuery`, `HistoryInvalidation`);
+  - frame seams & contracts (`Phase::GBuffer` drawers, `LightSampler` + frame light tree & inline `frame_light_evaluate`, direct-light pass -> denoiser signals -> deferred composite, `RayClass::Nearest` / `RayClass::Occlusion` ray streams answered by every registered `Tracer` — with `Phase::ShadowCasters` drawn only where the shadow atlas is built — `helio_frame_api::rays::SCENE_RAYS` TLAS, `helio_frame_api::media` participating media, `helio_frame_api::color` post chain, kind-to-kind surface queries, and frame pixel history/reprojection);
   - draw phases;
   - views: `ViewContext::render_view`, `Preset::view_nodes`, and `NodeDescriptor::once_per_frame` for nodes that must not repeat per view;
   - coordinate spaces (`CoordinateSpacesFrameData`) for content drawn through a rigid transform, such as portals, which add draws to the main view instead of a second view;

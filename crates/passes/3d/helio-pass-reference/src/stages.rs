@@ -10,6 +10,8 @@ use crate::{entry, Shared, IMAGE, PATHS, REFERENCE_DIFFUSE_VIEW};
 /// What a stage does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
+    /// The density and sampler-radiance questions about the stage's hits.
+    Ask,
     /// Emission or the sky, a light query a hit, the next ray.
     Shade,
     /// The light samples' contributions and their shadow rays.
@@ -35,9 +37,19 @@ impl ReferenceStage {
         let d = depth as usize;
         let (mut reads, mut writes) = (vec![PATHS], vec![PATHS]);
         match step {
+            Step::Ask => {
+                reads.extend([s.nearest[d].header, s.nearest[d].rays, s.nearest[d].hits]);
+                writes.extend([
+                    s.pdfs[d].header,
+                    s.pdfs[d].queries,
+                    s.pdfs[d].densities,
+                    s.pdfs[d].radiances,
+                ]);
+            }
             Step::Shade => {
                 reads.extend([s.nearest[d].header, s.nearest[d].rays, s.nearest[d].hits]);
                 reads.extend(s.nearest[d].surfaces);
+                reads.extend([s.pdfs[d].densities, s.pdfs[d].radiances]);
                 writes.extend([
                     s.batches[d].header,
                     s.batches[d].queries,
@@ -45,6 +57,7 @@ impl ReferenceStage {
                 ]);
                 if let Some(next) = s.nearest.get(d + 1) {
                     writes.extend([next.header, next.rays, next.hits]);
+                    writes.extend(next.origins);
                 }
             }
             Step::Shadow => {
@@ -56,6 +69,7 @@ impl ReferenceStage {
             }
         }
         let step_name = match step {
+            Step::Ask => "ReferenceAsk",
             Step::Shade => "ReferenceShade",
             Step::Shadow => "ReferenceShadow",
             Step::Resolve => "ReferenceResolve",
@@ -95,6 +109,7 @@ impl RenderPass for ReferenceStage {
         let cur = (self.depth % 2) as usize;
         let mut cmds = ctx.graphics_cmds();
         match self.step {
+            Step::Ask => b.pdfs.clear(&mut cmds),
             Step::Shade => {
                 cmds.clear_buffer(&b.rays[1 - cur].header, 0, None);
                 cmds.clear_buffer(&b.lights.header, 0, None);
@@ -109,6 +124,7 @@ impl RenderPass for ReferenceStage {
         });
         pass.set_bind_group(0, Some(&group), &[]);
         let (kernel, header) = match self.step {
+            Step::Ask => (&k.ask, None),
             Step::Shade => (&k.shade, Some(&k.shade_headers)),
             Step::Shadow => (&k.shadow, Some(&k.shadow_header)),
             Step::Resolve => (&k.resolve, None),
@@ -119,7 +135,8 @@ impl RenderPass for ReferenceStage {
         // (a buffer bound for writing is not an indirect argument in the
         // same dispatch).
         pass.set_pipeline(kernel);
-        pass.dispatch_workgroups(state.paths.div_ceil(64), 1, 1);
+        let [x, y, z] = helio_frame_api::rays::stream::groups(state.paths);
+        pass.dispatch_workgroups(x, y, z);
         drop(pass);
         // The counts' dispatches in a pass of their own: they read what
         // every workgroup of the step counted.
@@ -174,7 +191,8 @@ impl RenderPass for ReferenceAccumulate {
         });
         pass.set_bind_group(0, Some(&group), &[]);
         pass.set_pipeline(&shared.kernels.accumulate);
-        pass.dispatch_workgroups(state.paths.div_ceil(64), 1, 1);
+        let [x, y, z] = helio_frame_api::rays::stream::groups(state.paths);
+        pass.dispatch_workgroups(x, y, z);
         Ok(())
     }
 }

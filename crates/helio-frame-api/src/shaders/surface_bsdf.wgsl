@@ -14,11 +14,22 @@
 //   bsdf_diffuse_reflectance(s, cos_o)
 //                             the diffuse lobe's reflectance of light from
 //                             every direction above (an irradiance's factor)
-//   bsdf_prepare(s), bsdf_eval_prepared(p, wo, wi)
-//                             `bsdf_eval` with the surface's frame made once,
-//                             for a model that lights a point by many lights
-//                             (the deferred lighting: building the frame a
-//                             light cost it 0.1 ms in indoor_cathedral_gi)
+//   bsdf_diffuse_light_share(s, cos_i)
+//                             the diffuse lobe's share of light arriving at
+//                             `cos_i` against light from every direction (a
+//                             closed form's factor for a light's direction)
+//   bsdf_specular_reflectance(cos_o, alpha, f0)
+//                             the specular lobe's reflectance of light from
+//                             every direction above (a prefiltered
+//                             environment's factor: the split sum)
+//   bsdf_prepare(s, wo), bsdf_eval_prepared(p, wi)
+//                             `bsdf_eval` with the surface's frame and what
+//                             depends on the view made once, for a model that
+//                             lights a point by many lights (the deferred
+//                             lighting: building the frame a light cost it
+//                             0.1 ms in indoor_cathedral_gi)
+//   bsdf_eval_specular(p, wi) `bsdf_eval_prepared`'s specular lobe alone
+//                             (the diffuse lobe is the rest)
 //
 // `wo` and `wi` are unit vectors leaving the surface (toward the eye, toward
 // the light), about the surface's normal as it is: a writer that knows the
@@ -26,52 +37,65 @@
 // (the G-buffer's drawers by `front_facing`, a ray's consumer by the hit's
 // face: `bsdf_facing`).
 //
-// The model is the engine's lighting model as it was before this contract
-// (the deleted `pbr_eval.wgsl` and the deferred lighting's
-// `pbr_direct_light`), term for term, so moving it here changed no image:
+// The model:
 //
-// - **Specular**: GGX with alpha = roughness^2 and `+1e-4` in the
-//   distribution's denominator, Smith-Schlick masking with Karis's analytic
-//   remapping `k = (roughness + 1)^2 / 8`, `D G F / (4 n.wo n.wi + 1e-4)`;
-//   `SURFACE_FLAG_ANISOTROPIC`: the anisotropic GGX of
-//   `roughness_aniso_x/_y` along a tangent turned by `aniso_rotation`, with
-//   its own masking. Schlick's Fresnel from `specular_f0` at `wo.h`.
-// - **Diffuse**: Lambert, `albedo (1 - metallic) (1 - F(wo.h)) / pi`;
-//   `SURFACE_FLAG_SUBSURFACE` wraps it (`w = 0.2 + 0.4 (1 - roughness)`)
-//   and mixes in `subsurface_color / pi`.
+// - **Specular**: GGX (Walter et al. 2007) of widths `bsdf_alphas` (alpha =
+//   roughness^2, or `roughness_aniso_x/_y` along a tangent turned by
+//   `aniso_rotation` for `SURFACE_FLAG_ANISOTROPIC`), never below
+//   `BSDF_MIN_ALPHA`: `F D V cos_i` with `V = G2 / (4 n.wo n.wi)`, G2 Smith's
+//   height-correlated masking-shadowing (Heitz 2014), the same Smith Lambda
+//   the sampler's visible normals assume (`bsdf_smith_lambda`), so the
+//   evaluation, the density and a sample's weight describe one lobe.
+//   Schlick's Fresnel from `specular_f0` at `wo.h`, toward a grazing
+//   reflectance of 1 for any real material and of nothing for a reflectance
+//   under 2% (`bsdf_f90`; Unreal's `F_Schlick`: an F0-0 surface has no
+//   specular lobe on top of its whole diffuse one). No term carries an
+//   additive constant: the distribution is evaluated in the form that keeps
+//   f32 precision at the peak (`bsdf_ggx_d`), the visibility without a
+//   division by a cosine (`bsdf_ggx_v`), and the view is held just above
+//   the horizon (`bsdf_local_view`) as the sampler holds it.
+// - **Multiple scattering between microfacets** (what one bounce loses:
+//   69% for a white metal of roughness 1 seen head-on): the specular lobe
+//   times `1 + f0 (1 / E(n.wo) - 1)` (`bsdf_compensation`; Fdez-Aguera
+//   2019, Filament's `energyCompensation`), `E` the lobe's albedo at `F = 1`
+//   (`bsdf_albedo`). A white metal returns all it receives; the light added
+//   keeps the lobe's shape and Fresnel's colour. The factor is the view's,
+//   so `f(wo, wi) / f(wi, wo)` is the ratio of the two cosines' factors.
+// - **Diffuse**: Lambert under the specular lobe, coupled reciprocally
+//   (Kelemen and Szirmay-Kalos 2001; Kulla and Conty 2017): `albedo (1 -
+//   metallic) (1 - E_c(n.wo)) (1 - E_c(n.wi)) / (pi (1 - E_c_avg))`, `E_c`
+//   what the compensated specular lobe reflects of light from every
+//   direction at that cosine (`bsdf_reflected`), `E_c_avg` its
+//   cosine-weighted mean: the diffuse lobe returns what the specular one
+//   leaves, `albedo (1 - metallic) (1 - E_c(n.wo))`, and is symmetric in
+//   `wo` and `wi`.
+// - **Wrapped diffuse** (`SURFACE_FLAG_SUBSURFACE`): `(cos_i + w) / (1 +
+//   2w)`, normalised over the hemisphere it lights (`w = 0.2 + 0.4 (1 -
+//   roughness)`), the albedo mixed half with `subsurface_color`, times the
+//   view's share `1 - E_c(n.wo)` alone: it takes light from below the
+//   horizon, where the specular lobe has no albedo to share, and is not
+//   reciprocal in any case.
 // - **Through a thin two-sided surface** (`SURFACE_FLAG_TWO_SIDED`): light
 //   from behind passes as `subsurface_color / pi` (Lambert on the far side).
-//
-// Changed from that model only where it returned more light than it
-// received (the furnace test, `tests/bsdf_gpu.rs`):
-//
-// 1. **Grazing reflectance**: Schlick's grazing reflectance is 1 for any
-//    real material and none for a reflectance under 2% (`bsdf_fresnel`;
-//    another engine's `F_Schlick`). The old model gave an F0-0 surface a grazing
-//    specular lobe on top of its full diffuse one: 4.8% gained.
-// 2. **The diffuse lobe's share**: `1 - F(wo.h)` leaves the diffuse lobe
-//    more than the specular one takes at grazing views of mid-rough
-//    dielectrics (1.8% gained at F0 0.04, 3.4% at 0.02, roughness 0.3,
-//    n.wo 0.2). The diffuse lobe is scaled by `1 - bsdf_diffuse_loss`, a
-//    bound on that gain measured offline over F0, roughness and n.wo; it is
-//    0 at normal views, rough and smooth surfaces and F0 past 7%.
-// 3. **Wrapped diffuse** (`SURFACE_FLAG_SUBSURFACE`): the wrapped lobe is
-//    normalised (`(1 + w) / (1 + 2w)`: it returned `(1 + 2w) / (1 + w)`,
-//    up to 37% more), the specular lobe keeps its own cosine, and the
-//    scattered light is what the specular lobe leaves (`1 - F`).
 //
 // Sampling: the diffuse and through lobes by the cosine, the specular lobe
 // by GGX's visible normals (Heitz 2018; spherical caps, Dupuy and Benyoub
 // 2023). Importance sampling needs no particular BSDF: every density is the
 // mixture's and a sample's weight is `bsdf_eval / bsdf_pdf`, so the estimate
-// is unbiased for the function evaluated whichever lobe drew it. No
-// multiple scattering between microfacets: rough metals reflect less than
-// they receive.
+// is unbiased for the function evaluated whichever lobe drew it. The
+// compensation and the coupling are in the weight; the densities are the
+// single-scattering lobe's and the cosine's.
 
 const BSDF_PI: f32 = 3.14159265358979;
-// The smoothest surface sampled: a delta lobe would make the visible normals
-// a single direction (the evaluation takes roughness as it is).
-const BSDF_MIN_ROUGHNESS: f32 = 0.045;
+// The narrowest lobe the surface contract has (alpha, GGX's width): every
+// alpha the BSDF evaluates, samples or answers a density for is at least
+// this (`bsdf_alphas`). Perceptual roughness 0.045 squared, Filament's floor
+// (`MIN_PERCEPTUAL_ROUGHNESS`): a delta light's highlight on a mirror peaks
+// at `E F / (4 pi alpha^2 n.wo)`, so a light of 3.4 lux seen head-on stays
+// inside half-float scene colour (65504) and a smoother lobe could not be
+// sampled (its visible normals one direction). A shaped light bounds a
+// highlight by its own size; this floor serves delta lights and the range.
+const BSDF_MIN_ALPHA: f32 = 0.002025;
 
 // `bsdf_sample`'s lobes.
 const BSDF_LOBE_NONE: u32 = 0u;
@@ -138,15 +162,14 @@ fn bsdf_facing(s: SurfaceData, face: vec3<f32>, wo: vec3<f32>) -> SurfaceData {
     return out;
 }
 
-// The alphas `bsdf_sample` draws visible normals with (along the tangent,
-// along the bitangent); also a ray cone's spread for a specular bounce.
+// The specular lobe's widths (along the tangent, along the bitangent): what
+// the evaluation, the density and `bsdf_sample` all use; also a ray cone's
+// spread for a specular bounce. At least `BSDF_MIN_ALPHA`.
 fn bsdf_alphas(s: SurfaceData) -> vec2<f32> {
-    let least = BSDF_MIN_ROUGHNESS * BSDF_MIN_ROUGHNESS;
     if (s.flags & SURFACE_FLAG_ANISOTROPIC) != 0u {
-        return max(vec2<f32>(s.roughness_aniso_x, s.roughness_aniso_y), vec2<f32>(least));
+        return max(vec2<f32>(s.roughness_aniso_x, s.roughness_aniso_y), vec2<f32>(BSDF_MIN_ALPHA));
     }
-    let r = max(s.roughness, BSDF_MIN_ROUGHNESS);
-    return vec2<f32>(r * r);
+    return vec2<f32>(max(s.roughness * s.roughness, BSDF_MIN_ALPHA));
 }
 
 fn bsdf_luminance(c: vec3<f32>) -> f32 {
@@ -158,96 +181,176 @@ fn bsdf_pow5(x: f32) -> f32 {
     return x2 * x2 * x;
 }
 
-// Schlick's Fresnel at `cos_theta` from reflectance `f0` at normal
-// incidence, toward a grazing reflectance of 1 for any real material and of
-// nothing for a reflectance under 2% (fix 1).
-fn bsdf_fresnel(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    let f90 = clamp(50.0 * max(f0.r, max(f0.g, f0.b)), 0.0, 1.0);
-    return f0 + (f90 - f0) * bsdf_pow5(clamp(1.0 - cos_theta, 0.0, 1.0));
+// Schlick's grazing reflectance for `f0`: 1 for any real material, none
+// for a reflectance under 2%.
+fn bsdf_f90(f0: vec3<f32>) -> f32 {
+    return clamp(50.0 * max(f0.r, max(f0.g, f0.b)), 0.0, 1.0);
 }
 
-// The share of the diffuse lobe taken off so that it and the specular lobe
-// together return no more than they receive (fix 2): a bound, over
-// roughness, `n.wo` and the reflectance, on what `1 - F(wo.h)` over-counts,
-// measured by quadrature of this model. Zero almost everywhere; at most
-// 3.9% (F0 2%, roughness 0.3, n.wo 0.05 to 0.25).
-fn bsdf_diffuse_loss(s: SurfaceData, cos_o: f32) -> f32 {
-    let f0 = max(s.specular_f0.r, max(s.specular_f0.g, s.specular_f0.b));
-    let reflectance = min(f0 / 0.02, max((0.068 - f0) / 0.048, 0.0));
-    let r = s.roughness;
-    let by_roughness = clamp((r - 0.195) / 0.075, 0.0, 1.0) * clamp((0.66 - r) / 0.34, 0.0, 1.0);
-    let by_view = min(0.58 + 12.0 * cos_o, 1.0) * clamp((0.58 - cos_o) / 0.32, 0.0, 1.0);
-    return 0.0385 * reflectance * by_roughness * by_view;
+// Schlick's Fresnel at `cos_theta` from reflectance `f0` at normal
+// incidence, toward `bsdf_f90`.
+fn bsdf_fresnel(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    return f0 + (bsdf_f90(f0) - f0) * bsdf_pow5(clamp(1.0 - cos_theta, 0.0, 1.0));
+}
+
+// The specular lobe's albedo seen along local direction `lo` (above the
+// horizon, `bsdf_albedo_aniso_fit`: `x` with `F = 1`, `y` Schlick's share)
+// for widths `alpha`. Short-circuits to `bsdf_albedo_fit` when isotropic;
+// when anisotropic, evaluates the two-curve azimuth-aware fit (within
+// `BSDF_ALBEDO_ANISO_FIT_ERROR` across aspect ratios up to 500:1).
+fn bsdf_albedo_dir(lo: vec3<f32>, alpha: vec2<f32>) -> vec2<f32> {
+    return bsdf_albedo_aniso_fit(lo, alpha);
+}
+
+// The specular lobe's albedo seen at polar cosine `cos` when only the angle
+// (not the view's azimuth) is available: isotropic fit at `sqrt(ax ay)`.
+fn bsdf_albedo(cos: f32, alpha: vec2<f32>) -> vec2<f32> {
+    return bsdf_albedo_fit(cos, sqrt(alpha.x * alpha.y));
+}
+
+// The single-scattering lobe's directional albedo for reflectance `f0`
+// from its albedo `e` (`bsdf_albedo`): the split sum, `f0 (E - B) + f90 B`.
+fn bsdf_specular_albedo(e: vec2<f32>, f0: vec3<f32>) -> vec3<f32> {
+    return f0 * (e.x - e.y) + bsdf_f90(f0) * e.y;
+}
+
+// The specular lobe's multiple-scattering factor for albedo `e`: `1 + f0
+// (1 / E - 1)` (Fdez-Aguera 2019; Filament's `energyCompensation`).
+fn bsdf_compensation(e: vec2<f32>, f0: vec3<f32>) -> vec3<f32> {
+    return 1.0 + f0 * (1.0 / e.x - 1.0);
+}
+
+// What the compensated specular lobe reflects of light from every direction
+// (`E_c`): at most 1, all of it for a white metal.
+fn bsdf_reflected(e: vec2<f32>, f0: vec3<f32>) -> vec3<f32> {
+    return bsdf_specular_albedo(e, f0) * bsdf_compensation(e, f0);
+}
+
+// `1 / (1 - E_c_avg)`, the reciprocal diffuse lobe's normalisation, from the
+// cosine-weighted means of `E`, `B` and `B / E` (`bsdf_albedo_average_fit`):
+// `E_c = (1 - f0) E_s + f0 E_s / E` and `E_s / E = f0 (1 - B / E) + f90 B /
+// E`, each linear in a mean.
+fn bsdf_diffuse_normalisation(alpha: vec2<f32>, f0: vec3<f32>) -> vec3<f32> {
+    let m = bsdf_albedo_average_aniso_fit(alpha);
+    let f90 = bsdf_f90(f0);
+    let mean = (1.0 - f0) * (f0 * (m.x - m.y) + f90 * m.y) + f0 * (f0 * (1.0 - m.z) + f90 * m.z);
+    return 1.0 / max(1.0 - mean, vec3<f32>(1e-4));
+}
+
+// What the specular lobe (compensated) reflects of light from every
+// direction above, seen from `cos_o`, for width `alpha` (roughness^2) and
+// reflectance `f0`: what a prefiltered environment's radiance is
+// multiplied by (the split sum, of this lobe).
+fn bsdf_specular_reflectance(cos_o: f32, alpha: f32, f0: vec3<f32>) -> vec3<f32> {
+    return bsdf_reflected(bsdf_albedo_fit(cos_o, max(alpha, BSDF_MIN_ALPHA)), f0);
+}
+
+// The diffuse lobe's albedo: the surface's, mixed half with
+// `subsurface_color` for a subsurface surface; none for metals.
+fn bsdf_diffuse_albedo(s: SurfaceData) -> vec3<f32> {
+    var albedo = s.albedo.rgb;
+    if (s.flags & SURFACE_FLAG_SUBSURFACE) != 0u {
+        albedo = mix(albedo, s.subsurface_color, 0.5);
+    }
+    return albedo * (1.0 - s.metallic);
 }
 
 // The diffuse lobe's reflectance under light from every direction above
 // the surface, seen from `cos_o` (n.wo): what an irradiance is multiplied by
 // (a lighting model's indirect diffuse and ambient light, which come from
-// all directions), as `bsdf_eval`'s diffuse lobe integrates it. Its
-// `1 - F(wo.h)` averaged over cosine-distributed light is
-// `1 - f0 - (f90 - f0) P(cos_o)`, P the mean of `(1 - wo.h)^5`:
-// `0.0283 (1 - cos_o)^2.5` within 0.001 of quadrature (0.028 at grazing
-// views, below 0.0001 at normal ones). A wrapped lobe (`SURFACE_FLAG_SUBSURFACE`)
-// takes light by `(cos + w) / (1 + 2w)`: a cosine share `1 / (1 + 2w)` and
-// a uniform share `2w / (1 + 2w)`, whose mean of `(1 - wo.h)^5` is
-// `0.048 (1 - cos_o)^2` within 0.001. Metals reflect none of it.
+// all directions), what `bsdf_eval`'s diffuse lobe integrates to: what the
+// specular lobe leaves, `albedo (1 - metallic) (1 - E_c(cos_o))`, for the
+// reciprocal lobe and the wrapped one alike.
 fn bsdf_diffuse_reflectance(s: SurfaceData, cos_o: f32) -> vec3<f32> {
-    let f90 = clamp(50.0 * max(s.specular_f0.r, max(s.specular_f0.g, s.specular_f0.b)), 0.0, 1.0);
-    let o = clamp(1.0 - cos_o, 0.0, 1.0);
-    var p = 0.0283 * pow(o, 2.5);
-    var albedo = s.albedo.rgb;
-    if (s.flags & SURFACE_FLAG_SUBSURFACE) != 0u {
-        albedo = mix(albedo, s.subsurface_color, 0.5);
-        let w = bsdf_wrap(s);
-        p = (p + 2.0 * w * 0.048 * o * o) / (1.0 + 2.0 * w);
-    }
-    let f = s.specular_f0 + (f90 - s.specular_f0) * p;
-    return albedo * (1.0 - f) * (1.0 - s.metallic) * (1.0 - bsdf_diffuse_loss(s, cos_o));
+    let e = bsdf_albedo(cos_o, bsdf_alphas(s));
+    return bsdf_diffuse_albedo(s) * (1.0 - bsdf_reflected(e, s.specular_f0));
 }
 
-// A surface with its frame, made once where many lights light it (a
-// lighting model's pixel): `bsdf_eval_prepared` then builds no frame a
-// light. `bsdf_eval(s, ...)` is `bsdf_eval_prepared(bsdf_prepare(s), ...)`.
+// The directional albedo reflected into view angle `cos_o` (`bsdf_albedo`
+// over `s`): diffuse plus specular directional albedo, non-zero even for
+// black-albedo metals/mirrors with specular_f0 > 0.
+fn bsdf_directional_albedo(s: SurfaceData, cos_o: f32) -> vec3<f32> {
+    let e = bsdf_albedo(cos_o, bsdf_alphas(s));
+    let spec = bsdf_reflected(e, s.specular_f0);
+    return bsdf_diffuse_albedo(s) * (1.0 - spec) + spec;
+}
+
+// The diffuse lobe's share of light arriving at `cos_i` (n.wi) against
+// light from every direction: `(1 - E_c(cos_i)) / (1 - E_c_avg)`, 1 on
+// average over cosine-distributed light; 1 for a wrapped lobe.
+// `bsdf_diffuse_reflectance(s, cos_o) * share * cos_i / pi` is
+// `bsdf_eval`'s diffuse lobe.
+fn bsdf_diffuse_light_share(s: SurfaceData, cos_i: f32) -> vec3<f32> {
+    if (s.flags & SURFACE_FLAG_SUBSURFACE) != 0u {
+        return vec3<f32>(1.0);
+    }
+    let alpha = bsdf_alphas(s);
+    let e = bsdf_albedo(cos_i, alpha);
+    return (1.0 - bsdf_reflected(e, s.specular_f0)) * bsdf_diffuse_normalisation(alpha, s.specular_f0);
+}
+
+// A surface seen from `wo` with its frame and what depends on the view,
+// made once where many lights light it (a lighting model's pixel):
+// `bsdf_eval_prepared` then builds no frame and fits no view albedo a
+// light. `bsdf_eval(s, wo, wi)` is `bsdf_eval_prepared(bsdf_prepare(s, wo),
+// wi)`.
 struct BsdfPrepared {
     s: SurfaceData,
     frame: BsdfFrame,
+    // World/frame-space view direction (`wo`, unit, toward the eye).
+    wo: vec3<f32>,
+    // `wo` in the frame, above its horizon (`bsdf_local_view`).
+    lo: vec3<f32>,
+    alpha: vec2<f32>,
+    // The specular lobe's multiple-scattering factor at `wo`.
+    compensation: vec3<f32>,
+    // The diffuse lobe's factors but the light's: `bsdf_diffuse_reflectance`
+    // over pi, times the normalisation for the reciprocal lobe.
+    diffuse: vec3<f32>,
 }
 
-fn bsdf_prepare(s: SurfaceData) -> BsdfPrepared {
-    return BsdfPrepared(s, bsdf_frame(s));
-}
-
-// GGX's specular lobe times the cosine, `F` given, the half vector `h`.
-fn bsdf_specular(p: BsdfPrepared, cos_o: f32, cos_i: f32, h: vec3<f32>, f: vec3<f32>) -> vec3<f32> {
-    let s = p.s;
-    let n = s.normal;
-    let cos_h = max(dot(n, h), 0.0);
-    var d: f32;
-    var g: f32;
-    if (s.flags & SURFACE_FLAG_ANISOTROPIC) != 0u {
-        // `c^2 + (1 - c^2)(cos^2 phi / ax^2 + sin^2 phi / ay^2)` with phi the
-        // half vector's angle about the normal: its tangent and bitangent
-        // components carry `sin theta cos phi` and `sin theta sin phi`.
-        let ht = dot(h, p.frame.t);
-        let hb = dot(h, p.frame.b);
-        let ax = s.roughness_aniso_x;
-        let ay = s.roughness_aniso_y;
-        let e = cos_h * cos_h + ht * ht / (ax * ax) + hb * hb / (ay * ay);
-        d = 1.0 / (BSDF_PI * ax * ay * e * e + 0.0001);
-        g = cos_o / (cos_o + sqrt(ax * ax + (1.0 - ax * ax) * cos_o * cos_o) + 0.0001)
-            * (cos_i / (cos_i + sqrt(ay * ay + (1.0 - ay * ay) * cos_i * cos_i) + 0.0001));
-    } else {
-        let a = s.roughness * s.roughness;
-        let a2 = a * a;
-        let e = cos_h * cos_h * (a2 - 1.0) + 1.0;
-        d = a2 / (BSDF_PI * e * e + 0.0001);
-        // Height-correlated Smith visibility (the exact lambda form, as the
-        // split sum's fit assumes): the uncorrelated Schlick-Smith product it
-        // replaces is about 20% darker at middle roughness and angles.
-        let v = 0.5 / (cos_i * sqrt(cos_o * cos_o * (1.0 - a2) + a2) + cos_o * sqrt(cos_i * cos_i * (1.0 - a2) + a2) + 0.0001);
-        g = v * 4.0 * cos_o * cos_i;
+// Azimuth-aware diffuse reflectance seen from world/frame direction `wo`:
+// uses `bsdf_albedo_dir` in the surface's tangent frame so anisotropic
+// surfaces match `bsdf_eval`'s diffuse lobe integral at every view azimuth.
+fn bsdf_diffuse_reflectance_dir(s: SurfaceData, wo: vec3<f32>) -> vec3<f32> {
+    let alpha = bsdf_alphas(s);
+    if alpha.x == alpha.y {
+        return bsdf_diffuse_reflectance(s, max(dot(s.normal, wo), 1e-4));
     }
-    return f * (d * g / (4.0 * cos_o * cos_i + 0.0001) * cos_i);
+    let lo = bsdf_local_view(bsdf_frame(s), wo);
+    let e = bsdf_albedo_dir(lo, alpha);
+    return bsdf_diffuse_albedo(s) * (1.0 - bsdf_reflected(e, s.specular_f0));
+}
+
+fn bsdf_prepare(s: SurfaceData, wo: vec3<f32>) -> BsdfPrepared {
+    let frame = bsdf_frame(s);
+    let lo = bsdf_local_view(frame, wo);
+    let alpha = bsdf_alphas(s);
+    let e = bsdf_albedo_dir(lo, alpha);
+    var diffuse = bsdf_diffuse_albedo(s) * (1.0 - bsdf_reflected(e, s.specular_f0)) / BSDF_PI;
+    if (s.flags & SURFACE_FLAG_SUBSURFACE) == 0u {
+        diffuse *= bsdf_diffuse_normalisation(alpha, s.specular_f0);
+    }
+    return BsdfPrepared(s, frame, wo, lo, alpha, bsdf_compensation(e, s.specular_f0), diffuse);
+}
+
+// GGX's specular lobe times the cosine, `F D V cos_i`, from local `lo` (the
+// view, above the horizon: `bsdf_local_view`) and local `li` (the light,
+// above it), Fresnel `f` given.
+fn bsdf_specular(alpha: vec2<f32>, lo: vec3<f32>, li: vec3<f32>, f: vec3<f32>) -> vec3<f32> {
+    let h = normalize(lo + li);
+    return f * (bsdf_ggx_d(h, alpha) * bsdf_ggx_v(lo, li, alpha) * li.z);
+}
+
+// Smith's height-correlated masking-shadowing over `4 n.wo n.wi` for GGX
+// (Heitz 2014): `G2 = 1 / (1 + Lambda(wo) + Lambda(wi))`, and with
+// `1 + Lambda(w) = |(ax w.x, ay w.y, w.z)| / (2 w.z) + 1/2` the cosines
+// cancel: `V = 1 / (2 (n.wi |A wo| + n.wo |A wi|))` (Filament's
+// `V_SmithGGXCorrelated`, anisotropic). Both local vectors above the
+// horizon.
+fn bsdf_ggx_v(lo: vec3<f32>, li: vec3<f32>, alpha: vec2<f32>) -> f32 {
+    let a = vec3<f32>(alpha, 1.0);
+    return 0.5 / (li.z * length(lo * a) + lo.z * length(li * a));
 }
 
 // The wrap of a subsurface surface's diffuse lobe.
@@ -256,58 +359,75 @@ fn bsdf_wrap(s: SurfaceData) -> f32 {
 }
 
 fn bsdf_eval(s: SurfaceData, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
-    return bsdf_eval_prepared(bsdf_prepare(s), wo, wi);
+    return bsdf_eval_prepared(bsdf_prepare(s, wo), wi);
 }
 
-fn bsdf_eval_prepared(p: BsdfPrepared, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
+// A crown's gloss: a Fresnel sheen of the view and sun directions alone, on
+// both sides of the normal (`SURFACE_FLAG_CROWN_SHEEN`), 1.05 / (8 pi) at
+// normal reflection.
+fn bsdf_crown_sheen(s: SurfaceData, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
+    if (s.flags & SURFACE_FLAG_CROWN_SHEEN) == 0u {
+        return vec3<f32>(0.0);
+    }
+    let sheen_h = wo + wi;
+    let sheen_vdh = select(0.0, max(dot(wo, sheen_h / length(sheen_h)), 0.0), dot(sheen_h, sheen_h) > 1e-12);
+    let sheen_f = 0.04 + 0.96 * pow(1.0 - sheen_vdh, 5.0);
+    return vec3<f32>(1.05 * sheen_f / (8.0 * BSDF_PI));
+}
+
+fn bsdf_eval_prepared(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
     let s = p.s;
-    let n = s.normal;
-    let cos_i = dot(n, wi);
+    let li = bsdf_to_local(p.frame, wi);
+    let cos_i = li.z;
     // A crown's light through its leaves: a broad lobe over the whole sphere of
     // directions (`SURFACE_FLAG_BROAD_TRANSMISSION`), added to what the front
     // takes.
     let broad = (s.flags & (SURFACE_FLAG_TWO_SIDED | SURFACE_FLAG_BROAD_TRANSMISSION)) == (SURFACE_FLAG_TWO_SIDED | SURFACE_FLAG_BROAD_TRANSMISSION);
-    // A crown's gloss: a Fresnel sheen of the view and sun directions alone, on both sides of the normal
-    // (`SURFACE_FLAG_CROWN_SHEEN`), 1.05 / (8 pi) of the sun at normal reflection.
-    let sheen_h = wo + wi;
-    let sheen_vdh = select(0.0, max(dot(wo, sheen_h / length(sheen_h)), 0.0), dot(sheen_h, sheen_h) > 1e-12);
-    let sheen_f = 0.04 + 0.96 * pow(1.0 - sheen_vdh, 5.0);
-    let crown_sheen = select(vec3<f32>(0.0), vec3<f32>(1.05 * sheen_f / (8.0 * BSDF_PI)), (s.flags & SURFACE_FLAG_CROWN_SHEEN) != 0u);
+    let crown_sheen = bsdf_crown_sheen(s, p.wo, wi);
     let through_broad = select(vec3<f32>(0.0), s.subsurface_color / BSDF_PI * (0.5 * (1.0 - cos_i)), broad);
     if cos_i <= 0.0 {
-        // From behind: only what a thin two-sided surface lets through.
+        // From behind: only what a thin two-sided surface lets through, plus crown sheen.
         if broad {
             return through_broad + crown_sheen;
         }
         if (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u && cos_i < -1e-4 {
-            return s.subsurface_color / BSDF_PI * -cos_i;
+            return s.subsurface_color / BSDF_PI * -cos_i + crown_sheen;
         }
+        return crown_sheen;
+    }
+    let specular = select(bsdf_specular_lobe(p, li), crown_sheen, (s.flags & SURFACE_FLAG_CROWN_SHEEN) != 0u);
+    if (s.flags & SURFACE_FLAG_SUBSURFACE) != 0u {
+        // The wrapped lobe normalised over the hemisphere it lights.
+        let w = bsdf_wrap(s);
+        return p.diffuse * ((cos_i + w) / (1.0 + 2.0 * w)) + specular + through_broad;
+    }
+    // The reciprocal lobe's light side: what the specular lobe leaves of
+    // light arriving from `wi`, scaled on a crown's front by `surface_crown_spread`.
+    let e = bsdf_albedo_dir(li, p.alpha);
+    return p.diffuse * (1.0 - bsdf_reflected(e, s.specular_f0)) * (cos_i * surface_crown_spread(s)) + specular + through_broad;
+}
+
+// `bsdf_eval_prepared`'s specular lobe alone (compensated, times the
+// cosine) for the light toward `wi`: what a consumer that writes its
+// specular light apart from its diffuse light (the lights' direct pass)
+// takes, the diffuse lobe being the rest.
+fn bsdf_eval_specular(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
+    if (p.s.flags & SURFACE_FLAG_CROWN_SHEEN) != 0u {
+        return bsdf_crown_sheen(p.s, p.wo, wi);
+    }
+    let li = bsdf_to_local(p.frame, wi);
+    if li.z <= 0.0 {
         return vec3<f32>(0.0);
     }
-    let cos_o = max(dot(n, wo), 0.0);
-    let h = normalize(wo + wi);
-    let sheen_only = (s.flags & SURFACE_FLAG_CROWN_SHEEN) != 0u;
-    let f = bsdf_fresnel(max(dot(h, wo), 0.0), s.specular_f0);
-    var specular = bsdf_specular(p, cos_o, cos_i, h, f);
-    if sheen_only {
-        specular = crown_sheen;
-    } else if (s.flags & SURFACE_FLAG_ANISOTROPIC) == 0u {
-        // The energy a rough lobe loses to single scattering, given back
-        // (Fdez-Aguera; the same factor as `bsdf_environment_lobe`'s).
-        let split = bsdf_environment_split_sum(cos_o, s.roughness);
-        specular = specular * (vec3<f32>(1.0) + s.specular_f0 * (1.0 / max(split.x + split.y, 0.05) - 1.0));
-    }
-    let left = (1.0 - f) * (1.0 - s.metallic) * (1.0 - bsdf_diffuse_loss(s, cos_o));
-    if (s.flags & SURFACE_FLAG_SUBSURFACE) != 0u {
-        // Fix 3: the wrapped lobe normalised over the hemisphere it lights,
-        // the scattered light out of what the specular lobe leaves.
-        let w = bsdf_wrap(s);
-        let wrapped = (cos_i + w) / (1.0 + 2.0 * w);
-        return left * mix(s.albedo.rgb, s.subsurface_color, 0.5) / BSDF_PI * wrapped + specular + through_broad;
-    }
-    // A crown's front: Lambert on its mean normal shortened to its length (`surface_crown_spread`, 1 on
-    // every other surface).
-    return left * s.albedo.rgb / BSDF_PI * (cos_i * surface_crown_spread(s)) + specular + through_broad;
+    return bsdf_specular_lobe(p, li);
+}
+
+// The compensated specular lobe times the cosine for local `li` above the
+// horizon.
+fn bsdf_specular_lobe(p: BsdfPrepared, li: vec3<f32>) -> vec3<f32> {
+    let h = normalize(p.lo + li);
+    let f = bsdf_fresnel(max(dot(h, p.lo), 0.0), p.s.specular_f0);
+    return bsdf_specular(p.alpha, p.lo, li, f) * p.compensation;
 }
 
 // A cosine-distributed local direction about +z.
@@ -329,12 +449,18 @@ fn bsdf_sample_visible_normal(wo: vec3<f32>, alpha: vec2<f32>, u: vec2<f32>) -> 
     return normalize(vec3<f32>(h.x * alpha.x, h.y * alpha.y, max(h.z, 0.0)));
 }
 
-// GGX's distribution of normals at local half vector `h` (unit), for the
-// visible normals' density.
+// GGX's distribution of normals at local half vector `h` (unit):
+// `1 / (pi ax ay (hx^2/ax^2 + hy^2/ay^2 + hz^2)^2)`, multiplied through by
+// `(ax ay)^2` so that near the peak (`hz` near 1, small alphas) nothing is
+// taken from 1: `h.x` and `h.y` come from the frame's own dot products
+// (Filament's `D_GGX_Anisotropic`; its isotropic `D_GGX` takes
+// `1 - n.h^2` from `cross(n, h)` for the same reason). The evaluation and
+// the visible normals' density both read it.
 fn bsdf_ggx_d(h: vec3<f32>, alpha: vec2<f32>) -> f32 {
-    let e = vec3<f32>(h.x / alpha.x, h.y / alpha.y, h.z);
-    let d = dot(e, e);
-    return 1.0 / (BSDF_PI * alpha.x * alpha.y * d * d);
+    let a2 = alpha.x * alpha.y;
+    let v = vec3<f32>(alpha.y * h.x, alpha.x * h.y, a2 * h.z);
+    let w2 = a2 / dot(v, v);
+    return a2 * w2 * w2 / BSDF_PI;
 }
 
 // Smith's Lambda for GGX along local direction `w`.
@@ -411,48 +537,304 @@ fn bsdf_sample(s: SurfaceData, wo: vec3<f32>, u: vec3<f32>) -> BsdfSample {
     return BsdfSample(wi, bsdf_eval(s, wo, wi) / pdf, pdf, lobe);
 }
 
-// The specular lobe's directional albedo split into the scale and bias of
-// `f0`: albedo = f0 * scale + bias, what a prefiltered environment's radiance
-// is multiplied by. A degree-4 polynomial in sqrt(cos_o) and roughness fitted
-// (least squares, max error 0.034 in scale + bias) to the Monte Carlo albedo of
-// the lobe the direct light evaluates (GGX, height-correlated Smith, Schlick
-// Fresnel with f90 = 1) over cos_o in [0.02, 1], roughness in [0.04, 1]. The
-// analytic fit it replaces (Lazarov's, as used on mobile) is on average 0.115
-// below that albedo and up to 0.475 off.
-fn bsdf_environment_split_sum(cos_o: f32, roughness: f32) -> vec2<f32> {
-    let x = sqrt(clamp(cos_o, 0.02, 1.0));
-    let r = clamp(roughness, 0.04, 1.0);
-    let sa0 = ((((-0.50892) * r + (5.46649)) * r + (-9.33137)) * r + (5.64159)) * r + (-0.21365);
-    let sa1 = ((((66.89077) * r + (-178.93107)) * r + (155.83845)) * r + (-45.67512)) * r + (0.86448);
-    let sa2 = ((((-261.37431) * r + (639.21486)) * r + (-497.25691)) * r + (112.35942)) * r + (6.90594);
-    let sa3 = ((((330.11537) * r + (-769.90159)) * r + (559.15552)) * r + (-106.42436)) * r + (-12.16777);
-    let sa4 = ((((-131.74287) * r + (297.43864)) * r + (-205.20542)) * r + (33.50452)) * r + (5.64701);
-    let sa = ((((sa4) * x + sa3) * x + sa2) * x + sa1) * x + sa0;
-    let sb0 = ((((5.67392) * r + (-14.42376)) * r + (13.27998)) * r + (-5.52927)) * r + (1.06042);
-    let sb1 = ((((-70.86227) * r + (160.99543)) * r + (-116.79044)) * r + (25.24926)) * r + (1.13779);
-    let sb2 = ((((186.53863) * r + (-403.06924)) * r + (258.95648)) * r + (-28.75303)) * r + (-13.19058);
-    let sb3 = ((((-178.92697) * r + (369.21740)) * r + (-209.20289)) * r + (-0.82079)) * r + (19.35740);
-    let sb4 = ((((57.33620) * r + (-112.13485)) * r + (53.25847)) * r + (10.02422)) * r + (-8.38279);
-    let sb = ((((sb4) * x + sb3) * x + sb2) * x + sb1) * x + sb0;
-    return vec2<f32>(max(sa, 0.0), max(sb, 0.0));
+// BEGIN helio-bsdf-fit (generated by `cargo run --release -p helio-bsdf-fit`; do not edit)
+// The largest error of `bsdf_albedo_fit`'s two numbers against quadrature
+// of the lobe, relative to the lobe's albedo `E` (so of `E_s` at any f0
+// and f90 too), over n.wo 0.02 to 1 and every alpha from the floor to 1.
+const BSDF_ALBEDO_FIT_ERROR: f32 = 0.0048;
+// The largest relative error of `bsdf_albedo_aniso_fit` over the
+// anisotropic check grid (up to 500:1 aspect ratio, all azimuths).
+const BSDF_ALBEDO_ANISO_FIT_ERROR: f32 = 0.0252;
+
+fn bsdf_albedo_fit(cos_o: f32, alpha: f32) -> vec2<f32> {
+    let mu = clamp(cos_o, 0.02, 1.0);
+    let t = alpha * sqrt(1.0 - mu * mu) / mu;
+    let g = (2.0 / (1.0 + sqrt(1.0 + t * t)) - 0.5) * 2;
+    let s = (sqrt(mu) - 0.5707107) * 2.329432;
+    let r = (sqrt(alpha) - 0.5225) * 2.094241;
+    let g1 = g;
+    let g2 = g1 * g;
+    let g3 = g2 * g;
+    let g4 = g3 * g;
+    let g5 = g4 * g;
+    let s1 = s;
+    let s2 = s1 * s;
+    let s3 = s2 * s;
+    let s4 = s3 * s;
+    let s5 = s4 * s;
+    var e = 0.0;
+    e += (-1.5153985e1 + r * (1.2427056e1 + r * (1.3939553e1 + r * (-1.02653265e1 + r * (-1.3067414e-1 + r * (-1.0614603e-2))))));
+    e += s1 * (-2.5736992e1 + r * (-2.4832817e1 + r * (3.1386847e1 + r * (5.1427776e-1 + r * (1.8290086e0)))));
+    e += s2 * (7.8593864e0 + r * (-3.622607e1 + r * (1.1005064e0 + r * (-4.4211e0))));
+    e += s3 * (1.1612809e1 + r * (-4.1699805e0 + r * (2.9119742e0)));
+    e += s4 * (8.754451e-1 + r * (-3.5138005e-1));
+    e += s5 * (1.0349578e-2);
+    e += g1 * (4.3248455e1 + r * (1.2894723e-1 + r * (-2.669311e1 + r * (-9.677489e-1 + r * (-1.5319207e0)))));
+    e += g1 * s1 * (5.102801e1 + r * (3.976809e1 + r * (-4.223043e0 + r * (1.142806e1))));
+    e += g1 * s2 * (-2.2358902e0 + r * (1.26001425e1 + r * (-1.4332996e1)));
+    e += g1 * s3 * (-4.9254484e0 + r * (9.617894e0));
+    e += g1 * s4 * (-1.2199651e0);
+    e += g2 * (-2.8496828e1 + r * (-2.6974901e1 + r * (-1.0722509e1 + r * (3.7716322e0))));
+    e += g2 * s1 * (-2.4705349e1 + r * (1.7467236e1 + r * (-5.085419e0)));
+    e += g2 * s2 * (-2.2514719e1 + r * (1.0800994e1));
+    e += g2 * s3 * (-4.151651e0);
+    e += g3 * (-1.4847113e-1 + r * (-2.4859605e0 + r * (1.1312557e1)));
+    e += g3 * s1 * (1.0821985e1 + r * (-1.6433498e1));
+    e += g3 * s2 * (1.2870746e1);
+    e += g4 * (-2.2450383e0 + r * (8.266894e0));
+    e += g4 * s1 * (-7.410734e0);
+    e += g5 * (1.5135517e0);
+    var b = 0.0;
+    b += (-9.315094e0 + r * (8.911849e0 + r * (7.088239e-1 + r * (1.6080548e-1 + r * (-1.9178642e-1 + r * (5.81203e-3))))));
+    b += s1 * (-2.0186186e1 + r * (7.224515e0 + r * (-5.827723e0 + r * (1.4707053e0 + r * (-2.6855066e-1)))));
+    b += s2 * (-1.1164472e1 + r * (1.0832581e1 + r * (-2.5714543e0 + r * (4.5932472e-1))));
+    b += s3 * (-6.6365314e0 + r * (2.3229985e0 + r * (-4.2878475e-2)));
+    b += s4 * (-1.3469199e0 + r * (-2.8290157e-3));
+    b += s5 * (3.126341e-2);
+    b += g1 * (2.6571342e1 + r * (-1.6373873e1 + r * (6.8196044e0 + r * (-2.0384746e0 + r * (4.6618667e-1)))));
+    b += g1 * s1 * (5.2879543e1 + r * (-3.5558186e1 + r * (9.785814e0 + r * (-2.814248e0))));
+    b += g1 * s2 * (3.978886e1 + r * (-1.8848e1 + r * (3.9473236e0)));
+    b += g1 * s3 * (1.126606e1 + r * (-2.3980958e0));
+    b += g1 * s4 * (1.1443857e0);
+    b += g2 * (-2.728872e1 + r * (1.3181197e1 + r * (-8.527181e0 + r * (2.753803e0))));
+    b += g2 * s1 * (-5.367073e1 + r * (3.028336e1 + r * (-6.302278e0)));
+    b += g2 * s2 * (-3.5288044e1 + r * (9.380931e0));
+    b += g2 * s3 * (-4.6382213e0);
+    b += g3 * (1.484626e1 + r * (-5.1957183e0 + r * (2.002214e0)));
+    b += g3 * s1 * (2.3530222e1 + r * (-3.6787708e0));
+    b += g3 * s2 * (7.6214604e0);
+    b += g4 * (-5.027364e0 + r * (-7.84186e-2));
+    b += g4 * s1 * (-3.5198183e0);
+    b += g5 * (4.039382e-1);
+    return vec2<f32>(e, b);
 }
 
-// The specular lobe's total reflectance for light arriving along it: the split
-// sum plus the energy a rough microfacet surface loses to single scattering
-// and gets back from light bouncing between facets (Fdez-Aguera's
-// multiple-scattering compensation). Without it a rough metal is darker and
-// less saturated than a multiple-scattering GGX reference (Blender's
-// default); a smooth one is unchanged.
-fn bsdf_environment_lobe(cos_o: f32, roughness: f32, f0: vec3<f32>) -> vec3<f32> {
-    let split = bsdf_environment_split_sum(cos_o, roughness);
-    let single = f0 * split.x + split.y;
-    let ems = max(1.0 - (split.x + split.y), 0.0);
-    let f_avg = f0 + (vec3<f32>(1.0) - f0) / 21.0;
-    return single + single * f_avg * ems / (vec3<f32>(1.0) - f_avg * ems);
+fn bsdf_albedo_aniso_fit(lo: vec3<f32>, alpha: vec2<f32>) -> vec2<f32> {
+    let ax = max(alpha.x, BSDF_MIN_ALPHA);
+    let ay = max(alpha.y, BSDF_MIN_ALPHA);
+    if ax == ay {
+        return bsdf_albedo_fit(lo.z, ax);
+    }
+    let mu = clamp(lo.z, 0.02, 1.0);
+    let xy2 = lo.x * lo.x + lo.y * lo.y;
+    let sin2 = max(1.0 - mu * mu, 0.0);
+    let xy_scale = select(0.0, sin2 / xy2, xy2 > 1e-12);
+    let lx2 = lo.x * lo.x * xy_scale;
+    let ly2 = lo.y * lo.y * xy_scale;
+    let a2_xy = ax * ax * lx2 + ay * ay * ly2;
+    let a2_yx = ay * ay * lx2 + ax * ax * ly2;
+    let a_o = max(sqrt(a2_xy + ax * ay * mu * mu), BSDF_MIN_ALPHA);
+    let a_p = max(sqrt(a2_yx + ax * ay * mu * mu), BSDF_MIN_ALPHA);
+    let bo = bsdf_albedo_fit(mu, a_o);
+    let bp = bsdf_albedo_fit(mu, a_p);
+    let g = (2.0 * mu / (mu + sqrt(a2_xy + mu * mu)) - 0.5) * 2;
+    let s = (sqrt(mu) - 0.5707107) * 2.329432;
+    let rx = sqrt(ax);
+    let ry = sqrt(ay);
+    let dr = abs(rx - ry);
+    let r = (0.5 * (rx + ry) - 0.5225) * 2.094241;
+    let d = dr * 2.0 - 1.0;
+    let c = (lx2 - ly2) * select(-1.0, 1.0, rx >= ry);
+    let g1 = g;
+    let g2 = g1 * g;
+    let g3 = g2 * g;
+    let s1 = s;
+    let s2 = s1 * s;
+    let s3 = s2 * s;
+    let r1 = r;
+    let r2 = r1 * r;
+    let r3 = r2 * r;
+    let d1 = d;
+    let d2 = d1 * d;
+    let d3 = d2 * d;
+    var ae0 = 0.0;
+    ae0 += (6.598553e-1 + c * (-2.2263397e-1 + c * (9.455748e-3 + c * (1.8578479e-2))));
+    ae0 += d1 * (-5.071247e-1 + c * (6.567486e-2 + c * (5.17179e-2)));
+    ae0 += d2 * (9.4423026e-2 + c * (8.687916e-2));
+    ae0 += d3 * (9.8385895e-3);
+    ae0 += r1 * (-9.994435e-1 + c * (4.762215e-2 + c * (-6.0965035e-2)));
+    ae0 += r1 * d1 * (-2.905314e-1 + c * (2.7124178e-1));
+    ae0 += r1 * d2 * (1.3101134e-1);
+    ae0 += r2 * (4.2551035e-1 + c * (7.748015e-2));
+    ae0 += r2 * d1 * (6.2064403e-1);
+    ae0 += r3 * (-2.8478622e-1);
+    ae0 += s1 * (1.9807992e0 + c * (-3.6241543e-1 + c * (-7.008886e-3)));
+    ae0 += s1 * d1 * (-4.8241398e-1 + c * (9.445253e-2));
+    ae0 += s1 * d2 * (2.3774436e-1);
+    ae0 += s1 * r1 * (-1.1610292e0 + c * (-3.212016e-1));
+    ae0 += s1 * r1 * d1 * (-1.3211247e0);
+    ae0 += s1 * r2 * (1.219236e0);
+    ae0 += s2 * (1.136587e0 + c * (-9.9730015e-2));
+    ae0 += s2 * d1 * (1.9642685e-2);
+    ae0 += s2 * r1 * (-6.6181624e-1);
+    ae0 += s3 * (8.688125e-3);
+    ae0 += g1 * (-1.8545417e0 + c * (3.199335e-1 + c * (6.8565734e-2)));
+    ae0 += g1 * d1 * (3.7537336e-1 + c * (4.451971e-2));
+    ae0 += g1 * d2 * (-1.6897637e-1);
+    ae0 += g1 * r1 * (1.069736e0 + c * (4.8944464e-1));
+    ae0 += g1 * r1 * d1 * (1.3174262e0);
+    ae0 += g1 * r2 * (-1.0509875e0);
+    ae0 += g1 * s1 * (-3.351088e0 + c * (1.0729635e-1));
+    ae0 += g1 * s1 * d1 * (-2.55789e-2);
+    ae0 += g1 * s1 * r1 * (1.778349e0);
+    ae0 += g1 * s2 * (-1.4976528e0);
+    ae0 += g2 * (1.4413549e0 + c * (2.1106459e-1));
+    ae0 += g2 * d1 * (3.427223e-1);
+    ae0 += g2 * r1 * (-2.1487416e-1);
+    ae0 += g2 * s1 * (1.3863891e0);
+    ae0 += g3 * (-2.8353018e-1);
+    var ae1 = 0.0;
+    ae1 += (1.3110112e0 + c * (-4.9723592e-1 + c * (4.751579e-2 + c * (1.54958125e-2))));
+    ae1 += d1 * (-1.2846262e0 + c * (8.849031e-2 + c * (2.1739267e-2)));
+    ae1 += d2 * (-3.229814e-3 + c * (-4.708128e-2));
+    ae1 += d3 * (-1.6768987e-1);
+    ae1 += r1 * (-1.01543e0 + c * (-7.1230495e-1 + c * (2.537319e-1)));
+    ae1 += r1 * d1 * (3.5700017e-1 + c * (-8.112357e-2));
+    ae1 += r1 * d2 * (3.3523515e-1);
+    ae1 += r2 * (-6.082205e-1 + c * (1.0973862e0));
+    ae1 += r2 * d1 * (-9.493805e-2);
+    ae1 += r3 * (1.8509578e-2);
+    ae1 += s1 * (3.1078055e0 + c * (-5.065649e-1 + c * (-6.1310385e-3)));
+    ae1 += s1 * d1 * (-6.452325e-1 + c * (1.9925192e-1));
+    ae1 += s1 * d2 * (2.3951681e-1);
+    ae1 += s1 * r1 * (-1.4275471e0 + c * (-1.5844667e0));
+    ae1 += s1 * r1 * d1 * (-3.263555e-1);
+    ae1 += s1 * r2 * (-2.4794675e-1);
+    ae1 += s2 * (1.3661473e0 + c * (4.870908e-1));
+    ae1 += s2 * d1 * (-1.9926542e-2);
+    ae1 += s2 * r1 * (-1.6122463e-1);
+    ae1 += s3 * (2.65239e-1);
+    ae1 += g1 * (-2.5211248e0 + c * (-2.2781578e-1 + c * (1.2318189e-1)));
+    ae1 += g1 * d1 * (7.812396e-1 + c * (-1.3849822e-1));
+    ae1 += g1 * d2 * (-1.03359334e-1);
+    ae1 += g1 * r1 * (-5.699421e-2 + c * (1.9001304e0));
+    ae1 += g1 * r1 * d1 * (4.0534994e-1);
+    ae1 += g1 * r2 * (1.0179312e0);
+    ae1 += g1 * s1 * (-2.746408e0 + c * (-7.332298e-1));
+    ae1 += g1 * s1 * d1 * (-3.898311e-2);
+    ae1 += g1 * s1 * r1 * (4.0927657e-1);
+    ae1 += g1 * s2 * (-5.314435e-1);
+    ae1 += g2 * (1.5002768e-1 + c * (7.300797e-1));
+    ae1 += g2 * d1 * (9.249045e-1);
+    ae1 += g2 * r1 * (1.8156079e0);
+    ae1 += g2 * s1 * (-1.1249996e0);
+    ae1 += g3 * (1.2322088e0);
+    var ab0 = 0.0;
+    ab0 += (-8.5781306e-2 + c * (1.3333748e-2 + c * (4.8768774e-2 + c * (-3.1160794e-2))));
+    ab0 += d1 * (4.2284615e-2 + c * (1.9557877e-2 + c * (-3.8982981e-3)));
+    ab0 += d2 * (-1.841691e-2 + c * (2.8182993e-2));
+    ab0 += d3 * (1.1312216e-2);
+    ab0 += r1 * (9.9345155e-2 + c * (1.3338838e-3 + c * (-1.8087747e-2)));
+    ab0 += r1 * d1 * (-3.563514e-2 + c * (1.0184952e-1));
+    ab0 += r1 * d2 * (4.185309e-2);
+    ab0 += r2 * (-2.01135e-2 + c * (7.1077935e-2));
+    ab0 += r2 * d1 * (2.5195722e-2);
+    ab0 += r3 * (8.473364e-3);
+    ab0 += s1 * (-2.8429595e-1 + c * (2.2493204e-2 + c * (2.8676044e-2)));
+    ab0 += s1 * d1 * (5.4662307e-3 + c * (-4.43939e-2));
+    ab0 += s1 * d2 * (-4.367928e-2);
+    ab0 += s1 * r1 * (4.874846e-2 + c * (-5.4661073e-2));
+    ab0 += s1 * r1 * d1 * (-6.731979e-2);
+    ab0 += s1 * r2 * (-8.711575e-2);
+    ab0 += s2 * (-1.5898941e-1 + c * (8.636767e-3));
+    ab0 += s2 * d1 * (-2.3451628e-2);
+    ab0 += s2 * r1 * (2.9998394e-2);
+    ab0 += s3 * (1.2663917e-3);
+    ab0 += g1 * (2.1859442e-1 + c * (3.604864e-2 + c * (-6.710078e-2)));
+    ab0 += g1 * d1 * (-6.720021e-3 + c * (5.998971e-2));
+    ab0 += g1 * d2 * (5.593658e-2);
+    ab0 += g1 * r1 * (-7.1261905e-2 + c * (1.250515e-1));
+    ab0 += g1 * r1 * d1 * (1.073764e-1);
+    ab0 += g1 * r2 * (1.5230274e-1);
+    ab0 += g1 * s1 * (3.509898e-1 + c * (-3.7845213e-2));
+    ab0 += g1 * s1 * d1 * (-1.1631922e-2);
+    ab0 += g1 * s1 * r1 * (-2.527974e-1);
+    ab0 += g1 * s2 * (1.7088445e-1);
+    ab0 += g2 * (-1.1813391e-1 + c * (-1.1467186e-2));
+    ab0 += g2 * d1 * (1.8150064e-3);
+    ab0 += g2 * r1 * (1.4001381e-1);
+    ab0 += g2 * s1 * (-1.3860033e-1);
+    ab0 += g3 * (3.7963063e-2);
+    var ab1 = 0.0;
+    ab1 += (-3.40511e-1 + c * (2.2010776e-1 + c * (1.0043456e-1 + c * (-3.7525136e-3))));
+    ab1 += d1 * (1.4665633e-1 + c * (-7.259865e-2 + c * (-1.1804157e-2)));
+    ab1 += d2 * (1.5617628e-1 + c * (-1.4939195e-1));
+    ab1 += d3 * (-4.64231e-2);
+    ab1 += r1 * (4.093892e-1 + c * (-2.3337117e-1 + c * (-5.341868e-2)));
+    ab1 += r1 * d1 * (-4.4349933e-1 + c * (3.957258e-1));
+    ab1 += r1 * d2 * (1.6218962e-1);
+    ab1 += r2 * (8.860618e-1 + c * (-3.302713e-1));
+    ab1 += r2 * d1 * (-1.7621331e-1);
+    ab1 += r3 * (6.479419e-2);
+    ab1 += s1 * (-2.917636e-1 + c * (2.4517491e-1 + c * (1.6173549e-1)));
+    ab1 += s1 * d1 * (1.2256643e-1 + c * (-2.3888826e-1));
+    ab1 += s1 * d2 * (8.850976e-2);
+    ab1 += s1 * r1 * (-4.1504222e-1 + c * (-1.7155065e-1));
+    ab1 += s1 * r1 * d1 * (-3.8169888e-1);
+    ab1 += s1 * r2 * (5.976681e-1);
+    ab1 += s2 * (6.132006e-1 + c * (1.6712995e-1));
+    ab1 += s2 * d1 * (2.6621277e-2);
+    ab1 += s2 * r1 * (-1.6999808e-1);
+    ab1 += s3 * (2.2254702e-1);
+    ab1 += g1 * (4.4181216e-1 + c * (-2.2351491e-1 + c * (-5.9089176e-2)));
+    ab1 += g1 * d1 * (-2.2071525e-1 + c * (1.9663236e-1));
+    ab1 += g1 * d2 * (-5.951379e-2);
+    ab1 += g1 * r1 * (4.124598e-1 + c * (-8.6878866e-2));
+    ab1 += g1 * r1 * d1 * (5.443122e-1);
+    ab1 += g1 * r2 * (-3.625528e-1);
+    ab1 += g1 * s1 * (-2.8098876e-2 + c * (-3.0954823e-1));
+    ab1 += g1 * s1 * d1 * (-4.1086176e-1);
+    ab1 += g1 * s1 * r1 * (2.46963e-1);
+    ab1 += g1 * s2 * (-9.434291e-2);
+    ab1 += g2 * (1.0964605e-1 + c * (-3.8147229e-3));
+    ab1 += g2 * d1 * (2.8660557e-1);
+    ab1 += g2 * r1 * (-4.108383e-1);
+    ab1 += g2 * s1 * (2.1704473e-1);
+    ab1 += g3 * (-1.0157042e-2);
+    return vec2<f32>(clamp(bo.x + dr * ae0 + (bp.x - bo.x) * ae1, 1e-4, 1.0), clamp(bo.y + dr * ab0 + (bp.y - bo.y) * ab1, 0.0, 1.0));
 }
 
-// Schlick's Fresnel averaged over a rough lobe (for an environment's
-// layers over the split sum).
-fn bsdf_fresnel_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
-    return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * bsdf_pow5(clamp(1.0 - cos_theta, 0.0, 1.0));
+fn bsdf_albedo_average_fit(alpha: f32) -> vec3<f32> {
+    let r = sqrt(max(alpha, BSDF_MIN_ALPHA));
+    return vec3<f32>(1.0002542e0, 4.6559487e-2, 4.6985175e-2) + r * (vec3<f32>(-6.7448174e-3, 3.0418068e-2, 1.3577564e-2) + r * (vec3<f32>(6.2386364e-2, -2.169039e-1, -1.5259889e-2) + r * (vec3<f32>(-5.392124e-1, -3.95758e-1, -1.017293e0) + r * (vec3<f32>(-2.6468532e0, 1.6996605e0, 2.5629537e0) + r * (vec3<f32>(4.0279646e0, -1.759829e0, -2.3310714e0) + r * (vec3<f32>(-1.4887158e0, 5.987317e-1, 7.453129e-1)))))));
 }
+
+fn bsdf_albedo_average_aniso_fit(alpha: vec2<f32>) -> vec3<f32> {
+    let ax = max(alpha.x, BSDF_MIN_ALPHA);
+    let ay = max(alpha.y, BSDF_MIN_ALPHA);
+    let base = bsdf_albedo_average_fit(sqrt(ax * ay));
+    if ax == ay {
+        return base;
+    }
+    let rx = sqrt(ax);
+    let ry = sqrt(ay);
+    let d_a = abs(rx - ry) / (rx + ry);
+    let r = (sqrt(rx * ry) - 0.5225) * 2.094241;
+    let d = d_a * 2.0 - 1.0;
+    let r1 = r;
+    let r2 = r1 * r;
+    let r3 = r2 * r;
+    let r4 = r3 * r;
+    let d1 = d;
+    let d2 = d1 * d;
+    let d3 = d2 * d;
+    let d4 = d3 * d;
+    var am = vec3<f32>(0.0);
+    am += vec3<f32>(-8.4014815e-1, -2.5471877e-2, -1.7696513e-2);
+    am += d1 * vec3<f32>(-1.274858e-1, 6.0133226e-3, 2.2689162e-3);
+    am += d2 * vec3<f32>(1.8155947e-1, 7.143601e-3, 5.711738e-3);
+    am += d3 * vec3<f32>(-1.3351879e0, 3.812146e-2, 7.057097e-2);
+    am += d4 * vec3<f32>(-1.6590209e0, 2.5125027e-2, 4.1928343e-2);
+    am += r1 * vec3<f32>(-1.279583e0, 4.272917e-2, 5.9508525e-2);
+    am += r1 * d1 * vec3<f32>(1.4968868e0, -8.789458e-3, -4.903267e-2);
+    am += r1 * d2 * vec3<f32>(2.023036e-2, 6.685566e-2, 7.111095e-2);
+    am += r1 * d3 * vec3<f32>(-3.4158912e0, 1.0788678e-1, 1.8470338e-1);
+    am += r2 * vec3<f32>(1.2721336e0, -1.5848909e-2, -3.4996938e-2);
+    am += r2 * d1 * vec3<f32>(3.7333908e0, -1.0447858e-1, -2.0309763e-1);
+    am += r2 * d2 * vec3<f32>(-2.1929577e-1, 6.856059e-2, 9.582107e-2);
+    am += r3 * vec3<f32>(3.1830137e0, -1.8092072e-1, -2.7810106e-1);
+    am += r3 * d1 * vec3<f32>(2.5903027e0, -1.1370761e-1, -1.8411136e-1);
+    am += r4 * vec3<f32>(1.5635473e0, -9.373746e-2, -1.6771285e-1);
+    return base + (d_a * d_a) * am;
+}
+// END helio-bsdf-fit

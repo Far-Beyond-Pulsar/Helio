@@ -73,7 +73,13 @@ pub fn ray_queries_usable(info: &wgpu::AdapterInfo) -> bool {
 pub const INT64_ATOMIC_FEATURES: wgpu::Features =
     wgpu::Features::SHADER_INT64.union(wgpu::Features::SHADER_INT64_ATOMIC_MIN_MAX);
 
-pub fn required_wgpu_features(adapter_features: wgpu::Features) -> wgpu::Features {
+/// Requests the wgpu features Helio can use from `adapter_features`,
+/// optionally omitting hardware ray queries when `hardware_ray_queries` is
+/// `false` (for example, to run the no-ray-query tier on a ray-query GPU).
+pub fn required_wgpu_features_with(
+    adapter_features: wgpu::Features,
+    hardware_ray_queries: bool,
+) -> wgpu::Features {
     let required = wgpu::Features::INDIRECT_FIRST_INSTANCE;
     let mut optional = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT | // compacted indirect count buffer
         wgpu::Features::TIMESTAMP_QUERY | // GPU profiling timestamp queries
@@ -94,14 +100,21 @@ pub fn required_wgpu_features(adapter_features: wgpu::Features) -> wgpu::Feature
         // texture table's live prefix, not every slot (`texture_table_binds_partially`).
         optional |= TEXTURE_BINDING_ARRAYS | wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY;
     }
-    // Request ray tracing if available (native only, requires Vulkan)
+    // Request ray tracing if available and enabled (native only, requires Vulkan)
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if adapter_features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+        if hardware_ray_queries && adapter_features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        {
             optional |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = hardware_ray_queries;
     required | (adapter_features & optional)
+}
+
+pub fn required_wgpu_features(adapter_features: wgpu::Features) -> wgpu::Features {
+    required_wgpu_features_with(adapter_features, true)
 }
 
 /// Acknowledgement token for the experimental features [`required_wgpu_features`] asks for.
@@ -126,10 +139,11 @@ pub fn required_wgpu_features(adapter_features: wgpu::Features) -> wgpu::Feature
 ///
 /// Returns a disabled token when nothing experimental is requested, so a device that
 /// does not need them is not opted in.
-pub fn required_experimental_features(
+pub fn required_experimental_features_with(
     adapter_features: wgpu::Features,
+    hardware_ray_queries: bool,
 ) -> wgpu::ExperimentalFeatures {
-    let requested = required_wgpu_features(adapter_features);
+    let requested = required_wgpu_features_with(adapter_features, hardware_ray_queries);
     if requested.intersects(wgpu::Features::all_experimental_mask()) {
         // SAFETY: wgpu asks callers to acknowledge that experimental features may
         // contain soundness bugs reachable from otherwise-safe code, and to report
@@ -139,6 +153,12 @@ pub fn required_experimental_features(
     } else {
         wgpu::ExperimentalFeatures::disabled()
     }
+}
+
+pub fn required_experimental_features(
+    adapter_features: wgpu::Features,
+) -> wgpu::ExperimentalFeatures {
+    required_experimental_features_with(adapter_features, true)
 }
 
 #[cfg(test)]
@@ -252,6 +272,25 @@ mod tests {
         let config = RendererConfig::new(0, 0, wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!((config.width, config.height), (1, 1));
         assert_eq!((config.internal_width(), config.internal_height()), (1, 1));
+        assert!(config.hardware_ray_queries);
+    }
+
+    #[test]
+    fn hardware_ray_queries_false_omits_experimental_ray_query() {
+        let with = super::required_wgpu_features_with(wgpu::Features::EXPERIMENTAL_RAY_QUERY, true);
+        let without =
+            super::required_wgpu_features_with(wgpu::Features::EXPERIMENTAL_RAY_QUERY, false);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(with.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY));
+        assert!(!without.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY));
+        let disabled = super::required_experimental_features_with(
+            wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+            false,
+        );
+        assert!(!disabled.is_enabled());
+        let config = RendererConfig::new(64, 64, wgpu::TextureFormat::Rgba8Unorm)
+            .with_hardware_ray_queries(false);
+        assert!(!config.hardware_ray_queries);
     }
 }
 
@@ -360,6 +399,13 @@ pub struct RendererConfig {
     /// [`HelioGraphicsConfig::vr_support`](crate::HelioGraphicsConfig::vr_support)
     /// before creating the scene GPU mirror and renderer. Default `false`.
     pub enable_xr: bool,
+    /// Allow hardware ray queries when the device supports them. Default `true`.
+    ///
+    /// Setting this to `false` forces the no-ray-query tier on hardware that
+    /// supports ray queries (for testing or hosts that opt out): graph builds
+    /// treat hardware ray queries as unavailable and [`required_wgpu_features_with`]
+    /// omits `EXPERIMENTAL_RAY_QUERY` when requesting a device.
+    pub hardware_ray_queries: bool,
 }
 
 impl RendererConfig {
@@ -385,6 +431,7 @@ impl RendererConfig {
             motion_blur: Default::default(),
             render_mode: RenderMode::Deferred,
             enable_xr: false,
+            hardware_ray_queries: true,
         }
     }
 
@@ -426,6 +473,12 @@ impl RendererConfig {
 
     pub fn with_perf_overlay_mode(mut self, mode: PerfOverlayMode) -> Self {
         self.perf_overlay_mode = mode;
+        self
+    }
+
+    /// Enable/disable hardware ray queries for graph builds and device creation.
+    pub fn with_hardware_ray_queries(mut self, enabled: bool) -> Self {
+        self.hardware_ray_queries = enabled;
         self
     }
 

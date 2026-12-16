@@ -682,6 +682,13 @@ impl Renderer {
         self.graph.find_pass::<T>()
     }
 
+    pub fn find_pass_matching<T: RenderPass + 'static>(
+        &self,
+        predicate: impl FnMut(&T) -> bool,
+    ) -> Option<&T> {
+        self.graph.find_pass_matching::<T>(predicate)
+    }
+
     /// The CPU payloads the scene's content publishes for the features that
     /// read them ([`helio_core::PayloadContract`]), from the next frame on,
     /// replacing the previous ones: an engine publishes them every frame.
@@ -696,6 +703,15 @@ impl Renderer {
         value: Arc<T>,
     ) {
         self.scene_payloads.insert(contract, value);
+    }
+
+    /// Stop publishing anything under `contract` (a payload whose content is
+    /// gone: what read it leaves the frame).
+    pub fn clear_scene_payload<T: std::any::Any + Send + Sync>(
+        &mut self,
+        contract: &helio_core::PayloadContract<T>,
+    ) {
+        self.scene_payloads.take(contract);
     }
 
     /// How many frames after the last change the graph's picture keeps

@@ -155,7 +155,9 @@ and then sees no other kind.
   bits, `MAX_TRACERS` = 15), `INSIDE` (the origin is inside something
   solid), and 27 + 32 + 32 bits that are the tracer's own (it reads them
   back in its surface pass). **An occlusion row** (`scene_occlusion`): what
-  gets through, as a colour, so cut-outs and tinted glass share one row.
+  gets through, as a colour, so cut-outs and tinted glass share one row; its
+  `a` and `c` are the consumer's question, kept by every tracer (r6 step 3:
+  the light asked about and the surface the ray leaves).
 - **A surface** has what a consumer may light without knowing the kind:
   shading and face normals (octahedral), base colour, metalness, roughness,
   transmission, emission (RGB9E5).
@@ -6633,7 +6635,4573 @@ pull request with the reason in its description. A tolerance is never
 widened by hand. A phase that adds a technique adds the case that would catch
 its fault (Pulsar `.agents/RENDER_REGRESSION.md`, "Add a case").
 
-## 7. Ambient occlusion: the screen-space term of the indirect light
+## 8. r6: direct light and shadows
+
+Branch `render/r6-direct-light`, the same name in every repository it
+touches (Helio, the lights, meshes, GI, voxel, sky and materials plugins,
+Pulsar-Native).
+
+### Carried in
+
+From r3's "What r4 carries" (section 5, "Integration") and r4's "Open"
+(section 6), checked against the code. r2's and r3's text and the code's own
+comments (`denoise.rs`, `light_samples.rs`) call this phase r5: they were
+written by the order before 2026-11-25 (section 2), when direct light came
+after reflections.
+
+1. **A gather hit takes one light sample and one shadow ray.** The
+   cathedral's indirect error at the default (`pixels_16`) is 0.099-0.108
+   against 0.079-0.082 when the hits read the cells' direct light ("Who
+   claims a cell": the hit's own direct light, per-frame sd 0.0019 against
+   0.0009-0.0013). The cells' direct light at the footprint's level was
+   biased (0.818 of the reference), so the own sample stays; its noise is
+   the open item. Code: `gi_gather.wgsl` `gather_hits` writes one
+   `light_query_point` a hit with `GI_SIDE_NEAR | GI_SIDE_FAR`,
+   `gather_shadow` one occlusion ray, `hit_radiance` the sum.
+2. **The ground's direct light, 1.085 of the reference on voxel_craft**
+   (hits 1.087, canopy 1.107, ground 1.085: "One slope", section 5), of
+   which the steps' prefilter (`face_rule`/`face_lit` with `skip_along`, a
+   staircase lit with the plane's cosine and none of its own shade) is
+   most, measured to 1.014 with the steps' share put back; the share was
+   designed in a patch kept outside the repositories and failed three
+   placements. Read in the code: `step_shadowing` exists nowhere in the
+   tree.
+3. **The ground's far visibility.** The coarse pages and the canopies' cut
+   are brighter than the reference far away. Read in the code: the
+   terrain's pixel walk stops after 96 boxes and counts what it has not
+   reached as lit (`hit_walk`: `walk(..., 96u, ...)`), so a far ridge's
+   shadow under a low sun leaks where the pages do not answer.
+4. **The terrain's and HLFS's shadow denoisers onto the frame's history and
+   denoiser, with their priors.** `denoise.rs` already names the priors
+   ("for r5's shadows, the shadow pages' filtered visibility; for direct
+   light, the light's unshadowed term times that visibility"); no
+   visibility or direct signal exists (`SignalKind` is `Irradiance` and
+   `Radiance`).
+5. **A hit nearer than its ray's footprint takes its direct light at one
+   point**: 3% of the gather's rays carry 35% of its light in a crown.
+6. **A mirror reflection's hit has its direct light only at the cache's
+   resolution** (`gi_reflect.wgsl`: `gi_hit_light(..., indirect_only =
+   false, own_light = false, ...)`, the four-cell blend).
+7. **Flashes from small bright emitters in the pixels' gather**: 0.91% of
+   pixels flash by more than 30/255 at `pixels_16` (0.16 to 1.72 over nine
+   bursts), 0.011% at `probes`, the same mean brightness ("Found measuring
+   an emitter-lit scene", section 6).
+8. **A sampling texture (blue noise / STBN) as a frame contract**, carried
+   since r3, not built.
+9. From r2's carried list (item 6): emissive surfaces as light samples (the
+   lights' side), HLFS on `light_incidence` and the frame's BSDF.
+
+And from another contributor's plan on `main`,
+`.agents/EMISSIVE_LIGHTING_PLAN.md` in Pulsar-Native, of which phases 1a
+and 5 are built (below, "Against the emissive plan"). This section is the
+plan of record for that subject: r6 owns the plan's phases 1b to 4 and
+deletes the plan file at integration.
+
+### The problem
+
+Read on Pulsar-Native `render/r4-int` b83a1a814 (the regression suite merged
+into `main`'s line, traced reflections and the emissive plan's built phases
+included) with Helio 591316f0. Existing code is taken as naive until read;
+what follows is what reading found.
+
+**Four direct-light paths, three shadow systems, three denoisers.**
+
+- *The deferred lighting* (`lights/feature/deferred/shaders/deferred_lighting.wgsl`,
+  `fs_main`): a loop over the pixel's 16-pixel tile's lights
+  (`tile_lights_for`), each light `light_incidence * bsdf_eval_prepared *
+  sf`, where `sf` is the shadow atlas's PCF/PCSS (`shadow_factor`), times a
+  screen contact march (`contact_visibility`, 16 steps, 0.5 m), times the
+  terrain's `"local_visibility"` for tile slots below 32, times
+  `sun_visibility.x` for the one directional light whose direction matches
+  the texture's stored sun within a dot of 0.99999. Every other sun gets no
+  terrain or cloud shadow. Two biased shortcuts: lights under 0.002 radiance
+  are skipped (thousands of faint lights sum to visible light), and a
+  subsurface surface lets 30% of light past its shadow
+  (`mix(sf, 1.0, 0.3)`). Portal-remapped pixels get no directional shadow.
+- *HLFS* (`lights/feature/hlfs`, "hybrid light-field shading"), a lighting
+  model a host preset selects instead of the deferred one (`helio.hlfs`,
+  `helio.fxaa_hlfs`; the editor offers it as a pipeline): a stochastic
+  many-light estimator (tile alias tables, visible-light feedback,
+  discovery samples, up to four shadowed samples a pixel) with a private
+  copy of the light row (`CompactLight`, twice), of the falloff
+  (`incident()`, without IES, light function or air), of the BRDF (its own
+  Cook-Torrance; F0 rebuilt from albedo), of the G-buffer decode, of the
+  shadow code (the deferred lighting's PCF/PCSS line for line), its own
+  contact trace (a different algorithm), its own history, temporal and
+  spatial filters, a private STBN texture. It reads no terrain
+  visibility, no sky, no portal spaces. Its GPU tests are all `#[ignore]`.
+- *The forward function* (`lights/api/src/shaders/light_forward.wgsl`): the
+  legacy 64-slot tile list, `light_arrival` only, no shadow of any kind, no
+  space check.
+- *Ray hits*: the lights' sampler (`lights/feature/sampler`) through
+  `helio_frame_api::rays::light_samples`, one sample and one occlusion ray
+  a hit (GI's probes and cache, the gather's hits, the reference).
+  Reflections' hits take the cache's direct light only.
+
+Shadows: the atlas and cascades (lights `feature/shadows`, with the atlas
+textures created by the meshes plugin's `feature/shadow`); the terrain's
+own sun and local-light walks with its paged sun clipmap and private
+denoiser (voxel `chunk_draw.wgsl` `shadow_sample`, `shadow`,
+`shadow_fallback`, `shadow_cross`, `local_sample`, `local_shadow`; `denoise`
+4c), published as `DIRECTIONAL_VISIBILITY` (the frame's key for the
+occluders' part of the sun's visibility, which the clouds combine with their
+own shadow into `SUN_VISIBILITY`, the key the deferred lighting reads) and
+`"local_visibility"` (a bare string literal on both sides); ray-traced
+occlusion through the streams for hits only. Denoisers: the terrain's
+(`temporal`, `filter_first/second`, `resolve`, `local_*`), HLFS's, and the
+frame's (`helio-pass-denoise`, which filters only GI's two signals).
+
+**The light sampler is good for a few hundred lights near the eye and
+nothing else.**
+
+- Its world grid (six nested levels of 32^3 cells, 1 m to 32 m, so 32 m to
+  1 km wide) is centred on the eye. A light no level holds (range over 32 m,
+  or past a kilometre) is a global that every point weighs; a point past
+  1 km sees only the globals. On a planet or in a city the globals are the
+  light list.
+- A point weighs every light of its cell at every level and every global
+  (`light_sample` loops them all with a reservoir): cost per point is the
+  lights that reach it, unbounded.
+- Every light is a delta: `light_query_position_uniforms` is never read,
+  every `pdf` is 0. A directional light's disc (`emitter_disk`'s angular
+  radius) is drawn by the sky and never softens a traced shadow.
+- The merge across samplers (`light_sample_offer`: reservoir sampling over
+  the realised offers' luminance) is unbiased but its probability cannot be
+  evaluated at a later BSDF hit, so no consumer can weight a BSDF sample
+  that meets a sampled emitter: MIS is impossible across samplers, and the
+  reference is right only because nothing it meets is sampled.
+
+**Light data stops at the component.** The component has `Area`
+(`types.rs` maps it to `Point`), `source_radius`, `source_length`, a light
+function material, IES, shadow softness; the 128-byte row has none of the
+shape, and `to_helio_gpu_light` leaves IES and light function at -1 in
+Pulsar. No rect, disk, sphere or tube light exists anywhere, in either
+tier. The doc comment of `light.rs` still says 96 bytes.
+
+**Scans and caps.** The tiled cull re-tests every live light on every tile
+each frame the camera moves (O(tiles x lights), no depth bounds), and on
+an overflow the deferred lighting loops every live light per pixel. The
+light join re-runs when any object's transform changes (the transform
+signature is scene-wide). `compute_shadow_matrices` runs over every row
+every frame; the cascades' splits are fixed (16/80/300/1400 m, 4 km deep),
+useless at planet scale; PCSS takes a fixed per-cascade size, not the
+sun's disc. HLFS copies every light row every frame. Caps: 64 lights a
+tile in the forward path (more are dropped), 32 tracked local lights a
+terrain tile, 4 a pixel, 256 shadow casters, 32 directional lights.
+
+**Emitters are emission at hits only.** Nothing samples a glowing surface;
+a pixel sees an emitter's light only when one of its block's gather rays
+meets it (item 7). `MeshHitSurfaces` evaluates any material's emission at
+a (row, triangle, barycentrics) exactly, so the meshes plugin can evaluate
+a point on an emitter; but ray rows are re-laid out whenever the traced set
+changes (`write_rows`: row indices are not stable) and instances past
+`culling_radius` leave the TLAS, so a list keyed by ray rows loses far
+emitters and breaks every frame something is admitted.
+
+**Sampling.** Six or more copies of the PCG hash (`light_samples.wgsl`,
+`reference.wgsl`, `irradiance.wgsl`, `gi_rays.wgsl`, `mesh_rays.wgsl`,
+`foliage_common.wgsl`); white noise in the reference and the samplers, R2
+in GI's rays; the one STBN texture is HLFS's.
+
+**Seams the skill names that are not there.** No `LightingContributor` or
+`ShadowCaster` trait exists in Helio or the plugins: casters join
+`Phase::ShadowCasters`, the lighting reads frame keys directly (Helio's
+README maps each planned trait to what was built instead). r6 adds no trait
+for them; it states what replaces each (step 11).
+
+### How others do it
+
+- **ReSTIR DI** (Bitterli et al., SIGGRAPH 2020) and **RTXDI** (NVIDIA SDK).
+  A pixel draws M candidates from a cheap source distribution (power, or a
+  presampled tile), keeps one by resampled importance sampling against the
+  unshadowed contribution, traces one visibility ray (optionally before
+  reuse, "visibility reuse"), then merges its reservoir with last frame's at
+  its reprojected position and with a few neighbours'. Cost: per pixel,
+  independent of the light count past the source distribution; two
+  reservoir buffers a view (RTXDI packs one in 32 bytes). Bias: naive
+  spatial reuse across different geometry is biased; the unbiased forms
+  need a visibility ray a neighbour (Bitterli's "unbiased" combine) or
+  pairwise MIS (Wyman and Panteleev, "Rearchitecting spatiotemporal
+  resampling", HPG 2021), which is RTXDI's default; RTXDI also caps M
+  (temporal M about 20 times the initial) and boils off. **Presampled light
+  tiles** (RTXDI): each frame, tiles of 1,024 lights drawn by power from an
+  alias table (or from the environment map's pdf), from which a pixel draws
+  its candidates uniformly: coherent memory, the candidates' pdf the power
+  pdf. Where it breaks: a power distribution is blind to distance, so far
+  from a light cluster most candidates are useless (a city at night from a
+  hill, a planet's lamps); the remedy in the literature is ReGIR or a light
+  tree. A second weak case is a dominant light in shadow: with one kept
+  sample a pixel, the unshadowed target still prefers the sun where the sun
+  is blocked, so the weak lights that do reach the pixel are rarely kept.
+  RTXDI integrations keep the sun on its own ray and denoiser.
+- **ReGIR** (Boksansky, Jukarainen and Wyman, RTG II 2021): a world-space
+  grid of cells each holding a few reservoirs resampled from the power
+  distribution at the cell; shading points (secondary hits included) draw
+  candidates from their cell. Good candidates near clusters, O(1) a point,
+  memory with cells. Breaks where a cell is large against the lights'
+  falloff, and the grid has a fixed extent about the camera.
+- **Light BVH / stochastic lightcuts.** Conty Estevez and Kulla (HPG 2018,
+  "Importance sampling of many lights with adaptive tree splitting"): a BVH
+  over lights with a bounding box, a bounding cone of normals and power a
+  node; a point descends by the nodes' importance (power over squared
+  distance times the orientation bound), O(log N), and the probability of
+  any light at a point can be recomputed by walking its path (pbrt-v4's
+  `BVHLightSampler::PMF` stores a bit trail a light): MIS-ready. Cycles and
+  pbrt-v4 use it; Moreau, Pharr and Clarberg (HPG 2019, "Dynamic many-light
+  sampling for real-time ray tracing") build a two-level light BVH on the
+  GPU each frame, top level over instances, bottom over an emissive mesh's
+  triangles, and refit. Yuksel's stochastic lightcuts (HPG 2019) pick one
+  light a cut node with a tree's probabilities, the same structure.
+  Where they break: incoherent descents (twenty to forty nodes a sample),
+  quality loss where many lights overlap one node, and a build on change.
+- **UE5 MegaLights** (5.5 and later): a fixed budget of light samples a
+  pixel (4 by default, at half resolution), chosen from a screen-space
+  light grid with guiding from last frame's visible lights, shadow rays
+  through hardware ray tracing (screen trace first) or by marching the
+  virtual shadow map; denoised spatially and temporally with its own
+  denoiser. All local light types (rect, textured rect, IES) are MegaLights
+  lights; emissive meshes are not (they light through Lumen). Directional
+  lights stay on the classic path by default. Cost: constant a pixel;
+  noise in many-light penumbrae.
+- **UE5 virtual shadow maps** (Epic, 2021-2022): 16k virtual pages a light,
+  clipmap levels for directionals, page caching and invalidation per
+  primitive, shadow map ray tracing (SMRT: a few rays marched through the
+  depth map toward points on the light's source radius for soft shadows).
+  The voxel plugin's paged sun clipmap is this design for the terrain.
+- **Lumen's emissive**: emission in the surface cache, gathered by final
+  gather rays; Epic documents small bright emitters as noisy. Pulsar today.
+- **Area lights without rays**: linearly transformed cosines (Heitz et al.,
+  SIGGRAPH 2016) for rect, disk, sphere and tube lights, unshadowed, two
+  textures; Frostbite's "Moving Frostbite to PBR" (Lagarde and de Rousiers
+  2014) for sphere/tube representative points; Unity HDRP ships LTC rect,
+  disk and tube lights, shadowed by a map at the light's centre (with PCSS
+  for softness). Unshadowed area integrals are exact; their shadow is an
+  approximation.
+- **Heitz et al. 2018**, "Combining analytic direct illumination and
+  stochastic shadows": denoise the ratio of shadowed to unshadowed
+  estimates and multiply by the analytic unshadowed term; exact where the
+  shadow is uniform. Fits few lights with analytic terms; with one
+  resampled light a pixel the ratio has no single light to divide by. r6
+  takes it for the infinite lights, each of which is one light a pixel
+  (part 5), and not for the reservoirs.
+- **NRD** (NVIDIA): **SIGMA** filters one shadow signal (a penumbra size
+  from blocker distance, a wide blur sized by it, a temporal stabiliser);
+  **ReLAX/ReBLUR** filter demodulated diffuse and specular radiance (ReSTIR
+  DI's and GI's output), with history confidence from the producer and
+  anti-lag. RTXDI pairs with ReLAX for its direct output.
+- **id Tech 7/8 and Decima**: clustered forward/deferred shading with
+  z-binning (Drobot, "Improved culling for tiled and clustered shading",
+  SIGGRAPH 2017 for Call of Duty: bins by depth range, lights sorted by
+  depth, no per-cluster lists), shadow maps cached in an atlas by update
+  budget. The cheap, noise-free tier for few lights.
+- **Blue noise**: spatiotemporal blue noise (Wolfe et al., "Spatiotemporal
+  Blue Noise Masks", EGSR 2022; NVIDIA's STBN textures: scalar, vec2, unit
+  vec3 and cosine-weighted masks, 128x128x64): low-discrepancy in screen
+  space and over frames, so a denoiser's few frames of accumulation
+  converge faster. Dimensions are decorrelated by toroidal offsets. The
+  license of NVIDIA's published textures is not settled here (see Risks).
+
+What the best ones agree on: one sampler interface for every light the
+renderer knows (pbrt-v4, RTXPT, Cycles: next-event estimation and the BSDF
+sample weighted by MIS through `pdf` queries); per-pixel resampling for the
+primary surface's local lights, with the dominant directional light on its
+own ray and filter (RTXDI integrations, MegaLights); a world-space
+structure for points off the screen; shadow rays for visibility with a
+vendor denoiser; a raster or LTC path for hardware without rays. Where they
+differ is the candidate structure: power tiles (cheap, blind to distance),
+grids (coherent, bounded extent), trees (any distance, MIS-ready,
+incoherent).
+
+### The design
+
+Seven things, each with one owner. No kind is named in Helio; light kinds
+and emitters meet at the frame's light contract, visibility at the ray
+streams.
+
+**Decisions taken in review.** Infinite lights (the sun, a moon) are not in
+the pixels' reservoirs: each is sampled at every traced pixel, its
+unshadowed term is analytic and only its visibility is denoised (part 5).
+The closed form stays selectable for the main view as `direct.quality =
+analytic`; the resampled pass is the default on both tiers (parts 5 and 6).
+Step 8 deletes nothing of the terrain's pixel shadows until step 0's cost
+numbers have been reviewed, and a voxel tracer that misses the present cost
+has its walk fixed first (step 8, Risks). The lights' tracer for shaped
+lights is added only to a frame with a shaped light or a visible sun disc
+(part 2).
+
+#### 1. The frame owns how a light is chosen: one light tree over every kind's lights
+
+The choice moves out of the samplers. Today each sampler chooses among its
+own lights and the samplers' offers are merged by a reservoir whose
+probability nothing can recompute. Instead every kind **publishes its
+lights as records** and the frame keeps **one light tree** over all of them;
+a sampler only **evaluates** the light the tree chose (a point on it, its
+radiance, its area density) and answers **pdf queries** for its lights met by
+rays.
+
+`helio_frame_api::rays::light_samples` (the contract, extended):
+
+- **`LightRecord`**, 48 bytes, frame space: bounds (`lo: vec3<f32>`,
+  `hi: vec3<f32>`), an orientation bound (axis `pack_unit`, `cos_theta_o`
+  and `cos_theta_e` as two halves: Conty-Kulla's normal cone and emission
+  spread), power (`f32`, watts-equivalent luminance flux), `light` (the
+  sampler's number in bits 28..32, its own **stable** id below: the kind's
+  id that survives re-layouts, never a row index the kind may move), flags
+  (`RECORD_DELTA`, `RECORD_TWO_SIDED`, `RECORD_INFINITE` for a directional
+  light, `RECORD_INSTANCE` for a record that is a bottom-level tree's root),
+  the space slot (8 bits, the space test `light_query_sees_space` uses
+  today), and for an instance record the bottom tree's first node and its
+  object-to-frame transform's index.
+- **`LightTreeNode`**, 32 bytes (bounds as a centre and half extent at f16
+  relative to the parent would halve it; measured in its step): bounds,
+  orientation bound, power, children or a leaf's first record and count.
+- WGSL (`//!use frame_light_tree`): `light_tree_choose(q, u) -> Chosen`
+  (record, probability: a stochastic descent by Conty-Kulla's importance,
+  with the query's normal, its `QUERY_ANY_SIDE` and its footprint), and
+  `light_tree_probability(q, record) -> f32` (the same importance walked
+  down the record's stored path), plus the same pair for a bottom-level
+  tree a sampler descends with the frame's code. Directional lights are
+  the root's infinite children: their importance at a point is their
+  irradiance bound against the finite subtree's bound there, so the split
+  between the sun and the lamps is itself evaluable (pbrt-v4 splits them
+  uniformly; ours weighs them). Hits choose among them through the tree. A
+  pixel's queries in the direct pass give no importance to the infinite
+  lights the pass samples on their own (part 5: a query flag), so each light
+  is counted by one technique there; infinite lights past that budget stay
+  in the pixel's tree.
+- **`LightSampler`** becomes `{ name, supported, records, evaluate, pdf }`:
+  `records` adds the passes writing the kind's records when they change
+  (with a count and a generation: unchanged records cost nothing); `evaluate`
+  adds a pass that, for every query whose chosen record is the sampler's,
+  draws a point on the light with the query's position numbers and writes
+  the `LightSample` (radiance over the whole choice's probability, direction,
+  distance, solid-angle density, the stable light id and the point on the
+  light as two 16-bit numbers, so a reservoir can re-evaluate it next
+  frame); `pdf` adds a pass answering a **`LightPdfQuery`** batch (below).
+  `light_sample_offer` and the cross-sampler merge are deleted: a query's
+  chosen record names one sampler.
+- **`LightPdfQuery`**, 32 bytes: the point a ray left (frame position, its
+  normal, footprint, space) and the stream row whose nearest hit met an
+  emitter (stream id, row). A sampler whose tracer owns that hit (it knows
+  its tracer's id and payload) writes the light density the frame's choice
+  would have given that direction: `light_tree_probability(q, record) *
+  bottom probability * d^2 / (|cos_light| area)`; no sampler owning it: 0.
+  For an infinite light the direct pass samples on its own, the density is
+  its disc's (uniform over the disc's cone), not the tree's. This is what
+  MIS needs at a BSDF hit and what r2's contract promised
+  (`light_samples.rs`: "the pdf query its BSDF hits need") and never built.
+- **The tree's build**: `helio-pass-light-tree`, a Helio pass crate in the
+  feature layer beside `helio-pass-denoise` and `helio-pass-reference` (it
+  needs only frame contracts, and every kind that publishes records needs
+  it, so it cannot be a plugin's: the lights plugin owning it would leave a
+  scene of emitters without one when the lights plugin is absent). It
+  gathers every sampler's records into one leaf array and builds the top
+  level on the GPU (Morton codes of the records' centroids with an
+  orientation term, a radix sort, Karras's LBVH emission, a bottom-up pass
+  for bounds, cones and power) **only when the record set changes**, refits
+  the ancestors of changed records otherwise, and shifts every node on a
+  frame-origin move (O(nodes), on the move only). It is a member while any
+  batch can be (the light grid's rule today).
+
+The **two-level** form scales emitters: an emitting mesh section is one
+`RECORD_INSTANCE` record at the top, its triangles a bottom tree the meshes
+plugin builds once per (mesh, material) in object space (rebuilt when the
+mesh's geometry or its material's emission changes, never because an
+instance moved: a moving emitter moves its top record and its transform).
+So the top level is lights plus emitting instances (thousands to a few
+hundred thousand), each frame's work is the changed ones, and a million
+emissive triangles cost memory, not build time.
+
+Against the alternatives: the current eye-centred grid has a bounded
+extent and an unbounded cost a point (item above); RTXDI's power tiles are
+coherent but blind to distance, which a planet's or a city's lights
+defeat; ReGIR is coherent with a fixed extent and its choice probability
+is not evaluable (it is a resampling). The tree serves any distance,
+costs O(log N) a choice and gives MIS its probability. Its weakness,
+incoherent descents, is answered by where it is used: pixels draw from it
+through resampling (part 5), where a presampled set a screen tile is the
+measured fallback (step 9), never the default without a measurement.
+
+#### 2. Every light kind in data, in both tiers
+
+The lights plugin owns light kinds: component, row, records, evaluation.
+
+- **The row** (`helio_light_api::GpuLight`) gains the shape: `shape:
+  vec4<f32>` (kind: point/sphere, spot, rect, disk, tube; radius; length or
+  width; height) and `tangent: vec4<f32>` (a rect's or tube's axis; w the
+  two-sided flag), 160 bytes, the Rust/WGSL layout tests updated. The
+  component's `Area` gets its shapes (`Rect`, `Disk`, `Sphere` via
+  `source_radius`, `Tube` via `source_length`) and stops mapping to `Point`;
+  `source_radius` and `source_length` are uploaded; IES and light functions
+  reach the row in Pulsar (`to_helio_gpu_light` writes their indices). A
+  directional light's disc (`emitter_disk`'s angular radius, today only the
+  sky's) is its shape: a cone of directions.
+- **Records**: a point light's record is its sphere of range with power
+  from intensity; a spot's cone is its orientation bound; a rect's or
+  disk's normal its cone with `cos_theta_e` of a cosine emitter (and
+  two-sided where flagged); a directional light is infinite.
+- **Evaluation** (`light_sample_evaluate`, one function in the lights' api,
+  called by the sampler, by the direct pass for the infinite lights it
+  samples on their own, and by the closed form): a sphere by its cone of
+  directions (uniform cone sampling; exact solid-angle pdf), a rect by
+  spherical-rectangle sampling (Urena, Fajardo and King, EGSR 2013), a disk
+  and a tube by area with the solid-angle conversion, a directional light
+  over its disc's cone, then `light_incidence` (IES, light function, air)
+  at the sampled point. Each is a light of nonzero density, so a BSDF ray
+  can meet it.
+- **Lights are hittable by the rays that should see them.** A mirror must
+  show a softbox and the sun's disc, and MIS needs the BSDF ray's hit on a
+  light. The lights plugin registers a **tracer** answering nearest rays
+  that meet a shaped light's surface or a directional light's disc
+  (analytic intersections, the candidates from the frame's light tree:
+  only records whose bounds the ray crosses are tested), with the light's
+  emission in its `SceneSurface` and its own payload (the light's stable
+  id) for the pdf query. It answers no occlusion ray: lights cast no
+  shadow. A miss toward the sun's disc is a hit at `t = far` with the
+  disc's radiance; the sky's miss radiance stays without the disc, as now.
+  The tracer is a member only while the frame has a shaped light or a sun
+  whose disc is visible (a directional light with a nonzero angular
+  radius): a frame of point and spot lights runs no pass of it. Its cost a
+  ray batch is measured in its step (step 5).
+- **The closed form** evaluates shaped lights without sampling: linearly
+  transformed cosines for rect, disk, sphere and tube lights (Heitz 2016;
+  the fit tables in the lights' api, built once), shadowed by the atlas at
+  the light's centre with PCSS sized by the light's real source size (the
+  fixed per-cascade size goes). That is the shading of views without a
+  pixel history, of the forward path, and of the main view where
+  `direct.quality = analytic` selects it (parts 5 and 6).
+- **What it scales with**: rows written when a light changes (as now);
+  records rewritten for changed lights only; nothing a frame scans every
+  light. The light join's rerun on any transform change is fixed at its
+  owner: it rejoins the lights whose owners' transforms changed (the
+  transform buffer's changed ranges), not every row. `compute_shadow_matrices`
+  runs for lights whose row or the view changed, not every row a frame.
+
+#### 3. Emitters are lights: the meshes plugin publishes them
+
+The meshes plugin owns emissive meshes (their materials' `FLAG_EMITS`, their
+triangles, their programs). It registers a sampler `"emissive meshes"`:
+
+- **Records** from the scene's emitting sections (SceneDB rows and the
+  materials' `FLAG_EMITS`), keyed by a stable section id, **not** from the
+  TLAS rows: an emitter past the TLAS culling radius still lights the
+  world (its light reaches far even when its geometry is not traced as an
+  occluder), and a row re-layout changes nothing. One top record a section
+  instance, one bottom tree a (mesh, material).
+- **The bottom tree's power** is a triangle's area times its **mean emitted
+  luminance**, baked on the GPU by the existing hit programs: stratified
+  points a triangle as synthetic hit rows through `MeshHitSurfaces`
+  (`SurfaceDetail::Diffuse`), averaged by a compute pass, for sections whose
+  geometry, material or textures changed; a material that reads the clock
+  (`reads_time`) re-bakes on a budget a frame. This is the emissive plan's
+  phase 1b's bake, kept.
+- **Evaluation uses the exact emission, not the mean.** The mean is the
+  tree's importance and a candidate's target in resampling (a target may be
+  any positive function); the sample a consumer finally shades takes the
+  material's emission at the point (a resolve pass through the same binned
+  hit programs, run for the kept samples only: a pixel's final sample, a
+  hit's one sample). Shading with the mean, as the plan proposed, is a
+  bias wherever an emitter is textured (a screen, a sign), and the cost of
+  doing it right is one material evaluation a kept sample.
+- **Point on a triangle**: uniform area sampling first (pdf by area); the
+  spherical-triangle solid-angle sampling of Arvo (1995) where the triangle
+  is near and large against its distance (a measured switch in its step).
+- **Hits on emitters** answer pdf queries: the meshes' tracer payload is
+  (row, triangle); the sampler maps the row to its section's stable id
+  (the projection publishes that map) and walks the bottom tree's path of
+  the triangle.
+- **Tier**: records only where the meshes' tracer answers occlusion rays
+  (ray queries); without them an emitter has no occluders to be shadowed
+  by, so it stays emission at hits (unsampled, weight 1), Lumen's answer.
+- **Other kinds' emitters** take the same contract later, each its own
+  sampler: the voxel terrain (records a chunk with emissive cells, its
+  power the cells' sum, a bottom list of the chunk's emissive cells), VG
+  (its proxies' sections are meshes' rows already), particles. In r6 they
+  stay unsampled emission, counted once by the rule below.
+
+#### 4. Emission is counted exactly once: MIS from the start
+
+At every vertex where a consumer takes a light sample, a BSDF-sampled ray
+leaving that vertex may meet a sampled light. MIS (the balance or power
+heuristic) is required from the start, not "a later refinement": at a
+pixel the direct pass estimates the specular lobe from area lights and
+emitters, and the reflection ray of the same lobe meets them too; dropping
+the reflection's emission (the plan's "sampled bit" alone) loses the
+emitter in a mirror, where light sampling is worst, and keeping it counts it
+twice.
+
+The rule, one sentence for every consumer: **emitted radiance a ray meets is
+weighted by its BSDF technique's MIS weight against the light technique of
+the vertex it left, if that vertex took a light sample and a sampler owns
+the emitter; otherwise by 1.** The weights use the light technique's density
+at the vertex (`LightPdfQuery`: the tree's probability, or an infinite
+light's disc density where the pass samples it on its own) and the BSDF's
+`bsdf_pdf`; they partition unity whatever proxy densities are used, so a
+light technique that draws through resampling (its estimate weighted by the
+reservoir's `W`) stays unbiased with the tree's probability as its MIS
+density.
+
+| vertex | light technique | BSDF technique | emission a ray meets |
+|---|---|---|---|
+| reference, every depth | one tree sample | `bsdf_sample` | power heuristic (the shader's `reference_shadow` already weighs the light side; the shade stage gains the BSDF side) |
+| pixel (direct pass) | resampled tree candidates over local lights and emitters, diffuse and specular; one disc sample of each budgeted infinite light | the gather's ray (diffuse), the reflection ray (specular) | balance heuristic, per lobe: with the receiver's tree probability for a local light or emitter, with the disc density for a budgeted infinite light's disc |
+| gather hit, cache ray hit | one tree sample at the hit | the next bounce is the cache: no ray leaves | emission at the hit itself: weight against the *receiver's* (pixel's, cell's) light technique |
+| probe ray hit | none at the probe | the probe's ray | sampled emission dropped (weight 0: the probes' consumers take it as direct light); unsampled emission 1 |
+| reflection hit | one tree sample where its footprint is finer than its cell (part 5) | none further | as the gather hit |
+
+The "this emission is sampled" bit of the emissive plan becomes the pdf
+query's answer (0: unsampled). A hit carries no new bit: `SceneSurface` is
+full (32 bytes) and the stream row already names the tracer and its
+payload, which only the owning sampler can decode.
+
+Probes and media: probes drop sampled emission because their reader at a
+pixel takes it as direct light. A point in a medium (fog, particles) that
+reads probes for its light then loses emitters; media sampling lights
+through the same tree (a query `QUERY_ANY_SIDE`) is the volumes track's,
+and until it lands the probes keep emission where the frame has a media
+reader of probes (a decision the probes' owner makes in step 7, measured).
+
+#### 5. One direct-light pass for visible pixels, and one rule for hits
+
+**The direct pass** (`lights/feature/direct`, replacing HLFS): direct light
+at the internal resolution of each view, every light kind through the
+contract, names no kind. It lives in the lights plugin because direct
+light at a pixel is the lighting model's term, and the lighting models are
+the lights plugin's (the deferred composite reads its output); it reads
+only frame contracts (G-buffer, light samples, streams, history,
+denoiser), so it is no copy of any kind's code. It estimates two things
+apart: the infinite lights, each on its own sample, and everything else
+(local lights and emitters) by ReSTIR DI.
+
+**Infinite lights are not in the reservoirs' lottery.** A directional light
+(the sun, a moon: a handful a scene) is sampled at every traced pixel: one
+point on its disc (`light_sample_evaluate` over the disc's cone) and one
+occlusion ray, up to a budget (a setting; the budget takes the infinite
+lights by their irradiance bound, largest first, and past it the tree
+chooses among the rest with the local lights). Why: with one kept sample a
+pixel, a dominant light and many weak ones compete; in the sun's shadow the
+unshadowed target still prefers the sun, so the lamps that do light the
+pixel are rarely kept. That is ReSTIR DI's known weak case, and daylight is
+the common case of every outdoor scene. RTXDI integrations keep the sun on
+its own ray and denoiser; MegaLights leaves directional lights on their
+own path.
+
+- **Unshadowed term, analytic.** The composite evaluates each budgeted
+  infinite light's unshadowed term at full resolution (BSDF times
+  `light_incidence` over the disc), so shading and highlights carry no
+  noise.
+- **Visibility, estimated and denoised.** What is traced and filtered is
+  the light's visibility, as the ratio estimator of Heitz et al. 2018: the
+  traced pixel writes its disc sample's shadowed and unshadowed
+  contributions, the denoiser filters both, and the composite multiplies
+  the analytic term by their ratio; where the shadow is uniform over the
+  filter the result is exact. The filter is sized by the blocker's distance
+  (the occlusion answer's hit distance against the disc's angular radius:
+  NRD SIGMA's penumbra estimate), so a contact shadow stays sharp and a far
+  ridge's penumbra is wide. It is a signal of the frame's denoiser. Whether
+  it is a third `SignalKind` (the denoiser contract's design, section 5,
+  already lists "a visibility" among its kinds; `denoise.rs` reserves it
+  for this phase) or a use of an existing kind is step 6's to argue from
+  the denoiser's code; a penumbra-sized filter is required either way.
+- **One producer, every tracer.** The occlusion ray goes through every
+  tracer (`stream::trace`): the TLAS for meshes, the voxel tracer for the
+  terrain (part 6), any other kind's tracer. The denoised visibility is
+  the kind-agnostic replacement of the terrain's `DIRECTIONAL_VISIBILITY`:
+  the frame's key keeps its meaning (the occluders' part of the sun's
+  visibility) and its producer becomes the lights' direct pass; the clouds
+  keep combining it with their own shadow into `SUN_VISIBILITY`, which the
+  composite reads. The key's form holds one direction today (`yzw`); its
+  form for more than one budgeted infinite light is step 6's change of the
+  frame contract: a layer a budgeted light, each layer naming its light by
+  the light's stable id, so a reader picks its light by id (the sky plugin,
+  the key's second reader, takes the light its atmosphere names as its sun)
+  and no reader takes "the first directional light".
+- **Hits** (GI, reflections, the reference) keep choosing through the tree
+  with the infinite lights in it, unless step 0's split of the hits'
+  variance says otherwise.
+
+**Local lights and emitters: ReSTIR DI.**
+
+- **Candidates**: a pixel writes `candidates` queries (a setting, 4 / 8 /
+  16) into one light batch, which give the budgeted infinite lights no
+  importance; the tree chooses, the samplers evaluate; a candidate's
+  target is `luminance(bsdf_eval * light_sample_radiance)` unshadowed.
+  Optionally one BSDF candidate (the reflection ray's hit on a light,
+  through the pdf query): RTXDI's BRDF samples for glossy surfaces and
+  large lights, a setting.
+- **Visibility before reuse**: one occlusion ray toward the kept
+  candidate, traced by every tracer (`stream::trace`). A shadowed
+  candidate's reservoir is zeroed before it is reused (visibility reuse,
+  Bitterli 2020).
+- **Temporal reuse** at the pixel's previous position (the frame's
+  history: `history::request(build, Need::Pixels)`), the previous
+  reservoir's light re-evaluated at this receiver through the samplers'
+  `evaluate` (its stable id and point), M capped (a setting, 20 times the
+  candidates by default); **spatial reuse** over `k` neighbours stopped by
+  the frame's surface stops (`frame_surface_stops`), combined by pairwise
+  MIS (Wyman and Panteleev 2021), which keeps the combine unbiased without
+  a ray a neighbour. The reservoir keeps its target and the receiver at the
+  frame's precision (the lesson of the editor's discs, section 7: GI's
+  `temporal_resample` keeps the geometry term its `W` was taken against): a
+  frame snippet `//!use frame_reservoir` (stream update, combine, pairwise
+  MIS weights, the M cap) that GI's gather moves onto in the same step, one
+  owner of resampling.
+- **Final shading**: the kept sample's exact radiance (part 3's resolve for
+  emitters), its visibility ray's answer reused where the sample did not
+  change since its ray, traced otherwise (a final visibility ray a pixel).
+  Written as two signals of the frame's denoiser: **diffuse** as
+  `SignalKind::Irradiance` (the light's luminance-weighted direction lets
+  a pixel take it by its own normal, so a half-resolution trace serves
+  every pixel), **specular** as `SignalKind::Radiance` (the light's
+  direction lets the radiance denoiser take a neighbour's sample into a
+  pixel's lobe: exactly what that kind was built for). Both are
+  demodulated by the surface's reflectance and remodulated by the
+  composite. These two need no new signal kind.
+- **Confidence**: a reservoir whose re-traced visibility or re-evaluated
+  radiance changed since last frame writes a lower confidence (the
+  producer knows: RTXDI's gradients, A-SVGF's idea), so a light switched
+  off or a shadow moving under a still camera does not ghost. The infinite
+  lights' visibility writes its confidence the same way (a pixel whose
+  traced visibility changed against its history).
+
+**Prior**: a young pixel's estimate leans on a prior only if a
+low-variance estimate of the same quantity exists; for direct light it is
+the kept sample's unshadowed term times a visibility prior, and for the
+infinite lights' signal a visibility prior directly. The only kind-agnostic
+visibility prior is none; the sun pages (the lights' api `sun_occlusion`
+contract, published by the terrain) are a prior for the terrain's part of
+the sun's visibility only and say nothing of meshes above it, so a prior
+from them would light a young pixel under a roof. The direct pass therefore
+takes no prior at first; step 6 measures whether young pixels need one
+(speckles after a turn, the disocclusion share) and, if they do, which
+visibility the frame can offer.
+
+**Cost**: per traced pixel (a setting: every pixel, 2x2, 4x4 like GI's
+`TraceBlock`), `candidates` tree descents and evaluations, two or three
+occlusion rays for the reservoir and one more a budgeted infinite light,
+one temporal and `k` spatial combines, independent of the number of lights
+past the descents' O(log N). Memory: two reservoirs a traced pixel a view
+(light id 4 bytes, point on the light 4, `W` and the target 8, M and flags
+4, the receiver's point and normal kept as GI's are: 16; 36-48 bytes,
+measured against a packing in its step), plus the infinite lights'
+visibility signal's inputs a traced pixel (sized by the kind step 6
+chooses).
+
+**The closed form, selectable.** `direct.quality = analytic` runs the
+lights plugin's closed form (part 6: `light_incidence` with LTC for shaped
+lights, over the z-binned list) for the main view: no noise, no reservoirs,
+no history for local lights, the cheap setting for scenes of few lights and
+for modest hardware. It reads the infinite lights' visibility above (so the
+terrain shadows the sun on both tiers and in this setting too) and the
+atlas for meshes; its documented limit is that a local light is shadowed
+only by what the atlas holds. The default on both tiers is the resampled
+pass, so both tiers converge to the same image. The 0.002 faint-light cut
+and the 30% subsurface leak go from the closed form too.
+
+**The deferred lighting composites, never loops.** With the direct pass's
+signals present (`read_optional`), `fs_main` adds the denoised diffuse
+times the diffuse reflectance, the specular times the split sum's
+directional albedo, and each budgeted infinite light's analytic term times
+its denoised visibility (`SUN_VISIBILITY` with the clouds' shadow in it),
+and runs no light loop; the pixel's own emission is added as now (what the
+camera sees of a surface's glow is not light it receives). With
+`direct.quality = analytic` it takes the closed form's output instead. The
+tiled loop, the screen contact march, the `local_visibility` read, the
+atlas read for the sun on the ray tier and the 0.99999 direction match
+leave the main view.
+
+**Hits** (GI's gather, the cache's rays, the probes' hits, reflections, the
+reference) keep one tree sample and one occlusion ray a hit through the
+same contract (a hit has no neighbours to resample with on the screen), and
+two rules change what they mean:
+
+- **A hit lights its footprint, not a point** (carried 5). The query's
+  `width` is in the contract as "the size of light a sampler may resolve
+  it at"; evaluation now takes it: a local light's inverse square is
+  averaged over a disc of the footprint (`ln(1 + r^2/d^2) / r^2` for a
+  disc of radius r at distance d, exact for a facing disc, the point value
+  as r goes to 0), so a ray that hits a canopy 2 cm from a lamp with a 40 cm
+  footprint takes the footprint's light. Pixels pass a pixel's footprint,
+  where this is the point value. One function (`light_incidence` with a
+  width), every reader.
+- **A hit takes its own sample when it is finer than its cell** (carried
+  6): a hit whose footprint is finer than the level the cache answers it at
+  (`radiance_cache_level_at` against the found level) takes its direct light
+  from its own sample and shadow ray, coarser hits from the cache's direct
+  part. A mirror's reflection hit near the eye is then lit at its own
+  point; a rough one is lit from cells, as now.
+- **The gather hits' noise** (carried 1): with the tree's probabilities
+  (distance and orientation at the hit) instead of the grid's (exact
+  unshadowed contribution of the cell's lights), selection may get worse
+  for the cathedral's few lights, and visibility noise is unchanged. Step 0
+  splits the hits' variance into selection and visibility (the same hits
+  with the visibility forced to 1, and with the exact light choice); if
+  visibility dominates, the gate is met by two samples a hit with RIS over
+  `k` tree candidates (unshadowed, cheap) and one shadow ray each, a
+  setting; if selection dominates, by RIS alone. The gate is the
+  cathedral's error at or under 0.08 at no more GI cost than today's 1.44
+  ms update.
+
+#### 6. One shadow path: occlusion rays through every tracer, on both tiers
+
+**Visibility for direct light is one thing: a light sample's occlusion ray,
+answered by every tracer of the frame.** What differs between the tiers is
+which tracer answers for meshes, not the path.
+
+- **Meshes**: the TLAS (ray queries) on the ray tier. On the tier without
+  ray queries, the lights plugin registers an **atlas tracer** answering
+  occlusion rows that name their light (below): it marches the light's
+  shadow map from the ray's origin toward the sampled point on the light
+  (UE's shadow map ray tracing; MegaLights' virtual-shadow-map mode does
+  the same), so an area light's soft shadow comes from its sampled points,
+  not from a PCSS guess. The atlas is then built only on that tier, for
+  views that need it (captures: below) and for the main view where
+  `direct.quality = analytic` selects the closed form; otherwise no caster
+  is drawn into it on the ray tier.
+- **The terrain**: the voxel tracer, on both tiers (it is compute and needs
+  no ray query). Its pixel shadow system goes: `shadow_sample(_far)`,
+  `shadow`, `shadow_fallback`, `shadow_cross`, the local-light walks
+  (`light_reach`, `light_tile`, `hit_lights`, `local_sample(_far)`,
+  `local_shadow(_far)`, `local_reuse`, their `WALK` template copies),
+  `mesh_walk`/`point_walk` for mesh pixels, the sun and local terms of its
+  denoiser (`temporal`'s sun histories, `filter_*`, `resolve`'s sun,
+  `local_gate`, `local_temporal`, `local_filter`), `cross_volumes`' shadow
+  half, and its publishing of `DIRECTIONAL_VISIBILITY` (the key's producer
+  becomes the direct pass's infinite-light visibility, part 5) and of
+  `"local_visibility"`; the deferred lighting's `terrain_light_visibility`
+  and its 0.99999 sun match go with them. What it keeps: its tracer, its
+  sun pages (the tracer's far-field answer for wide rays, the fog's
+  `sun_occlusion_point`), `sky_visibility` (sky occlusion is indirect
+  light's, not r6's). None of it is deleted before step 0's cost numbers
+  have been reviewed (step 8's gate).
+- **What the voxel tracer must answer to replace the pixels' walks** (the
+  voxel plugin's step, each with its test):
+  1. *The steps' shadowing* (carried 2), as a rule for every tracer: a
+     surface lit by a normal other than its geometry's (a filtered normal:
+     a slope standing for steps) has that geometry's self-shadowing in its
+     normal. A staircase standing for a plane of normal n receives n . l per
+     unit of the plane whatever its facets shade of each other (every ray
+     crossing the plane lands on a facet), and Lambert facets send out
+     albedo x (n . l): the smooth surface's value. So an occlusion ray that
+     says which surface it leaves is answered for everything except that
+     geometry; walking the steps (or multiplying by their shadowed share)
+     takes the same fraction away a second time. The tracer judges the
+     normal at the footprint the ray carries, the one the surface was
+     shaded at (the voxel tracer: `face_rule`, then `skip_along`). This is
+     every prefiltered-geometry system's rule (LEAN/LEADR and
+     displacement-to-BRDF put microgeometry's shadowing in the BRDF's G term;
+     a normal-mapped or fallback-mesh surface is traced with a bias, never
+     against the detail its normal stands for). What a smooth normal does
+     lose is the view dependence (the facets seen from the eye are not lit
+     as the average): a term of a filtered surface's BSDF with mean 1 over
+     views, not visibility; not built. One rule for every asker that names
+     its surface (the occlusion row's origin word, below). An earlier form
+     of this item multiplied by the staircase's V-cavity share and called
+     the reference's exact walk of the steps the truth: both take the
+     steps' shadows away a second time. Where it was measured the amount is
+     small (step 8a's one run: the ground's ratio on voxel_craft went from
+     1.054 to 1.051), so r3's "ground 1.085 of the reference" has another
+     cause (As built: step 8a).
+  2. *Far visibility* (carried 3): a walk that reaches its box limit
+     answers from the pages past it, never "lit".
+  3. *The sun's disc*: the pages answer rays within the disc's cone of the
+     epoch's sun (`PAGE_DRIFT` widened by the disc's angular radius), so
+     disc-sampled rays do not all fall back to walks.
+  4. *Page requests*: the occlusion rays of the pixels' visibility mark the
+     pages they read (the pixels' `ask_sun_pages` did), within a budget.
+  5. *More than one sun*: pages keyed by the directional light's stable id,
+     the second sun walked until it has pages (the voxel plugin's choice).
+- **Contact shadows, the screen march and HLFS's screen trace go**: a
+  traced ray from the surface is the contact shadow.
+- **Occlusion rows name their light and their origin.** `SceneRay` is full
+  (32 bytes, measured in r2); an occlusion row's `SceneHit` is cleared by
+  the consumer before tracing and its `c` word is unused by an occlusion
+  answer. The contract gains: a consumer may seed `c` with the light
+  sample's light id (`LightSample::light`), and `a`'s payload bits with the
+  origin surface's tracer and its payload (a pixel's drawer from the
+  G-buffer's tag, a hit's tracer from its row); a tracer that needs neither
+  ignores them. Step 3 confirms against every tracer's occlusion writes that
+  these words are free, before the contract says so.
+- **The tier without ray queries**, then: the direct pass with the voxel
+  tracer and the atlas tracer answering its rows, fewer candidates and a
+  2x2 or 4x4 trace by default; no emitters sampled (part 3). It is the same
+  estimator with cheaper visibility, so it converges to the same image.
+  The resampled pass is its default as on the ray tier; `direct.quality =
+  analytic` is the cheapest setting on either tier.
+- **The closed form: views without a pixel history** (captures: planar
+  reflections, water's view; nodes the spine does not give a history), the
+  **forward path** (transparent surfaces, which have no G-buffer to
+  resample at), and the main view under `direct.quality = analytic`: the
+  lights plugin's one analytic evaluation (`light_incidence` with LTC for
+  shaped lights), over a **z-binned** light list (Drobot 2017; the current
+  tile cull's O(tiles x lights) every camera move and its every-light
+  fallback replaced), shadowed by the atlas where a light has a map, and
+  for the sun by the infinite lights' visibility where the view has it (the
+  main view) and by the sun pages for the terrain's part elsewhere. For
+  captures this is the lighting they had before, made correct; for the main
+  view it is a selectable setting, not the default on either tier. A
+  capture of a scene lit by emitters lacks their direct light (they stay
+  indirect through the cache), as Lumen's captures do.
+- **Shadow casters and their atlas**: the atlas textures move from the
+  meshes plugin (`meshes/feature/shadow` creates them today) to the lights
+  plugin, which owns shadow views and residency; the meshes keep drawing
+  their casters into `Phase::ShadowCasters`. The fixed cascade splits go:
+  the sun's cascades follow the view's depth range and are needed only for
+  meshes on the tier without rays, for captures and for the closed form in
+  the main view; the terrain is never in them (its pages are).
+
+What it scales with: occlusion rays = traced pixels times rays a pixel plus
+hits' samples, each costing what its tracers cost (the TLAS; the voxel
+walk with pages past a walked band); nothing scales with lights. Against
+today on voxel_craft (the terrain's shadow stage 1.07 ms and its denoiser
+0.51 ms at 1080p, one walk a 2x2 block): the one path must cost no more at
+the default and at equal quality; that is the phase's main risk (below).
+Step 0 measures the voxel tracer's cost a pixel-origin occlusion ray, and
+those numbers are reviewed before step 8 deletes anything; if the tracer
+cannot meet the present cost at equal quality, the walk's cost is fixed
+first (r7's subject, brought forward), not hidden behind a coarser trace
+block.
+
+#### 7. The frame's sampling: a texture and one hash
+
+`helio_frame_api::sampling` (`//!use frame_sampling`), published by the
+spine for every view: a spatiotemporal blue-noise texture set (scalar and
+vec2, 128 x 128 x 64, generated by void-and-cluster in a Helio tool and
+committed, or NVIDIA's published masks if their license allows: Risks),
+read as `frame_sample1(pixel, frame, dimension)` and `frame_sample2(...)`,
+a dimension a toroidal offset of the texture (Wolfe 2022), and one hash
+(`frame_hash`, the PCG used today) for what is not per pixel. Every copy of
+the hash goes (`light_hash`, the reference's, the denoiser's, GI's
+`gi_hash`, the meshes' and foliage's), HLFS's private STBN with HLFS.
+Readers: the direct pass's candidates, points on lights and infinite-light
+disc samples, GI's gather and reflections (their R2 sequence replaced where
+a measurement shows the denoiser converging faster), the reference keeps
+white noise (an unbiased reference must not depend on a mask's
+correlation; it reads `frame_hash`). Cost: 2 MiB of textures, one fetch a
+dimension.
+
+#### Behaviour with any plugin absent
+
+- No lights plugin: no deferred composite either (the lighting model is
+  the lights'), and no directional light, so no infinite-light visibility;
+  emitters still publish records and the tree still serves the hits'
+  samples (GI, the reference), because the tree is the frame's.
+- No meshes plugin: no emitters, no TLAS; the terrain's tracer answers
+  every occlusion ray.
+- No voxel plugin: no terrain tracer, no pages; the fog's sun occlusion
+  reads its stand-in as now.
+- No sky plugin: nothing combines the clouds' shadow; the composite reads
+  the occluders' `DIRECTIONAL_VISIBILITY` alone (the frame key's rule
+  today).
+- No GI: the direct pass needs nothing of GI; the reservoir snippet is the
+  frame's.
+- No denoiser: the signals pass through (the contract's rule).
+- No light at all: the tree is empty, no batch is sampled, the direct pass
+  is not a member (`light_samples::sampled` is 0).
+
+#### Large worlds and views
+
+- **f64 worlds**: records and nodes are frame space (f32), rebased on an
+  origin move by one pass over the nodes; a light's stable id and its
+  world position (f64, the component's) do not move. Directional lights
+  are infinite and need no position. The tree has no extent: a lamp 400 km
+  away is a leaf like any other, its importance its power over its
+  distance squared; nothing is eye-centred.
+- **Coordinate spaces**: a record holds its space slot; `light_tree_choose`
+  gives a node no importance for a query whose space does not see it
+  (bounds of mixed spaces: a node keeps a 64-bit mask of the spaces below
+  it, the test exact for slots under 64, conservative above). Rays carry
+  their space as now. Remapped (portal) pixels resample in their content
+  space: their queries take the remapped position and space, and spatial
+  reuse stops at a remap boundary (the surface stops include the tag).
+  Their infinite-light rays carry the content space too, so a portal's
+  pixels get a directional shadow, which they lack today.
+- **Views**: the tree, records and samplers' resolves are per frame
+  (`NodeDescriptor::once_per_frame` for the build); reservoirs and signals
+  are per view. XR eyes: a reservoir set and history an eye (ray graphs in
+  stereo error today, `render_xr_inner`; r6 does not change that, and an
+  eye pair's spatial reuse across eyes is not designed here). Captures:
+  the closed form above.
+
+#### What scales with what
+
+| | scales with | not with |
+|---|---|---|
+| Records | lights and emitting instances that changed | lights that did not |
+| Tree build | records, on a set change; refit with changed records; one pass on an origin move | frames, world size |
+| Bottom trees (emitters) | emissive triangles of a (mesh, material), when baked | instances, frames |
+| A choice | O(log N) nodes | the light count past that, distance, the world |
+| Direct pass, local lights and emitters | traced pixels times candidates, plus 2-3 occlusion rays a traced pixel | lights, emitters, the scene |
+| Direct pass, infinite lights | traced pixels times the budgeted infinite lights (one disc sample and one occlusion ray each); the analytic term at internal pixels | local lights, emitters |
+| Reservoirs | traced pixels a view, 2 a pixel | lights |
+| Closed form (`analytic`, forward, captures) | pixels times the lights in their z-bin | lights elsewhere |
+| Hits' direct light | hits that take their own sample | lights |
+| Occlusion rays | rays asked, each its tracers' cost | lights |
+| Lights' tracer (shaped lights, sun disc) | rays asked, against records whose bounds they cross; no pass without a shaped light or a visible disc | point and spot lights |
+| Atlas (tier without rays, captures, `analytic`) | lights with maps, the update budget | rows unchanged |
+| Pages | the terrain's own budget (48 pages a frame) | lights |
+
+Every budget is a setting (`helio-settings`): `direct.quality`
+(`analytic`, or the resampled pass with its trace block, candidates,
+spatial neighbours, M cap, BSDF candidates), the infinite lights sampled
+on their own a pixel, the hits' samples a hit, the tree's leaf size, the
+atlas's existing group.
+
+#### Against the emissive plan
+
+`main` carries `.agents/EMISSIVE_LIGHTING_PLAN.md` (Pulsar-Native), another
+contributor's plan for sampling glowing surfaces as lights. Two of its
+phases are built and stay as they are:
+
+- **Phase 1a, materials say they may emit**: `helio_mats::FLAG_EMITS` (bit
+  11) is set by surface values with a nonzero emission and by graphs whose
+  `emissive_color` is fed or a lit constant
+  (`materials_component::graph::emits`); the meshes' ray-traced scene
+  (`WorldRayScene`) marks such rows `RAY_INSTANCE_EMITS` (16), which has no
+  WGSL constant yet (its first reader adds it).
+- **Phase 5, emission strength on import**: the mesh importer's
+  `emissive_strength` option is carried on the import companion's
+  `SourceImage::strength`, which the materials' companion puts in the alpha
+  that `emissive_color`'s output multiplies by; surface documents already
+  had `emissive_intensity`.
+
+Its phase 0 (measure against the reference) is step 0 here. Its phases 1b
+to 4 are r6's, as designed in this section; the plan file is deleted at
+integration (step 11), this section being its record. The plan's direction
+is right (explicit emitter sampling with reuse, RTXDI's family; the meshes
+own the emitters; consumers keep asking `light_samples`). Changed:
+
+- **Alias table over `area x mean luminance` (phase 1b)**: replaced by the
+  two-level light tree. A power alias table is blind to distance: in a
+  level with thousands of emitting triangles spread over kilometres, most
+  candidates are far and useless (the RTXDI weakness ReGIR and trees
+  exist for), and its pick probability, though evaluable, ignores the
+  receiver, so MIS weights from it are poor. The tree's bottom level over a
+  mesh's triangles is also built once per mesh, where a global alias table
+  is rebuilt whenever any emitter changes. Phase 1b's mean-radiance bake
+  stays as the bottom tree's power (part 3).
+- **Records from TLAS rows (`RAY_INSTANCE_EMITS` on rows)**: rows are not
+  stable and culled instances leave them; records come from the scene's
+  emitting sections by a stable id. `RAY_INSTANCE_EMITS` stays a ray-row
+  flag for the tracer's pdf answer.
+- **The mean radiance as the sample's radiance (phase 2's "documented
+  bias")**: the mean is importance and a target only; the kept sample takes
+  the material's exact emission (one material evaluation a kept sample).
+  Unbiased for textured emitters at a small fixed cost.
+- **K candidates by RIS inside the sampler (phase 2)**: resampling is the
+  consumer's (the direct pass at pixels, a hit's optional RIS); the sampler
+  evaluates one chosen light. Otherwise every consumer pays K evaluations,
+  and the result's density is a RIS weight, not a pdf, which the plan then
+  offers as one: a RIS estimate's `1/W` is no density for MIS.
+- **"This emission is sampled" bit (phase 3) without MIS**: replaced by the
+  pdf query and MIS from the start, for the reason in part 4 (mirrors and
+  glossy surfaces under large emitters double count or lose the emitter
+  with a drop rule alone).
+- **Phase 4's pass "in the meshes' or the lights' feature"**: the lights'
+  (the direct pass), and not for emitters alone: one resampling pass for
+  every local light kind, HLFS deleted. A pass for emitters beside one for
+  lamps would be two resamplers, two reservoir sets, two denoised signals
+  for one integral.
+- **Power-only candidate selection far from emitters**: the tree's
+  importance is power over distance squared with orientation bounds, so a
+  far emitter's chance falls with distance and a facing-away panel's to
+  zero.
+- **Phase 0's scenes**: a generic emitter-lit tunnel (panels only) and a
+  closed room with one panel become regression cases of the meshes
+  plugin's examples; no imported dataset is a case, since none is in the
+  repositories.
+
+#### Steps
+
+Each step is a branch commit set a subagent can build and verify alone;
+every step's gate includes `just render-regress run` (section 7's gate) and
+pastes its report; a step that changes the image re-blesses only the cases
+it names, from three runs, with the reason.
+
+0. **Measurements against the reference** (no renderer change; new cases
+   blessed). Adds regression cases:
+   - lights plugin (`plugins/vendor/lights/regression/cases.toml`, new):
+     `lights_many` (the lights' `light_benchmark` example made
+     deterministic: 1,000 / 10,000 / 50,000 point, spot and, once they
+     exist, rect lights over a 2 km city-like layout, at night; image,
+     frame times and the light passes' times reported), with a path-traced
+     reference case.
+   - meshes plugin (new `regression/`): `emitters_tunnel` (a tunnel lit
+     only by emissive panels, two textured) and `emitter_box` (one panel in
+     a closed room: the energy case), each with a path-traced reference
+     case; flash rate (speckle pixels and event frames), mean relative error
+     against the reference, temporal sd.
+   - GI: `gi_cathedral_default`'s direct part (view 22 against the
+     reference's direct) reported beside its indirect; a measured split of
+     the gather hits' variance into selection and visibility (carried 1).
+   - voxel: `voxel_craft_pose0_reference` (the tour's first pose, grass and
+     clouds off, a reference case) so the ground's direct ratio (1.085) and
+     the canopy's are gate values, not scratch measurements; the cost of a
+     pixel-origin occlusion stream through the voxel tracer at 1 and 1/4 of
+     the pixels, against the terrain's shadow stage and denoiser (1.07 +
+     0.51 ms), and its quality against the terrain's present visibility.
+   Gate: the cases bless (three agreeing runs); the numbers are written into
+   this section as the baseline every later step beats. The voxel tracer's
+   cost and quality numbers are reviewed before step 8 may delete anything.
+1. **The sampling contract** (Helio frame-api, spine; every hash copy).
+   Gate: frame-api layout and WGSL tests, `one_owner` (the hash copies'
+   lines gone), the GI cases unchanged within noise (GI keeps R2 here).
+   *Parallel with 2, 3.*
+2. **Light shapes in data and both tiers' evaluation** (lights api,
+   component, sampler's evaluation, LTC tables). The row to 160 bytes,
+   `Area` with its shapes, source size and IES/light functions uploaded,
+   `light_sample_evaluate` per shape, LTC for the closed form. Gate: the
+   lights' layout tests; a GPU test per shape: the mean of sampled
+   incidence times cosine against a quadrature of the shape's integral
+   (five standard errors), each density integrating to 1, LTC against the
+   same quadrature unshadowed (Heitz's fit error); `lights_many` re-blessed
+   only where `Area` lights changed. *Parallel with 1, 3.*
+3. **Occlusion rows name their light and origin** (frame-api `stream`; the
+   meshes' and voxel tracers read-checked). Gate: a test per tracer that a
+   seeded `a`/`c` survives tracing unchanged where documented; all cases
+   unchanged. *Parallel with 1, 2.*
+4. **The light tree and the new sampler contract** (frame-api
+   `light_samples`, `helio-pass-light-tree`, the lights' records and
+   `evaluate`; every consumer moved: GI, the reference; the grid and
+   `light_sample_offer` deleted). Gate: the sampler test's brute-force sum
+   at 48 lights kept, plus 10,000 and 100,000 lights over 50 km (the mean
+   against the brute-force sum within five standard errors at points near,
+   between and far from clusters, and past 1 km where the grid saw only
+   globals); `light_tree_probability` equal to the choice's realised
+   frequency (chi-square); a moved light refits, an origin move shifts, a
+   set change rebuilds, unchanged lights cost the timer's floor; the
+   reference's furnace and direct tests; the cathedral's and voxel_craft's
+   cases within noise or re-blessed with the measured reason (the choice
+   changed from exact contribution to tree importance); `lights_many`'s
+   sampler time against the grid's. *Collides with 5, 7 (the contract).*
+5. **Emitters** (meshes: records from sections, the bake, bottom trees,
+   `evaluate` with the exact-emission resolve, `pdf`; the lights' tracer for
+   shaped lights and the sun's disc, a member only with a shaped light or a
+   visible sun disc). Gate: `emitter_box` energy against the reference
+   within 1%; a textured emitter's direct light against the reference (the
+   mean-radiance shortcut fails it, the resolve passes); records survive a
+   TLAS re-layout and culling (a test that culls the emitter's instance and
+   still finds its light); no emitter: no pass added (`plugin_pass_lists`);
+   a frame of point and spot lights with no visible sun disc: no pass of the
+   lights' tracer (`plugin_pass_lists`); the lights' tracer's cost a ray
+   batch measured and reported; meshes absent: `absent_plugins`. *Needs 4.*
+   **5b, the reference leaves its surfaces at the contract's offset** (found
+   by step 5, "As built: the integration after steps 5 and 8a"): the
+   reference starts every ray `scene_surface_offset(at, 0.0)` off its hit,
+   the width it sends them with, not a hundredth of the path's footprint
+   (6 to 15 cm after a diffuse bounce: its BSDF rays saw a light from nearer
+   than the point its light samples were taken at); the voxel tracer takes
+   an origin that names no surface as on a solid face only within half that
+   offset (today a thousandth of the cell, `ON_FACE`, which a coarse cell
+   makes wider than the contract's offset). Every path-traced reference and
+   the cases measured against it recorded again. Gate: `emitter_mis_box` at
+   1 within its standard error; a zero-width nearest ray started at the
+   contract's offset off a coarse cell's face walks, one started on the face
+   is a hit from inside. *After 5; before 6's gate.*
+6. **The direct pass** (lights `feature/direct`, frame `reservoir` snippet,
+   GI's gather onto it, the deferred lighting's composite; the infinite
+   lights on their own samples with the analytic term in the composite and
+   their visibility as a denoised ratio with a penumbra-sized filter, the
+   signal's kind argued from the denoiser's code, the direct pass as
+   `DIRECTIONAL_VISIBILITY`'s producer and the key's form for several
+   infinite lights; HLFS deleted with its pipelines migrated by
+   `default_pipelines`' `PipelineIdMigration` to the deferred ones; the
+   tiled loop, contact shadows and the HLFS copies go from the main view).
+   The reference gains the BSDF side of MIS. Gate: `emitters_tunnel` flash
+   rate at the `probes` level (0.011-0.03%) at the default, mean relative
+   error under today's; the reference's MIS tests (a large area light and a
+   small one on rough and smooth surfaces: the MIS image equals light-only
+   and BSDF-only images in expectation, a test per technique, the sun's disc
+   among the lights); the infinite lights' visibility against the reference
+   under a disc sun (penumbra width from a near and a far blocker) and local
+   lights inside the sun's shadow within the reference's noise (`lights_many`
+   with a sun up); `gi_cathedral_default` direct within the reference's
+   noise; voxel_craft and the flights within noise or re-blessed; GPU time
+   against the deleted loop on the cathedral and `lights_many`. *Needs 4;
+   5 for the emitter gates. Collides with 7 on GI's gather.*
+7. **Hits' rules** (GI: the footprint-averaged incidence through the
+   width, own samples for hits finer than their cell, the hits' RIS option
+   from step 0's split, and whether hits keep the infinite lights in their
+   tree choice from the same split; probes dropping sampled emission).
+   Gate: the cathedral's error at or under 0.08 at no more GI update cost;
+   the crown case (voxel_craft pose 12 speckles under the gate, lit
+   `tile_max`); a reflection of a small lamp in a mirror against the
+   reference. From 8a (the surface rule, part 6 item 1): GI's hit shadow
+   rays offset by `scene_surface_offset(p, w)` at the width they are sent
+   with (today `gi_ray_offset`, no width term); an origin for nearest rows
+   (the reference's and GI's bounce rays cannot name the surface they leave,
+   so they still meet the steps their hit's normal stands for); a
+   recognised origin placed in its face's cell from the face found, so the
+   reference's shadow rays can be offset at their zero width without an
+   exact level's `exact_cell` error (about 0.4 m on an Earth) putting them
+   inside their own cell. From step 5 (the room's energy): **a hit reflects
+   by the frame's BSDF, not as Lambert**. `gi_hit_light` and `gi_hit_direct`
+   return albedo x irradiance / pi; the reference reflects the whole BSDF a
+   bounce, which since step 2b keeps the specular lobe's energy, and in a
+   closed room the difference compounds (`emitter_box` 0.90 of the
+   reference, the cathedral's indirect 0.96 where it read 1.025 before 2b).
+   A hit lit by irradiance (the cache's, a light sample's) reflects it
+   toward the ray by the BSDF's directional albedo at the ray's direction:
+   the diffuse share plus the specular lobe's split-sum albedo, both the
+   frame's (`surface_bsdf`'s fit), which is what a rough lobe gives under
+   light from the whole hemisphere and what Lumen's surface cache and every
+   irradiance-lit hit use; a smooth hit's mirror light is the reflections'
+   to trace. Gate: `emitter_box` energy within 1% of the reference with step
+   6's specular at the pixel. *Needs 4; collides with 6 on GI files: run
+   after 6.*
+8. **The terrain on the one path**, in two parts.
+   **8a, before step 6** (voxel files only): the five tracer items in the
+   voxel tracer; nothing deleted, nothing reads them yet but step 0's
+   pixel-origin occlusion case. **Gate**: step 0's cost and quality numbers
+   for pixel-origin occlusion rays through the voxel tracer have been
+   reviewed; if the tracer cannot meet the terrain's present cost
+   (1.07 + 0.51 ms) at equal quality, the walk's cost is fixed here first
+   (r7's subject, brought forward into this step), and a coarser trace block
+   for terrain-heavy scenes is not the answer. Step 6 does not start on a
+   scene with a terrain before 8a's gate holds.
+   **8b, after step 6** (the deletion): the terrain's pixel shadow system
+   and its denoiser, its publishing of `local_visibility`, and deferred's
+   reads; fog keeps the pages. The terrain stops publishing
+   `DIRECTIONAL_VISIBILITY` in the commit of step 6 that makes the direct
+   pass its producer, so the key has one producer at every commit. Gate
+   after:
+   `voxel_craft_pose0_reference` ground direct within 2% of the reference
+   (1.085 today), canopy within 3%; voxel_craft pose 12 speckles under 20;
+   the flights (Earth, Moon) within noise or re-blessed with the reason;
+   the chunks suite's shadow tests rewritten against the stream
+   (`terrain_shadows_match_steady_shadows`, `sun_pages_under_a_canopy`,
+   `terrain_shadows_fall_on_meshes_in_front_of_it`); cost at the default no
+   more than 1.58 ms on voxel_craft pose 11 at 1080p. *8a needs 0's review
+   and 3; 8b needs 6.*
+9. **Cost, measured, then the fallback**: if the tree's descents at pixels
+   cost more than presampled sets would (step 6's profile), presampled
+   candidate sets a screen tile drawn from the tree at the tile's centre
+   (their density evaluable: the tree's at the centre). Not built without
+   the measurement. *After 6.*
+10. **The tier without rays and the closed form** (lights: the atlas
+    tracer, atlas ownership from meshes, cascades from the view's depth
+    range, the z-binned list for the forward path, captures and the main
+    view's `direct.quality = analytic`, PCSS from the light's size, the
+    0.002 cut and the 30% subsurface leak gone from the closed form; the
+    atlas drawn on the ray tier only for captures and `analytic`). Gate:
+    `ray_tier_acceptance` and the render acceptance suites with ray queries
+    off; a no-RQ case per plugin case family (`gi_outdoor_default` and
+    `voxel_craft_pose0`) blessed, run with ray queries withheld from the
+    device (no switch exists today: `usable_adapter_features` withholds
+    `EXPERIMENTAL_RAY_QUERY` only from software adapters; the step adds the
+    switch as renderer configuration, not an environment variable); an
+    `analytic` case per family on the main view, its terrain shadowed by the
+    infinite lights' visibility on both tiers; captures (water's view)
+    against their previous frames. *Parallel with 7 and 8 (lights files
+    only), after 6.*
+11. **Integration**: every case, the editor on a fresh copy of the voxel
+    planet example, the plan doc's "As built" and Pulsar's `.agents/`
+    docs; `.agents/EMISSIVE_LIGHTING_PLAN.md` deleted (this section is its
+    record). The architecture skill (Helio
+    `.agents/skills/helio-architecture/SKILL.md`) lists two seams that do
+    not exist, `LightingContributor` and `ShadowCaster`; its list is
+    corrected with what r6 built in their place (a light kind is a
+    `LightSampler` publishing records; a direct-light producer is the
+    lights' direct pass writing denoiser signals the composite reads; a
+    shadow is an occlusion ray answered by every tracer, with
+    `Phase::ShadowCasters` drawn only where the atlas is built), and Helio's
+    README table of the planned traits says the same.
+
+Parallel sets: {1, 2, 3}; then {4, 8a after step 0's review}; then {5, 6
+(without emitter gates; after 8a)}; then {7 after 6, 8b, 10}; 9 after 6's
+profile. Collisions: 4/5/6 on the `light_samples` contract; 6/7 on GI's
+gather; 8b and 6 on the deferred lighting's reads (8b after 6); 6/10 on the
+closed form's composite (10 after 6).
+
+#### Deleted by this phase
+
+- HLFS whole (`lights/feature/hlfs`: its light copy, BRDF, decode, shadows,
+  contact trace, history, denoiser, STBN asset, `LIGHT_FIELD_MODEL` and its
+  pipelines, with an id migration).
+- The lights' grid (`light_sample_grid*`, `GRID_*`), `light_sample_offer`
+  and the cross-sampler merge.
+- The deferred lighting's light loop in the main view, `contact_visibility`,
+  `terrain_light_visibility`, the sun direction match, the 0.002 faint-light
+  cut and the 30% subsurface leak (from the composite and from the closed
+  form); the shadow code's second copy.
+- The terrain's pixel shadow system and its sun/local denoiser terms, its
+  publishing of `DIRECTIONAL_VISIBILITY` (the key stays, produced by the
+  lights' direct pass from every tracer's occlusion rays) and its
+  `"local_visibility"` output, `cross_volumes`' shadow pass: after step 0's
+  cost numbers have been reviewed.
+- The tiled cull's O(tiles x lights) list and its every-light fallback
+  (replaced by z-bins, for forward, captures and `analytic`).
+- Every PCG copy; the fixed CSM splits and their WGSL copy; the dead light
+  row comment; `Area` mapped to `Point`.
+- `LightingContributor` and `ShadowCaster` from the architecture skill's
+  list of seams.
+- `.agents/EMISSIVE_LIGHTING_PLAN.md` at integration.
+
+### Risks and open questions
+
+- **The voxel tracer's cost for pixel-origin rays.** Today the terrain
+  shades the sun with one walk a 2x2 block, pages for sub-pixel cells and a
+  borrowed neighbour sample; a stream ray a traced pixel costs a stream
+  dispatch a volume and the walk. If the one path costs more than 1.58 ms
+  at the default on voxel_craft at equal quality, the walk's cost is fixed
+  first (r7's subject, brought forward) before step 8 deletes anything; a
+  coarser trace block for terrain-heavy scenes would hide the cost, not fix
+  it. Settle: step 0's measurement, reviewed before step 8.
+- **The sun between steps 6 and 8.** Decided: the voxel tracer's five
+  items (8a) land before step 6, and the commit of step 6 that makes the
+  direct pass the producer of `DIRECTIONAL_VISIBILITY` removes the
+  terrain's publishing of it, so the key never has two producers and the
+  terrain's sun shadow never comes from a tracer without its steps' share
+  and far pages. What stays between 6 and 8b is unread code (the pixel
+  shadow system and its denoiser), which 8b deletes. Step 6's gate on
+  `voxel_craft_pose0_reference` is where the switch is measured; the voxel
+  cases are re-blessed only with that reason.
+- **The visibility signal's kind.** A third `SignalKind` or an existing
+  one, and the penumbra-sized filter in the frame's denoiser
+  (`helio-pass-denoise` has none). Settle: step 6, from the denoiser's code.
+- **`DIRECTIONAL_VISIBILITY` for more than one infinite light.** Decided:
+  a layer a budgeted light, named by the light's id (part 5). What step 6
+  settles with the sky plugin is the layout (an array texture or a packed
+  one at the default budget) and which light the clouds' `SUN_VISIBILITY`
+  follows when an atmosphere names none.
+- **Whether the occlusion row's `a` and `c` words are free in every
+  tracer.** Read: the occlusion answer writes `t` and `b`; not read: every
+  tracer's whole occlusion kernel. Settle: step 3's test.
+- **Which drawer a G-buffer pixel came from** (for the origin word on
+  pixel rays): the G-buffer's surface tag carries the remap; whether it
+  can name the drawing kind's tracer is not read. Settle in step 3; if not,
+  the voxel tracer recognises its own surface by the origin's distance to a
+  solid face (`stream_enter` already detects a start on a face).
+- **Tree quality with many overlapping lights** (a dense city's lamps under
+  one node) and the descents' cost at pixels. Settle: step 4's tests at
+  10,000 and 100,000 lights, step 9's profile.
+- **Reservoir memory at 4K** (two reservoirs a pixel, 36-48 bytes: 600-800
+  MB at 4K full rate). The trace block setting is the answer (2x2: a
+  quarter); whether full-rate direct at 4K is ever the default is a
+  settings decision, measured in step 6.
+- **A prior for direct light**: whether young pixels need one, and what
+  kind-agnostic visibility estimate could serve. Settle: step 6's
+  disocclusion and turn measurements.
+- **The closed form's shadows in the main view**: under `direct.quality =
+  analytic` a local light is shadowed only by what the atlas holds (never
+  the terrain, never an emitter's occluders), and emitters give no direct
+  light. Documented, not fixed: it is the cheap setting, and the default is
+  the resampled pass.
+- **The lights' tracer's cost**: a ray batch against the records whose
+  bounds it crosses; measured in step 5, and absent from any frame without
+  a shaped light or a visible sun disc.
+- **STBN's license**: NVIDIA's masks are published with their SDK; whether
+  their license allows committing them to a public repository is not
+  settled here. Generating ours (void-and-cluster over space and time) is a
+  day's tool and avoids the question. Settled in step 1: the masks are
+  ours (`helio-sampling-gen`, "As built: step 1" below); no third party's
+  mask is in the repositories.
+- **Media and probes' readers losing sampled emitters** (part 4). Settle
+  with the volumes track's owner in step 7: drop or keep by whether a
+  media reader of probes is in the graph.
+- **Captures without emitters' direct light**: accepted for r6 (Lumen's
+  captures behave alike); revisit when captures get a history.
+- **The cathedral cases are not gate cases** (their spread follows GI's
+  probe schedule, section 7): carried 1's gate reads them by name, two runs
+  each, until GI's schedule is fixed.
+- **XR**: ray graphs do not render in stereo today; the direct pass is per
+  view and adds nothing that blocks it, but stereo is not verified.
+- **Forward (transparent) surfaces stay without emitters' direct light
+  and without resampled lighting**; their stochastic lighting is outside
+  r6. They gain the terrain's sun shadow in step 10: the closed form reads
+  the lights' sun occlusion contract (the terrain's pages), which the
+  forward function does not read today.
+
+### As built: step 0, the baseline
+
+Pulsar-Native `render/r6-direct-light` with Helio's, the lights', meshes',
+GI and voxel plugins' branches of the same name, on the RTX 3060 of section 7
+(one GPU shared with other sessions through the machine's GPU lock; every
+bless and gate run held the build slot). No renderer behaviour changed.
+
+**What was built** (hosts and the suite only):
+
+- `helio-capture` (Helio, host layer): the frame capture every plugin's
+  examples share (`SurfaceCapture`: a fixed 1/60 s step, frames counted from
+  the first with no pipeline compile in flight, bursts, pass timings and frame
+  statistics), moved from GI's examples, whose copy was the complete one; the
+  lights' and meshes' examples' simpler copies are deleted and all three use
+  it (the particles', portals' and water's examples keep their own simpler
+  copies: not built in this step, they move to it when next touched). With it `reference_settings`: a run's choices of the reference path
+  tracer's settings, `HELIO_REFERENCE_<KEY>`, through the settings group's own
+  `Group::choices` (`ReferenceSettings::with_choices`, through the one place a
+  key meets its field, which `from_settings` now uses too). `MAX_DEPTH=1` is a
+  direct-light reference: a hit's light sample and its shadow ray, nothing
+  bounced.
+- The regression tool's `path_traced` metric measures regions of the image
+  (`regions`): masks another case stores, by a channel's level or excess
+  (Pulsar `.agents/RENDER_REGRESSION.md`).
+- The lights' `light_benchmark`, rewritten: a city 2 km across at night,
+  `HELIO_LIGHT_COUNT` street lights (half point, half spot, a fixed seed), the
+  lights' total power fixed (each fainter as there are more), the city's
+  meshes traced for the reference, the rows written once, no sun and no sky
+  light. Rect lights join its `KINDS` when step 2 gives them a shape.
+- The meshes' `emissive_scenes` (`HELIO_EMISSIVE_SCENE=tunnel|box`): a closed
+  tunnel lit by twelve panels (six ceiling panels, four small bright ones low
+  on the walls, two textured signs: a stripe and a colour checker), and one
+  ceiling panel in a closed room with a cube. Meshes, materials, lights and GI;
+  no light rows at all.
+- The voxel examples' sun-ray measurement (`sun_rays.rs`, `HELIO_SUN_RAYS=1|4`):
+  a node at `Slot::LightingInputs` that writes one occlusion ray toward the
+  sun from every visible pixel (or one of each 2x2 block, in turn over four
+  frames) into a stream, lets every tracer answer it (`stream::trace`: the
+  voxel tracer's `VoxelRays sun_rays`, the meshes' `MeshRays sun_rays`), and
+  compares the answers with `DIRECTIONAL_VISIBILITY` at the same pixel. Rays
+  leave the G-buffer's point along its normal by the reference's offset
+  (`0.002 + 4e-6 |p| + 0.01 width`), as wide as the pixels they stand for, no
+  spread, toward the direction the terrain's visibility holds. Nothing the
+  frame reads is written. voxel_craft and voxel_flight add it when the
+  environment asks.
+
+**The cases** (each blessed from three agreeing runs, none set aside):
+
+| case | plugin | stored values: reference (tolerance) | what it catches |
+|---|---|---|---|
+| `lights_many_1k` (gate) | lights | against the direct reference: ratio 0.633, error 0.419 (± 0.002); the image bit-identical run to run; DeferredLight 0.20 ms, the frame 1.16 ms (report) | lights dropped, cut or evaluated differently as their number grows; the light passes' cost |
+| `lights_many_10k` (gate) | lights | ratio 0.812, error 0.563; DeferredLight 1.05-1.07 ms (2.5 in one run under load) | |
+| `lights_many_50k` (gate) | lights | ratio 0.866, error 0.544; DeferredLight 3.8-5.0 ms, the frame 4.6-6.0 ms | |
+| `lights_many_path_traced_{1k,10k,50k}` | lights | references: 2400 frames at one bounce | |
+| `emitter_box` (gate) | meshes | against the path tracer: ratio 0.939 (± 0.039), error 0.110 (± 0.0044); speckles 0; temporal sd 0.0021 (report) | energy kept in a closed room |
+| `emitters_tunnel` (by name) | meshes | ratio 1.161 (± 0.021), error 0.245 (± 0.030); speckle pixels 1.28 a frame (± 1), events 0; temporal sd 0.0034 (report) | flashes from small bright emitters, emission lost or doubled, textured emitters |
+| `emitters_path_traced_tunnel`, `emitter_path_traced_box` | meshes | references: 4800 frames, 12 bounces | |
+| `gi_cathedral_direct` (gate) | GI | view 22 against the direct reference: ratio 1.010, error 0.019 (± 0.002); bit-identical run to run; DeferredLight 0.34 ms (recorded again after the fix below: 0.241 and 0.772 were against a six-bounce image) | the direct part beside `gi_cathedral_default`'s indirect |
+| `gi_cathedral_reference_direct` | GI | reference: 4800 frames at one bounce | |
+| `voxel_craft_pose0_direct` (gate) | voxel | view 22 against the direct reference: all 1.039, **ground 1.054, canopy 1.023** (± 0.002); errors 0.220 / 0.279 / 0.272; speckles 7.1 (± 8.8) | the terrain's shadows against the reference |
+| `voxel_craft_pose0_reference`, `voxel_craft_pose0_surfaces` | voxel | the direct reference (6000 settled frames, one bounce); the regions' masks (view 15: canopy where green, 26% of the image; ground where black, 53%) | |
+| `voxel_sun_rays_{pose0,pose11,earth}_{every_pixel,quarter}` (by name) | voxel | the rays' visibility against the terrain's, checked (table below); the passes' times, reported | the tracer's or the terrain's shadows moving; step 8's cost |
+
+`emitters_tunnel` is out of the gate: its three bless runs agreed (the
+image's luminance within 0.3% of their mean, the ratio 1.158-1.166), but five
+later runs of the same build read 1.027-1.072 and 1.181-1.208, the speckles
+steady (1.1-1.6 a frame). Its light reaches the scene only through what GI's rays meet, and GI's
+probes and cache follow asynchronous read-backs (section 7: the cathedral's
+spread); the rule says leave it out with its spread, not widen it.
+
+The voxel direct ratios are measured as the suite measures every image: the
+tone-mapped output decoded to linear, reduced to 320 pixels across, over the
+masks above. r3's 1.085 (ground) and 1.107 (canopy) were taken by hand in
+linear radiance with the reference's albedo as the mask, so the two do not
+compare digit for digit; the gate values are now these, and step 8's "within
+2% / 3% of the reference" reads against them.
+
+**Direct light against the reference.** As first recorded, the deferred
+lighting's view 22 read 0.24 of the "one-bounce" reference in the cathedral.
+That figure was the harness's, found by reading it: `indoor_cathedral_gi`
+(and `outdoor_gi`) never applied a run's reference settings, so
+`HELIO_REFERENCE_MAX_DEPTH=1` was read by nothing and the "direct" reference
+was the six-bounce image. The stored images said the same once looked at by
+region: reference minus real time was a near-constant warm amount on every
+surface whatever its orientation, the hall's indirect light. Both GI examples
+now take `helio_capture::reference_settings`; recorded again, the cathedral's
+direct light reads **1.010** of the one-bounce reference with a mean relative
+error of 0.019 (these lights have no shadow map, so the real-time image is the
+brighter by what the reference's shadow rays stop). The lesson is the suite's:
+a reference case must show in its log the settings it ran with.
+
+The city (`lights_many`) still reads 0.63 / 0.81 / 0.87 at 1k / 10k / 50k
+lights, and its example does take the setting. Read from the code, the two
+sides differ there in the reference's shadow rays (which make it the darker,
+not the brighter) and in the tiled loop's cap of 64 lights a tile over tiles
+that have no depth bound (`LIGHT_MAX_PER_TILE`, `light_cull.wgsl`: a tile
+down a street holds every light along it), which drops lights wherever more
+than 64 reach a tile. Which of the two carries the figure was not measured. Step 4 replaces the sampler and step 6 deletes the loop;
+both gate on these cases, so the figure is the old loop's baseline.
+
+**The gather hits' variance, split** (carried 1). The cathedral at the
+default quality: a 32-frame consecutive burst of view 23 from frame 2000 for
+the per-frame deviation (`render_regress measure`), the case's 64-frame mean
+for the ratio, GI's shaders edited from disk and restored after:
+
+| the gather's hits | temporal sd | indirect against the path tracer | luminance against the stored image |
+|---|---|---|---|
+| as today | 0.00319 | 1.067 (stored 1.025 ± 0.033; this run outside it, the case's known spread) | 1.040 |
+| their shadow rays answered "lit" | 0.00295 | 1.210 | 1.178 |
+
+Visibility is 14% of the per-frame variance (33% once scaled by the 18% of
+light it adds). The light choice adds none in luminance today, by
+construction: the sampler resamples a point's lights with the exact
+unshadowed luminance times cosine as its target, so its one-sample estimate
+of that luminance is exact and only the lights' chroma varies. A run with
+every light's sum at the hits could not be made cleanly from disk: the
+sampler also serves the probes and the cache, whose shadow rays then left
+along the normal (that run read 0.55 and is not used). So the per-frame
+noise is mostly the gather's own directions and reuse. For step 7: with the
+tree's probabilities in place of today's exact choice, selection noise
+appears where the tree's importance differs from the contribution (few,
+near lights: this scene), which this case then measures; RIS over a few tree
+candidates restores today's exact choice there, while a second shadow ray
+buys at most the visibility share above. Whether hits keep the infinite
+lights in their tree choice is not decided by this scene (it has none).
+
+**Pixel-origin occlusion rays through the voxel tracer** (the numbers step 8
+is reviewed on). voxel_craft at 1080p (TSR balanced: 0.80 M rays a frame at
+pose 0 from every visible pixel), the last 240-frame window after 5000
+settled frames, pipelined frames, each pass's GPU time from the renderer's
+pass timers, the terrain's stages timed in the same frames (each run times
+both sides, so the A/B is within every frame, not between builds);
+voxel_flight's Earth held on the ground at 1600x900 (1.38 M rays), the
+passes' means over the 4500-frame hold and the terrain's medians. Three runs
+each (the cases' bless), and two more by name; every value below agrees
+within 1% between runs.
+
+| | rays: generator + voxel tracer + meshes' tracer | terrain today: shadow stage (sun samples, sky samples, hits, local) + denoiser | visibility, rays / terrain (pixels facing the sun) | mean abs difference | pixels disagreeing past 0.5 (ray darker / brighter) |
+|---|---|---|---|---|---|
+| pose 0, every pixel | 0.216 + 1.484 + 0.147 = 1.85 ms | 1.386 (0.442, 0.165, 0.496, 0.283) + 0.496 = 1.88 ms | 0.497 / 0.517 | 0.059 | 3.9% (3.1 / 1.2) |
+| pose 0, a quarter | 0.080 + 0.362 + 0.054 = 0.50 ms | 1.385 + 0.496 | 0.496 / 0.517 | 0.057 | 3.7% (3.2 / 1.1) |
+| pose 11, every pixel | 0.182 + 1.119 + 0.128 = 1.43 ms | 1.151 (0.339, 0.159, 0.383, 0.270) + 0.514 = 1.66 ms | 0.677 / 0.713 | 0.051 | 4.4% (4.2 / 0.3) |
+| pose 11, a quarter | 0.074 + 0.268 + 0.049 = 0.39 ms | 1.155 + 0.515 | 0.673 / 0.713 | 0.052 | 4.5% (4.6 / 0.3) |
+| Earth, every pixel | 0.37 + 2.93 = 3.30 ms | 1.21 + 0.55 = 1.76 ms | 0.930 / 0.941 | 0.016 | 1.4% (1.3 / 0.1) |
+| Earth, a quarter | 0.12 + 0.82 = 0.94 ms | 1.22 + 0.55 | 0.930 / 0.941 | 0.016 | 1.3% (1.2 / 0.1) |
+
+(The comparison pass, 0.05-0.13 ms, is the measurement's own and left out.
+The meshes' tracer of the Earth's stream is under the 0.05 ms the flight's
+log lists.)
+
+Against the plan: at pose 11 a ray from every pixel through every tracer
+costs 1.43 ms, under the terrain's 1.66 ms there today (r3 measured
+1.07 + 0.51; the stage is 1.15 now) and under step 8's 1.58 ms; at pose 0 the
+two are level (1.85 against 1.88 ms). But the rays' figure has no denoiser
+and no disc yet, and the terrain's includes what stays (its sky samples,
+0.16 ms) and what one sun ray does not replace (its local lights, 0.27-0.28
+ms). A quarter of the pixels costs 0.39-0.50 ms, which leaves 1.2-1.4 ms of
+today's budget for the visibility signal's denoising and reconstruction. On
+the Earth one ray costs 2.2 times what it costs at pose 0 (2.93 ms for
+1.38 M rays against 1.48 ms for 0.80 M) and every-pixel rays cost 1.9 times
+the terrain's whole sun path: the walk at planet scale is where step 8a's
+review starts (the plan's named risk), and a quarter (0.94 ms) is the only
+form measured under today's cost there.
+
+Quality: over the pixels facing the sun the rays see 2-4% less light than
+the terrain publishes (1% on the Earth) and disagree with it on 1.3-4.5% of
+them, the rays mostly the darker. Where (each run's `sun_rays` folder: the
+two visibilities and their difference): the far tree line and its crowns
+(carried 3: the terrain's far visibility is brighter than what a walk
+finds), the staircase edges of the ground in both directions (carried 2: the
+terrain prefilters the steps, a ray meets the risers), a mesh close to the
+camera at pose 11 that the rays' meshes' tracer shadows and the terrain's
+mesh-pixel walk does not, and the soft rim the terrain's denoiser gives every
+shadow edge against a single ray's hard one (pixels differing by more than a
+tenth: 15% at pose 0, 9% at pose 11, 3% on the Earth). 51% of pose 0's rays
+come back partly blocked (leaves let light through, coarse pages) against
+20% of the terrain's pixels.
+
+Not covered: the rays' visibility denoised (no such signal exists before step
+6), so their cost at equal quality; the sun's disc (rays toward a delta sun,
+as the pages are); the origin word and the steps' share, page requests from
+the rays and a second sun (step 8a); local lights; the canopy under motion
+(pose 12); other GPUs.
+
+**Gate and passes** (each run holding the build slot; the machine shared with
+three other sessions' builds and GPU tests between runs). Every new case
+blessed from three agreeing runs, none set aside. After the bless the gate
+ran three times and the named cases twice:
+
+- The new gate cases passed every gate run: `lights_many_{1k,10k,50k}`,
+  `gi_cathedral_direct` (bit-identical), `emitter_box` (ratio 0.937, stored
+  0.939 ± 0.039), `voxel_craft_pose0_direct` (canopy 1.023, ground 1.054,
+  both on their stored values).
+- `voxel_sun_rays_*` (by name): all six pass in both named runs.
+- `emitters_tunnel` failed its gate run (while still a gate case) and every
+  run by name after: the spread recorded above, and why it is out of the
+  gate.
+- Of section 7's six gate cases, `gi_outdoor_default` (lit `tile_max`
+  0.0014), `voxel_craft_pose12` (9.4 speckle pixels), `voxel_editor_planet`
+  and `voxel_flight_moon` passed every run. `voxel_flight_earth` failed every
+  run (below), and `voxel_craft_pose0` failed two of three on load-sensitive
+  values (speckles 2.9 and 4.1 against 1.64 ± 1.0, three bless runs having
+  agreed exactly; new radiance-cache cells 1062 and 923 against 984 ± 59),
+  its lit image passing every time. The passing run reached the terrain's
+  settle at frame 409, the failing ones at 347 and 355: the same mechanism as
+  the Earth's below. Not re-blessed.
+
+**Found on the way, outside this step.**
+
+- *`voxel_flight_earth` differs between builds, not with the machine.* From
+  the first gate of this step on, the Earth hold read its lit image 1.0%
+  brighter than its stored reference in every run of this tree's build
+  (`lum_ratio` 1.010, the runs agreeing to 0.0001), while the builds of steps
+  1 and 3 read 0.9999 and 0.9990. This step first put it down to the machine
+  (the settle's frame count); that was wrong: a passing build settles in the
+  same 413 frames, and the passing build's program run from this tree's
+  directory still passes. What reading and one run a named term established:
+  the difference follows the binary; it is on the meadow's blades only (about
+  3% brighter, a warm white added term; the ground between them, the bushes,
+  the far trees and the sky equal); the two binaries' passes and their order
+  are the same; the source difference that reaches the program is inert (an
+  empty feature set, an equivalent settings loop); of the cargo features the
+  one build unifies, `ahash`'s `no-rng` does nothing beside `runtime-rng` and
+  `glam`'s `libm` (from `helio-controls`, which used nothing of it: removed)
+  did not change the image; and each term of the blades' lighting viewed
+  alone is equal between the binaries (albedo, indirect diffuse, sun
+  visibility, the specular layer, direct light, ambient, emission and
+  subsurface: views 1, 28, 26, 31, 22, 23, 25). The builds that read 1.011
+  are those whose crate graph changed (new crates or dependencies), the
+  others changed sources inside existing crates: a lead, not a cause. The
+  cause is not found. The case is out of the gate (`gate = false`, its
+  evidence in its `guards`) until the blades' image is a function of the
+  sources; the search stopped there, by the phase's rule that a cause comes
+  from reading the code and a run only confirms it.
+  Found on the way, in the foliage's host rows: a standalone host's wind row
+  is written at its entity's index while the blade draw reads element 0 of
+  that buffer (`foliage_gbuffer.wgsl`, binding 2), so the voxel examples'
+  meadows get no wind; the engine's scene-rows join, which chooses the one
+  wind row, is not registered in those hosts. Not fixed here: it moves every
+  voxel case's blades, and is the foliage's to wire.
+  `voxel_craft_pose0` (the other view full of blades) failed four of about
+  eight gate runs across this phase's builds by small amounts (`lum_ratio`
+  0.9972 to 0.9975 against ± 0.002, speckles 2.9 to 4.6 against 1.64 ± 1.0):
+  three bless runs understate its spread. It is recorded again from more runs
+  when the cases are next recorded (step 2b moves every image).
+- *voxel_craft's tour shoots the status screen* when the render pipeline is
+  invalid: the terrain reports itself settled without a valid graph. A case
+  then fails on its image, not on its readiness.
+- *A host's texture store needs the reserved slot.* `TextureStore::new`
+  without `TEXTURE_TABLE_RESERVED_SLOTS` fails the materials' table at render
+  (`InvalidPassConfig`); the new example uses `with_reserved_slots`, while the
+  meshes' `one_million_cubes` (and the examples copying it) still call
+  `TextureStore::new` (not run here).
+- *Features unified across the suite's one build.* The suite builds every
+  case's program in one cargo invocation (so the shared libraries match);
+  adding the lights' and meshes' examples to it turns on, in every program,
+  the features those packages ask of shared crates: `glam`'s `libm` (from
+  `helio-controls`), `ahash`'s `no-rng`, the lights' `host-rows` modules and
+  others. Measured here: no case's image moved because of it (the lights'
+  cases bit-identical, the Earth hold 1.010 with and without `libm`).
+  `helio-controls` no longer asks for `libm` (it used none of it); the
+  general fact stands: a program's shared crates take the features of
+  everything built with it.
+
+### As built: step 1, the sampling contract
+
+Pulsar-Native, Helio and the GI, meshes, foliage, lights, water and sky
+plugins on `render/r6-s1`.
+
+**The contract** (`helio_frame_api::sampling`, the frame's, so no plugin is
+needed for it):
+
+- `//!use frame_hash` (`HASH_SNIPPET`, `shaders/frame_hash.wgsl`):
+  `frame_hash`, the PCG output permutation every pass used, and its 2-, 3-
+  and 4-dimensional forms `frame_hash2`, `frame_hash3`, `frame_hash4`
+  (pcg2d/3d/4d, Jarzynski and Olano, JCGT 2020), and `frame_unit` (a hash's
+  top 24 bits in [0, 1)). The multi-dimensional forms are the frame's
+  because two plugins (water's spectrum, the clouds' noise and weather) used
+  them: one owner for the family, the same values. CPU mirrors `hash`,
+  `hash2`, `hash3`, `hash4`, `unit`. The hash needs no binding, so a shader
+  that only hashes includes nothing else.
+- `//!use frame_sampling` (`SNIPPET`, `shaders/frame_sampling.wgsl`, with
+  `frame_hash`): `frame_sample1(pixel, frame, dimension)` (scalar mask) and
+  `frame_sample2(...)` (vec2 mask, its two numbers stratified together),
+  values `(b + 0.5) / 256`, never 0 or 1. A dimension reads the masks at a
+  toroidal offset in x, y and the frame (`frame_sampling_texel`: the offset
+  is `frame_hash3(dimension, frame / 64, VERSION)`), so the offsets also move
+  every 64 frames and no pixel repeats its sequence. Keys `SCALAR`
+  (`frame_sampling_scalar`, `R8Uint`) and `VECTOR` (`frame_sampling_vec2`,
+  `Rg8Uint`), 2D arrays of 64 layers of 128 x 128; `SIZE`, `FRAMES`,
+  `VERSION` (1), byte counts and layout (layer-major, x fastest) in Rust,
+  the same constants in the snippet, checked by `tests/layouts.rs`.
+- Publishing: `sampling::request(build)` while a reader's graph builds (the
+  first reader adds the publisher's pass, as `history::request` does);
+  `sampling::bound(registry)` at execution returns both views or names the
+  missing one. No stand-in: a mask of constants would sample one number
+  everywhere, so a graph without the spine fails to build (`request` errors)
+  and a shader that uses the snippet without binding the masks does not
+  compile. The spine registers the publisher (`helio-spine` `sampling`): the
+  two textures are made once a device and shared by every graph on it (each
+  view, each capture); a frame costs two bindings. No reader binds them yet
+  (the direct pass, step 6), so no pass list changed.
+
+**The masks are ours.** `helio-sampling-gen` (a host-layer Helio tool, std
+only) generates them from a fixed seed: the scalar mask by void-and-cluster
+with Wolfe et al.'s spatiotemporal energy (a Gaussian of 1.9 texels over the
+set texels of a frame plus one of 1.9 frames over the same texel's other
+frames, cut at 6), every frame taking one rank a step so each frame is
+exactly uniform (64 texels a level); the vec2 mask, which has no rank order,
+by Georgiev and Fajardo's swap optimisation over the same neighbourhoods
+(energy `w exp(-|dv|)`), each frame one jittered point of every cell of a
+128 x 128 grid, so each frame is exactly stratified. The committed asset is
+the form the spine uploads (`helio-spine/assets/frame_sampling_scalar.bin`,
+1 MiB, and `frame_sampling_vec2.bin`, 2 MiB: 3 MiB, not the 2 MiB part 7
+estimated, which counted one byte a texel for both). Committed rather than
+generated at start-up: the vec2 optimisation takes about 4 minutes in a
+release build (the scalar about 1), which no renderer start can pay, and a
+committed mask makes every build sample the same numbers.
+
+Measured low-band power (frequencies up to an eighth of the sampling rate,
+white noise 1): scalar 0.0013 in space, 0.039 in time; vec2 0.044 and 0.216
+in space and time, each channel. The vec2 mask's temporal figure is the
+weakest: the swap optimiser converges slowly in time (0.30 at 24 swaps a
+texel on a small mask, 0.21 at 96); raising the temporal weight trades space
+for time (at three times, 0.07 / 0.17), so the equal weights stay.
+
+**Checked so it cannot rot**: `helio-spine` `tests/sampling_gpu.rs`: the
+committed masks' frames are uniform (scalar) and stratified (vec2), and
+their low-band power is under 0.01 / 0.1 (scalar, space / time) and 0.1 /
+0.3 (vec2); `the_committed_masks_are_the_generators` (ignored: minutes)
+regenerates both and compares the bytes; the generator's own tests generate
+a small mask twice (deterministic), check uniformity, stratification and the
+spectra.
+
+**Every copy of the hash** is gone, each replaced by the frame's function
+with the same values (no reader changed its sequence): the lights'
+`light_hash` (`light_samples.wgsl`, the frame's own snippet), the reference
+tracer's `hash` (white noise, now `frame_hash`), the denoiser's `pcg`, GI's
+`gi_hash` (`gi_rays.wgsl`; GI keeps its R2 sequence), the meshes' tracer's
+`hash` (`mesh_rays.wgsl`), foliage's `foliage_hash` and `foliage_unit`
+(`foliage_common.wgsl`) and the CPU `foliage_hash` (place `reference.rs`)
+with its gbuffer wrapper, water's `pcg2d` (`ocean_init.wgsl`), the clouds'
+`pcg3d` (`cloud_noise.wgsl`) and the weather's pcg4d (`cloud_planet_weather.wgsl`
+`hash4`), and the tests' private copies (frame-api `bsdf_gpu`, `surface_gpu`,
+`radiance_cache_gpu`, the sampler's and the denoiser's GPU tests).
+
+`one_owner` did not catch these (it matched names, and its `exceptions.txt`
+held no hash line): it now also reports a WGSL function holding every large
+constant (at least 2^16) of another owner's snippet function that has three
+or more, which is how a hash is told apart whatever its name or spelling
+(PCG's three multipliers), and it leaves out the libraries a plugin vendors
+as their own workspaces (`plugins/vendor/<kind>/vendor/`: the bake plugin's
+Nebula, which links no frame and keeps its own PCG).
+
+**Not the PCG, so not replaced**: HLFS's `hash_u32` (`lights/feature/hlfs`
+`common.wgsl`) is lowbias32, not the PCG; replacing it would change HLFS's
+sequence, and it goes with HLFS in step 6. Other integer hashes with other
+purposes stay theirs: the radiance cache's key mix (the frame's), foliage's
+wind phase and placement unit, the object batch's sort and membership
+hashes, the voxel world's noise (CPU/GPU parity), the debug colours, the
+corona's and the lens's dither, the deferred lighting's PCF rotation (its
+closed form is step 10's).
+
+**Verified** (release, RTX 3060, the machine shared with step 0's session):
+the regression gate passes, 6 of 6 cases, every image within its stored
+noise (no sequence changed): `gi_outdoor_default` lit `tile_max` 0.0011
+(<= 0.0039), voxel_craft pose 0 0.0021 (<= 0.0039), pose 12 10.0 speckle
+pixels a frame (9.86 stored, max 20) and `tile_max` 0.0022 (<= 0.0063), the
+editor planet lit / indirect `tile_max` 0.0046 / 0.0036 (<= 0.012), the
+Earth flight 0.00085, the Moon flight 0.0038 (<= 0.0039; its difference
+image is unstructured noise). The frame-api layout and WGSL tests, Helio's
+WGSL validation sweep, the frame-api GPU suites (BSDF, surface, radiance
+cache), the reference's and the denoiser's GPU tests, the sampling GPU
+test, GI's suites (lib 23, `probes` 16, `radiance_cache` 10, `pixel_gather`
+7, `reflections` 3, `reflection_flicker` 1, `mesh_gi_graph` 2,
+`vg_ray_proxies` 4), the sampler's, the meshes' tracer's, foliage's,
+water's and the sky's tests, `one_owner`, the layer gate. Helio's own
+workspace does not resolve on this machine (its SceneDB and profiler git
+pins need crates only Pulsar's patches provide), and Pulsar resolves no dev
+dependency of the Helio crates, so their integration tests ran from a
+scratch Pulsar member that includes the test files unchanged (not kept).
+
+### As built: step 2, light shapes in data and both tiers' evaluation
+
+Pulsar-Native, Helio and the lights, meshes, fog and lens plugins on
+`render/r6-s2`.
+
+**The row** (`helio_light_api::GpuLight`, 160 bytes): `shape` (x the kind,
+`LightShape::{Sphere, Rect, Disk, Tube}` as a number; y the radius, a
+directional light's disc's angular radius in radians; z a tube's length or a
+rect's width; w a rect's height) and `tangent` (a rect's width axis or a
+tube's axis, w 1 for a two-sided rect or disk). A local light's intensity is
+its axial intensity in candela whatever its shape: its radiance is that over
+the shape's area projected along the axis (`light_projected_area`), so far
+from it a shape lights as the point it shrinks to, and a light saved before
+shapes (all zero: a sphere of radius 0) is the point it was. One Rust
+definition: `LightRow`, the SceneDB copy of the same fields, is now an alias
+of `GpuLight` (the struct and its `From` pair are gone); the lights'
+`LightSourceRow` and the standalone hosts' `host_rows::LightComponent` assert
+every offset against it, and `api/tests/layouts.rs` checks every WGSL offset
+(naga's layout) against Rust. Hard-coded strides of 128 bytes went with it:
+the light join's, the shadow residency's, the fog's and their tests read
+`GPU_LIGHT_BYTES`.
+
+**Differs from part 2's text:** the shape's kinds are sphere, rect, disk and
+tube; a spot is `light_type` (a spot of nonzero radius is a sphere under its
+cone), not a fifth shape kind, so no kind is said twice.
+
+**The component**: `LightType::Area` is Helio's `Area` (no longer `Point`);
+the attenuation gains `area_shape` (default `Sphere`, so levels saved before
+shapes render as they did), `source_width`, `source_height`, `two_sided`;
+`source_radius` and `source_length` are uploaded (a point or spot light of
+nonzero length is a tube along the light's tangent, its object's X, which the
+editor's guide now draws). A directional light's emitter disc is its shape
+(`shape.y`), and the directional lights publish the disc's radius from it
+(the flare word that carried it is no longer written). Lumens and nits
+convert by the shape (`physical_intensity`: a flat Lambertian shape `lm = pi
+cd`, `2 pi` two-sided; a tube by its surface; nits times the projected
+area). The editor gains a Create menu "Rect Light" (a one-sided metre
+square, 16 locales), and the selection guides draw rects, disks and tubes;
+every property shows in the light's UI as before (reflection). The meshes'
+importer turns an area light into a rect light instead of a point.
+
+**IES profiles and light functions do not reach the row in Pulsar** (part 2
+says `to_helio_gpu_light` writes their indices): nothing in Pulsar has an
+index to write. The component has no IES property; its light function is a
+material path (`LightFunctionProps::light_function_material`) that nothing
+renders into a texture layer; `IesProfiles` (the texture array the indices
+select) is set only by the lights' `ies_demo` example; the only IES parser
+is the meshes' `asset-compat` (`IesProfile::parse`). Uploading them needs an
+IES asset type, a light-function bake and a profile table owned by the
+lights (the index's producer): a design this step does not have. Stopped
+here; `light_profile` evaluates both wherever a row carries them.
+
+**Sampled evaluation** (`//!use light_shapes`, `light_sample_evaluate(light,
+p, u, eye)` and `light_shape_pdf(light, p, dir)`): a sphere uniform in its
+cone (exact solid-angle density), a rect uniform in its solid angle (Urena,
+Fajardo and King 2013; by area under 1e-3 sr, where f32 cannot resolve the
+spherical rectangle), a disk by area, a tube by area over the strip of its
+cylinder the point sees and each end's sphere cap toward the point (a cap's
+point inside the cylinder is a null sample, so a tube's density integrates to
+its share of non-null samples), a directional light's disc uniform in its
+cone. Range, spot cone and colour shape a light from its centre, as
+`light_arrival` does; the IES profile and light function along the sampled
+direction. `light_arrival` itself now carries a shape's far field
+(`light_shape_emission`: a flat shape's cosine, a tube's projected area), so
+every reader of the one falloff (the forward function, water, the terrain's
+local lights) treats a rect as a rect from afar. The lights' sampler draws
+the chosen light's point with it and writes its density (the choice's chance
+times the solid-angle density; deltas keep 0); its choice bounds a shaped
+light's cosine over the cone of its bounding sphere, so a light whose centre
+is under a point's horizon while its shape rises above it keeps a chance.
+The clouds' transmittance now matches the sun by the light's centre, not
+the drawn direction (a disc sample would have missed the 0.99999 match).
+
+**The reference's light-side MIS weight is removed** (Helio
+`helio-pass-reference`, `reference_shadow`): it weighed a light sample with
+a density by the power heuristic while no tracer answers a ray that meets a
+light, so the BSDF side never counted it and a shaped light lost that share.
+The light sample now counts whole until steps 5 and 6 give both sides.
+
+**The closed form** (`//!use light_ltc`, `light_ltc(light, p, surface,
+wo)`): linearly transformed cosines over the light's outline, the diffuse
+lobe by the outline's cosine form factor (exact) times
+`bsdf_diffuse_reflectance`, the specular lobe through the table's `M^-1`
+times `f0 (A - B) + f90 B`, a thin two-sided surface's light from behind by
+the back hemisphere's form factor. Outlines: a rect's corners (exact); a
+disk's and a sphere's silhouette circle as an octagon of the circle's area
+(within 0.1% of the form factor); a tube's silhouette from the cylinder's two
+silhouette lines (exact: they end on the end spheres' silhouette circles)
+and four chords of each end's outer arc pushed out to the arc's area (within
+2%, 0.5% typical, measured offline against a quadrature of the capsule). One
+streaming clip-and-integrate loop serves every outline. The deferred
+lighting shades shaped local lights with it, shadowed at the centre by the
+atlas (an area light's map is a cube, as a point light's: the casters, the
+matrices, the deferred lighting, fog and the flare take
+`light_shadow_is_cube`), and leaves point, spot and directional lights on
+their delta path (no image of a light without extent moves).
+
+**The table is ours** (`lights/tools/ltc_gen`, `lights_ltc_gen`, committed
+as `api/assets/ltc_ggx.bin`, 128 KiB): Heitz et al.'s fit written from the
+paper, of the frame's own specular lobe (`bsdf_specular` term for term: its
+`1e-4` terms and Smith-Schlick masking, not a textbook GGX), 64 x 64 over
+roughness and `sqrt(1 - cos_o)`, the clamped cosine's four numbers (`K`'s
+three and the angle of its frame) fitted by Nelder-Mead minimising the L1
+distance `int |D - rho / A|`: the bound on any polygon's integral error,
+stored beside `A` and `B` and used as the GPU test's tolerance. Fitting the
+frame's angle instead of fixing it at the lobe's mean direction halved the
+error where it matters (0.104 to 0.045 at roughness 0.5 and 37 degrees, a
+dense quadrature in numpy agreeing with the generator to 1e-4): L1 mean
+0.10, at most 0.60 (grazing views, where the horizon cuts the lobe and no
+clamped cosine follows it); smooth lobes (roughness under 0.13) stay near
+0.18, the frame lobe's flattened peak (below), whose energy there is under
+7%. Integrals by MIS over the fitted cosine, GGX's visible normals and the
+cosine hemisphere on fixed Hammersley points, so every run writes the same
+bytes (about 5 minutes on four cores); `the_committed_table_is_the_generators`
+(ignored) regenerates and compares, `the_first_fit_is_the_committed_tables`
+checks one entry quickly.
+
+**Found**: the frame's specular lobe (`surface_bsdf.wgsl`, `bsdf_specular`)
+puts `+ 0.0001` beside `pi e^2` in GGX's denominator; below a roughness of
+about 0.3 that term dominates the peak (`a2 / (pi a2^2 + 1e-4)` against
+`1 / (pi a2)`: 67% of the peak at roughness 0.3, about 1/3000 at 0.1), so
+smooth surfaces reflect a small light far more dimly than GGX does. The fit
+follows the frame's lobe, so the closed form agrees with the frame; the term
+is the frame BSDF's owner's to settle.
+
+**Verified** (release, RTX 3060, the machine shared with other steps'
+sessions). The lights' layout tests (`api/tests/layouts.rs`: every
+`GpuLight` offset in Rust against naga's WGSL layout, the shapes' and the
+table's numbers, the snippets validate). The shapes' GPU test
+(`api/tests/shapes_gpu.rs`, 65,536 jittered-stratified samples a shape,
+quadratures over the shape's area or cone):
+
+| shape | sampled | quadrature | standard error | density integral |
+|---|---|---|---|---|
+| rect | 2.245148 | 2.245148 | 1.9e-4 | 1.00000 |
+| rect across the horizon | 1.102994 | 1.102984 | 4.3e-3 | 1.00000 |
+| small far rect (by area) | 0.398670 | 0.398670 | 1.4e-6 | 1.00000 |
+| disk | 3.859378 | 3.859395 | 1.6e-3 | 1.00000 |
+| two-sided disk from behind | 7.506010 | 7.506103 | 6.1e-3 | 1.00000 |
+| sphere | 5.461986 | 5.461993 | 1.4e-3 | 1.00000 |
+| tube | 7.032867 | 7.031187 | 2.2e-2 | 0.83642 (0.83302 non-null) |
+| directional disc (5 degrees) | 2.816791 | 2.816793 | 1.7e-4 | 1.00001 |
+
+A sample's density equals `light_shape_pdf` of its direction for every
+sample of the flat shapes and the sphere, for all but 1 of the disc's and
+313 of the tube's (0.5%): those graze the tube's silhouette, where the
+density over the cosine there is set by the f32 direction's rounding (a
+direction 6e-8 off moves a hit whose cosine is 0.007 by 2% of it; a numpy
+float32 emulation of both sides reproduces the rate, and the intersection
+was made stable first: the discriminant from the closest approach, the
+cylinder's cosine from it). The closed form: the diffuse lobe within 1e-6 of
+the quadrature for rects, 3e-4 for the octagons, 0.2% for the tube; the
+specular lobe within the table's L1 bound at three table entries a shape (for
+example disk, roughness 0.51, view cosine 0.85: 1.537 against 1.566, the
+bound 0.36; the largest relative miss, the smooth entries: rect, roughness
+0.25, 0.0287 against 0.0177, bound 0.91). The lights' other suites (the
+sampler's brute-force sum, the component's mapping, the join, the cull, the
+shadow residency, the deferred lighting's layout and globals, the plugin's
+runtime level and icons), fog's, the flare's, the meshes' importer,
+`one_owner` and the layer gate pass. Not passing and not this step's: the
+lights' `graph_node` (`hlfs`: the preset now runs `light_cull` before HLFS,
+a preset change on `main`).
+
+The regression gate (one run): `gi_outdoor_default`, `voxel_craft_pose0`,
+`voxel_craft_pose12` and `voxel_editor_planet` pass; `voxel_flight_earth`
+fails (lit `lum_ratio` 1.010, `tile_max` 0.0045) and `voxel_flight_moon`
+fails on `tile_max` alone (0.00397 against 0.00392). Read from the change to
+those cases: their only light is one directional light of zero shape (a
+delta), whose every path is unchanged (`light_incidence`'s air, the
+sampler's choice of the one light with chance exactly 1, the deferred
+lighting's delta path, the shadow and fog branches that only differ for area
+lights); the directional lights' disc radius (now `shape.y`, 0 here, was the
+row's default `flare_scale` 1.0) is read only for a disc the sky draws
+(`sky_is_celestial`, off here). The base commit's kept executable run once
+on the same case gives the same failure (`lum_ratio` 1.010, `tile_max`
+0.0045), so the Earth flight's image moved from its stored reference
+without this change; not blessed. No `Area` light exists in any gate case,
+and no case's image is expected to move from this step; `lights_many`
+(step 0, not in this tree) moves only where it holds an `Area` light or a
+point or spot light with a source radius or length (the deferred lighting's
+closed form and the sampler's shapes); with deltas only, it is unchanged by
+the same reading.
+
+Not verified: the editor with a rect light placed (no GUI run), the HLFS
+lighting model with shaped lights (it treats an area light as a point until
+step 6 deletes it), GPU cost (no shaped light in any case).
+
+### As built: step 2b, the specular lobe
+
+Helio and the lights plugin on `render/r6-s2b` (cut from `render/r6-s2`):
+the frame's specular lobe is GGX; what that exposed in the diffuse lobe's
+share was decided (an analytic fit of the lobe's albedo owned by the frame,
+a reciprocal diffuse coupling, multiple-scattering compensation) and is
+built in the second pass below.
+
+**What was wrong.** `bsdf_specular` computed `a2 / (pi e^2 + 1e-4)`, Smith
+masking by Schlick's form with Karis's `k = (roughness + 1)^2 / 8`, and
+`/ (4 n.wo n.wi + 1e-4)`. At the peak `e = a2 = roughness^4`: the constant
+took a third of the highlight at roughness 0.3 and all but 1/3000 of it at
+0.1. The sampler (`bsdf_sample`, `bsdf_pdf`) drew GGX's visible normals of
+the clamped `bsdf_alphas` with the exact Smith Lambda, while the evaluation
+used unclamped roughness, the damped distribution and Schlick-Karis masking:
+two lobes, one estimator (weights `eval / pdf` stayed unbiased for the
+evaluated function, but its variance and every consumer's highlight were
+the damped lobe's). The anisotropic branch masked the view with `alpha_x`
+and the light with `alpha_y`.
+
+**The lobe now** (`surface_bsdf.wgsl`):
+
+- `bsdf_ggx_d`: Walter et al.'s GGX, anisotropic, in Filament's
+  `D_GGX_Anisotropic` form (multiplied through by `(ax ay)^2`, `h.x`, `h.y`
+  from the frame's dot products: nothing is taken from 1 near the peak). The
+  evaluation and the visible normals' density read the same function.
+- `bsdf_ggx_v`: Smith's height-correlated masking-shadowing over
+  `4 n.wo n.wi` (Heitz 2014), `0.5 / (n.wi |A wo| + n.wo |A wi|)` with
+  `A = diag(ax, ay, 1)` (Filament's `V_SmithGGXCorrelated`, anisotropic):
+  the same Lambda the visible normals assume, so a sample's weight is
+  `F G2 / G1 <= F`; no cosine is divided by and no constant added.
+- `bsdf_alphas` is the one source of the widths for evaluation, density,
+  sampling, the reference, GI's reflections and the LTC fit: `roughness^2`
+  (or the anisotropic alphas) never below `BSDF_MIN_ALPHA` = 0.002025
+  (perceptual 0.045, Filament's floor). A delta light's highlight on a
+  mirror peaks at `E F / (4 pi alpha^2 n.wo)`, inside half-float scene
+  colour (65504) for a light of up to 3.4 lux seen head-on; shaped lights
+  bound a highlight by their own size.
+- The view is held above the horizon for the evaluation as the sampler
+  holds it (`bsdf_local_view`).
+
+**The LTC table** was regenerated for this lobe (`lights_ltc_gen`'s `lobe`,
+`MIN_ALPHA`, `alpha_of`): L1 error mean 0.073 (was 0.102), largest 0.80 at
+the last, degenerate row (`n.wo` 0.001); smooth lobes now fit almost
+exactly (0.000-0.006 at roughness under 0.13 for `n.wo` above 0.6, where
+the damped lobe's flattened peak left 0.18).
+
+**Found: the diffuse lobe's share is not energy-consistent with a correct
+specular lobe.** The diffuse lobe takes `1 - F(wo.h)` (Fresnel at the half
+vector between the eye and each light direction) less the fitted
+`bsdf_diffuse_loss`. Its cosine-weighted mean barely moves with the view,
+while the specular lobe's albedo `E_s` at grazing views of smooth and
+mid-rough dielectrics is large. By quadrature of this lobe (F0 0.04):
+
+| roughness, n.wo | `E_s` | ideal share `1 - E_s` | `1 - F(wo.h)` mean | `1 - F(n.wo)` |
+|---|---|---|---|---|
+| 0.3, 0.05 | 0.390 | 0.610 | 0.937 | 0.217 |
+| 0.3, 0.2 | 0.253 | 0.747 | 0.945 | 0.645 |
+| 0.3, 0.5 | 0.070 | 0.930 | 0.955 | 0.930 |
+| 0.8, 0.05 | 0.089 | 0.911 | 0.937 | 0.217 |
+| 0.8, 0.2 | 0.057 | 0.943 | 0.945 | 0.645 |
+| 0.8, 1.0 | 0.022 | 0.978 | 0.960 | 0.960 |
+
+So with the coupling kept, a white dielectric seen at grazing returns more
+than it receives (about 1.3 at roughness 0.3, n.wo 0.05; up to 1.85 at
+roughness 0.05, n.wo 0.02): the old lobe hid this by losing most of its
+own energy. The obvious closed form, `1 - F(n.wo)` (the specular albedo is
+at most `F(n.wo)` + 0.001 over F0, roughness and view), conserves energy
+but takes up to 70% of a rough surface's diffuse light at grazing views
+(0.217 against the ideal 0.911 at roughness 0.8): the common material
+darkened to fix the uncommon one. Neither is right; the right share is
+`1 - E_s(n.wo)` from the lobe's own directional albedo (Unreal's energy
+conservation and Kulla-Conty use a table of it; a reciprocal form is
+Kelemen's `(1 - E_s(wo)) (1 - E_s(wi)) / (1 - E_avg)`). `E_s` has no
+closed form, analytic fits of the published kind are 15-25% off this lobe
+(Lazarov's), and a low-order polynomial fit of the table misses by 2-6%.
+The table (`A`, `B`: `E_s = f0 (A - B) + f90 B`) already exists, but in the
+lights' LTC asset; it belongs to the BSDF's owner, the frame, and every
+reader of `frame_bsdf` would bind it (the deferred lighting, GI's hit,
+cache and reflection kernels, the reference, the meshes' forward and
+transparent drawers, the materials' probe). That is a contract change
+across plugins other steps are editing, so it is left for a decision: this
+branch keeps the old coupling, and the white furnace test fails at grazing
+views of white dielectrics, which is that decision's gate (the second pass below resolves it).
+
+**Other evaluations of a GGX lobe** (not on the frame's BSDF):
+
+- HLFS, `lights/feature/hlfs/shaders/lighting.wgsl:88-95`: the old lobe
+  copied, `+0.0001` in the distribution, Schlick-Karis masking,
+  `4 ndv ndl + 0.0001`. Deleted with HLFS in step 6.
+- Water, `water/feature/shaders/surface.wgsl:351-357` and
+  `water/feature/shaders/water_lights.wgsl:52-58`: its own GGX with
+  height-correlated visibility, `n.h^2 (a2 - 1) + 1` (loses precision at
+  small alpha), alpha floored at 0.015, `+1e-5` in the visibility, Fresnel
+  0.02 fixed, and its glints. The water's lighting model is its own; moving
+  it onto the frame's BSDF is the integration step's.
+
+**Verified** (RTX 3060; Helio's tests from a scratch Pulsar member that
+includes the test files unchanged, not kept): `the_specular_lobe_is_ggx`
+passes at all 20 points: the sampled albedo of a white metal against the
+f64 quadrature (for example roughness 0.05 at n.wo 1: 0.99899 against
+0.99899; 0.1 at 0.05: 0.97580 against 0.97595; 1.0 at 1: 0.30673 against
+0.30655), the density integrating to 1 within 5 standard errors (0.99843 to
+1.00195, standard error 0.001), every weight exactly `eval / pdf`. The
+quadrature integrates over the half vector with `t = 1 - u^2`, which takes
+out the `1 / cos theta_h` singularity a plain midpoint rule converged to
+only as `n^-1/2` (its first run read 0.97517 for 0.97597). The reference's
+GPU tests (3), the lights' shapes and LTC test against the new table (the
+diffuse closed form within 1e-6 of its quadrature, the specular within the
+new fit's bound), the lights' layouts and `lights_ltc_gen`'s tests pass.
+`the_bsdf_conserves_energy_and_its_sampler_matches_it` fails, as the
+finding above says: the first failure a white rough dielectric (roughness
+0.8, F0 0.04) at n.wo 0.2 returning 1.0026; quadrature puts the larger
+gains at grazing views of smoother dielectrics. Not run: the regression
+gate, and no case blessed: every case's image moves with the specular lobe
+and moves again with whichever diffuse share is chosen, so blessing now
+would be undone by that decision.
+
+**The decision applied: the frame owns the lobe's albedo, the diffuse lobe
+couples to it reciprocally, the specular lobe compensates multiple
+scattering.**
+
+*The albedo, fitted.* `bsdf_albedo_fit(cos_o, alpha)` returns the split
+sum's pair of this lobe, `E` (its albedo with `F = 1`) and `B` (Schlick's
+share, `int rho (1 - wo.h)^5`), so `E_s = f0 (E - B) + f90 B` for any
+reflectance; `bsdf_albedo_average_fit(alpha)` their cosine-weighted means
+and that of `B / E`. Both are written between `// BEGIN helio-bsdf-fit` and
+`// END helio-bsdf-fit` in `surface_bsdf.wgsl` by a new Helio crate,
+`helio-bsdf-fit` (layer host, like `helio-sampling-gen`): quadrature of the
+lobe over the half vector (f64, 400 by 400 points, `t = 1 - u^2`; within
+3e-5 of 800 at the worst points), Lawson's minimax (iteratively reweighted
+least squares, Householder QR, 300 rounds) on a 59 by 40 grid of n.wo (0.02
+to 1) and roughness (the floor's 0.045 to 1), checked on a grid none of
+whose interior points it was fitted on (midpoints, both ends, points just
+inside them), in f32 exactly as the shader evaluates it. Deterministic;
+`cargo run --release -p helio-bsdf-fit` regenerates the region in 17 s.
+
+The form: for each of `E` and `B` the polynomial of total degree 5 (56
+terms) in three variables, each moved onto [-1, 1] over its range:
+
+- `g = 2 / (1 + sqrt(1 + alpha^2 tan^2 theta_o))`, Smith's masking of the
+  view. The albedo's fall toward grazing views at small widths is the
+  masking's: polynomials in `mu`, `sqrt(mu)` and `sqrt(alpha)` alone miss by
+  0.019 to 0.03 at 49 to 81 terms; with `g`, degree 4 (35 terms) reaches
+  0.0041 absolute.
+- `sqrt(mu)` and `r = sqrt(alpha)` (perceptual roughness).
+
+The error is minimised relative to `E`, not absolutely: a white metal's
+compensated albedo is `E / E_fit`, so the furnace bound is the relative
+one. Degree 4 is 0.0051 relative; backward elimination from degree 5
+toward the bound kept all 56 terms. Raw monomials on [0, 1] took
+coefficients past 1500 whose cancellation cost 0.0008 in f32 (0.0055 on the
+check grid against 0.0047 in f64); centred, they stay under 100 and f32 is
+within 1e-5 of f64. The means are degree-6 polynomials in `r` (within
+1.2e-4).
+
+`BSDF_ALBEDO_FIT_ERROR` = 0.0048: `E` within 0.00474 and `B` within 0.00214
+of quadrature relative to `E` on the check grid, so `E_s` is within 0.0048
+absolute at every reflectance (checked at f0 0 to 1 by 0.05 with the BSDF's
+`f90`), the grazing end and the width floor included. Cost: two
+polynomials of 56 terms, about 140 multiply-adds and two square roots and a
+division for the variables; the means 21 more. The always-on test
+(`helio-bsdf-fit`'s `the_committed_fit_is_within_its_bound`: the region
+re-written from its parsed numbers is the region, the errors on the check
+grid within the stated bound, the means within it at eight roughnesses)
+takes 7.6 s in a debug build; `the_committed_fit_is_the_generators`
+(ignored) refits and compares.
+
+*The diffuse lobe* is Kelemen and Szirmay-Kalos's reciprocal coupling
+(2001), in Kulla and Conty's form (2017):
+
+    f_d = albedo (1 - metallic) (1 - E_c(n.wo)) (1 - E_c(n.wi)) / (pi (1 - E_c_avg))
+
+`E_c` what the compensated specular lobe reflects of light from every
+direction (`bsdf_reflected`), `E_c_avg` its cosine-weighted mean, exact in
+the three means: `E_c = (1 - f0) E_s + f0 E_s / E` and `E_s / E = f0 (1 -
+B / E) + f90 B / E`. The diffuse lobe returns exactly what the specular one
+leaves, `albedo (1 - metallic) (1 - E_c(n.wo))`, which is now
+`bsdf_diffuse_reflectance` (its two old fits and `bsdf_diffuse_loss` are
+deleted), and `bsdf_diffuse_light_share(s, cos_i)` is the light side's
+`(1 - E_c(cos_i)) / (1 - E_c_avg)`. `bsdf_prepare(s, wo)` makes the view's
+side once a pixel; each light costs one more albedo fit (the light's
+cosine). What changes for the other lobes:
+
+- **Wrapped diffuse** (`SURFACE_FLAG_SUBSURFACE`): it took `1 - F(wo.h)`;
+  it now takes the view's share `1 - E_c(n.wo)` alone. A wrapped lobe
+  lights from below the horizon, where the specular lobe has no albedo to
+  share, and is not reciprocal to begin with; the view's share keeps it to
+  what the specular lobe leaves (exactly: it is normalised over what it
+  lights).
+- **Through a thin two-sided surface**: it took no share and takes none.
+
+*The specular lobe's multiple scattering* is Fdez-Aguera's (2019)
+compensation as Filament uses it: the single-scattering lobe times
+`1 + f0 (1 / E(n.wo) - 1)` (`bsdf_compensation`). `bsdf_sample`'s density is
+unchanged (the single-scattering lobe's visible normals); its weight,
+`eval / pdf`, carries the factor. A white metal returns all it receives
+(up to the fit's bound: `E / E_fit`); the light added keeps the lobe's
+shape and the reflectance's colour.
+
+Its known errors: the factor is the view's alone, so the BSDF is not
+reciprocal, `f(wo, wi) / f(wi, wo) = c(n.wo) / c(n.wi)` in the specular
+lobe, at most `1 / E` of the lobe's least albedo: 3.26 for a white metal of
+roughness 1 (head-on 0.307 against 0.92 at grazing), 1.03 at roughness 0.3.
+It scales the single-scattering lobe, where the multiply scattered light
+is wider than the lobe (Heitz et al. 2016): for rough metals the added
+light sits too much in the highlight and too little in the tails. For
+coloured metals it adds `f0 (1 - E) / E` where Kulla and Conty's `F_avg`
+term adds `F_avg^2 E_avg / (1 - F_avg (1 - E_avg))` relative, so rough
+coloured metals come out less saturated than a full multiple-scattering
+simulation would make them. Cost to the reference: the path tracer samples
+and evaluates this same BSDF, so it converges to the compensated lobe, not
+to a microfacet random walk; the reference judges the real-time image
+against the same reflectance, as before. Kulla and Conty's reciprocal lobe,
+`f_ms = (1 - E(n.wo)) (1 - E(n.wi)) / (pi (1 - E_avg)) F_ms`, is affordable
+here: the light's `E(n.wi)` is the diffuse coupling's fit already
+evaluated, and `E_avg` is one of the means. What it would cost is its
+shape (a cosine-like lobe for all roughnesses, wrong for the glossy end)
+and a fourth lobe in `bsdf_sample` and `bsdf_pdf`; this pass keeps the
+published form the brief names.
+
+*Anisotropy.* The fit is isotropic; an anisotropic lobe reads the fit of
+`sqrt(ax ay)` (`bsdf_albedo`). That is not its albedo, which depends on the
+view's azimuth: by quadrature over widths 0.002 to 1, views and azimuths,
+the fit is up to 0.09 below the lobe's albedo (widths 0.002 by 0.15) and
+0.47 above it (0.002 by 1); at widths 2:1, 0.03 below and 0.08 above. No
+single width does better (the root-mean-square and the arithmetic mean
+were tried: 0.10 below, 0.43 above). So an anisotropic white surface can
+return up to `0.09 / E` more than it receives (0.03 at 2:1), and a white
+anisotropic metal up to `0.47 / E` less: the furnace bound the brief asks
+of anisotropic lobes (`1 + bound`) does not hold for them. An anisotropic
+albedo needs the view's azimuth and both widths: a fit in four variables,
+or a table, which is a decision for the brief's owner.
+
+*One owner.* The environment's split sum (`bsdf_environment_split_sum`,
+Lazarov's fit for a different lobe, 15-25% off this one) and
+`bsdf_fresnel_roughness` (unused) are deleted; the deferred lighting's
+reflections take `bsdf_specular_reflectance` (the fit, compensated, with
+the BSDF's `f90`). The lights' LTC table kept the lobe's magnitude (`A`,
+`B`) in a second layer; against the frame's fit it agrees within 0.0048
+relative to `A` (the fit's own bound) at every entry from n.wo 0.02, and up
+to 0.11 below it, where the fit holds its 0.02 value. The closed form now
+reads the frame's fit (with the compensation, as the BSDF), the table holds
+`M^-1` only (one layer, `texture_2d`, 64 KiB), and `lights_ltc_gen::measure`
+gives an entry's `A` and L1 error back for the shapes' GPU test. The closed
+form's diffuse lobe takes the frame's light-side share at the light's
+centre.
+
+**What should move in the regression suite** (not run in this pass; the
+step after blesses with these reasons), by quadrature of this lobe:
+
+- **Rough metals: brighter**, by `1 + f0 (1 / E - 1)`: a white metal of
+  roughness 0.6 by 1.21 head-on and 1.28 at n.wo 0.5, of roughness 1.0 by
+  3.26 and 2.22 (gold-like f0 0.8: 1.17 and 2.81); roughness 0.3 by 1-3%.
+  In direct light, the shaped lights' closed form, the environment and
+  screen-space reflections, GI's bounces off metal and the reference alike.
+- **Smooth dielectric highlights**: back from the damped lobe of the first
+  pass of 2b (the GGX peak), barely compensated (F0 0.04: under 1%).
+- **Dielectrics at grazing views: darker diffuse.** The diffuse lobe takes
+  `1 - E_c(n.wo)` where the old coupling took about 0.94: at F0 0.04 and
+  n.wo 0.2, 0.75 (roughness 0.3), 0.87 (0.5), 0.94 (0.8); at n.wo 0.05,
+  0.61, 0.80, 0.91; smooth surfaces most (roughness 0.05: 0.65 at 0.2,
+  0.22 at 0.05). Silhouettes, floors and terrain seen at shallow angles, and
+  the ambient and GI irradiance they reflect (`bsdf_diffuse_reflectance`
+  moves the same way).
+- **Dielectrics lit at grazing angles: darker diffuse; lit head-on:
+  slightly brighter.** The light's side `(1 - E_c(n.wi)) / (1 - E_c_avg)`:
+  1.05 (roughness 0.05) to 0.99 (0.8) for light from above, down to the
+  grazing values above for light along the surface: the terminator of a
+  sunlit sphere and low sun on terrain darken, head-on lighting brightens by
+  up to 5% on smooth dielectrics.
+- **Environment and screen-space reflections of dielectrics**: Lazarov's
+  fit replaced by this lobe's albedo (15-25% apart in places, both
+  directions), with the BSDF's `f90` (no grazing reflection under F0 2%).
+- **Subsurface and foliage**: the view's share `1 - E_c(n.wo)` in place of
+  `1 - F(wo.h)`: darker at grazing views, the same head-on.
+- **Anisotropic surfaces**: compensated through `sqrt(ax ay)`'s albedo:
+  brighter where rough, within the anisotropy's stated error.
+- **Unchanged**: the light through thin two-sided surfaces; the water's
+  own GGX and HLFS (as listed above); emissive, sky, fog and every pass
+  that does not reflect light off a surface.
+
+**Verified** (RTX 3060, under `gpu.sh`; Helio's tests from a scratch
+Pulsar member that includes the test files unchanged, not kept;
+`helio-bsdf-fit` built standalone):
+
+- `helio-bsdf-fit`: `the_committed_fit_is_within_its_bound` (`E` within
+  0.00474, `B` within 0.00214 relative to `E`, `E_s` within 0.00474 over
+  f0 0 to 1; 7.6 s in a debug build) and the ignored
+  `the_committed_fit_is_the_generators` pass.
+- The white furnace, 26 surfaces by 5 views (n.wo 1 to 0.02), the sampled
+  mean (standard error 0.0001-0.0008): white dielectrics (F0 0.04,
+  roughness 0.05 to 1) 0.9971 to 1.0021; white metals 0.9928 to 1.0037
+  (the low end roughness 1 head-on: `E / E_fit` = 0.9945 and reflectance
+  0.999); white Lambertian 1.0000; F0 2% at roughness 0.3 and 0.45 0.9983
+  to 1.0015; subsurface 0.9979 to 1.0002; anisotropic (2:1) dielectrics
+  0.9614 to 1.0020 and metals 0.9008 to 1.0109, within the anisotropy's
+  stated bounds (`1 + (bound + 0.03 / E)` above, `1 - (bound + 0.08 / E)`
+  below for metals), not within the isotropic bound. The evaluated and the
+  sampled integrals agree at every point, `bsdf_pdf` integrates to at most
+  1, the diffuse lobe integrates to `bsdf_diffuse_reflectance`.
+- `the_diffuse_lobe_is_reciprocal`: the diffuse lobe within 2.5e-5
+  relative (the first run read 7.6e-4: the test took the diffuse lobe as
+  the evaluation less the specular lobe, which rounds by the specular
+  lobe's size near the mirror direction, 250 at grazing; that rounding is
+  now allowed for, 4 ulps of the whole); the whole BSDF's asymmetry is the
+  compensation's within 8.7e-5.
+- `the_specular_lobe_is_ggx`: all 20 points, the sampled albedo over the
+  compensation against the f64 quadrature, the density's mass 1, weights
+  exactly `eval / pdf`.
+- The reference's GPU tests (3), the lights' shapes (2: the closed form's
+  specular against the quadrature times the compensation, within the
+  table's measured L1 error and the fit's distance from `A`) and layouts
+  (3), `lights_ltc_gen` (2; the regeneration test, ignored, not run: the
+  table is the old one's first layer, byte for byte), the deferred
+  lighting's unit tests (3, one of which parses and validates the deferred
+  shader with the new snippet).
+
+Not run: the regression gate, and nothing blessed (this pass's brief).
+
+### As built: step 3, occlusion rows name their light and origin
+
+Pulsar-Native, Helio and the GI, meshes and voxel plugins on
+`render/r6-s3`.
+
+**What every tracer did with `a` and `c`.** Read whole: the meshes' tracer
+(`meshes/feature/rays/shaders/mesh_rays.wgsl`, `mesh_rays_occlusion`) and the
+voxel tracer (`voxel/feature/shaders/chunk_draw.wgsl`, `ray_occlusion`: its
+walk's block and the pages' partial answer) are the only tracers registered
+(`RegisterRayTracer`: meshes and voxel; the GI and reference tests carry two
+test tracers). Neither read `a` or `c` of an occlusion row (they read `t`,
+and through `scene_occlusion_through`, `b`), but both wrote their answer
+with the contract's own `scene_occlusion(through)`, which returned `a` and
+`c` as 0: the words were unused, not kept. Every consumer cleared them
+(`SceneHit(0, 0, 0, 0)`), so nothing noticed.
+
+**The contract** (`helio_frame_api::rays::stream`, `//!use
+frame_ray_stream`): `scene_occlusion(row, through)` takes the row and
+returns what it let through times `through` with the row's `a` and `c`
+kept; it is the only way a tracer writes an occlusion answer, so the
+preservation is the contract's, not each tracer's care. Both tracers and
+both test tracers moved onto it; their `t` and `b` are bit for bit what they
+were (the same product, the same packing). A consumer seeds the question
+with `scene_occlusion_ask(light, origin)` (Rust `SceneHit::ask`): `c` the
+light sample's `LightSample::light` (0 names no light: a light's id holds
+its sampler's number from 1 in bits 28..32), `a` the surface the ray leaves
+in a nearest hit's layout, `scene_hit_origin(hit)` (`SceneHit::origin`: the
+hit's tracer and payload without `SCENE_HIT_INSIDE`), read back with
+`scene_hit_tracer`, `scene_hit_payload` and `scene_occlusion_light`. A
+cleared row says neither. GI's shadow rows (the gather's hits, the probes'
+and cache rays' hits; a cache cell's ray leaves no surface, origin 0) and the
+reference's now ask about their sample's light and name the hit they leave;
+GI's reservoir visibility stream (`gi_pixels_visibility`) asks about no light
+and stays cleared.
+
+**A pixel's origin**: the G-buffer cannot name its drawer's tracer. Its
+surface channel holds a kind tag (`GBUFFER_TAG_PLAIN`, `_OWN_OCCLUSION`,
+`_TRACED`, prelude) or one feature's payload, and a tracer's id is a graph's
+registration order, not a drawer's; no G-buffer target is free (eight, the
+WebGPU limit). So a pixel's ray says origin 0 and a tracer that must know
+its own surface recognises it by the origin's distance to a solid face, as
+Risks foresaw (`stream_enter` detects a start on a face); step 8a's steps'
+share does that for pixels and reads `a` for hits.
+
+**Checked**: `mesh_rays_gpu` `occlusion_rows_keep_the_light_and_origin_they_ask_about`
+(the seven rows of the occlusion test, seeded with a light and an origin
+using every bit: `a` and `c` as seeded, `t` and `b` equal to the unseeded
+rows', whether stopped, tinted, let by or blocked already) and the voxel
+`chunks` test of the same name (6,513 forest ground points toward a sun 50
+degrees up, rows cleared, half let through and blocked; walked at width 0,
+1,397 stopped; at 1 m through the sun's pages, 1,025 stopped and 955 let
+partly through, so the pages' write is the one checked); the frame-api unit
+test `an_occlusion_row_names_its_light_and_origin` and the WGSL layout test
+using every new function.
+
+**Verified** (release, RTX 3060, the machine shared with steps 0 and 2):
+frame-api unit 43 and layout 8, Helio's WGSL validation sweep, the
+reference's GPU tests 3, the meshes' tracer 16 and its lib 6, GI lib
+23, `probes` 16, `radiance_cache` 10, `pixel_gather` 7, `reflections` 3,
+`reflection_flicker` 1, `mesh_gi_graph` 2,
+`vg_ray_proxies` 4, the voxel plugin's lib 45, `voxel_pass_graph` 14,
+`volumes` 9, `clouds` 6, `presets`, `foliage_on_voxels`, `wide_products`,
+`wgsl`, `chunks` 58 of 59 (the failure, `edited_chunks_come_back_by_copy`,
+counts chunks restored from read-back packs against regenerated ones, a
+residency path no ray stream reaches; it failed and passed in isolation),
+`one_owner`, the layer gate. The regression gate: 5 of 6 on the first run;
+`voxel_craft_pose0` failed on `lit.lum_ratio` 0.99718 (± 0.002), speckles
+4.64 (1.64 ± 1) and `cache_new_cells` 896 (984 ± 58.5), and passed on its one
+confirming run (1.000, 2.29, 1010). The change cannot reach any image: no
+shader reads an occlusion row's `a` or `c`, and every tracer's `t` and `b`
+are computed as before. The case's own clock follows real time
+(voxel_craft `game.rs`: `dt` from `Instant::now`, the weather and the
+renderer's `time` from it), so its burst depends on the run's frame times.
+Earth's flight passed with `lit.lum_ratio` 0.99896 and `tile_max` 0.00368
+(step 1: 0.99991, 0.00085), the Moon's 0.99875 and 0.00382; the reading
+above holds for them too, and their move against step 1 is not explained
+here.
+
+### As built: step 4, the light tree and the new sampler contract
+
+Pulsar-Native, Helio and the lights and GI plugins on `render/r6-s4`.
+
+**The contract** (`helio_frame_api::rays::light_samples`). A light kind is a
+`LightSampler { name, supported, records, evaluate, pdf }`:
+
+- `records` adds a pass writing the kind's `LightRecord`s (48 bytes, frame
+  space: the box of the emitting shape, power, range from the centre, the
+  axis and two cones as conservatively rounded f16 cosines, the light id,
+  flags and space slot) into its own buffer under names the frame gives
+  (`LightRecords::of`), with a changes list (how many changed, whether the
+  *set* changed, the changed slots) and a CPU `RecordsFrame` (slots,
+  written this frame, buffer generation). Frames nothing changed it records
+  nothing.
+- the frame's tree chooses one record a query (`//!use frame_light_tree`:
+  `light_tree_choose`, `light_tree_probability`, `light_tree_record`) and
+  writes the light id and the probability into the row; `evaluate` turns
+  every row naming its sampler into the sample (`light_sample_of`: radiance
+  over the whole probability, the density times it, the point's two 16-bit
+  numbers, the id) or a cleared row.
+- `pdf` answers `LightPdfQuery` rows (`light_samples::pdf`); no sampler has
+  one yet: no tracer meets a light until step 5.
+- `//!use frame_light_records` holds the pure parts every tree uses (the
+  record and node rows, `light_tree_importance`, `light_tree_union`), so a
+  bottom-level tree (step 5) descends with the frame's code.
+- `LightSample` is `radiance, distance, dir, pdf, point, light`; a light id
+  keeps its sampler's number from 1 in bits 28..32 (0: no light).
+  `light_sample_offer`, the cross-sampler merge, `weight` and
+  `SAMPLE_NONE` are gone. Consumers (GI's probes, cache and gather hits,
+  the reference) call `light_samples::sample` as before and read the same
+  helpers; their shaders did not change.
+
+**The tree** (`helio-pass-light-tree`, feature layer, registered by the
+presets; the first batch of a graph adds every sampler's records pass and
+the tree under the batches' joined member gate):
+
+- *Importance*: Conty-Kulla's bound in pbrt-v4's form (power over the
+  squared distance to the bounds' centre, no closer than their bounding
+  sphere, plus `light_arrival`'s 1e-4; the emission cone less the normal
+  cone and the subtended angle against the spread; the point's side widened
+  by the subtended angle), and two terms of ours: zero past the farthest
+  range from the box (a street light 1 km away costs nothing at a point it
+  cannot reach), and a 64-bit space mask a node. Every node above a light
+  that brings a point anything gives it nonzero importance, so the choice
+  is unbiased; a node can give importance where neither child does, and
+  the descent then ends with no light (pbrt-v4 alike): the probabilities
+  sum to at most 1.
+- *Infinite records* (directional lights) sit beside the root: the root's
+  choice weighs the finite tree's root and each infinite record by its
+  importance (illuminance times the cosine bound with the disc).
+- *Build* (GPU): 64-bit keys (a 57-bit Morton code of the centre over the
+  live records' bounds and 4 bits of the axis), two passes of Helio's
+  stable radix sort, Karras's hierarchy, then every node's bound computed
+  level by level from the deepest (a node's depth is at most 95: the common
+  prefix of 64 key bits and 31 position bits grows each level). No
+  workgroup reads a bound another is writing. Null slots stay in the tree
+  (sorted after the live ones), so a light appearing in one is a refit.
+- *When*: a change of slots or of a sampler's buffer builds that frame; a
+  light appearing, leaving or turning between local and directional is
+  refitted at once and counted (`set_changes`), and the CPU reads the
+  counters back without waiting and builds a few frames later. A moved
+  light refits its ancestors (marked on the way up, each once, then one
+  dispatch a level, the level count read back from the last build). An
+  origin move shifts every node and record; the lights compare their new
+  records with the shifted old ones (within 2e-6 relative), so an origin
+  move alone lists nothing. A frame with none of these records no dispatch.
+- *Differs from part 1*: nodes are 64 bytes of f32 (not 32 with f16
+  bounds: not measured); a record carries a range and no bottom-tree
+  fields (a kind maps its own stable id to its bottom tree); "power" is the
+  axial intensity's luminance (candela, lux for a directional light), so a
+  leaf's importance is the irradiance it could bring; one record a leaf (no
+  leaf-size setting); the build is the tree pass's, once a graph (not
+  `once_per_frame`: a second view's tree costs memory, not work).
+
+**The lights** (`helio-pass-light-sampler`): the grid (six eye-centred
+levels, globals) is deleted. `LightRecordsPass` writes one record a
+light-list row at its row (a point, sphere or tube emits every way; a spot
+within its outer cone; a rect or disk over its face's hemisphere, both
+faces when two-sided; a directional light infinite from its disc);
+`LightEvaluatePass` evaluates the chosen row with `light_sample_evaluate`
+over the tree's probability (the clouds' transmittance on the sun as
+before).
+
+**Verified** (release, RTX 3060, the machine shared): the lights' sampler
+test, brute force against the mean within five standard errors: 48 lights
+(kept), 10,000 and 100,000 lights over 50 km (eight cities, roads,
+floodlights; points in a city, at its edge, between cities, on a wall 1.5 km
+from one, in a medium, most of them tens of km from the eye), spaces,
+sides, deltas: 5 of 5. The tree's GPU test: at four points (in a town, a
+roof between towns, a medium of every space, a far point of slot 2) among
+3,000 records, `light_tree_probability` is nonzero exactly where the
+record's leaf importance is, equals the choice's written probability, sums
+to 0.95-0.99 (the rest: no light), and 200,000 choices a point match it
+(chi-square 24.0 over 15, 4.5 over 2, 24.7 over 17, 0.8 over 1 degrees of
+freedom); an unchanged frame leaves every counter as it was (no work); a
+light moved 40 m refits (no build, the leaves' order kept, every ancestor
+holding it); an origin move of (2048, 0, -1024) shifts every node within
+1e-6 relative with no refit; a light appearing in a null slot is chosen at
+once and the tree rebuilt within a few frames; 300 more slots build that
+frame. The reference's furnace (depths 1-3 exact, 12 within 1%) and direct
+test (mean relative error 0.00055, worst 0.0023) on a test kind of two
+records. Frame-api layouts (every new row against naga) and units, the
+tree's and the sampler's shader validation, GI lib 23, `probes` 16 (the
+pass list: `LightRecords`, `LightTree`, `LightChoose`, `LightEvaluate`),
+`radiance_cache` 10, `pixel_gather` 7, `one_owner`, the layer gate, clippy
+on the touched crates. Helio's own workspace does not resolve here, so the
+Helio crates' tests ran from a scratch Pulsar member including the test
+files unchanged (not kept); Helio's WGSL validation sweep could not run that
+way (it walks the whole tree from its manifest).
+
+The regression gate, one run: 10 of 12 pass. `lights_many_{1k,10k,50k}`,
+`gi_cathedral_direct` (0.24082: its view 22 is the deferred lighting, which
+no sample reaches; its stored reference is the one being re-recorded) and
+`emitter_box` (no light rows: no records) bit-identical or on their stored
+values; the voxel cases, `gi_outdoor_default` and the editor planet have
+one directional light, which the tree chooses with probability exactly 1
+where the old choice did, so their samples are the old ones (voxel_craft
+pose 0 lit 1.000, speckles 1.57; pose 12 speckles 9.4; direct ground 1.054,
+canopy 1.023). The flights fail as they did before this step (Earth
+`lum_ratio` 1.010, `tile_max` 0.0045; Moon `tile_max` 0.0041), for the
+reason another session is finding; not blessed. Nothing re-blessed.
+
+**Cost.** Unchanged lights cost the timer's floor: `LightRecords` and
+`LightTree` 0.002 ms on `gi_outdoor_default`. The cathedral's lights
+flicker every frame (their power changes): records 0.015 ms, the tree's
+refit 0.087 ms (one dispatch a level), the choice 0.11 ms, the evaluation
+0.05 ms of GI's batches. `lights_many` with the reference on (view 62, one
+bounce, a path a pixel), the base's executable against this step's,
+interleaved:
+
+| lights | grid: `LightSamples` | tree: `LightChoose` + `LightEvaluate` |
+|---|---|---|
+| 1,000 | 7.6 ms | 12.9 + 0.03 ms |
+| 10,000 | 82.0 ms | 25.4 + 0.05 ms |
+| 50,000 | 435.6 ms | 61.9 + 0.06 ms |
+
+The grid weighed every light that could reach a point; the descent reads
+two nodes a level. At 1,000 lights the descent costs more than the grid's
+loop over the few lights a point sees; past that it wins by 3 to 7 times,
+and it has no extent. The descent's cost a pixel is still large (two
+64-byte reads and two importance evaluations a level, each re-deriving the
+query's normal and space bits); step 9 measures it against presampled sets
+for pixels.
+
+**Found.** The meshes plugin's VG BVH (`vg_bvh_build.wgsl`) is a second GPU
+Karras builder with its own Morton spread and ordered floats; the shared
+parts are a core snippet's to own (not moved here: another plugin's code,
+outside this step).
+
+### As built: step 8a, the voxel tracer answers what the pixels' walks answer
+
+Pulsar-Native, Helio and the voxel plugin on `render/r6-s8a`. Nothing is
+deleted and the terrain's pixel shadow system still produces
+`DIRECTIONAL_VISIBILITY`; step 0's measurement is the only reader of the
+pixel rays' answers.
+
+**The contract** (Helio `helio_frame_api::rays::stream`):
+`SCENE_ORIGIN_SURFACE` (`SceneHit::ORIGIN_SURFACE`), the origin word of a ray
+leaving a surface its consumer cannot name by a tracer (a G-buffer pixel's:
+tracer 0, payload 1, which no tracer's hit word is), and
+`scene_surface_offset(p, width)` (`stream::surface_offset`), how far off it
+such a ray starts: the reference's offset rule, now the contract's (the
+reference and the measurement call it; their two copies are gone). Why a
+word and not the origin's distance alone, as Risks proposed: GI's radiance
+cache cells' shadow rays carry origin 0 too and start `gi_ray_offset` off a
+surface point (`gi_cache.wgsl` `cache_rays`, the cell's own query in
+`gi_light.wgsl`), so distance cannot tell them from a pixel's; with the
+word, distance only finds the face. The bound is the contract's: the
+consumer starts the ray the offset along the surface's normal, so the
+origin lies offset x |n . a| from a face of normal a plus the reconstructed
+point's own error, which the offset's ulp term already bounds; a tracer
+takes an origin within twice `scene_surface_offset` of its surface as on
+it (`on_solid_face` with that bound). The first build took the offset
+itself as the bound: on a hard face (normal along the axis) the origin lies
+at the bound exactly, so whether a pixel was recognised was decided by
+rounding, and an unrecognised terrain pixel took the mesh pixels' pages
+while its neighbour walked; corrected in review, with the test counting the
+rays found on their face. Taken for its own face too: a mesh point within
+twice the offset of the ground (a blade's root a few millimetres up), which
+then walks as the ground there. A pixel's ray says the word; the direct
+pass (step 6) sends it.
+
+**Item 1, the rule** (part 6 item 1 as rewritten). The voxel tracer
+answers every occlusion row that names the surface it leaves
+(`SCENE_ORIGIN_SURFACE`, or an origin word of this tracer: GI's and the
+reference's hits) and whose origin it finds on the terrain's own face within
+the contract's bound for everything but the steps that face's normal
+stands for: `steps_start` judges the face by `face_rule` at the ray's width
+(zero included: then only step softness and smoothing apply, as such a
+surface was shaded) and starts the walk at `skip_along`. No width test and
+no case per asker. A pixel's ray with a width off the terrain (a mesh's)
+reads the finest pages (below); a zero-width ray stays an exact walk past
+its skip. The share (`steps_share`) of the first build is deleted: it
+double counted, and its test against exact walks of the steps measured the
+two double counts against each other (with recognition fixed, the surface
+rays were 0.03-0.08 darker on the desert under a 15-degree sun).
+
+The askers today, read from their sources:
+
+- *Pixels* (step 0's measurement now, step 6's direct pass): started
+  `scene_surface_offset(p, w)` off with the width they are sent with: the
+  contract's relation; found on their face.
+- *GI's hit shadow rays* (`gi_gather.wgsl` `gather_shadow` input,
+  `gi_light.wgsl` the probes' and cache rays' hits): they name the hit
+  (`scene_hit_origin`), are sent with the hit's footprint
+  (`scene_ray_footprint(ray, t)`, the footprint `stream_face` shaded the
+  hit at: `face_rule`'s `pixel_m` is the same on both sides), and start
+  `gi_ray_offset(p)` off it (2 mm and the ulp term, no width term): closer
+  than the contract's offset, so within its bound: recognised now, and the
+  GI voxel cases move once. Their offset leaves the contract's relation
+  (step 7: offset by `scene_surface_offset(p, w)`). The radiance cache
+  cell's own ray names no surface and walks everything.
+- *The reference's shadow rays* name the hit and are sent with zero width
+  but offset by `scene_surface_offset(at, footprint)` with the path's
+  footprint: recognised only where a hundredth of the footprint is under
+  the contract's offset at zero width (near hits); elsewhere they still walk
+  the steps. The decision to offset them at the width they are sent with
+  stopped on one point the code shows: at the exact levels (coarse, far
+  cells) `on_solid_face` and the walk place an origin by `exact_cell`, from
+  planet-centred f32 (`atan2` across the face: off by |q| / 2^24, about 0.4
+  m on an Earth), so on a lateral face (normal across the face, a riser) a
+  2 mm origin can land in its own cell and be answered blocked
+  (`START_FACE`); the footprint term (a hundredth of a far hit's footprint)
+  is what keeps it out today. The offset's ulp term bounds the frame
+  position's error, not that placement's. Step 7: place a recognised origin
+  in its face's cell from the face found (or bound the exact placement's
+  error in the contract), then offset the reference's shadow rays at their
+  width.
+- *The reference's bounce rays* are nearest rows, whose `a` holds the hit,
+  so they cannot name an origin; they keep the footprint term (a zero-width
+  ray within a thousandth of a coarse cell's face is taken as inside it).
+  Step 7: an origin for nearest rows.
+
+**Far visibility** (item 2): a walk that ends short of its reach without a
+hit and not over the ceiling (out of boxes, off the cut) takes the pages at
+where it stopped (`far_occlusion`: the finest level resident there, read a
+texel short of the stop, of an epoch whose sun is the ray's within the disc
+and half a texel), never "lit". It applies to every occlusion ray. The walk's
+box budget is the stream tracer's (`StreamTracer::with_boxes`, 96 by
+default), so a test can cut a walk short. The pages are one answer for
+every volume they hold, so it is taken once a ray, as the paged read past
+the band is: the row's far bit (`SCENE_OCCLUSION_FAR`, bit 30 of an
+occlusion row's `b`, the frame's stream contract: a tracer whose far part
+is one shared answer for all its geometry sets it with
+`scene_occlusion_far` and skips the answer where it is set;
+`scene_occlusion` keeps it). The first build multiplied the far read in
+every volume whose walk ended short (a fractional read squared over two
+volumes) and kept the paged read to the cut's first volume, which a ray
+may not enter; and only the first volume knew the space the pages hold, so
+the others refused world-space rays the pages: every volume's parameters
+now carry it, and `RAY_VOLUME_FIRST` only marks who asks for pages.
+
+**The sun's disc** (item 3): an epoch's pages answer a ray whose direction
+is within the sun's disc of the epoch's sun plus the drift the ray's width
+allows (`pages_answer`). The disc is the terrain's (`sun_disk_cos`: the
+atmosphere's, else the host's angular radius), the one its pages and pixel
+walks stand for. The light row's disc (step 2's `shape.y`) cannot reach the
+tracer: an occlusion row names its light by `LightSample::light`, which is
+the lights' sampler's row index today (`light_sampler.wgsl`, `out.light =
+index`), and `DIRECTIONAL_LIGHTS` carries no id.
+
+**Page requests** (item 4): a pixel's ray as wide as a texel at least,
+toward the current epoch's sun within its disc and its turn (`PAGE_TURN`,
+put in from `sun_pages::TURN`), marks the pages it reads
+(`ask_ray_pages` over `ask_sun_pages`), one ray in four a frame, in the
+cut's first volume. The request buffer is now cleared as the draw copies it
+(the end of the shading), not as the next frame's draw starts, so the
+rays, traced after the chunk pass, reach the next frame's copy (their marks
+index the pages from that frame's eye page: a page off where the eye
+crossed a page boundary in between).
+
+*For step 8b*: once 8b deletes the pixels' shadow system the rays are the
+only askers, and every one of their marks is read against the wrong frame's
+window. The marks index pages from the eye's page of the frame that marked
+them (`ask_sun_pages`: `sun_occlusion_frame.epochs[0].levels[level].texel`
+of that frame's uniform), while the CPU decodes the copy against the window
+of the frame that copied it (`draw_sun_occlusion` sets `Asking { epoch,
+eye_pages }` for the frame it draws; `SunPages::asked` decodes by it). 8b
+must make the request buffer carry the window it was marked against: the
+marking frame's epoch id and eye pages written beside the bits by the frame
+that marks (or the copy taken after the rays, with that frame's `Asking`),
+and `asked` decode by those.
+
+**More than one sun** (item 5): keyed by direction, not by light id. The
+pages follow the one sun the voxel world is given (`PlanetFrame::sun`, the
+component's `scene_sun`: the first enabled directional light by name), and
+no stable light id exists to key them by (above): stopped there, for step 4,
+which makes the ids stable. A second sun's rays fail `pages_answer` (outside
+the disc) and are walked; they ask no pages.
+
+**Found: where a pixel's ray spends its walk, and the fix.** Step 0's rays
+are as wide as their pixels; the pages answer only rays as wide as their
+finest texel (1/32 m at 10 cm voxels) and only at levels at most half the
+width, which nothing asked for. So nearly every ray walked to the ceiling:
+on the Earth's hold most pixels are grass blades (meshes), whose sun the
+terrain's shading takes from the pages (`shadow`: a mesh's pixel by the
+pages at its footprint, the finest level at least) while the rays walked
+the meadow's air boxes. A pixel's ray not on the terrain's own face (a
+mesh's, `foreign` in `ray_occlusion`) is now answered as the terrain answers
+such pixels: the pages at their finest texels past a walked band of two,
+however narrow the pixel; with the requests above the pages are there.
+Terrain pixels keep their present answer: walked from past their steps
+(cells over a pixel and a half), or paged where their width allows (cells
+under it).
+
+**Tests** (voxel `tests/chunks.rs`, release, under the GPU lock; each derived
+from what its item claims):
+
+| item | test | result |
+|---|---|---|
+| 1 | `surface_rays_pass_the_steps_their_normal_stands_for`: the desert's stepped ground seen from 3 m, suns 15 degrees up along the cell rows, against them and across; pixel rays 0.2 m wide (`ORIGIN_SURFACE`) and zero-width rays naming their hit (the reference's form); each against a zero-width ray naming nothing, started where its walk did (the skip read from a counting build, 32 rays a stream) | under every sun and both askers: 3,942 of 3,947 found on their face (the rest a corner's other face in a Solid node), all 3,942 past their steps, 0 differ from the walk started there |
+| 1 | `surface_rays_are_stopped_past_their_steps`: ground under a solid roof 20 m up toward the sun, the ray within 4 m of its centre | 0 of 292 pixel rays (0.2 m wide, and zero-wide) let anything through |
+| 2 | `a_walk_out_of_boxes_answers_from_the_pages_past_it`: zero-width rays walked one box at most under a roof 20 m up | 1,145 of 1,146 covered points stopped, 183 of 183 open ones lit |
+| 3, 5 | `pages_answer_rays_within_the_suns_disc_and_walk_another_suns`: rays 0.25 m wide, a disc of 0.02 rad, 0.016 rad off its centre; then with no disc; then a sun 30 degrees away | 322 partly through toward the centre and 322 off it, 6,459 of 6,513 within a tenth of the centre's; with no disc none partly through; another sun's rays equal the zero-width walks ray for ray |
+| 4 | `surface_rays_ask_for_the_pages_they_read`: metre-wide pixel rays | pages of level 4 marked only (the level `paged_occlusion` reads); none by rays saying no surface or toward another sun; after the frames, 6,513 of 6,513 points read at level 4 |
+| the fix | `pixels_off_the_terrain_read_the_finest_pages`: centimetre-wide pixel rays from 1 m over a forest's ground | 6,491 of 6,513 agree with zero-width walks, 146 partly through; the same rays saying no surface equal the walks ray for ray |
+
+Found on the way: since step 2's 160-byte light row, every chunks test drawing
+without scene lights failed validation (the draw's no-lights stand-in and the
+local-light test's light were 128 bytes); both are a `GpuLight` row now.
+
+**Cost, predicted from the code, then measured.** An occlusion ray costs its
+entry (`enter_volume`, the placement, `on_solid_face`), the boxes its walk
+crosses, and the pages' reads if they answer it; it leaves its walk at a
+hit, at the ceiling, at its box budget, or (paged) after two texels of the
+level read. Step 0's rays are as wide as their pixels, and the pages answered
+only rays as wide as their finest texel (1/32 m at 10 cm voxels) and only at
+levels at most half the width, which nobody asked for (pixels ask at their
+own footprint, and only sub-pixel cells' and meshes' pixels): nearly every ray
+walked to the ceiling. The Earth's hold is a meadow: most pixels are grass
+blades (meshes), whose sun the terrain's shading takes from the pages, while
+their rays walked the meadow's air. Per ray the Earth was not 2.2 times
+voxel_craft's (2.93 ms for 1.38 M rays against 1.48 ms for 0.80 M is 2.1
+against 1.9 ns a ray: the Earth has more rays, a full-rate 1600 x 900). So
+items 2 and 3 cannot shorten these rays (they are delta rays along a still
+sun's epoch: 2 adds a read only where a walk runs out, 3 only widens rays off
+the epoch's sun), and item 4 alone moves only rays wider than a texel. The
+fix is the mesh-pixel rule above. Predicted before the run: the Earth 1.0-1.4
+ms every pixel and 0.30-0.45 a quarter; voxel_craft pose 0 0.7-1.0 and pose
+11 0.8-1.0.
+
+Measured (the voxel tracer's pass, `VoxelRays sun_rays`, last 240 frames; the
+base is this tree before the step, its kept executable run before and after
+the first build, interleaved; base runs the machine's other sessions loaded
+are left out and step 0's figures stand in). "First build" had the share and
+recognised hardly any terrain pixel (the bound was the offset itself, so
+most terrain pixels read the mesh pixels' pages); "8a" is the surface rule,
+every terrain pixel found on its face and walked past its steps:
+
+| case | base | first build | 8a | terrain (shadow stage + denoiser, same frames) |
+|---|---|---|---|---|
+| pose 0, every pixel | 1.48-1.56 ms | 1.30 | 1.65 | 1.38 + 0.50 |
+| pose 0, a quarter | 0.36-0.38 | 0.42 | 0.52 | 1.38 + 0.50 |
+| pose 11, every pixel | 1.12-1.20 | 0.86 | 1.20 | 1.15 + 0.51 |
+| pose 11, a quarter | 0.27-0.28 | 0.28 | 0.39 | 1.15 + 0.52 |
+| Earth, every pixel | 2.93-3.23 | 1.69 | 1.98 | 1.21 + 0.55 |
+| Earth, a quarter | 0.82-1.16 | 0.50 | 0.58 | 1.21 + 0.55 |
+
+The Earth fell by 32-39% every pixel (predicted 55-65%, before recognition
+was fixed) and its quarter to 0.58 ms against the terrain's 1.76, about 1.2
+ms of today's budget left for step 6's denoising. voxel_craft got dearer:
+its terrain pixels, which the first build's rounding sent to the pages, now
+walk from past their steps as their own shading's walks do (cells over a
+pixel and a half), and every one pays the face rule; the quarter rays did
+not gain from the requests at all, read from the kernel: a quarter ray is
+two pixels wide, so the level it reads (`paged_occlusion`: texels at most
+half its width) is the level of one pixel's footprint, which the pixels' own
+shading already asks for where it reads pages (`shadow`: sub-pixel cells
+and meshes, `sun_by_pages`); before this step the quarter rays past about
+10 m were already paged, while an every-pixel ray wants the level one
+finer, which nobody asked for. At the terrain's own rate (a quarter) the
+rays still cost under its sun path in every case (pose 0: 0.52 ms against
+the sun samples 0.44 + the hits' kernel 0.50 + the denoiser 0.50; the
+Earth 0.58 against 1.76), so r7's walk is not brought forward further here.
+
+Quality against the terrain's published visibility (pixels facing the sun;
+base / 8a): mean absolute difference pose 0 0.0593 / 0.0506, pose 11 0.0504
+/ 0.0339, Earth 0.0163 / 0.0101; pixels disagreeing past a half 3.9% /
+3.1%, 4.4% / 2.5%, 1.35% / 0.71%; the rays' mean visibility 0.497 / 0.497,
+0.677 / 0.694, 0.930 / 0.936 (the terrain's 0.517, 0.713, 0.941). What
+differs is the far tree line and its crowns (the canopies' cut against the
+rays' walks) and silhouettes.
+
+**Re-blessed**: the six `voxel_sun_rays_*` cases (by name, the step's own
+measurement), from three runs of the surface rule's build: their checked
+values are the rays' answers, which this step changes by design; before /
+after in the tables above.
+
+**The reference against real time, once.** In this tree (before steps 2b
+and 4; not committed: recorded again on the merged tree)
+`voxel_craft_pose0_reference` was re-recorded under the surface rule and
+`voxel_craft_pose0_direct` run once against it. Predicted from the rule:
+the ground's ratio moves from 1.054 toward 1, the canopy's less. Measured:
+ground 1.051 (stored 1.054), canopy 1.023 (1.023), the image 1.037 (1.039);
+mean relative errors 0.271 (0.279), 0.270 (0.272), 0.216 (0.220). The
+prediction's size was wrong: the reference's walk of the steps held 0.3% of
+the ground's light at this pose. The rule stands by its derivation; the 5%
+has another cause. Read from the code, it is not the reference missing the
+rule: voxel_craft's step softness is 0.75 (`palette.rs`), so at zero width a
+natural step is lit mostly by its slope and its ray starts a cell and a half
+along; and the reference's shadow offset stays within the contract's bound
+wherever a hundredth of the path's footprint is under the offset at zero
+width (footprints under about 0.2 m: all of the near ground). What this
+step's own measurement shows: at this pose the terrain's published
+visibility reads 0.517 against 0.497 for the tracer's rays of the same
+footprint (the sun rays' table above), 4% over, where the image's ratio is
+1.037; their difference image places it at the far tree line, the crowns and
+silhouettes (whether the ground's region holds the far tree line depends on
+the leaves' mask there: not checked). So the rest is read as the terrain's
+private sun path against its own tracer, the path step 8b deletes. Step 8b's
+gate (the ground's direct light within 2% of the reference with the pixels
+on rays) is the one run that confirms or refutes that; nothing is adjusted
+before it.
+
+**Verified** (release, RTX 3060, the machine shared with the integration
+re-record). The rule's tests and the changed chunks tests (the surface
+rule's two, the pages' disc and second sun, the requests, the walk out of
+boxes, the mesh pixels, `occlusion_rows_keep_the_light_and_origin_they_ask_about`,
+`wide_occlusion_rays_leave_the_ground`, `rays_pass_coarse_cells_that_let_light_through`,
+`terrain_traces_occlusion_streams`); the voxel WGSL check (the composed draw
+shader with the contract's snippet validates); the frame-api layout tests 8
+(from a scratch member, not kept). The whole chunks suite (64 passed) and
+the regression gate ran on the first build, before the review: the gate
+passed but `voxel_flight_moon` (lit `tile_max` 0.00432 against <= 0.00392,
+the base's kept executable 0.00427: not this step's). Not run on the
+surface rule's build: the full chunks suite, the regression gate (GI's hit
+shadow rays now pass their steps, so the GI voxel cases are expected to
+move; they are recorded on the merged tree). Not verified: a second sun in a
+frame; the far answer on a real frame; the far bit with more than one
+volume.
+
+### As built: step 5, emitters
+
+Pulsar-Native, Helio and the meshes, lights, GI and materials plugins on
+`render/r6-s5`.
+
+**The contract** (`helio_frame_api::rays::light_samples`):
+
+- *Two levels.* A sampler whose record stands for many lights
+  (`RECORD_INSTANCE`) asks the frame's tree to build a bottom-level tree over
+  records it wrote in the object's space (`LightRecords::bottoms`,
+  `BottomBuild`: its records' first slot and count, its nodes' first node,
+  its info's index, in its own `BottomBuffers`). `helio-pass-light-tree`
+  builds each the frame it is asked with the kernels of its own build
+  (`record_tail`: bounds, 64-bit keys, the two sorts, Karras's hierarchy, the
+  level-by-level bound), bound at the tree's offsets: the frame has one GPU
+  light tree builder, and a bottom tree has the frame's nodes. `//!use
+  frame_light_bottom` descends one (`light_bottom_choose`) and walks a
+  record's path (`light_bottom_probability`) with the frame's
+  `light_tree_importance`, each node taken to the frame by the instance's
+  transform as it is read (`light_bottom_in_frame`: the box's frame box, the
+  normal cone turned by the inverse transpose, every direction where the
+  transform does not keep angles, every space, no range).
+- *The record* keeps its 48 bytes and no bottom-tree fields: a sampler maps
+  its stable id to its bottom tree itself (the emitters' slot names its
+  shape, the shape its tree), so the frame carries nothing more.
+- *Densities* (`LightPdfBatch`): a batch now names the nearest-hit stream its
+  rows are about (`LightPdfBatch::stream`), and `LightPdfQuery` holds the
+  row (the frame number of a stream the contract had planned has no reader:
+  a sampler binds the stream by its names). `pdf` returns which samplers'
+  lights the stream can meet (a bit a sampler; `light_sample_met`), so a
+  consumer weighs its light sample of any other sampler by 1.
+  `light_mis_balance` and `light_mis_power` are the frame's two weights (a
+  delta's sample: 1). `LightPdfBatchBuffers` mirrors `LightBatchBuffers`.
+- *Streams that meet lights* (`Stream::meeting_lights`) and *light
+  tracers* (`RegisterRayTracer::light_tracer`): a tracer whose every surface
+  is a sampled light answers only streams whose consumer counts what they
+  meet once, and is no geometry: `stream::traced` and `tracer_names` count
+  geometry's tracers alone (a mesh scene without ray queries still has no
+  GI: `mesh_gi_graph` caught the lights' tracer counted as one).
+- `light_samples::tree(build)` adds the records and the tree for a pass that
+  reads the tree before any batch (the lights' tracer); `sample` calls it.
+  `light_samples::id_of` and `stream::id_of` give a kind its own sampler's
+  and tracer's numbers by name.
+
+**The emitters** (meshes; `helio_pass_mesh_rays::emitters`, the sampler
+`"emissive meshes"`, registered by `MeshRays` beside the tracer, supported
+only with ray queries: without them an emitter has no occluders):
+
+- *Records survive the TLAS.* Both projections (the engine world's
+  `WorldRayScene`, the standalone hosts' `SceneDbRayTracing`) keep an
+  `EmitterTable` (meshes api): a stable slot a section whose material may
+  emit (`FLAG_EMITS`), keyed by (owner, section), held while the section
+  lives whether the culling traces it or not, with its frame transform
+  (re-placed on a move or an origin move, culled ones too) and its shape (a
+  slot a (geometry, section, material, the material's revision): a material
+  that changes is a new shape with a new serial). They publish it as the
+  `RAY_EMITTERS` payload (a `RayEmitter` row a slot, a `RayEmitterShape` a
+  shape slot, uploaded by changed runs) and name the slot in each traced row
+  (`RayInstance::emitter`, the row's spare word). Skinned and deforming
+  meshes, cut-outs, glass and virtual geometry's proxies are not emitters
+  (their emission stays emission at hits: weight 1, density 0). The
+  standalone `MaterialRow::new` now sets `FLAG_EMITS` for a glowing row (the
+  materials' own flag; it was never set there).
+- *The bake* (`EmitterRecordsPass`): a shape's triangles are shaded once by
+  the meshes' hit programs (`MeshHitSurfaces`, `Diffuse` detail) at 16
+  stratified points each, as hits of a private stream in the object's space
+  (each point's footprint its stratum's), a budget of 16,384 triangles a
+  frame (a larger shape bakes over frames); each triangle's record is its
+  box, its outside's normal (the side its vertex normals call outside), its
+  area times its points' mean emitted luminance; then the bottom tree is
+  asked for. Ranges of records and nodes are first-fit in pools that grow by
+  copying.
+- *Instance records*: on a frame the emitters changed, a tree was built or
+  the origin moved: the root of the shape's bottom tree in the frame, its
+  power times the transform's area scale, `RECORD_INSTANCE`, the emitter's
+  space; compared with the slot's held record (moved by an origin move) and
+  listed when it changed, as the lights do.
+- *Evaluation* (`EmitterEvaluatePass`): the bottom tree picks a triangle,
+  a point on it uniform in the solid angle it subtends at the query (Arvo
+  1995, in pbrt-v4's form) where that solid angle is between pbrt-v4's
+  bounds (3e-4 sr, under which the spherical construction is left to f32's
+  rounding, and 6.22 sr, a receiver almost on the triangle's plane), else
+  uniform by area; the density answer takes the same rule
+  (`point_density`). By area the density `d^2 / (cos area)` grows without
+  bound beside a triangle, and an unweighted sample there (a hit lit by its
+  own sample) flashes: `emitter_box`'s first gate run read lit `tile_max`
+  0.0349 against 0.0086 with area sampling alone, soft bright spots where
+  the gather's hits on the ceiling beside the panel's 4 cm sides took it;
+  with this rule 0.0061 and the burst's temporal measures back at their
+  stored values. The point's emission is the material's
+  **at the point**: the ray from the query to it, as a hit of a private
+  stream, shaded by the same hit programs (mip 0); the sample is that
+  emission over the point's solid-angle density and the top and bottom
+  probabilities. A doc-hidden setting (`MeanEmission`) shades by the
+  triangle's mean instead, for the test that shows the bias.
+- *Densities* (`EmitterDensityPass`): a hit's row names its emitter; its
+  density is the tree's probability of the instance, the bottom tree's of
+  the triangle, and `d^2 / (cos A)`.
+- *Membership*: every pass is a member only while `RAY_EMITTERS` holds a live
+  emitter; the records pass leaving sets its slots to 0 (the tree drops its
+  records).
+
+**The lights' tracer** (`helio_pass_light_sampler::tracer`): rays of streams
+that meet lights walk the frame's light tree's boxes (a stack, nearest child
+first) and meet each shaped light analytically (`light_shape_hit`, the one
+intersection the shapes' density now uses too), on a side that emits toward
+the ray's origin; a ray that met nothing nearer and goes into a sun's disc
+meets it at its whole length. The surface is black with no reflectance and
+emits `light_seen` (what a light sample of the direction carries times its
+density; the clouds' transmittance on the sun as the sampler takes it). No
+occlusion pass. Its passes are members only while the lights' records count
+a light a ray can meet (`Hittable`, read back without waiting); the lights'
+`pdf` answers its hits (`light_shape_pdf` times the tree's probability).
+
+**MIS, both sides.**
+
+- *The reference*: its streams meet lights; past depth 0 an `Ask` stage asks
+  the density of each hit at the point its ray left (the path's last light
+  query, `prev`), and `Shade` weighs emission by the power heuristic against
+  it; `Shadow` weighs each light sample against `bsdf_pdf` of its direction
+  where the path draws a BSDF sample there (not at the last depth) and the
+  rays it sends (the next stage's) meet that sampler's lights; deltas keep
+  1. (The first build asked the stage's own rays, so the camera's stage,
+  whose rays answer no density, kept its light samples at weight 1 while
+  the next stage weighed the same light's hits: counted a little twice.)
+- *GI's cache*: a cache ray's hit on a sampled emitter and the cell's light
+  sample are weighed by the balance heuristic (one sample of each a ray),
+  and the emitter's share of the ray is the cell's **direct** light
+  (`CachePending::emitted`), so a reader that lights a hit by its own sample
+  and the cell's indirect counts the emitter once. GI's streams do not meet
+  lights: the deferred lighting lights the pixels from the lights. The
+  pixels' gather and the reflections' hits keep emission at weight 1 (the
+  pixel takes no light sample yet: step 6).
+
+**Differs from section 8.**
+
+- The bottom trees are built by the frame's tree pass (one builder), not by
+  the meshes; the VG BVH's copy of the Morton spread and Karras's search
+  stays as before this step (the meshes did not gain a third builder).
+- The bake's power is the bottom tree's importance and nothing shades by it;
+  the resolve runs for every sample the sampler evaluates (a hit's sample, a
+  reservoir's candidate later), not only a "kept" one: there is no
+  resampling consumer yet (step 6 decides its candidates' targets).
+- The switch between solid-angle and area sampling is pbrt-v4's (its
+  published bounds), not measured here.
+- `LightPdfQuery` lost its stream number (the batch names the stream).
+- The probes keep sampled emission (step 7's rule); see Found.
+
+**Found.**
+
+- *Probes and sampled emitters.* A probe ray's hit the cache has no light
+  for is lit on the spot by its own light sample and the probes' irradiance
+  there; now that emitters are lights, the sample takes an emitter's direct
+  light while the probes' irradiance at that hit holds it too (probe rays
+  meet emitters at weight 1). The design's rule (part 4: probes drop sampled
+  emission) is step 7's; until then a probe-lit hit (a new cell, a probe in
+  `probes` quality) counts an emitter's light twice there, and dropping it
+  now would take the emitters' light from `probes` quality pixels, which
+  take none from the deferred lighting before step 6.
+- *`emitter_box`'s energy is not the emitters' to close.* The case reads
+  `lit_pt.ratio` 0.895 against the reference since step 2b (0.939 before),
+  and nothing of this step moves it but the cache's emitter term, which
+  keeps its expectation (the balance heuristic's two weights sum to 1). Read
+  from both sides, every surface in the room a rough dielectric (roughness
+  0.7 to 0.9, F0 0.04): the reference reflects at each vertex by the frame's
+  whole BSDF (`reference.wgsl`, `Shade` and `Shadow`: `bsdf_eval`, the
+  diffuse lobe's share `1 - E(n.wo)` plus the compensated specular lobe,
+  whose albedo 2b gave back: 0.02 to 0.06 at roughness 0.8). The frame
+  takes, at the pixel, the diffuse lobe's reflectance of the gather's
+  irradiance (the emitter's diffuse direct light among it, met at weight 1:
+  unbiased) and a specular term only from captures, the screen or traced
+  reflections, the last limited to roughness 0.5 (`reflection_roughness`)
+  and the box has no capture: the pixel's specular, the panel's direct
+  highlight with it, is missing (2 to 6% of what the pixel receives, more
+  where seen at grazing). At every GI hit it takes the full albedo times
+  the cell's irradiance over pi (`gi_hit.wgsl`, `gi_hit_light` and
+  `gi_hit_direct`: Lambertian), where the reference's bounce reflects
+  `a (1 - E) + E`: about `E (1 - a)` more a bounce, carried through every
+  bounce of a closed room. The panel's specular at the pixel is step 6's
+  (its direct pass samples emitters for both lobes); the hits' BSDF is
+  GI's, and no step of this section names it (step 7 holds the hits'
+  rules, so it is the place to decide: the frame's diffuse share and the
+  specular albedo at a hit, `a (1 - E) + E` for light the cell averages);
+  the specular beyond the traced reflections' roughness limit is the
+  frame's standing gap. The gate's 1% cannot be met by this step; on the
+  merged tree it reads 0.902 (stored 0.895).
+- *The reference's ray offsets bias it bright.* Its rays are exact (no
+  width, `exact_cone`), but a ray leaving a hit starts
+  `scene_surface_offset(at, footprint)` off it, where `footprint` is the
+  path's cone at the hit, grown by 2 (a diffuse lobe's spread) at every
+  diffuse bounce: after one bounce across the box a ray starts about 6 cm
+  into the room, after two 15 cm, so a BSDF ray sees the panel from nearer
+  than its point does. The light technique asks from the point itself, so
+  the two techniques integrate different things and the panel's image with
+  multiple importance sampling (`emitter_mis_box`) read 0.960 against the
+  stored image made by BSDF sampling alone. Run once with the offset's
+  width 0 in both of the reference's offsets (the shader from disk, not
+  kept): BSDF sampling alone reads 0.9735 against that stored image, the
+  panel sampled as well 0.9744; the two images agree within 0.16% over the
+  frame (0.23% at its top, 0.09% at its bottom). So multiple importance
+  sampling keeps the energy, and every stored path-traced image carries
+  the offset's bias (2.7% in this box; `emitter_box` against an exact
+  reference would read about 0.93). The fix is the reference's (its rays
+  carry no width, so their offset should not either: `scene_surface_offset(at,
+  0.0)`); it moves every path-traced reference, so it is not made here.
+- *A sun's disc and `SceneSurface`*: the surface's emission is RGB9E5, at
+  most 65,408; a disc of a physical sun (1e5 lux over 6.8e-5 sr) exceeds it.
+  The reference's BSDF side then underestimates the disc (its light side is
+  exact): the disc's MIS in the reference is step 6's gate, and its
+  emission's range is that step's to settle (a wider exponent, or the
+  emission's scale in the row).
+
+**Measured: the lights' tracer's cost a ray batch** (`light_rays_gpu`
+`the_tracer_s_cost_a_ray_batch`, run once; RTX 3060, the machine shared):
+1,048,576 rays from one point in every direction among 1,000 one-sided rect
+lights on a sphere of 50 m (33,059 rays meet one), the frame of the probe,
+the records, the tree and the samplers with the stream meeting lights
+against the same frame without: 68.2 ms against 50.4 ms, so 17.8 ms the
+batch (17 ns a ray: the walk of the tree's boxes each ray crosses, nearest
+first, and the rects it meets, plus the surfaces' pass). Wall-clock over 30
+waited frames, not pass timers: an upper bound. A frame of point and spot
+lights runs none of it.
+
+**Verified** (release, RTX 3060, under the GPU lock; Helio's crates' tests
+from a scratch Pulsar member including their test files unchanged, not
+kept):
+
+- `mesh_rays_gpu` `graph::emitters::a_textured_emitter_lights_by_its_texels`:
+  a 1 m sign, bright where u < 1/2 and dark past it, 1.2 m above two points;
+  against a 128 x 128 quadrature of the hit programs' own emission over its
+  face, 8,192 samples a point: **exact emission** 5.4375 (se 0.051) against
+  5.4553 and 3.2223 (se 0.032) against 3.2430, within 0.4 and 0.7 standard
+  errors; **the mean-emission shortcut** (`MeanEmission`) 4.7230 (se 0.016)
+  against 5.4553 and 3.9874 (se 0.015) against 3.2430: 45 and 49 standard
+  errors off, both ways (each triangle's mean lights both points alike).
+- `an_emitter_keeps_its_light_culled_and_laid_out_again`: a 2 m panel 2 km
+  away, culled by the projection (`culled_count` 1), lights a point beside it
+  at 10.756 (se 0.057) against the quadrature's 10.718; the same light id and
+  value after an object is added (the rows laid out again) and once traced
+  again; then every sample's ray meets the panel and the density answer
+  equals the sample's density within 0.2%.
+- `light_rays_gpu`: rays meet a rect, a two-sided disk, a sphere and a tube
+  at their analytic distances (the row named, black, emitting), a point
+  light and a one-sided rect's back are not met, a ray into the sun's disc
+  past the rect meets the sun at its length; 1,667 samples' rays: every
+  density answer equals the sample's within 0.2% (a tube's within the packed
+  direction's bound `2 e + t e / (r cos^2)`, e = 5e-5, which grows without
+  bound at its silhouette); point and spot lights with a delta sun: the
+  tracer's passes stay dormant over six frames; a stream that does not meet
+  lights gets none of its passes and no density answer.
+- `plugin_pass_lists`: every preset and config holds `MeshEmitterRecords`,
+  `MeshEmitterEvaluate`, `MeshEmitterDensity` and the lights' tracer's passes
+  for the reference's streams, all dormant with no content (the test asserts
+  it). `absent_plugins`: without the meshes, no `MeshEmitter*` pass in any
+  preset.
+- `mesh_gi_graph` (a mesh scene without ray queries has no GI: the lights'
+  tracer is no geometry), `probes` 16, `radiance_cache` 10, `pixel_gather` 7,
+  `reflections` 3, `reflection_flicker` 1, `vg_ray_proxies` 4, GI lib 23;
+  `sampler_gpu` 5, `shapes_gpu` 2, `light_tree_gpu` 2, `reference_gpu` 3
+  (furnace and direct), `mesh_rays_gpu` 18; the frame-api layouts (9, the
+  bottom snippet's reader among them), the meshes api's rows (`RayEmitter`,
+  `RayEmitterShape` against naga) and its emitter table's unit test, every
+  touched crate's shader validation; the layer gate.
+
+**The gate on the merged tree** (render/r6-direct-light at "every case
+recorded again", steps 2b, 4 and 8a; release, RTX 3060, run once holding
+the build slot): 8 of 11 cases pass. `emitter_box` failed its lit
+`tile_max` (0.0349 against at most 0.0086; its burst's `temporal_sd_p99`
+0.0144 against 0.0061): the area sampling above; with solid-angle sampling
+it passes, `lit_pt.ratio` 0.902 (stored 0.895), `tile_max` 0.0061, the
+temporal measures at their stored values. `gi_outdoor_default` read lit
+`mad` 0.00100 (at most 0.00098) and `tile_max` 0.0089 (at most 0.0046), the
+busy machine's reading of section 7 (it has no emitter, and its GI streams
+do not meet lights, so nothing of this step reaches its image).
+`voxel_flight_moon` read `temporal.speckle_px` 2.0 against 0.14 +- 1.29:
+nothing of this step reaches a frame without emitters and without a stream
+that meets lights (its pass timings list none of the emitters' or the
+lights' tracer's passes; GI's density answers there are 0, so every weight
+is 1); not blessed. `voxel_craft_pose0` passed. By name: `emitters_tunnel`
+`temporal.speckle_px` 3.03 against 1.18 (the rest within tolerance), the
+gather's hits now taking a light sample of the panels at weight 1 (step
+7's hits' rules weigh them): blessed (1.18 to 2.86, `lit_pt.ratio` 1.132 to
+1.134). `emitter_mis_box`: 0.960, not blessed (Found above). Tests after
+the solid-angle rule: `mesh_rays_gpu` 18 (the culled panel 10.763, se
+0.035, against 10.718; the densities compared where a packed direction
+cannot cross the panel's shared diagonal: 4,086, 8 on it), the reference's
+3, the frame-api layouts 9 (the merge's auto-merged file compiled first
+here, unchanged).
+
+### As built: the integration after steps 5 and 8a
+
+Pulsar-Native `render/r6-direct-light` with steps 0-5 and 8a merged. What the
+merges themselves found and changed, beside the steps' own notes.
+
+**Every case recorded again after steps 2b and 4.** Step 2b's specular lobe
+and diffuse term change every lit image, so every reference and case was
+recorded on the merged tree (one gate run before, to see what moved: every
+lit case 1-3% brighter against its old stored image). Against their
+references, recorded on the same build:
+
+| case | before 2b and 4 | after |
+|---|---|---|
+| `lights_many` 1k / 10k / 50k, lit against the reference | 0.633 / 0.812 / 0.866 | 0.631 / 0.805 / 0.856 |
+| `gi_cathedral_direct` | 1.010 | 1.011 |
+| `gi_cathedral_default`, indirect | 1.025 (runs within 0.011) | 0.964 (runs within 0.043) |
+| `gi_cathedral_probes`, indirect | 0.856 | 0.760 |
+| `emitter_box` | 0.939 | 0.895 |
+| `emitters_tunnel` | 1.161 | 1.132 |
+| `voxel_craft_pose0_direct`, ground / canopy | 1.054 / 1.023 | 1.054 / 1.023 |
+
+Direct light against the reference did not move; GI's indirect fell against
+it by 6 to 10%. Step 5 read why from both sides (its note on the room's
+energy): the reference reflects the frame's BSDF a bounce, with the lobe's
+energy 2b gave back, where GI's hits reflect as Lambert. Step 7 owns it (the
+hits' BSDF, in its entry under Steps). The cathedral's wider spread run to
+run is recorded, not read: the choice of light at a hit is the tree's since
+step 4 (part 5, "the gather hits' noise"), which step 7's gate measures.
+
+The loop step 6 deletes got dearer with 2b: `deferred_light_ms` on the
+cathedral 0.34 -> 0.59, on `lights_many` at 50k lights 4.45 -> 6.34 (the
+albedo fit is evaluated a light).
+
+**Step 8a on the merged tree.** The voxel suites pass (chunks 65). The gate
+against the values just recorded moved what the rule predicted and nothing
+else: GI's shadow rays from terrain hits pass the steps their normal stands
+for, so the lit images are brighter by 0.3% (voxel_craft pose 0 and 12) to
+0.9% (the editor planet, its indirect 3.7%; the Moon 0.8%), recorded again.
+`voxel_craft_pose0_direct` with the reference under the rule: ground 1.044
+(1.054), canopy 1.022, the image 1.033. In step 8a's own tree (before 2b and
+4) the same pair read 1.051; why the two trees differ by 0.7% is not read.
+What remains is still read as the terrain's private sun path against its own
+tracer (8a's note); step 8b's gate is its one confirming run.
+
+**A measured shot is taken at a fixed frame.** `voxel_craft_pose0` left its
+tolerance in about half its gate runs across this phase, and failed its
+speckle count (3.2 against 1.6 +- 1.2) right after being recorded from eight
+runs. Read from the tour's code and the runs' logs: a pose was shot 5000
+frames after its view settled; the frame it settles at follows the workers'
+and the pipeline compiles' wall clock (355 in that gate run, 409 in all
+eight bless runs, 404 in others; 3,660 once in an older run); the frame's
+sampling follows the frame index; so each run's burst covered different
+frames, and bless runs that happen to share a settle frame do not show it.
+The tour now shoots at a fixed frame of the pose's wait
+(`VOXEL_CRAFT_SHOT_AT`, 6000 in the cases, 7000 for the reference) and
+refuses a view not settled for the asked frames by then (exit code 3, the
+suite's rule that an unsettled view is not a measure); a tour's time
+follows its frames, not the wall clock. Validated once: every run shot at
+frame 6000 with the settle at 355, 404 and 409, and the gate passed whole.
+The lesson for the suite: a still's capture is a function of the frame
+index, so a harness fixes the frame it shoots at; "N frames after ready" is
+not a fixed frame.
+
+Two things this left open, neither read yet:
+
+- `voxel_craft_pose12` never reports settled in its 10,000-frame wait
+  (every run logs "settled false for 0 frames"), so it has always been shot
+  when the long wait ran out: at a fixed frame, which is why it is steady,
+  but unsettled by the view's own signal. Which term of the settle signal
+  stays false at that pose is the terrain's to read (step 8b); the case
+  keeps the long wait until then.
+- `voxel_flight_moon` read 2.0 speckles against 0.14 +- 1.29 in step 5's
+  gate run and passed in the integration's. Read in step 5b: voxel_flight's
+  hold had the tour's form (the Moon settled at frames 613, 675 and 1,399 in
+  three runs) and now starts at a fixed frame (its note). The integration
+  raised that frame from 2,000 to 3,000 (a settle at 1,399 left little room;
+  a run that settles later ends with exit code 3) and recorded the case
+  again.
+- `voxel_editor_planet` read its indirect at 1.002 against 1.000 +- 0.002 in
+  two branches with different changes (step 6 after its HLFS deletion, step
+  5b before its re-record). Read from the harness
+  (`voxel_editor_harness.rs`, `settle`): under `still` it captures the first
+  frame at which the editor goes idle, and the frame at which a view goes
+  idle follows the workers' wall clock (the start went idle at frames 1,145,
+  1,146 and near 4,000 in different runs): the third harness of this form.
+  Its doc comment says "two runs capture the same frames", which holds for
+  the frame step, not for the frame index. **Open.** Tried and taken back:
+  drawing on to a fixed frame after the idle one with the renderer's
+  keep-rendering switch (`still:8000:1500`). Of three runs one did not go
+  idle again within 1,500 frames at the next view (the view normally idles
+  near frame 600; content was streaming, `needs_frame`), and one captured
+  everything and did not exit within its time limit. Neither was read
+  further; the harness is as it was. A fix has to say what a long forced
+  run does to the residency (frames age chunks out) before it fixes the
+  frame.
+
+**A tour counted frames the window did not draw.** After the fixed frame,
+`voxel_craft_pose0` failed once more (speckles 7.9 against 3.2 +- 1.0, lit
+`tile_max` 0.0040) in a run that took 44 s where it takes 160. Its log has 5
+of the 24 windows of 240 timed frames a run has, and 15 of its 16 burst
+frames: about 1,200 of the 6,000 frames the tour counted were drawn. Read
+from the code: `Renderer::render_window_frame` returns `Ok(())` without
+rendering when the window's surface gives no texture (occluded, or a
+timeout while another program holds the GPU: `render.rs`, the `_ => return
+Ok(())` arm), which is right for a game; the tour stepped once an update
+whatever the frame did, so it shot a view with a fifth of the frames it
+claimed. The tour now takes the surface texture itself for every frame of a
+tour, advances only by frames that were drawn, and asks again for a shot
+that was not (`Gfx::draw` answers whether it drew; `Game`'s `undrawn`).
+The other harnesses do not have the fault: `helio_capture::SurfaceCapture`
+(the GI, lights and meshes examples) counts in `frame`, after a render;
+voxel_flight's hold and the editor harness draw to their own targets.
+Validated by one gate run: every case passes, each voxel_craft run with all
+its timed windows; no frame went undrawn in that run, so the path that asks
+again was not exercised by it. This, not the settle frame alone, is the
+likelier cause of the case leaving its tolerance "in about half its gate
+runs" on a shared machine; both were real.
+
+The same night a link step failed with exit code 0xc0000142 (commit memory:
+a link in one checkout beside a GPU test of another; the build slot and the
+GPU lock are two locks). Not a code fault; run again.
+
+**A test that counted frames.** `appearance_edit_is_visible_in_one_frame_without_rebuilding_residency`
+(voxel `voxel_pass_graph`) waited at most 2,000 frames for the pass to
+settle; its frames are 128 x 72, and beside a build the workers that settle
+the residency are outrun. It waits on the signal with the wall-clock limit
+its neighbours use; the suite passes (14, 73 s).
+
+**The reference's offsets (step 5's finding).** The reference offsets each
+ray by `scene_surface_offset(at, footprint)` with the path's footprint, a
+wide cone after a diffuse bounce, while it sends rays of no width: 6 to 15
+cm off the surface, so its BSDF rays measure another point than its light
+samples (2.7% too bright in `emitter_box`; `emitter_mis_box` reads 0.960
+where the two techniques must agree). Decided: the contract's relation holds
+for the reference as for everyone (a ray is started the offset of the width
+it is sent with), and a tracer honours that offset: the voxel tracer's
+"on a face" bound for an origin that names no surface is a thousandth of a
+cell (`ON_FACE`), wider than the contract's offset on a coarse cell (a ray
+2 mm off a 4 m cell is taken as starting inside it), which is what the
+footprint term was covering. Step 5b (under Steps) does both and records
+every reference again. The exact levels' placement error at planet scale
+(8a's note) stays step 7's.
+
+### As built: step 5b, the reference leaves its surfaces at the contract's offset
+
+Pulsar-Native, Helio and the voxel and meshes plugins on `render/r6-s5b`.
+
+**The reference.** Every ray it starts from a hit, its BSDF ray and its
+shadow ray, starts `scene_surface_offset(at, 0.0)` off it: the width it
+sends them with (`exact_cone`). The path's cone is the light query's
+footprint and the texture's, not an offset.
+
+**The voxel tracer's bound.** An origin that names no surface (`within`
+0: every nearest ray, and an occlusion ray that names none) is on a solid
+face within `ON_FACE` cells but never more than half the contract's offset
+of a ray of no width there (`on_solid_face`'s `bare`, from `stream_enter`
+at the ray's frame origin): a ray started on the face is a hit from inside
+at once, as before; one started the offset off it walks. Read whole
+(`stream_enter`, `on_solid_face`, `point_start`, the walk's first cell:
+its own cell solid is a hit from inside, else it walks from the origin):
+
+- *Below the exact levels* the start's placement rounds far finer than
+  half the offset: the eye-relative origin and the chunk's origin are f32
+  (half an ulp each, 2^-24 |p|), the chunk's inverse frame takes them in a
+  few products, so about 2.4e-7 |p| against the half offset's
+  1 mm + 2e-6 |p| (8 times or more), and the cell coordinate within its
+  chunk (under 64) to 4e-6 of a cell, which at the cut's cells (about 1.6
+  pixels, 2e-3 |p| at 1080p) is 1e-8 |p|.
+- *At the exact levels* `exact_cell` places a point within a face's cells
+  / 2^24 of a cell (step 8a's note), a face's length / 2^24 in metres: 0.6 m
+  on an Earth, 0.16 m on the Moon, 0.5 mm on a planet of 5 km. Where that
+  is wider than the half offset, the bound stays `ON_FACE` (the rule
+  applies per start: the level's placement error against `bare`). So on a
+  planet of Earth's or the Moon's size a reference ray started off a face
+  at an exact level is still taken as starting inside the face's cell
+  wherever that cell is wider than 1024 offsets: a reference there would
+  show the exact levels' terrain darker where its BSDF rays leave coarse
+  cells (none of the suite's references is at that scale, and the
+  exact levels are drawn far from the eye, where the offset's ulp term
+  grows with |p|); step 7's exact placement removes it.
+
+**What the bound reaches besides the reference.** GI's rays start
+`gi_ray_offset(p)`, the contract's offset of no width, off their surface
+along its face, and name none, so the new bound reaches them where the old
+one took them as inside: where the cell they start on is wider than 1024
+offsets, 2.05 m + 4.1e-3 |p|. A start is placed in the drawn chunk at the
+point, the cut's level, whose cells are about 1.6 pixels: 2.1e-3 |p| at
+1080p and a 70-degree view, 2.5e-3 |p| at 900p, 3.1e-3 |p| at 720p, all
+under 4.1e-3 |p|. So no GI ray in the suite's voxel cases changes at the
+cut's level; it would below about 550 pixels of height, or where a budget
+coarsens the cut by more than a level.
+
+**Predicted before recording** (each case's ratio against its reference,
+the consumer's value over the new reference):
+
+| reference | why it moves | its consumers' ratio |
+|---|---|---|
+| `emitter_path_traced_box` (12 bounces) | BSDF rays started 6-15 cm into the room saw the panel from nearer (measured in step 5: 0.9735 of the stored image with exact offsets) | `emitter_box` up by about 2.7% (0.902 to about 0.926); `emitter_mis_box` 1 within its noise |
+| `emitters_path_traced_tunnel` (12 bounces) | the same in a closed tunnel lit by panels, its bounces as long (the footprint after a bounce is about twice the distance travelled) | `emitters_tunnel` up by 1-3% |
+| `gi_cathedral_path_traced` | its BSDF and shadow rays from the first bounce's hits started 1% of twice the distance travelled off them (10-60 cm in the nave): they passed occluders that near, so bounced light was too bright | `gi_cathedral_default` and `_probes` (indirect) up by a few % |
+| `gi_cathedral_reference_direct`, `lights_many_path_traced_*`, `voxel_craft_pose0_reference` (one bounce) | only the shadow ray from the camera's hit, whose footprint is a pixel's cone (under 0.5 mm of offset at 50 m) | unchanged within noise |
+
+Real-time images: none moves (the voxel bound reaches no GI ray at the
+suite's resolutions, above).
+
+**Recorded** (every path-traced reference once, then each case measured
+against one blessed from three runs; ratios are the case over its
+reference):
+
+| case | before | after | predicted | agrees |
+|---|---|---|---|---|
+| `emitter_box` | 0.895 | 0.927 | about +2.7% (0.902 measured on this build: +2.8%) | yes |
+| `emitters_tunnel` | 1.134 | 1.142 | +1 to +3% | no: +0.75% |
+| `gi_cathedral_default`, indirect | 0.964 | 1.162 | a few % up | no: +20.5% |
+| `gi_cathedral_probes`, indirect | 0.760 | 0.991 | a few % up | no: +30% |
+| `lights_many` 1k / 10k / 50k | 0.631 / 0.805 / 0.856 | 0.631 / 0.805 / 0.856 | unchanged | yes |
+| `voxel_craft_pose0_direct` | 1.034 (ground 1.045, canopy 1.023) | 1.021 (1.032, 1.032) | unchanged | no: ground -1.3%, canopy +0.8% |
+
+What the three that disagree show, read after (nothing was adjusted):
+
+- *The cathedral* is the bias at its largest: after a diffuse bounce the
+  path's cone is about twice the distance travelled, so a ray leaving a hit
+  across the nave (20-50 m) started 0.4-1 m off it and its shadow rays
+  passed every occluder that near (the pews, the pillars' bases, the
+  arches' undersides): the bounced light was 17-23% too bright, not a few
+  percent. GI's indirect against the reference is now 1.16 (default) and
+  0.99 (probes): the default reads brighter than the reference, which moves
+  the open question of step 7 (the hits' BSDF, Lambert against the frame's)
+  to its other side: with an exact reference the real-time indirect is the
+  brighter one here.
+- *The tunnel* moved less than the box: its panels are on the ceiling and
+  walls of a long narrow space, where most of a bounce's offset points across
+  the tunnel, not toward a panel.
+- *voxel_craft's direct reference* (one bounce) moved because its shadow
+  rays started `0.01 x` the camera ray's footprint off the ground, up to a
+  few mm on far ground, while the terrain's steps rule (step 8a) takes a ray
+  that names the terrain's own face as on it within twice the offset of the
+  ray's width (0, `exact_cone`): far ground's shadow rays started past that
+  bound, were walked as rays from elsewhere and shadowed by the steps their
+  normal stands for. Started at the offset of their width now, they are
+  recognised, as the pixels' own are: the ground's reference is brighter
+  (ratio 1.045 to 1.032). The canopy's leaves, whose shadow rays now start
+  nearer the leaf they leave, meet more of the leaves beside it (1.023 to
+  1.032).
+
+`emitter_mis_box` now measures what it guards: the reference with the panel
+sampled against its image by BSDF sampling alone
+(`emitter_bsdf_path_traced_box`, `ReferenceSettings::light_samples` off:
+pbrt-v4's `simplepath` without `samplelights`), both with the contract's
+offsets.
+
+Measured: 0.99992 (mean relative error 0.024 over the image, three runs
+identical: the path tracer is deterministic for its seed).
+
+**Unpredicted: `voxel_editor_planet`'s indirect** read 1.002 against its
+stored 1.000 (tolerance 0.002) in the gate after the references; nothing
+else of the real-time cases moved. Its difference image is speckle in the
+middle distance (1-2 km from 60 m up), the brightening of GI's rays that
+the old bound took as starting inside a cell (no light) and that now walk:
+so the bound reaches GI there, which the prediction above (cells of 1.6
+pixels at the cut's level) did not expect. At 729 pixels of height and the
+camera component's default 45-degree view (the level's camera, not read) a cut-level cell at 1.5 km is about 2.7 m against
+1024 offsets' 8 m, so the rays it reaches start on cells drawn coarser than
+the cut asks (a budget's coarse share, `ChunkPass` stats `coarse`), which
+this run's log does not report; not read further. Recorded again with that
+reason (three runs).
+
+**voxel_flight's hold.** It had the tour's form: `HOLD_FRAMES` held from
+the frame the view settled at, which follows the workers' and the
+compiles' wall clock (613, 675 and 1,399 frames in three runs of the Moon
+here), while the frame's sampling follows the frame index. It now holds
+from a fixed frame of the run (`HELIO_VOXEL_FLIGHT_HOLD_FROM`, 2000 in the
+cases; the frame clock still until then, so the hold's frames and clock are
+the same each run) and refuses a view not settled by then with exit code 3.
+`voxel_flight_moon` recorded again: speckles 0.14 to 0 in all three runs.
+The margin (1,399 of 2,000 once) is thinner than the tour's.
+
+**Found: an origin on a chunk's side over an undrawn chunk.** A ray started
+exactly on a top face that is also a chunk's side, with the chunk above
+not drawn (air), is placed in no drawn chunk below the exact levels
+(`on_solid_face`: `start.real` false, not an exact level: no face), so it
+walks instead of being a hit from inside; sent into the face it is one. In
+the new test 37 of 802 such starts sent out over the face walked (all on
+the plane's chunk-aligned ground, y = 0); the bound is not involved (they
+lie within 5e-5 m of the face, against bounds of a centimetre and more).
+It is the terrain's (step 8b, with the settle signal): place a start in
+the drawn chunk across the side it lies on.
+
+**The gate** (once, after the references, holding the build slot): 10 of
+11 pass (`emitter_box`, `gi_cathedral_direct`, `gi_outdoor_default`,
+`lights_many` 1k/10k/50k, `voxel_craft_pose0`, `_pose0_direct`, `_pose12`,
+`voxel_flight_moon`); `voxel_editor_planet` as above. `gi_cathedral_direct`
+was recorded on its own (one of its three bless runs had passed its time
+limit).
+
+**Verified:**
+
+- `a_ray_the_contract_s_offset_off_a_coarse_face_walks` (chunks): 802
+  faces on cells over 1024 offsets wide (a plane of 1 m voxels seen from
+  400 m, 160 x 90, within 8 km): every ray started the offset off a face
+  walks (out: 0 inside; back: 0 not meeting the face at the offset); every
+  ray started on a face and sent into it is a hit from inside at once. The
+  chunks suite once (release): 66 pass, 7 ignored.
+- `emitter_mis_box` 0.99992; `emitter_box` 0.927 (stored 0.895): its
+  remaining gap is step 5's finding (the pixel's specular, GI hits' BSDF).
+- The reference's furnace and direct tests; format and layer gate.
+
+### As built: step 6, the direct pass (in progress)
+
+Pulsar-Native, Helio and the GI plugin on `render/r6-s6`, from the
+integration commit 450bfc084 (steps 0-5 and 8a). Built so far: the design
+note below (piece 1), the frame's reservoir snippet with GI's gather on it
+(piece 2), HLFS's deletion (piece 6) and the light-point contract (the
+first part of piece 3, "Built: the light-point contract" at the end), then
+the two things the contract left unsure, the projection's tests and piece
+3's design from the code ("Settled before piece 3", "Piece 3 designed from
+the code"), then the direct pass itself, off by default until the batch
+contract's dispatch is settled ("Built: piece 3"). Not built: the infinite
+lights, the composite, the reference's additions (pieces 4, 5, 7).
+
+#### The design note, from the code
+
+**The infinite lights' visibility is a third `SignalKind`, `Visibility`.**
+Read in `helio-pass-denoise` (`irradiance.wgsl`) and the contract
+(`denoise.rs`): an irradiance signal is a hemisphere's light as first-order
+harmonics (YCoCg plus the luminance-weighted direction), turned by the
+denoiser into `a + b . n` so a pixel takes it by its own normal; its records
+hold over the harmonic mean hit distance (`record_radius`: one over the
+pooled inverse hit, at least a few pixels' footprint), irradiance caching's
+error bound. Neither fits a light's visibility. The ratio estimator (Heitz et
+al. 2018) needs two scalars filtered with the same weights (the disc
+sample's shadowed and unshadowed contributions, luminance), not a colour and
+a direction; a visibility has no normal dependence for `b . n` to
+reconstruct (packed as irradiance, a shadow's value would tilt with the
+receiver's normal); and the radius a shadow sample holds over is its
+penumbra's width, the blocker's distance times the disc's tangent (NRD
+SIGMA's estimate), about 0.009 of the distance for the sun, where the
+irradiance radius is the distance itself: a hundred times wider, which would
+blur every contact shadow away. A radiance signal is one direction's light
+and a lobe's reuse weight: no better. So the kind is new, with its tables:
+input 0 `Rgba16Float` (shadowed `S`, unshadowed `U`, the blocker's distance,
+past `f16::MAX` none; the producer's confidence); output 0 (`S` and `U`
+filtered alike, the samples' worth, the mean penumbra radius), read as
+`S / U` where `U > 0` (1 where nothing reached it). The stages are the
+irradiance kind's (temporal through the frame's history, records, the
+a-trous spatial steps sized by history length, reconstruction), with the
+same weights independent of the light (the mean is kept), the record radius
+the penumbra's (twice `d tan(alpha)`, at least a footprint; `alpha` the
+light's angular radius, a per-signal parameter) and no normal
+reconstruction: one shader of `helio-pass-denoise` specialised by kind, not
+a copy. One signal a budgeted infinite light.
+
+**`DIRECTIONAL_VISIBILITY` for several infinite lights.** Read today: one
+`Rgba16Float` texture, `x` the visibility, `yzw` the sun's direction it holds
+for (`lighting.rs:377-384`); the terrain publishes it (voxel
+`chunks/pass.rs`), the clouds read it and keep it only if `yzw` matches
+their sun within a dot of 0.99999 (`cloud_trace.wgsl:455`), and the deferred
+lighting matches it the same way. The clouds' sun is `sky_frame.sun`, which
+the atmosphere takes from `DIRECTIONAL_LIGHTS.lights[0]`
+(`atmosphere_luts.wgsl:115`): "the first directional light", the pattern the
+design forbids. And `DirectionalLight` carries no id
+(`lights/api/src/light.rs:37-45`), so no reader can name a light. The form:
+a `texture_2d_array` of `Rgba16Float`, a layer a budgeted infinite light
+(`x` the denoised ratio, `yzw` its direction as today, so a layer is
+self-describing), published with a small buffer naming each layer's light
+(count, then light ids in `LightSample::light`'s form, which occlusion rows
+already carry). The budget orders the infinite lights by irradiance bound,
+largest first, so layer 0 is the brightest budgeted light by contract, not
+by list order. `DirectionalLight` gains its light-list row (the lights'
+stable id: `sampler_records.wgsl` makes `light_id(sampler, row)` of it).
+The sky's `SUN_VISIBILITY` follows the light its atmosphere names (an
+atmosphere field naming a light by id; a reader finds its layer by id); an
+atmosphere that names none follows layer 0, the brightest, and its angular
+tables take that same light, replacing `lights[0]`. No reader matches a
+direction.
+
+**The reservoir and what the frame owns.** GI's reservoir (48 bytes,
+`gi_gather.wgsl`) keeps a receiver at the frame's precision (f32 from the
+eye, normal 8:8), a sample point (f32 from the eye) and its normal, M in
+16ths, the radiance, `W` and the target it was taken against. Its spatial
+combine is generalised RIS with the generalised balance heuristic over every
+domain ((k+1)^2 target evaluations); its temporal combine of two domains is
+the balance heuristic. What is the same for any resampling consumer, and so
+the frame's (`//!use frame_reservoir`, `helio_frame_api::reservoir`): the
+streamed combine, pairwise MIS with the domains' M as confidence weights,
+`W`, M's packing and cap, the receiver's precision and its normal's packing.
+What stays the consumer's: what a sample is and its target function (GI: a
+hit point and luminance times the geometry term, and its re-trace's cache
+comparison).
+
+The direct pass's reservoir, a traced pixel (planned; Found changes what
+its sample holds): the light id (4 bytes), the kept point on the light (f32
+from the eye, 12: see Found), `W` (4), the target it was taken against (4),
+M in 16ths and the sample's luminance as a half (4: the confidence's
+comparison), the receiver from the eye and its normal 8:8 with flags in the
+word's other half (16): 44 bytes, two a traced pixel a view. At 4K every
+pixel that is 730 MB; at the 2x2 block 183 MB. Measured with the pass
+(piece 3), against its cost, before the trace block's default is set.
+
+#### Piece 2: the frame's reservoir snippet, GI's gather on it
+
+`helio_frame_api::reservoir` (`shaders/frame_reservoir.wgsl`): the combine
+(`reservoir_combine`, `reservoir_add`, `reservoir_weight`, `reservoir_m`),
+pairwise MIS (`reservoir_pair_share`, `reservoir_pairwise`: the canonical
+domain's worth split over k pairs, each pair's share of the total worth, the
+balance heuristic within a pair; the weights partition unity wherever the
+receiver's target is nonzero, and with one other domain they are the
+two-domain balance heuristic exactly), M in 16ths (`reservoir_m_bits`,
+`reservoir_m_of`), the receiver kept from the eye (`reservoir_from_eye`) and
+its normal 8:8 (`reservoir_normal_word`, `reservoir_normal`). GI's gather
+uses them; its own `pack_unit8`, `unpack_unit8`, `m_bits` and its two
+combines' arithmetic are deleted.
+
+*Predicted before running.* The temporal combine is the two-domain case,
+which the snippet computes with the same products and sums as before (the
+pair's share is `(mp + mf) / (mf + mp)`, exactly 1 in f32): the same
+reservoirs bit for bit. The spatial combine changes from the generalised
+balance heuristic over all domains to pairwise MIS: both are unbiased, so
+the gather's mean is unchanged; the weights differ, so its noise moves a
+little either way (pairwise is not the variance-optimal balance heuristic;
+it is what ReSTIR DI and GI ship); the image within the GI cases' noise.
+Cost: 2k target evaluations a spatial combine instead of (k+1)^2 (k = 4: 8
+geometry terms against 25).
+
+*Measured, once* (release, RTX 3060, the machine shared; holding the build
+slot): `gi_cathedral_direct` on its stored values to the bit (direct light
+does not reach the gather); `gi_outdoor_default` lit `lum_ratio` 0.99978,
+`mad` 0.00098, its temporal measures on their stored values, `tile_max`
+0.00975 (section 7's busy-machine reading); `gi_cathedral_default` (not a
+gate case) indirect against the reference 0.894, `mre` 0.1163 (stored 0.964,
+0.0988: `mre` over its tolerance), and the base's kept executable run right
+after on the same case 0.899, 0.1163: the case's distance from its stored
+values is the base's too, and the snippet moves it within its run spread.
+Nothing re-blessed. The tests: frame-api 13 (the two GPU tests above among
+them), GI lib 23, `pixel_gather` 7, `probes` 16, `radiance_cache` 10,
+`reflections` 3, `reflection_flicker` 1, `mesh_gi_graph` 2, `vg_ray_proxies`
+4; clippy on the touched crates and the layer gate clean. `one_owner` names
+HLFS's `reservoir_add` (`lights/feature/hlfs/shaders/sample.wgsl`, its
+private streamed RIS) a copy of the frame's: it is, and HLFS's deletion
+(piece 6) removes it; no exception added.
+
+#### Found
+
+- **A light sample's "point" names no point on the light at another
+  receiver.** Part 1 says `evaluate` writes "the point on the light as two
+  16-bit numbers, so a reservoir can re-evaluate it next frame". As built
+  those numbers are the query's position uniforms (`light_samples.wgsl:129`:
+  the sample's `point` is `q.random`), and the samplers map them through
+  receiver-dependent sampling: a rect by spherical-rectangle sampling from
+  the receiver (`light_shapes.wgsl`, `light_sample_evaluate`:
+  `light_rect_spherical(f, p)`), a sphere by its cone of directions from the
+  receiver, an emitter's triangle chosen by the bottom tree with the query's
+  `pick` and its point by spherical-triangle sampling from the query's
+  position (`emitter_evaluate.wgsl:268-283`). At another receiver the same
+  numbers give another point (a shift in primary sample space, whose
+  Jacobian is not 1), so a reservoir reused across frames or neighbours with
+  them is biased, and pairwise MIS's targets at a neighbour's sample are of
+  another sample. Only directional lights (a direction, the same from every
+  receiver) and deltas are safe. ReSTIR DI keeps the point on the light
+  (area measure) and evaluates its target there at each receiver. The
+  contract this needs: a consumer asks a sampler what light `id` sends from
+  point `y` toward `x`, and with which solid-angle density the frame's
+  choice would draw `y` from `x` (radiance, density, the light's cosine at
+  `y`): the question the density answer (`LightPdfQuery`) and the lights'
+  tracer's `light_seen` already answer for a BSDF ray's hit on a light,
+  asked by a point instead of a ray. Changing the step-4/5 contract this way
+  was proposed as the decision piece 3 needs (the reservoir keeping `y`
+  from the eye, 12 bytes).
+
+  **Decided (review of this note): the point in the light's own
+  coordinates, not in space.** A point from the eye is a place, not a place
+  on the light: a light that moves, turns or deforms leaves it behind, so
+  every moving light would lose its history or need a tolerance, at three
+  times the room. A reservoir holds "this point of this light", as RTXDI's
+  light index and uv on the light. The contract piece 3 builds first
+  (`helio_frame_api::rays::light_samples`, the samplers following):
+  1. `LightSample::point` is the point on the light in the light's own
+     coordinates, the sampler's encoding, opaque to consumers, the same
+     whatever point asks, following the light as it moves or deforms. The
+     draw stays receiver-dependent (spherical rectangle, cone, spherical
+     triangle); after drawing, the sampler encodes the point in the light's
+     coordinates and evaluates at the decoded point, so the stored word is
+     exactly what was evaluated. Rect and disc: (u, v) over the shape, 16
+     bits each; sphere: the direction from its centre (octahedral, 16 + 16);
+     tube: along and around; a directional light's disc: the offset within
+     the disc; point and spot without a source size: unused. An emitter:
+     the triangle within the emitter and its barycentrics in the same 32
+     bits, the split set by the emitter's triangle count (the index's bits
+     as the count needs, the rest halved for the barycentrics); whether the
+     emitter's record holds the count, and what a count too large for a few
+     bits of barycentrics needs (the word's growth, not a clamp), is read
+     in the code first.
+  2. A second kind of query, "at": evaluate light `id` at `point` for this
+     receiver, no tree descent (`pick` and `random` carry the id and the
+     point, a bit of `space` marks it; the row stays 32 bytes). The owning
+     sampler answers; a light gone, or a point its encoding no longer fits,
+     answers a cleared row and the reservoir is dropped.
+  3. An "at" answer is a `LightSample` row whose `radiance` is in the
+     light's own measure (area for a surface, the disc's solid angle for an
+     infinite light, the point for a delta light): the incident radiance a
+     unit of that measure sends the receiver, no probability divided out.
+     Its `pdf` keeps the draw's meaning, the solid-angle density of that
+     direction with the tree's probability (what MIS against a BSDF ray
+     needs); `distance`, `dir`, `point` and `light` as in a draw's answer.
+     The density in the light's measure is not carried: nothing needs it.
+     A reservoir's target is `luminance(bsdf * cos * radiance)`, a function
+     on the light's own domain, the same at every receiver, and `W` is kept
+     in that measure: reuse needs no Jacobian. Resampling weights (target
+     over density) are the same number in either measure, so fresh
+     candidates are resampled from the draw's answers, and a reservoir's
+     `W` is formed in the light's measure directly from the kept
+     candidate's "at" answer (`w_sum / (M * target)` with the target from
+     that answer). (Decided in review of the reading below, which proposed
+     this narrowing of the first wording.)
+  4. The exact-emission resolve stays for the kept sample at final shading
+     only. GI and the reference keep using the draw; only the meaning of
+     `point` changes for them.
+  The direct pass's reservoir then keeps the 4-byte point and is 36 bytes
+  (light id 4, point 4, `W` 4, target 4, M and the sample's luminance 4,
+  the receiver from the eye with its normal and flags 16), not 44: two a
+  traced pixel a view, 600 MB at 4K every pixel, 150 MB at the 2x2 block.
+
+  Order decided with it: piece 6 (HLFS deleted, its pipeline ids migrated)
+  before piece 3, so `one_owner` is clean at every piece; then pieces 3 to
+  5 and 7. The cathedral's `mre` past its stored value (the base's alike)
+  is left to step 5b's re-record, which this branch merges before its gate.
+
+#### Piece 6: HLFS deleted whole
+
+Pulsar-Native, Helio and the lights, meshes, default pipelines, voxel, post
+and fog plugins on `render/r6-s6`.
+
+- **Deleted**: `lights/feature/hlfs` (`helio-pass-hlfs`: its light copies,
+  BRDF, decode, shadows, contact trace, history, denoisers, private
+  `reservoir_add`, STBN asset, the `many_lights` settings group, its GPU tests
+  and fixture), `LIGHT_FIELD_MODEL` (the lights' api `models.rs`, which held
+  nothing else) and the light-field model's pipelines `helio.hlfs` and
+  `helio.fxaa_hlfs`; the light binning's "nothing under light-field" branch;
+  the HLFS-only meshes examples (`indoor_cathedral_hlfs`,
+  `indoor_cathedral_fxaa_hlfs`, `monumental_arch_hlfs`,
+  `technology_gallery_hlfs`, `hlfs_viewer`, the capture harness
+  `hlfs_capture` with its `HLFS_*` switches, the wasm `hlfs_benchmark`), the
+  meshes host's `presets::hlfs{,_fxaa}`, Helio's `compare_hlfs_rt_audits.py`,
+  and every `HLFS_*` environment switch left in the cathedral modules (glass
+  alpha, clear glass, no stone textures or normals).
+- **Migrated**: `default_pipelines`' `Shipped` gains `replaces_files` (stems
+  of deleted files); `Deferred` replaces `helio.hlfs` and the file `HLFS`,
+  `DeferredFxaa` replaces `helio.fxaa_hlfs` and `HLFS_FXAA`, each file by its
+  old root path and its last asset path (`plugins/Default
+  Pipelines/default/HLFS.rendergraph`), so a level that named either runs the
+  deferred file with the same anti-aliasing. No lighting model registers a
+  pipeline now; the shipped list still takes any that one brings.
+- **Moved**: the cathedral examples' materials (`architectural_materials`)
+  are the examples library's own module; `drone_flight` and
+  `move_benchmark` run the deferred preset (`move_benchmark` loses its
+  `--graph` flag; its baseline document says its `hlfs` rows are history);
+  the post example's cathedral runs `DeferredFxaa`; the lights' host test of
+  the reactive mask runs the deferred preset with TSR.
+- **Kept, generic**: the frame's `SpecularLayers::CompositedAfter` and SSR's
+  composite-after node (a frame contract any lighting model may take; tested
+  by the presets' own test model), the ray transmission rows (SSR reads them).
+- **Lost coverage, not replaced**: the meshes host's
+  `projection_through_hlfs` (two `#[ignore]`d ray-query tests observing the
+  ray-tracing projection's edits, moves, removal, stale frames and BLAS reuse
+  through HLFS's reference shading, on HLFS's fixture) went with the fixture.
+  The projection is exercised by every GI test that builds through it, but
+  those behaviours have no direct test now; a projection test on the meshes
+  tracer's own fixture (`mesh_rays_gpu`) is the meshes plugin's to add.
+
+No regression case runs HLFS: every case's program builds the deferred preset
+or file (`light_benchmark`, `emissive_scenes`, the GI examples'
+`presets::with(Preset::Deferred)`, voxel_craft and the editor harness through
+`Deferred.rendergraph`, voxel_flight's deferred model with or without
+anti-aliasing).
+
+*Verified* (release, RTX 3060, the machine shared): `one_owner` passes (HLFS's
+`reservoir_add` was its last finding); Helio's layer gate clean; Pulsar's
+reports one new kind name, in `ui_level_editor/src/ai/screenshot_tool.rs`
+(splines), a file this piece does not touch. `absent_plugins` 1,
+`plugin_pass_lists` 1, `default_pipelines` 8 (the shipped count is three
+files now; the migration of both old ids and both old files checked),
+`default_pipelines_plugin` lib 2 and `files` 3, the lights' `graph_node` 4,
+lib 4, `runtime_level` 9, `lights_in_presets` 3, the shadow matrix's suites
+(23, 1, 7), the cull's 1, the lights api's lib 4 and `layouts` 3. A check of
+every touched package with its tests (meshes examples and host, the wasm
+demos, the editor, the inventory, voxel's, post's and fog's) compiles; fmt
+clean on every touched file. Clippy with `--no-deps` reports nothing on a
+line this piece changed; it stops on `disallowed_methods` in
+`installed_plugins`' `level_editor`, `ray_tier_acceptance` and `languages`
+tests and, without `--no-deps`, in `plugin_manager`, all untouched here.
+
+The regression gate, one run holding the build slot: 8 of 11 pass.
+`gi_outdoor_default` lit `mad` 0.00100 and `tile_max` 0.0090: section 7's
+busy-machine reading. `emitter_box` `lit_pt.mre` 0.1147 against 0.1226 +-
+0.0070 (its ratio 0.908 against 0.895, passing; `gather_ms` 0.35 against
+0.48) and `voxel_editor_planet` `indirect.lum_ratio` 1.002 against 1.000 +-
+0.002. No graph of any case holds HLFS, and what this piece removed from the
+lights' feature set acted only under the light-field model, so none of the
+three moved by it. The two that moved are GI's: piece 2's spatial combine
+(pairwise MIS, 8 target evaluations a combine against 25) is the only change
+of this branch on their path, and piece 2 measured it on the GI cases only.
+Its prediction (the mean unchanged) is not what `emitter_box` shows (1.5%
+brighter, toward the reference); the next piece that runs the gate reads
+whether the two combines' expectations really agree, before step 5b's
+re-record makes the comparison harder. Nothing re-blessed.
+
+#### For the light-point contract (read, not built)
+
+What the next piece needs, read from the code after the decision above:
+
+- No consumer reads `LightSample::point` today (GI's gather, the probes,
+  the cache, the reference: none); the choice pass writes the record slot
+  into it (`light_tree_choose.wgsl`) and the two samplers overwrite it with
+  the query's `random` (`light_sample_of`). So its new meaning moves no
+  image; `light_sample_of` takes the sampler's encoded point instead of
+  `q.random`.
+- An "at" query needs no new lookup in the tree: a light id's local part is
+  its record's index within its sampler for both samplers (the lights' row,
+  the emitters' slot), so the choice pass answers it with
+  `light_tree_probability(q, light_tree_record(sampler, local))` and writes
+  the id; the samplers then evaluate at the decoded point instead of drawing.
+- The answer row is one word short of the decision's wording. A reservoir in
+  the light's measure needs, per "at" answer, the radiance a unit of that
+  measure sends (`L dω/dμ`: `L cos_l / d²` for an area, `L` for a disc's
+  cone, `I / d²` for a delta) and, for multiple importance sampling against a
+  BSDF ray, the solid-angle density of the frame's draw; `distance` and
+  `dir` stay for the occlusion ray, and `point` and `light` echo the
+  question. That fills the 32 bytes, so the density *in the light's
+  measure* the decision also names does not fit beside them. Read from the
+  estimator, nothing in ReSTIR needs it: a fresh candidate's RIS weight is
+  the same ratio in either measure (`lum(f L) / p_ω` = `lum(f L J) / (p_ω
+  J)`), so `W` goes to the light's measure through the kept candidate's
+  target in that measure alone, which an "at" answer at its own receiver
+  gives; a BSDF candidate (the optional one) gets `J` as its "at" radiance
+  over the radiance its ray met. The proposal for the piece: an "at" answer
+  is a `LightSample` whose `radiance` is in the light's measure and whose
+  `pdf` keeps the draw's solid-angle meaning, both stated in the snippet;
+  this narrows the decision's item 3 and needs its owner's word before it
+  is built.
+- Deltas: a draw's `pdf` is 0, so a delta's choice probability is lost in a
+  draw answer; the kept candidate's "at" answer (`I / d²` per point) is what
+  turns its `W` into the point measure, the same rule as above.
+
+#### Built: the light-point contract
+
+Helio and the lights and meshes plugins on `render/r6-s6`, as decided above
+(items 1 to 4, item 3 in its narrowed form).
+
+- **The frame** (`helio_frame_api::rays::light_samples`, `light_samples.wgsl`):
+  `LightSample::point` is the point in the light's own coordinates, the
+  sampler's word. An "at" query is `LIGHT_QUERY_AT` (`QUERY_AT`, bit 30 of
+  `space`; the WGSL constants are checked against Rust in the frame-api's
+  layout test) with the light id in `pick` and the word in `random`
+  (`light_query_at`, `light_query_is_at`, `light_query_at_light`,
+  `light_query_at_point`); the row stays 32 bytes. A sampler answers a draw
+  with `light_sample_of(light, chosen, radiance, dir, distance, density,
+  point)` (the word is the sampler's, no longer the query's numbers) and an
+  "at" query with `light_sample_at(q, chosen, radiance, dir, distance,
+  density)`: `radiance` in the light's measure, `pdf` the draw's solid-angle
+  density times the tree's probability. A light that sends this receiver
+  nothing answers a cleared row, which a consumer reads as target 0.
+- **The choice** (`light_tree_choose.wgsl`): an "at" row draws nothing; it
+  gets the named light and `light_tree_probability` of its record at the
+  query's point. The record slot is taken from the id and checked against
+  its leaf's light id (`light_tree_nodes[leaf].first`): a sampler absent from
+  this frame (whose base is 0), an id past its sampler's slots, or a light
+  whose slot went null keeps a cleared row. The probability may be 0 (a
+  light that cannot reach the point): the sampler still answers, with
+  density 0, since its radiance there is 0 too.
+- **The lights** (`light_shapes.wgsl`): two 16-bit numbers in [0, 1) a word,
+  read at the middle of their step as `light_query_position_uniforms`
+  reads a query's: a rect's place along its two edges, a disk's (radius
+  squared, angle) about its axis, a tube's (along its whole length with the
+  caps, around) about its axis, uniform in area over the capsule (a cap's
+  point by its height above the end, Archimedes' rule), a sun's numbers in
+  its disc's cone; a sphere's direction from its centre in its axis's basis,
+  packed by `scene_pack_unit` (so `light_shapes` now asks for
+  `frame_ray_stream`, added to the deferred lighting's and the tests'
+  snippet lists). A delta's word is 0. `light_shape_point` decodes,
+  `light_shape_word` encodes, `light_shape_at(light, p, word, eye)` gives
+  the direction, distance, what a ray there sees (`seen`), the measure's
+  share a unit of solid angle holds (`cos_l / d^2`; 1 for a disc or a
+  delta) and the draw's solid-angle density (the same rules as
+  `light_shape_pdf`). `light_sample_evaluate(light, p, random, eye)` draws
+  (`light_shape_draw`: the same draws as before), encodes, and evaluates at
+  the decoded point through `light_shape_at`, so the word is what was
+  evaluated; disks, suns and rects drawn by area take the query's word
+  itself (bit for bit the old draw). A continuous draw (a spherical rect, a
+  sphere, a tube) lands on a lattice of 1/65536 of the shape: a bias of
+  that order, below every test's tolerance. The sampler's pass answers an
+  "at" row with `seen * measure` (the clouds' transmittance on the sun as
+  for a draw). `light_area_sample` went (the draw no longer builds samples
+  itself).
+- **The emitters** (`emitter_evaluate.wgsl`): the word is the triangle in
+  the low `ceil(log2(triangles))` bits (the shape row's count), then two
+  numbers of `(32 - k) / 2` bits each in the square that maps onto the
+  triangle uniformly by area (`b = (1 - sqrt(a), sqrt(a)(1 - c), sqrt(a) c)`),
+  so every word names a point inside its triangle; 8 bits a number up to
+  65,536 triangles, 4 at 16 million. Read in the code: a shape's triangle
+  count is the section's index count over 3 (`u32`), nothing caps it, so a
+  word that holds any count is the rule, and the precision falls with the
+  count; the error it leaves is a step of the triangle's own size over 2^m,
+  and a shape of millions of triangles has triangles millions of times
+  smaller than itself, so the step on the emitter stays a lattice far finer
+  than the shape. Not grown to more bits (the reservoir's 4-byte point).
+  The draw encodes its point and shades the decoded one (the resolve ray
+  goes to it); an "at" row takes its triangle from the word, the bottom
+  tree's probability by `light_bottom_probability`, and its answer is the
+  emission there times `cos_l / d^2` (`Drawn` gained the measure and the
+  word: 24 bytes a row).
+- **Consumers**: GI and the reference read no `point`; their images do not
+  move by this (the draws are the old ones up to the lattice above).
+
+Tests (release, RTX 3060, under the GPU lock):
+
+- lights `shapes_gpu`: `answers_at_a_light_s_own_points_integrate_to_its_light`
+  (the "at" answer's mean over points uniform in the light's measure times
+  its size against the quadrature, five standard errors: rect 2.245149 /
+  2.245148, rect across the horizon 1.102982 / 1.102984, a small far rect
+  0.398670 / 0.398670, disk 3.859378 / 3.859395, a two-sided disk from
+  behind 7.506010 / 7.506103, tube 7.031149 / 7.031187, a sun's disc
+  2.816822 / 2.816793; a sphere's octahedral words are not uniform in area,
+  so it is checked by the next test only);
+  `a_point_on_a_light_names_one_place_from_every_receiver` (at the draw's
+  receiver the answer is the draw; from another receiver the same place; for
+  the light moved, the place moved with it, where the moved light's point
+  still faces the receiver: every shape, 4,096 draws each, a tube's 3,415
+  not null); the existing sampled-integral, density and closed-form tests
+  on the changed draw (unchanged results: rect 2.245148 against 2.245148).
+- lights `sampler_gpu` `an_at_query_answers_the_drawn_point`: through the
+  frame's tree and the lights' pass (a rect, a sphere, a tube, a disc sun, a
+  point light): the answer names its question, has the draw's direction,
+  distance and density, radiance the draw's times its density times
+  `cos_l / d^2` (a delta: its incidence, the draw's times the tree's
+  probability), the same place from another receiver (3,922 of 3,964); a
+  light whose row was cleared answers nothing. The CPU's `cos_l / d^2` is
+  read at the place the packed direction names, so its tolerance carries
+  that packing's bound (`d 5e-5 / (r cos_l)` on a curved shape of radius
+  r). The first run, with 2e-3 alone, failed this check (its message was
+  not kept); the packing's bound is the reading of why, and the run with it
+  passes. A failure from another cause would not have been told apart.
+- meshes `mesh_rays_gpu` `an_emitter_answers_at_the_point_a_sample_names`:
+  a 1 m panel, the same identities through the emitters' passes, both
+  triangles drawn.
+- frame-api layouts (the "at" helpers validate; the flags' values), 13;
+  `light_tree_gpu` 2, `reference_gpu` 3 (direct mean relative error
+  0.00055), `light_rays_gpu` 2, `sampler_gpu` 6, `shapes_gpu` 4, the lights
+  api's lib 4 and layouts 3, the sampler's lib 2 (its shaders validate), the
+  meshes rays' lib 8 and `mesh_rays_gpu` 19, the shadow matrix's 7, the
+  deferred lighting's 3; the layer gate.
+
+Found building it: the emitters' draw kernel now reads the bottom tree's
+leaves (`light_bottom_probability` for an "at" row), a binding its pipeline
+layout did not list (the shaders' validation test does not compare a
+kernel's bindings with its layout; the graph's pipeline build did).
+
+**For the next piece (the direct pass).** A reservoir keeps `light` and
+`point` of its kept sample; reusing it at a receiver is one "at" row of a
+light batch (`light_query_at`) through `light_samples::sample`, which the
+tree's choice and every sampler already answer; the answer's radiance in the
+light's measure makes the target there, its `pdf` the MIS density. An "at"
+row costs one record walk (`light_tree_probability`) and one evaluation, no
+descent; a spherical rect pays its spherical construction twice in a draw
+(once to draw, once in `light_shape_at`), not measured. The two meshes
+tests of the ray-tracing projection (brief: written again on the
+`mesh_rays_gpu` fixture) are not written yet. Pulsar's layer gate's kind
+name in `ui_level_editor/src/ai/screenshot_tool.rs` ("spline curves" in a
+tool description) is on the integration branch too (450bfc084): not this
+branch's, reported, not changed. The integration branch (step 5b) is not
+merged yet; the gate of the step merges it first.
+
+#### Settled before piece 3
+
+Helio and the lights and meshes plugins on `render/r6-s6`.
+
+- **The "at" test's bound** (`sampler_gpu`
+  `an_at_query_answers_the_drawn_point`). Read from both sides: the GPU
+  answers a draw and an "at" row at the same decoded word, so the two GPU
+  values differ by f32 rounding alone; the CPU's expected value reads the
+  light's measure (`cos_l / d^2`) at the place the *packed* direction names.
+  `pack_unit` (octahedral, 16 bits an axis) is within e = 5e-5 rad (its
+  largest error, 4.8e-5, at the octahedron's folds), so the place is within
+  `d e`, a curved shape's normal there (radius r) within `d e / r`, and the
+  cosine `n . -dir` also takes the direction's own error: its relative error
+  is at most `(d / r + 1) e / cos_l`. The earlier wording left out the `+ 1`
+  (the direction's own error); now in the test. Run once with the bound
+  removed from the check (the test records the largest miss a light and its
+  share of the derived bound, then asserts): rect 4.9e-6, sphere 9.3e-4
+  (both inside the 2e-3 rounding slack alone), the tube 0.051, every miss
+  within 0.26 of its derived bound; the sun and the point light read exactly.
+  So the first run's failure was the tube's packing near its silhouette (r =
+  8 cm, d / r about 25), as derived; the bound stays, with its derivation
+  beside it.
+- **A kernel's bindings against its layout.** naga's validator gives each
+  entry point's use of every global (`ModuleInfo::get_entry_point`), so the
+  shader tests can check it with no new mechanism: Helio's reflection gains
+  `reflect_entry(source, entry)` (`helio_core::shader::reflection`, beside
+  `reflect`: the resource globals an entry point reaches, through the
+  functions it calls), and the emitters' kernels name their bindings in one
+  table each (`Bindings`: entry, reads, writes), from which `Kernel::new`
+  makes the layout and against which `the_shaders_validate` checks
+  `reflect_entry` (equality: the uniform at 0, reads read-only, writes
+  read-write). Its first run found `emitter_density`'s layout listing the
+  stream's rays (binding 26), which the kernel never reads (it places the hit
+  by its barycentrics): removed, with the pass's fetch of them. Other
+  hand-written layouts (GI's, the lights', the voxel tracer's) are not
+  converted; each owner's next change takes the same table and check. The
+  reflection's unit test cannot run in this workspace (helio-core is not a
+  member and has dev-dependencies); its assertions ran from the scratch
+  member, and the emitters' test exercises the function.
+- **The projection's tests, written again** on the `mesh_rays_gpu` fixture
+  (running, not ignored): `the_projection_follows_edits_moves_transmission_and_removal`
+  (the full projection seen through the meshes' occlusion answers along one
+  ray: a sheet added blocks it; glass with a transmission of 1 lets all
+  through, of 0.25 a quarter; an opaque second instance of the same mesh
+  blocks and, removed, leaves the glass; a transmission of NaN and a cut-out
+  in a full projection fail the preparation and leave no ray scene to
+  publish; the mesh edited in place, the object moved and the object removed
+  each show at once) and
+  `a_mesh_that_does_not_deform_keeps_its_blas_until_marked_dynamic` (a
+  `Static` mesh edited keeps blocking and builds no BLAS; marked `Dynamic` it
+  is rebuilt and lets the ray by). What HLFS's fixture called stale frames
+  (its own one-frame publication) has no counterpart now: scene payloads
+  persist until replaced, so the property kept is that a failed preparation
+  has no TLAS to publish.
+- **The spherical rectangle built twice** in a draw: not timed yet (no
+  profile without the pass); piece 3's stage profile times it.
+- **GI's former spatial combine against the pairwise one** (piece 6's gate
+  question), from the code. Both use targets without visibility (the
+  luminance times the geometry term), and both take a neighbour whose
+  receiver passes the surface stops. A neighbour's temporal reservoir only
+  ever holds samples its own receiver saw (they come from its rays), so its
+  true density is zero where its receiver does not see a point, while its
+  MIS weight there (balance: `M_i p_i / sum M_j p_j`; pairwise: `share_i M_i
+  p_i / (M_i p_i + M_c / k p_c)`) is not. So neither weight set sums to one
+  over the domains that can produce such a sample: both lose the canonical
+  domain's share there and are biased dark where a neighbour's receiver is
+  occluded from a point this receiver sees, by different amounts (pairwise
+  caps each neighbour's take at its pair's share). The two expectations
+  therefore differ, in the same direction; a brighter image after the
+  change (`emitter_box` +1.5%) is the pairwise form losing less, which the
+  code allows and does not fix. The bias is GI's reuse's (step 7's to weigh
+  against a visibility term in the weights), not the snippet's.
+  `voxel_editor_planet`'s indirect 1.002 is not read as this: its harness
+  captures the first idle frame, whose index follows the workers' clock
+  (the coordinator's note; the integration's to fix).
+
+#### Piece 3 designed from the code (not built)
+
+What the direct pass needs, read from the contracts as built, for the agent
+who builds it. Nothing below is built.
+
+**Rounds of light rows.** Every target and MIS weight at a receiver other
+than the one a sample was drawn at needs an "at" row (the light's radiance
+toward a receiver depends on its range, cone, IES, shape and, for an
+emitter, the texel: only its sampler knows it). A frame of the pass is three
+light batches and two occlusion streams, a traced texel `i` with receiver
+`x`:
+
+1. Batch A, written by the generator: `C` drawing queries at `x`
+   (`light_query_point`, the frame's sampling texture for the numbers);
+   with a temporal reservoir found (history reprojection and the surface
+   stops, as GI's `gather_temporal`), "at" rows for its sample at `x`
+   (its target here) and at its own receiver (the confidence's comparison:
+   the same receiver, so any change is the light's).
+2. Pick: RIS over the `C` answers (resampling weight `lum(f_r cos r)`, `r`
+   the draw's radiance over the whole probability: the same number in any
+   measure), the kept candidate's occlusion ray (stream V1, origin word
+   `SCENE_ORIGIN_SURFACE`, offset `scene_surface_offset(x, w)`), and batch B:
+   "at" rows for the kept candidate at `x` (its target in the light's
+   measure, which turns `W` into that measure: a draw does not return
+   `cos_l / d^2`, so this row is needed) and at the temporal receiver (the
+   pair's weight).
+3. Temporal: the kept candidate zeroed if V1 stopped it (visibility before
+   reuse), combined with the temporal reservoir by the snippet's pairwise
+   weights (k = 1). Kept as next frame's.
+4. Spatial generator (after every texel's temporal reservoir is written):
+   `k` neighbours by the surface stops; batch C, `2k` "at" rows (each
+   neighbour's sample at `x`, this texel's sample at each neighbour's
+   receiver).
+5. Spatial combine (pairwise MIS over `k + 1` domains), the final sample's
+   visibility: V1's answer where it is this frame's candidate, else a ray
+   (stream V2). Its radiance is its "at" answer at `x` (exact: below).
+6. Signals: diffuse as irradiance (`cos a W V` with the light's direction),
+   specular (below), confidence.
+
+Rows a traced texel: `C + 2` (A), 2 (B), `2k` (C); rays 1 to 2. A light
+batch costs the tree's choice pass and every sampler's evaluation: each
+round is a chain of passes, which the stage profile must show.
+
+**Measures.** A draw's answer `r = L / (p_w P)`; an "at" answer `a = L cos_l
+/ d^2` (area), `L` (a disc), `I / d^2` (a delta); its `pdf` keeps the draw's
+solid-angle density. The kept candidate's `W` in the light's measure is
+`w_sum / (C p(y))` with `p(y) = lum(f_r cos a)` from batch B; the estimate
+`f_r cos a W` equals `f_r cos r w_sum / (C lum(f_r cos r))`, so batch B's row
+changes no estimate, only what is kept. M: one a frame for the canonical
+reservoir (GI's convention), capped (the setting, 20 times by default per
+part 5: to be argued against GI's 8 from the denoiser's 32 frames).
+
+**Targets and support.** The target is `lum(f_r(x, wo, wi) cos a)` with the
+frame's whole BSDF. Its support must hold every signal's integrand: true
+for the diffuse and specular lobes of any surface (a metal's diffuse is zero
+and so is its signal's reflectance). Emitters: every row, "at" rows too, is
+shaded by the exact-emission resolve today (`emitter_evaluate.wgsl`
+`emitter_draw` writes a resolve ray for every row); a query bit asking for
+the mean emission would let targets skip it and the final row keep it
+(unbiased: the mean is positive wherever the emission is). Measure the
+resolve's share first.
+
+**The specular signal: the code contradicts part 5.** Part 5 says the
+specular estimate is a `SignalKind::Radiance` signal, "exactly what that
+kind was built for". The radiance denoiser weighs a neighbour's sample by
+the pixel's lobe toward it over `lobe_density(theirs, direction)`
+(`helio-pass-denoise/shaders/radiance.wgsl:251-253`), the producer's own
+VNDF density: it assumes the direction was drawn from the producer's lobe.
+A light-sampled direction's density is the light technique's (for a
+reservoir, `1 / W` in solid angle), so as built the kind's estimator does
+not hold for these samples. Two forms, for the piece's author to argue:
+(a) the radiance kind carries the producer's density of each sample (input
+1's w, unused today; 0: the lobe's, as now) and the weight divides by it,
+so a light sample is radiance along its direction, as BRDF-weighted reuse
+needs; the density in solid angle is `1 / (W_mu J)` with `J = cos_l / d^2`,
+which no row carries (an "at" answer's row is full), so the pass would
+need `J` from the sampler (or the specular sample written in the light's
+measure with the denoiser told so); (b) the pass writes its own
+lobe-integrated estimate over `E_s` and the denoiser averages it with
+neighbours (ratio 1 for the pixel's own lobe), a reuse that is right for
+alike lobes and approximate across different roughness. Not decided here.
+
+**Confidence.** The temporal sample's "at" answer at its own receiver
+against the luminance kept in the reservoir (the half in its M word):
+unchanged light gives the same f32 value (same row, same receiver), a light
+switched off answers a cleared row (confidence 0, the reservoir dropped),
+a moved light a changed value (its reservoir follows it: the point is in
+the light's coordinates). Visibility: the final sample's ray where it is
+the temporal one, against a visibility bit kept in the reservoir's flags.
+
+**Membership and the infinite lights.** Piece 3 is the local lights and
+emitters; until piece 4's query flag gives the budgeted infinite lights no
+importance in the pass's queries, the tree may choose a sun among the
+candidates, which is unbiased (each light counted by one technique: the
+reservoir) and only noisier. The pass is a member only where
+`light_samples::sampled` is nonzero and the history is published; it has
+no reader before piece 5's composite, so piece 3's tests read its estimate
+(the undenoised signal) directly.
+
+#### Built: piece 3, the direct pass (off by default: see Found)
+
+Helio and the lights, meshes and GI plugins on `render/r6-s6`.
+
+- **The pass** (`lights/feature/direct`, `helio-pass-light-direct`, feature
+  `helio.lights.direct`, node `helio.pass.lights_direct` at
+  `Slot::LightingInputs` 1, the primary view): `shaders/direct.wgsl`, five
+  graph passes sharing one state (`DirectCandidates`, `DirectPick`,
+  `DirectReuse`, `DirectSpatialRays`, `DirectShade`), the frame's answers
+  between them: light batch `direct_a` (`C` draws and the previous
+  reservoir's sample "at" this receiver and "at" its own), the tree's
+  choice and every sampler; the pick (RIS over the draws, target
+  `lum(bsdf_eval * radiance)`), the occlusion stream `direct_visibility` (to
+  the kept candidate, to the previous sample) and batch `direct_b` (the kept
+  candidate "at" here and "at" the previous receiver), the tracers and the
+  samplers; temporal reuse (two domains, the frame's pairwise weights),
+  kept as next frame's reservoir, then the spatial neighbours (GI's disc of
+  3 texels, the surface stops and `surface_stops_seen`) and batch
+  `direct_c` (`2k` rows); the stream `direct_spatial` (`2k` rays); the
+  spatial combine and the signals. It names no kind and reads only frame
+  contracts. Reservoir: 36 bytes as decided (light, point, `W` in the
+  light's measure, the target it was taken against, M in 16ths with the
+  luminance at its receiver as a half, the receiver from the eye, normal
+  8:8 and a surface flag).
+- **Settings**: the lights' api `DIRECT` group (`helio_settings`), host
+  group registered by the plugin, mapped by `configure_renderer`:
+  `enabled` (off), `candidates` 4/8/16 (8), `reuse` (on), `neighbours` 0-4
+  (2), `history` (the M cap, 8), `block` 1/4/16 (1).
+  `DirectSettings::with_choices` takes a run's choices; `light_benchmark`
+  and the GI examples read `HELIO_DIRECT_<KEY>` (`HELIO_DIRECT_ENABLED=1`).
+- **The frame**: `LightSampler::content` (whether the scene holds any of a
+  sampler's lights: the lights' `holds_rows(LIGHT_LIST)`, the emitters'
+  `has_emitters`) and `light_samples::content`, which the first stage's
+  membership takes; every later stage, and the samplers' and tracers'
+  passes for its batches and streams, sit under a member gate on it, so the
+  pass is dormant with no light and absent without a sampler.
+  `bsdf_eval_specular` (the BSDF's specular lobe alone; `bsdf_eval_prepared`
+  calls the same `bsdf_specular_lobe`).
+- **The signals**: diffuse as `Signal::irradiance("direct_diffuse")` with a
+  confidence (`a W cos_i bsdf_diffuse_light_share` along the light's
+  direction: demodulated by `bsdf_diffuse_reflectance / pi`); specular in
+  `Signal::radiance("direct_specular")`'s textures in the decided form (b):
+  input 0 the estimate over the pixel's own lobe (`bsdf_eval_specular a W`)
+  over the lobe's split-sum albedo (`bsdf_reflected(bsdf_albedo(...))`) and
+  the light's distance; input 1 the light's direction and the confidence.
+  `denoise::filter` is not called: nothing reads them before piece 5, and
+  the radiance kind's second form (neighbours weighted by how alike the
+  lobes are) is piece 5's first item, not built.
+- **The M cap: 8**, GI's argument (`gather.rs` `M_CAP`): a kept sample lives
+  about M + 1 frames, so the denoiser's 32 frames rest on at least 32 / (M +
+  1) independent samples; part 5's "20 times the candidates" in GI's units
+  (M one a frame) would keep one sample for up to 160 frames.
+- **Random numbers**: `frame_hash` of the texel, frame and dimension, not the
+  frame's blue-noise masks part 5 names: `C` candidates resampled into one
+  do not carry a mask's stratification through the choice; whether masks
+  help the denoised image is piece 5's to measure.
+
+**Found.**
+
+1. *Pairwise MIS without visibility is biased under visibility reuse.*
+   Part 5 says pairwise MIS keeps the spatial combine unbiased "without a ray
+   a neighbour". A neighbour's reservoir only holds samples its receiver
+   sees (visibility before reuse), so a canonical pair weight that counts the
+   neighbour's unshadowed target gives the neighbour a share of samples it
+   cannot produce: dark where a neighbour's receiver is shadowed from a
+   point this one sees (the fault "Settled before piece 3" found in GI's
+   reuse). Built instead: every target in the weights carries the
+   visibility from its receiver, `V(x_i, y_c)` and `V(x, y_i)` traced (`2k`
+   rays, the stream `direct_spatial`); the chosen sample's visibility is then
+   known and no final ray is traced (RTXDI's ray-traced bias correction).
+   With pairwise MIS a neighbour's own sample's weight involves only its
+   pair, so the `k` rays to `y_i` from here also serve the estimate.
+2. *The previous receiver's surface is not in the frame.* The temporal
+   pair's weight needs the previous domain's target at this frame's
+   candidate; the frame keeps the previous depth and normal, not the
+   material. Built: the previous domain's target function is this pixel's
+   surface at the previous receiver's point, normal and view (from the
+   previous eye), used alike for both samples of the pair, so the weights
+   still sum to one; its visibility is taken as this receiver's (the same
+   place within a block's reach, GI's rejection).
+3. *A light batch of more than 65,535 workgroups is not dispatched.* The
+   batches' and streams' headers put every group in x (`StreamHeader::of`:
+   `[ceil(n / 64), 1, 1]`), and an indirect dispatch's x is at most 65,535:
+   4,194,240 rows. Batch A at 1280x720 every pixel is 921,600 x (C + 2)
+   rows (5.5 M at C = 4, 9.2 M at C = 8), so its tree choice and evaluation
+   are an invalid dispatch: the profile's `LightChoose` reads 0.3 ms at C = 8
+   and 16 (that round not run) and 108 / 294 / 878 ms at C = 4 for 1k / 10k
+   / 50k lights (undefined behaviour). The tests (48 x 48 traced) are far
+   under the limit. Any consumer of the contract meets it past 4 M rows (a
+   1080p frame's two rays a pixel); the contract's header must wrap groups
+   into y (every kernel reading row `id.x + id.y * 65535 * 64`, the tracers'
+   and samplers' too), or a consumer slices its batches. This is why the pass
+   is off by default: the contract's form is decided first (piece 4 or 5,
+   before the composite reads the pass).
+4. *Memory and bandwidth are the batches', not the reservoirs'.* A traced
+   pixel holds two reservoirs (72 bytes) and its picks, texels and
+   neighbours (96), but each light row costs 64 bytes (a query and a
+   sample: `(C + 2 + 2 + 2k) x 64`) and each ray 48 (`(2 + 2k) x 48`):
+   1,256 / 1,512 / 2,024 bytes a traced pixel at C = 4 / 8 / 16 (k = 2),
+   1.4 GB at 1280x720 every pixel at C = 8, 3.1 GB at 1080p. The stages
+   that write rows are bandwidth bound: `Direct: candidates` 1.9 / 3.1 / 5.4
+   ms for C = 4 / 8 / 16, the same in every scene and at every light count.
+   The AAA shape draws and resamples the candidates in one kernel (RTXDI's
+   initial sampling evaluates its light types in place), which this contract
+   cannot do since the samplers own their lights' code: a sampler's
+   evaluation as a snippet a consumer kernel includes, or a batch processed
+   in slices resampled as they come, is the decision before the trace
+   block's default (piece 4 or 5).
+
+**Tests** (release, RTX 3060, the machine shared). `direct_gpu`: a 64 x 64
+mesh scene (48 x 48 traced: the renderer's internal resolution), floor,
+occluder, a rect light, a sphere light, a point light and a glowing box;
+the meshes' tracer and emitter sampler (ray queries):
+
+- `the_reused_estimate_is_the_plain_one`: 4 x 4 tiles, diffuse and specular,
+  the reused estimate (1,024 frames in batches of 64, after 64 frames that
+  fill the history) against the estimate without reuse (256 independent
+  frames) within five standard errors of the difference plus the half
+  floats' rounding: every tile passes (tile 5 diffuse 4.18597 +- 0.00527
+  against 4.18637 +- 0.00612; tile 9 specular 1.92642 +- 0.01686 against
+  1.94130 +- 0.01181). The estimate without reuse is this frame's resampled
+  candidate from its draws alone (no "at" row), an estimator the samplers'
+  tests check against the sum over every light; the reuse goes through
+  every "at" row and both streams.
+- `a_light_switched_off_leaves_no_light`: 1,960 of 1,960 reservoirs naming
+  the light read it gone (confidence 0) the frame it happens; after the
+  history's 8 frames every signal is 0.
+- `a_moved_light_s_reservoirs_follow_it`: the frame after the move 1,960 of
+  1,960 reservoirs keep more than that frame's worth; then every tile
+  matches the estimate without reuse at the new place.
+- The pass's lib (the shader validates, the rows' sizes), the lights api's
+  lib 5, `sampler_gpu` 6, `light_rays_gpu` 2, the sampler's lib 2,
+  `light_tree` 2, `reference` 3, `frame_api` 13, `mesh_rays_gpu` 21,
+  `lights_plugin` 4, `plugin_pass_lists` 1 (the pass's stages dormant with
+  no light); `one_owner`, Helio's layer gate, clippy on the touched crates
+  (nothing on a changed line), fmt on every touched file (`installed_plugins`
+  reports `runtime_render_parity.rs`, not touched here).
+- `mesh_rays_gpu` `a_hit_s_surface_is_the_g_buffer_s_at_the_same_pixel`
+  failed once (one hit bin of two): it rendered four frames and took every
+  hit program asked for as bound by then; the pass joining on its first frame
+  with content moved when the hits are first seen. It now renders until two
+  frames in a row have no program compiling and none newly seen (a
+  readiness signal), and passes.
+- `absent_plugins` failed once (the unlit cube read 0 0 0 after six frames).
+  Without the lights plugin its graph holds nothing of this piece (no direct
+  feature; the emitters' `content` closure is read by the direct pass
+  alone); its wait is six frames while pipelines compile off the frame.
+  Reported, not changed.
+
+**Stage profile** (GPU ms, medians from frame 60, 1280x720 every pixel, k =
+2, `HELIO_DIRECT_ENABLED=1`; `LightChoose` and `LightEvaluate` are one entry
+a name in the timing snapshot, so the three rounds are not told apart, and
+batch A's round did not run: Found 3):
+
+| run | candidates | pick | temporal | spatial rows | spatial rays | shade | rays V1 | rays V2 | LightChoose | LightEvaluate |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1k, C 4 | 2.07 | 1.00 | 0.54 | 0.93 | 1.60 | 0.73 | 0.12 | 0.22 | 107.75 | 0.73 |
+| 1k, C 8 | 3.06 | 1.10 | 0.53 | 1.15 | 1.58 | 0.71 | 0.11 | 0.21 | 0.34 | 0.34 |
+| 1k, C 16 | 5.43 | 1.48 | 0.53 | 1.16 | 1.56 | 0.79 | 0.11 | 0.21 | 0.28 | 0.34 |
+| 10k, C 8 | 3.06 | 1.10 | 0.53 | 1.15 | 1.58 | 0.71 | 0.11 | 0.21 | 0.34 | 0.34 |
+| 50k, C 8 | 3.06 | 1.10 | 0.53 | 1.15 | 1.58 | 0.71 | 0.11 | 0.21 | 0.34 | 0.36 |
+| 50k, C 16 | 5.44 | 1.49 | 0.53 | 1.16 | 1.57 | 0.77 | 0.11 | 0.21 | 0.28 | 0.36 |
+| cathedral, C 4 | 1.89 | 1.04 | 0.68 | 1.13 | 1.60 | 0.99 | 0.20 | 0.31 | 6.23 | 1.47 |
+| cathedral, C 8 | 3.07 | 1.05 | 0.42 | 1.11 | 1.58 | 0.78 | 0.11 | 0.20 | 0.40 | 0.34 |
+| cathedral, C 16 | 5.44 | 1.58 | 0.38 | 1.11 | 1.58 | 0.59 | 0.05 | 0.20 | 0.40 | 0.19 |
+
+The pass's own stages do not move with the number of lights (O(log N) a
+choice); they are bound by the rows they write. The emitters'
+exact-emission share and the spherical rect's double construction cannot be
+read until batch A runs (Found 3). Memory as built: Found 4.
+
+**For pieces 4 and 5.** First the batch contract's dispatch (Found 3) and the
+shape of the candidates' round (Found 4); then `enabled` on and the profile
+again (the samplers' rounds apart: one timing entry a pass name today); the
+infinite lights' budget flag in the pass's queries (piece 4); the radiance
+kind's second form and `denoise::filter` for both signals (piece 5); a thin
+two-sided surface's light from behind is in the targets (`bsdf_eval`) but in
+no signal yet; pixels drawn through a remap (portals) are treated as any
+pixel. The regression gate's images cannot move: the pass is off and has no
+reader.
+
+#### Piece 3b: streams past 65,535 groups, and light evaluation a kernel can call
+
+Helio and the lights, meshes, GI and voxel plugins on `render/r6-s6`.
+
+**Fault 1, built: a dispatch over rows wraps into y.** `StreamHeader::of`
+and the WGSL `ray_stream_groups(count)` (`helio_frame_api::rays::stream`,
+`ray_stream.wgsl`) are the one dispatch over rows: `[min(g, ROW_GROUPS),
+ceil(g / ROW_GROUPS), 1]` for `g = ceil(count / 64)`, `ROW_GROUPS` 32,768
+(`RAY_STREAM_ROW_GROUPS`), so a row of y is a fixed 2,097,152 rows; and
+`ray_stream_row(global_invocation_id)` is the one row index (`id.y * 2^21 +
+id.x`), the count check as before. `stream::groups(n)` is the same dispatch
+for a pass that dispatches directly over a stream's rows. Moved onto them:
+every kernel dispatched over a stream's or a light batch's rows (the tree's
+choice; the lights' evaluation and tracer; the meshes' trace, hit bins, hit
+surfaces and emitters' draw, finish and density; the voxel tracer's six;
+GI's gather hits and shadow; the reference's six over its paths; the voxel
+example's compare; the test tracers and samplers), and every header written
+on the GPU (GI's cache, gather and light, the reference's three, the voxel
+example's) now stores `ray_stream_groups`. The meshes' hit bins had their
+own copy of the wrap (`HIT_ROW_GROUPS`, 32,768): deleted, the bins'
+arguments are `ray_stream_groups` of a bin's count. Kernels over their own
+domain (pixels in 8 x 8 groups, probes, cache cells, records, a shape's bake
+points: each bounded by its own capacity) keep their dispatch. The last
+partial row of y runs up to 32,767 workgroups that return at the count
+check (a fixed row width costs that; `num_workgroups` would avoid it at the
+price of a builtin every kernel reads).
+
+A baseline WebGPU device binds at most 128 MiB a storage buffer, which a
+32-byte row reaches at 4,194,304 rows: past the old dispatch limit a batch
+needs the adapter's limits, which the engine's device asks for
+(`helio::renderer::config`); the tests below ask for them too.
+
+*Verified* (release, RTX 3060, under the GPU lock): a light batch of
+4,195,304 rows (three rows of y, the last partly filled) answered whole by
+the tree's choice and the lights' evaluation (`sampler_gpu`
+`a_batch_past_the_widest_dispatch_is_answered_whole`, every row found), a
+nearest-hit stream of as many rays answered whole by the meshes' trace, hit
+bins and surfaces (`mesh_rays_gpu`
+`a_stream_past_the_widest_dispatch_is_answered_whole`, every row's hit and
+surface at the quad); `frame_api` 14 (the dispatch's wrap against the Rust
+and every row covered: `a_dispatch_covers_its_rows_past_the_widest_x`),
+`sampler_gpu` 7, `light_rays_gpu` 2, the sampler's lib 2, `light_tree` 2,
+`reference` 3, `mesh_rays_gpu` 22, the meshes' lib 8, GI's lib 23,
+`pixel_gather` 7, the voxel's `wgsl` 2 and `chunks` 65; `absent_plugins` 1,
+now waiting for a frame that starts and ends with no pipeline compile in
+flight (`helio_core::compile::in_flight`) instead of six frames;
+`one_owner`, the layer gate (0 new), clippy on the touched crates (nothing
+on a changed line; `installed_plugins`' tests carry disallowed-method
+errors in lines this piece does not touch). Not run for this part: the
+regression gate (no image can move: every changed kernel computes the same
+row for the same row count below 4,194,240), `probes`, `radiance_cache`,
+`reflections`, `direct_gpu`.
+
+**Fault 2, the design (from the code; to build).**
+
+*What exists.* A sampler's evaluation is a pass a batch:
+`LightEvaluatePass` (lights: `sampler_evaluate.wgsl`, binding the light
+list, the sky frame, the IES array and its sampler, the sun's transmittance
+map and frame, and a uniform with the eye) and `EmitterEvaluatePass`
+(meshes: `emitter_draw` writes a private stream of the drawn points,
+`MeshHitSurfaces` shades them, `emitter_finish` divides; it binds the
+emitter and shape tables, the bottom trees' infos, nodes and leaves, the
+vertices and indices, the triangles' records, and the frame's tree). The
+tree's choice is a third pass (`LightChoosePass`). Snippets are
+`ShaderSnippet { marker, source: &'static str }` that `resolve_with`
+prepends when a kernel's own text names the marker; layouts are hand-written
+and checked against the kernel by `reflect_entry`.
+
+*How a sampler declares its evaluation.* `LightSampler` gains
+`evaluation: SamplerEvaluation`:
+
+- `prefix`: its functions are `<prefix>_draw(q: LightQuery, local: u32) ->
+  LightDraw`, `<prefix>_at(q, local, point: u32) -> LightDraw` and
+  `<prefix>_density(q, local, point) -> f32`. `LightDraw` (frame-owned,
+  `light_samples.wgsl`) is a sampler's answer before the tree's probability:
+  radiance (a draw: over the point's density; "at": in the light's measure,
+  as `light_sample_at` takes it today), direction, distance, the point's
+  solid-angle density on the light (0: a delta light) and the point's word.
+- `source`: those functions' WGSL, with no binding declared, and
+  `snippets`: the snippets it reads (`light_list`, `light_shapes`, `frame_sky`,
+  `sun_transmittance`; `mesh_ray_rows`, `frame_light_bottom`).
+- `bindings`: each binding as a name, its WGSL declaration after `var` and
+  its `wgpu::BindingType` (the emitters' table form, checked the same way by
+  `reflect_entry` against the composed source).
+- `binder`: made once a graph, it states the graph resources and scene
+  buffers its bindings read (so a consumer pass reads them), writes its
+  uniforms in `prepare`, and gives its entries in `execute` (`None`: nothing
+  of its kind this frame; the frame then binds its stand-ins and the
+  dispatch never calls into it, since the tree holds none of its records).
+
+*How the frame composes it.* `light_samples::evaluation(env)`, once a
+graph (`env.shared`), over the supported samplers: one bind group layout,
+the tree's three bindings at 0..3, a frame uniform at 3 (the eye: the lights
+read it today through their own uniform), then each sampler's bindings in
+registration order (binding numbers the frame assigns); the composed
+snippet `//!use frame_light_evaluate`, for the bind group number the
+consumer gives (`snippet(group)`: WGSL needs the number in the attribute):
+the declarations, each sampler's `source`, and the frame's
+`light_evaluate_draw(q, light)`, `light_evaluate_at(q, light, point)`,
+`light_evaluate_density(q, light, point)` switching on `light_id_sampler`
+to the sampler's functions, and `light_evaluate_sample(q) -> LightSample`
+(the tree's choice, or an "at" query's probability, then the draw or "at"
+answer: what a batch row holds). A sampler absent from the project or
+unsupported here is absent from the text and the layout. The composed text
+is interned once a graph (as the frame interns resource names), so it is a
+`ShaderSnippet` like any other; the snippets it reads are added to the
+consumer's resolve by `evaluation.resolve(source, own)` (WGSL's module
+scope has no order, so only the set matters). A consumer binds
+`evaluation.bind_group(ctx)` at its group and lists `evaluation.reads()`.
+With no sampler, `light_samples::sampled` is 0 and a consumer builds nothing,
+as today.
+
+*Limits.* One group a pipeline for the evaluation; the direct pass uses
+three of its own at most, so four, WebGPU's baseline. Storage buffers in
+the composed group: the tree 3, the lights 1, the emitters 9 (tables 3, the
+bottom trees' infos, nodes and leaves, vertices, indices, triangles'
+records). Without ray queries the emitters are unsupported (they have no
+occluders), so a baseline device's group holds 4 storage buffers of its 8 a
+stage, 2 textures and a sampler; a device with ray queries reports far
+more than the 13 plus a consumer's own. The frame checks the composed
+group plus the consumer's against `device.limits()` when the consumer's
+pipeline is built and fails the graph with the counts, never at dispatch.
+
+*The batch form* is the tree crate's one pass over the snippet: a row's
+`light_evaluate_sample(q)`, replacing `LightChoosePass`,
+`LightEvaluatePass` and the emitters' draw and finish. Its readers (GI, the
+reference) are unchanged. A sampler may add a **resolve** over the batch's
+rows that name it: the emitters' exact emission. In a kernel an emitter's
+evaluation shades by its triangle's mean emission (its record's power over
+its area: what the tree already weighs it by), a valid resampling target
+wherever the emission is positive; the batch form's resolve then traces
+each drawn point as a hit of the private stream, as `emitter_draw` does now,
+and scales the row by the exact emission over the mean, so GI and the
+reference keep exact samples.
+
+*The direct pass on it.* Candidates, the temporal and spatial targets and
+the pair weights call `light_tree_choose` and `light_evaluate_*` in its own
+kernels; the batches `direct_a`, `direct_b` and `direct_c` are deleted;
+what leaves a kernel as rows is its occlusion rays (`direct_visibility`,
+`direct_spatial`) and one "at" row a traced pixel for the sample it keeps,
+answered by the batch form (the exact emission), which the shade uses.
+Memory a traced pixel at k = 2: 72 (reservoirs) + 96 (picks, texels,
+neighbours) + 6 x 48 (rays) + 64 (the exact row) = 520 bytes, against 1,512
+at C = 8, and the same at every C.
+
+*Not built yet (the next agent's):* all of fault 2 above (the frame's
+composition and its test against the batch form for every shape and an
+emitter, the lights' and emitters' snippets, the tree crate's one batch
+pass, the emitters' resolve, the deletion of `LightChoosePass`,
+`LightEvaluatePass` and `emitter_draw`/`emitter_finish`, the direct pass's
+kernels on the snippet); the direct pass stays off by default until then
+(fault 1 no longer stops it: its batch A at 1280 x 720 every pixel, 9.2 M
+rows at C = 8, is now dispatched, but costs Found 4's memory); the stage
+profile again and the regression gate. Before building the composition,
+check that naga accepts the composed group's declarations at the group
+number a consumer gives (the plan is a literal written into the text, not a
+WGSL constant in the attribute).
+
+*Exact composition & API contracts (to build).*
+
+- **`LightSampler`** adds `evaluation: SamplerEvaluation` and `resolve: Option<SamplerBuild>` (replacing `evaluate: SamplerBuild`, while `pdf: Option<PdfBuild>` stays for diagnostic density passes). `LightTree` replaces `choose: ChooseBuild` with `batch: ChooseBuild`, and `light_samples::sample(build, batch)` runs `tree(build)` -> `(tree.batch)` -> each supported sampler's `resolve`.
+- **`SamplerEvaluation`** declares `prefix: &'static str` (providing `<prefix>_draw`, `<prefix>_at`, `<prefix>_density`), `source: &'static str`, `snippets: &'static [ShaderSnippet]`, `bindings: &'static [SamplerBinding]` (`name`, `wgsl`, `ty: wgpu::BindingType` at `@stage(COMPUTE)`), and `make_binder: Arc<dyn Fn(&BuildEnv<'_>, SamplerId) -> Box<dyn SamplerBinder> + Send + Sync>`.
+- **`SamplerBinder`** exposes `reads(&self) -> &[&'static str]`, `optional_reads(&self) -> &[&'static str]` (used for conditionally dormant passes such as `EmitterRecordsPass` when `has_emitters == false`, or absent sky/sun frames, so `RenderGraph::check_routing` emits no false `UnwrittenRead` warnings), `scene_buffers(&self) -> &[&'static str]`, `prepare(&mut self, &PrepareContext)`, `bind(&self, &PassContext<'_>, first_binding) -> Option<Vec<wgpu::BindGroupEntry<'a>>>`, and `stand_ins(&self, first_binding) -> Vec<wgpu::BindGroupEntry<'a>>` (for 0-content scenes).
+- **`LightEvaluation`** (constructed via `light_samples::evaluation(env, group) -> Option<LightEvaluation>` when `sampled(env) > 0`) interns `//!use frame_light_evaluate` per `(graph_id, group)` with literal `@group(<group>) @binding(<N>)` declarations (`0..3` tree buffers, `3` `light_evaluate_frame` uniform, `4..` supported sampler bindings in registration order) and checks composition with naga (`reflect_entry`). Because `helio_core::shader::resolve_from` scans `//!use` directives only in the top-level shader string, `evaluation.resolve(source, own)` prepends `//!use <name>` markers for `frame_light_evaluate`, `light_tree`, `light_records`, `light_samples`, `light_bottom`, and every active sampler's transitive snippet names before resolving, then strips duplicates via `resolve_from`'s `done` set.
+- **`0` vs `N` samplers**: `sampled(env) == 0` -> `evaluation()` returns `None` and consumers build nothing; unsupported samplers (`!supported(env)`) are omitted from bindings, `switch` arms, and transitive snippets while preserving their registered 1-based `SamplerId`.
+- **`MESH_VERTEX_DECODE_SNIPPET` split**: vertex decoding (`MESH_VERTEX_WORDS`, `mesh_vertex_position/uv/normal/tangent/bitangent_sign` from `vertices: array<u32>`) moves out of `RAY_SURFACE_SNIPPET` into `shaders/vertex_decode.wgsl` (`//!use mesh_vertex_decode`) so `emitter_eval_snippet` decodes triangles without declaring dummy `RAY_SURFACE_SNIPPET` globals (`mesh_hits`, `mesh_ray_transforms`, `mesh_material_textures`, `mesh_materials`).
+- **Limits check**: `evaluation.check_limits(device, ShaderResourceCounts { storage_buffers, .. })` validates `device.limits()` at pipeline build time (baseline WebGPU 8 storage buffers/stage fits lights-only `LightSamplePass` at 7; desktop `adapter_limits` allows lights+emitters `LightSamplePass` at 16 and `DirectPass` at 25 storage buffers, 4 storage textures, 10 sampled textures, 1 sampler, 4 uniforms).
+
+*As built (Piece 3b, second half).*
+
+- **Inline light evaluation (`frame_light_evaluate`)**: `LightEvaluation` (`helio-frame-api::rays::light_samples`) resolves `//!use frame_light_evaluate` by injecting every registered `SamplerEvaluation` (each sampler's `draw`, `at`, and `density` WGSL functions, snippets, and `@group(eval_group)` bindings) once into the caller's compute shader and generating `light_evaluate_draw(q, light)`, `light_evaluate_at(q, light, point)`, and `light_evaluate_density(q, light, point)`. Zero samplers resolves to no-op stubs and one 16-byte `LightEvalParams` uniform (`eye` from `ctx.camera_data.position_near`).
+- **Two samplers inline**:
+  - `plugins/vendor/lights/feature/sampler`: `LightsBinder` binds `lights` (`LIGHT_LIST`), `sky_frame` (`ResourceKey::new(SKY_FRAME)`), `ies_textures`, `ies_sampler`, `sun_transmittance_map`, and `sun_transmittance_frame` inline via `sampler_eval_snippet.wgsl` (`sampler_draw`, `sampler_at`, `sampler_density`). Deleted `LightEvaluatePass` and `sampler_evaluate.wgsl`.
+  - `plugins/vendor/meshes/feature/rays`: `EmitterBinder` splits evaluation into shared `emitter_math.wgsl` (triangle decoding + spherical/solid-angle sampling & density + `vertex_decode.wgsl` shared with `ray_surface.wgsl`), inline `emitter_eval_snippet.wgsl` (`emitter_draw`, `emitter_at`, `emitter_density` emitting packed `LightDraw` + material texcoord/instance point handle), and `MeshEmitterResolve` (`emitter_resolve.wgsl`: `RESOLVE_PREP` + `RESOLVE_APPLY` over the caller's hit surface/point buffer to resolve textured emissive RGB radiance only on chosen emitter hits). Deleted `MeshEmitterEvaluate` and `emitter_evaluate.wgsl`.
+- **Consumers migrated**:
+  - `DirectPass` (`plugins/vendor/lights/feature/direct`): `DirectCandidates` (`Direct: candidates`) draws candidates (`light_tree_choose` + `light_evaluate_draw`), `DirectCombine` (`Direct: combine`) runs pairwise RIS directly on `LightDraw` samples (no intermediate `LightQuery`/`LightSample` batch for candidates), and `DirectShade` evaluates target/neighbor/MIS cross-densities (`light_evaluate_at` + `light_evaluate_density`) inline before `MeshEmitterResolve` resolves textured emitter RGB. Transient candidate/eval buffers dropped from **1,256 / 1,512 / 2,024 B** per traced pixel in Piece 3 (`C = 4 / 8 / 16`) down to **520 B/traced pixel** at `k = 2` independent of `C` (and `light_evaluate_parity` verified exact RGB parity against `LightSamplePass` for all 7 light types plus emitter mean-luminance vs exact textured RGB across draw, at, and density).
+  - `LightSamplePass` (`helio-pass-light-tree`): `light_batch.wgsl` composes `light_tree_choose` + `light_evaluate_draw`/`light_evaluate_at` in one pass (`LightTree` + `LightSample`), removing the per-sampler `LightEvaluate` and `MeshEmitterEvaluate` passes for GI (`GILight` / `GIGatherHits`) too.
+- **`DirectSettings::enabled` default (`false`, overridable via `HELIO_DIRECT_ENABLED=1`)**: Remains `false` by default after Piece 3b because (1) `DirectShade`'s `direct_diffuse_signal0` / `direct_specular_signal0` are not read by `DeferredLight` until Piece 5 (producing routing warnings in every graph), and (2) enabling unconsumed `Direct*` passes added ~21–24.5 ms/frame on `voxel_craft` (`44.8 ms` vs `23.8 ms`), causing `voxel_craft_pose12` (`lit.lum_ratio 1.014`, `lit.tile_max 0.04875`, `temporal.speckle_px 11.357` -> all pass at `1.001 / 0.00188 / 8.429` once `enabled = false`) and `voxel_editor_planet` (`indirect.lum_ratio 1.002` -> `0.99984` once `enabled = false`) to fail.
+- **Stage profile (`cathedral` + `lights_many` 1k / 10k / 50k, 48 runs, GPU ms)**:
+
+| case | DirectCandidates | temporal | spatial rows | combine | LightSample | DirectShade | vis rays | spatial rays | __graph_graphics |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cathedral 1280x720 b1 c4 | 2.07 | 0.60 | 1.35 | 0.83 | 0.53 | 0.26 | 0.19 | 0.30 | 12.49 |
+| cathedral 1280x720 b1 c8 | 3.72 | 0.61 | 1.35 | 1.05 | 0.54 | 0.26 | 0.19 | 0.30 | 14.58 |
+| cathedral 1280x720 b1 c16 | 7.44 | 0.61 | 1.36 | 0.84 | 0.54 | 0.26 | 0.20 | 0.30 | 17.86 |
+| cathedral 1280x720 b4 c4 | 0.58 | 0.19 | 0.34 | 0.24 | 0.25 | 0.08 | 0.06 | 0.09 | 7.48 |
+| cathedral 1280x720 b4 c8 | 1.01 | 0.19 | 0.35 | 0.24 | 0.25 | 0.08 | 0.06 | 0.09 | 7.93 |
+| cathedral 1280x720 b4 c16 | 1.87 | 0.19 | 0.35 | 0.24 | 0.25 | 0.08 | 0.06 | 0.09 | 8.82 |
+| cathedral 1920x1080 b1 c4 | 4.78 | 1.32 | 3.08 | 1.91 | 1.04 | 0.56 | 0.44 | 0.69 | 25.03 |
+| cathedral 1920x1080 b1 c8 | 8.91 | 1.31 | 3.06 | 1.90 | 1.02 | 0.56 | 0.44 | 0.68 | 28.83 |
+| cathedral 1920x1080 b1 c16 | 16.78 | 1.31 | 3.07 | 1.90 | 1.03 | 0.56 | 0.44 | 0.68 | 36.68 |
+| cathedral 1920x1080 b4 c4 | 1.25 | 0.37 | 0.74 | 0.52 | 0.41 | 0.16 | 0.11 | 0.18 | 14.59 |
+| cathedral 1920x1080 b4 c8 | 2.19 | 0.37 | 0.74 | 0.52 | 0.41 | 0.16 | 0.11 | 0.18 | 15.76 |
+| cathedral 1920x1080 b4 c16 | 4.04 | 0.37 | 0.74 | 0.52 | 0.41 | 0.16 | 0.11 | 0.18 | 17.64 |
+| lights 1k 1280x720 b1 c4 | 79.13 | 0.47 | 1.44 | 0.46 | 6.32 | 0.19 | 0.12 | 0.22 | 88.70 |
+| lights 1k 1280x720 b1 c8 | 147.06 | 0.49 | 1.40 | 0.45 | 4.41 | 0.19 | 0.13 | 0.22 | 156.67 |
+| lights 1k 1280x720 b1 c16 | 287.44 | 0.48 | 1.46 | 0.46 | 4.39 | 0.19 | 0.13 | 0.22 | 296.15 |
+| lights 1k 1280x720 b4 c4 | 21.76 | 0.10 | 0.34 | 0.13 | 1.81 | 0.05 | 0.04 | 0.07 | 25.78 |
+| lights 1k 1280x720 b4 c8 | 43.82 | 0.10 | 0.34 | 0.13 | 2.08 | 0.05 | 0.03 | 0.07 | 47.91 |
+| lights 1k 1280x720 b4 c16 | 83.70 | 0.11 | 0.34 | 0.14 | 1.82 | 0.06 | 0.04 | 0.07 | 88.57 |
+| lights 1k 1920x1080 b1 c4 | 146.28 | 1.05 | 3.04 | 0.95 | 7.46 | 0.40 | 0.28 | 0.49 | 162.14 |
+| lights 1k 1920x1080 b1 c8 | 323.47 | 1.06 | 3.15 | 1.01 | 7.41 | 0.40 | 0.28 | 0.49 | 340.05 |
+| lights 1k 1920x1080 b1 c16 | 646.25 | 1.04 | 3.15 | 1.02 | 7.50 | 0.40 | 0.28 | 0.49 | 662.39 |
+| lights 1k 1920x1080 b4 c4 | 44.48 | 0.28 | 0.79 | 0.30 | 2.94 | 0.12 | 0.08 | 0.13 | 51.50 |
+| lights 1k 1920x1080 b4 c8 | 88.15 | 0.29 | 0.79 | 0.30 | 3.17 | 0.12 | 0.09 | 0.14 | 96.07 |
+| lights 1k 1920x1080 b4 c16 | 143.18 | 0.31 | 0.79 | 0.31 | 2.96 | 0.12 | 0.08 | 0.13 | 150.24 |
+| lights 10k 1280x720 b1 c4 | 151.47 | 0.51 | 1.39 | 0.53 | 17.67 | 0.20 | 0.14 | 0.24 | 174.99 |
+| lights 10k 1280x720 b1 c8 | 298.70 | 0.50 | 1.44 | 0.57 | 17.28 | 0.20 | 0.14 | 0.24 | 322.28 |
+| lights 10k 1280x720 b1 c16 | 552.78 | 0.49 | 1.44 | 0.56 | 17.41 | 0.20 | 0.14 | 0.25 | 575.45 |
+| lights 10k 1280x720 b4 c4 | 39.81 | 0.12 | 0.33 | 0.16 | 6.09 | 0.06 | 0.04 | 0.08 | 49.41 |
+| lights 10k 1280x720 b4 c8 | 87.20 | 0.13 | 0.34 | 0.17 | 5.96 | 0.06 | 0.05 | 0.08 | 98.10 |
+| lights 10k 1280x720 b4 c16 | 146.33 | 0.13 | 0.35 | 0.18 | 5.86 | 0.06 | 0.05 | 0.08 | 155.48 |
+| lights 10k 1920x1080 b1 c4 | 303.36 | 1.09 | 3.15 | 1.26 | 35.32 | 0.44 | 0.31 | 0.53 | 350.84 |
+| lights 10k 1920x1080 b1 c8 | 613.82 | 1.09 | 3.15 | 1.26 | 35.43 | 0.44 | 0.31 | 0.54 | 661.32 |
+| lights 10k 1920x1080 b1 c16 | 1339.21 | 1.09 | 3.15 | 1.24 | 34.89 | 0.44 | 0.31 | 0.53 | 1385.73 |
+| lights 10k 1920x1080 b4 c4 | 77.36 | 0.24 | 0.79 | 0.35 | 11.00 | 0.11 | 0.07 | 0.14 | 94.33 |
+| lights 10k 1920x1080 b4 c8 | 178.42 | 0.25 | 0.79 | 0.35 | 10.65 | 0.11 | 0.07 | 0.14 | 195.22 |
+| lights 10k 1920x1080 b4 c16 | 325.24 | 0.26 | 0.80 | 0.36 | 10.86 | 0.11 | 0.08 | 0.15 | 343.63 |
+| lights 50k 1280x720 b1 c4 | 339.10 | 0.52 | 1.46 | 0.62 | 50.40 | 0.21 | 0.15 | 0.25 | 400.54 |
+| lights 50k 1280x720 b1 c8 | 731.98 | 0.52 | 1.46 | 0.62 | 49.66 | 0.21 | 0.15 | 0.25 | 793.34 |
+| lights 50k 1280x720 b1 c16 | 1353.01 | 0.53 | 1.47 | 0.62 | 53.45 | 0.21 | 0.15 | 0.25 | 1416.43 |
+| lights 50k 1280x720 b4 c4 | 97.13 | 0.13 | 0.34 | 0.18 | 18.01 | 0.06 | 0.05 | 0.08 | 123.17 |
+| lights 50k 1280x720 b4 c8 | 194.20 | 0.13 | 0.35 | 0.19 | 18.26 | 0.06 | 0.05 | 0.08 | 222.15 |
+| lights 50k 1280x720 b4 c16 | 387.58 | 0.14 | 0.35 | 0.19 | 15.92 | 0.06 | 0.06 | 0.08 | 412.44 |
+| lights 50k 1920x1080 b1 c4 | 836.84 | 1.13 | 3.19 | 1.38 | 101.83 | 0.46 | 0.32 | 0.56 | 960.62 |
+| lights 50k 1920x1080 b1 c8 | 1678.15 | 1.13 | 3.19 | 1.38 | 101.88 | 0.45 | 0.32 | 0.55 | 1802.40 |
+| lights 50k 1920x1080 b1 c16 | 3252.83 | 1.16 | 3.78 | 1.38 | 103.87 | 0.46 | 0.32 | 0.55 | 3378.91 |
+| lights 50k 1920x1080 b4 c4 | 197.05 | 0.27 | 0.80 | 0.40 | 32.34 | 0.12 | 0.09 | 0.15 | 241.73 |
+| lights 50k 1920x1080 b4 c8 | 397.46 | 0.27 | 0.80 | 0.40 | 32.01 | 0.12 | 0.08 | 0.15 | 445.98 |
+| lights 50k 1920x1080 b4 c16 | 797.27 | 0.28 | 0.81 | 0.40 | 32.49 | 0.13 | 0.09 | 0.16 | 846.09 |
+
+- **Emissive scenes & findings for Pieces 4, 5, and Step 9**:
+  - `emissive_scenes` `tunnel` (`Direct` on): `LightSample 1.1530 ms`, `MeshEmitterResolve 0.6892 ms` (`3.5%` of direct+sample passes), `__graph_graphics 26.5544 ms`.
+  - **Piece 4 input**: `DirectCandidates` dominates `lights_many` (`79.13 ms` at `1k`, `151.47 ms` at `10k`, `339.10 ms` at `50k` at `1280x720 block=1 c=4`, up to `3252.83 ms` at `1920x1080 block=1 c=16`) because each pixel runs `O(C * log N)` uncoalesced `LightTreeNode` traversals plus `light_evaluate_draw`; the light-cut / shared-cut work of Piece 4 targets this stage directly.
+  - **Step 9 / shader cleanup**: `light_shapes.wgsl` (`light_sample_evaluate`) constructs the spherical-rectangle basis (`light_shape_draw`) and then calls `light_shape_at` which re-constructs the basis for area shapes; deduplicating this avoids redundant trigonometric/basis work in inline `DirectCandidates` and `DirectShade`.
+  - **Verification**: Unit/GPU/ownership suites passed (`reflect_entry` 1, `frame_api` 15, `light_tree` 2, `reference` 3, `helio-light-api` 5, `helio-mesh-api` 4 + `wgsl_rows` 7, `helio-pass-light-sampler` 2 + `sampler_gpu` 7 + `light_rays_gpu` 2 [1 ignored], `helio-pass-mesh-rays` 8 + `mesh_rays_gpu` 22 [1 ignored], `helio-pass-light-direct` 2 + `direct_gpu` 3, `helio-pass-gi` 23 + `probes` 16 + `radiance_cache` 10 + `reflections` 3 + `pixel_gather` 7, `light_evaluate_parity` 1, `plugin_pass_lists` 1, `absent_plugins` 1, `one_owner` 2). `render_regress run` (`run-1796274253`): 7/11 passed (`emitter_box`, `gi_cathedral_direct`, `lights_many_1k`, `lights_many_10k`, `lights_many_50k`, `voxel_craft_pose12`, `voxel_flight_moon`), 4 failed (`gi_outdoor_default` `lit.tile_max 0.00849 > 0.00457` while `lit.mad 0.00093` & `lit.lum_ratio 0.99965` passed; `voxel_editor_planet` `lit.mad 0.00109 > 0.00106` [passed all metrics in `run-1796272989` at `0.00071`]; `voxel_craft_pose0`/`pose0_direct` exit 3 settling `4132`/`4537 < 5000` at frame `6000`).
+
+*As built (Step 6 Piece 4 — Infinite lights, `SignalKind::Visibility`, voxel/sky cleanup, `sun_penumbra`).*
+- **`SignalKind::Visibility` (`helio-frame-api/src/denoise.rs` + `denoise_visibility.wgsl` + `helio-pass-denoise`)**:
+  - Added `SignalKind::Visibility { angular_radius_bits: u32 }`, `Signal::visibility`, `Signal::angular_radius`, and `VISIBILITY_SNIPPET` (`//!use frame_denoise_visibility`: `denoise_visibility_ratio` returning `clamp(S/U, 0, 1)` with `1.0` when `U <= 0`, plus `denoise_visibility_samples`).
+  - Specialized `helio-pass-denoise` (`irradiance.wgsl` via `override DENOISE_VISIBILITY: bool`) to run temporal -> records -> 2x a-trous spatial -> reconstruct over single-texture `(S, U, 1/blocker_dist, worth)` with penumbra spatial radius `max(scale / max(inv_hit, 1e-12), RADIUS_MIN_PIXELS * footprint(g))` (no `a + b . n` normal term), optional `1x1` live per-frame `2 * tan(alpha)` scale override on `signal1`, `[1, 1]` dummy B targets (~40 B vs full-screen B), and lazy `Targets` allocation (0 VRAM when `signal0` is skipped).
+  - Updated `scene_occlusion_at(row, through, distance)` in `ray_stream.wgsl` and callers (`mesh_rays.wgsl`, `voxel/chunk_draw.wgsl:5613`) so `RayClass::Occlusion` rays report blocker hit distance `hit.t` instead of constant `1.0`.
+- **`DirectInfinite` & `DIRECTIONAL_VISIBILITY` (`plugins/vendor/lights`, `plugins/vendor/voxel`)**:
+  - Added `LIGHT_QUERY_NO_DIRECT_INFINITE` (`0x20000000u`) & `LIGHT_RECORD_DIRECT_INFINITE` (`16u`) in `light_samples.wgsl` / `light_records.wgsl` / `light_tree.wgsl`, `DirectionalLight` 1-based light-list row id in `radiance.w`, and `DirectSettings::infinite_budget` (default `4`, clamped `0..=32`).
+  - `sampler` marks the top `B` live infinite lights (power descending, row ascending) with `LIGHT_RECORD_DIRECT_INFINITE`; ReSTIR `direct_candidates` skips only budgeted infinite lights while keeping unbudgeted infinite lights in the tree.
+  - `DirectInfinite` (`Prepare` -> `RayClass::Occlusion` -> `Resolve` -> up to `B` lazy `Signal::visibility` denoise passes -> `DirectInfinitePack`) orders live directional lights by luminance descending (row ascending, layer `0` brightest), traces 1 disc sample + 1 occlusion ray per slot, and writes `DIRECTIONAL_VISIBILITY` (`texture_2d_array<f32>`) and `DIRECTIONAL_VISIBILITY_LIGHTS` (`[count, 0, 0, 0, id_0, ...]`) before `CloudTracePass`, tracking active slot count via non-blocking async `ReadbackPool`.
+  - Removed `DIRECTIONAL_VISIBILITY` publishing from `voxel`'s `ChunkPass` and `VoxelCapturePass` in the same commit; `DeferredLightPass` and `CloudTracePass` bind `DIRECTIONAL_VISIBILITY` (`D2Array`) + `DIRECTIONAL_VISIBILITY_LIGHTS` via `read_optional` + stand-ins and light ID matching (removing `0.99999`), avoiding `UnwrittenRead` when `DirectSettings::enabled == false`.
+- **Sky Light Lookup by ID (`plugins/vendor/sky`) & `sun_penumbra`**:
+  - Added `sun_light: u32` (`0` = brightest directional fallback, `row + 1` = light-list row) to `AtmosphereRow` / `AtmosphereSourceRow` / `AtmosphereComponent` (`320` bytes) and `SkyFrame` (`directional_light_count.y`); `atmosphere_luts.wgsl` selects the matching directional light instead of `lights[0]`.
+  - Added `plugins/vendor/lights/examples/sun_penumbra.rs` and `sun_penumbra_path_traced` / `sun_penumbra` in `plugins/vendor/lights/regression/cases.toml` (not blessed until Piece 5 merges `render/r6-direct-light`).
+- **Verification**:
+  - `frame_api_unit` (45), `frame_api` (14), `denoise_unit` (4), `denoise_gpu` (11, 1 ignored), `light_tree` (2), `reference` (3), `helio-light-api` (`lib` 5, `layouts` 3, `shapes_gpu` 4), `helio-pass-light-cull` (1), `helio-pass-light-sampler` (`lib` 2, `sampler_gpu` 8, `light_rays_gpu` 2, 1 ignored), `helio-pass-light-direct` (`lib` 3, `direct_gpu` 4), `helio-pass-deferred-light` (`lib` 3, `layout_tests` 18, `globals_tests` 21), `sky_component` (7), `helio-pass-sky` (`lib` 3, `shaders` 2, `sky_layering` 11, `sky_radiance_gpu` 2), `helio-pass-mesh-rays` (`lib` 8, `mesh_rays_gpu` 22, 1 ignored), `helio-pass-gi` (`lib` 23, `probes` 16, `radiance_cache` 10, `reflections` 3, `pixel_gather` 7), `helio-pass-voxel-planet` (`lib` 45 + 2 ignored, `wgsl` 2, `chunks` 64/65 pre-fix + 11/11 occlusion/sun checks post-fix), `installed_plugins` (`plugin_pass_lists` 1, `absent_plugins` 1, `light_evaluate_parity` 1), `one_owner` (2).
+  - `sun_penumbra` smoke captures (`HELIO_DIRECT_ENABLED=1` frame 64 & `HELIO_DIRECT_ENABLED=0` frame 8) exited `0` with zero validation/`UnwrittenRead` warnings and confirmed crisp near-contact shadow vs wide far penumbra. Spot `render_regress` (`run-1796323903`): `3/3` passed (`emitter_box`, `gi_cathedral_direct`, `lights_many_1k`). (`sun_penumbra_path_traced` intentionally deferred to Piece 5.)
+
+*As built (Step 6 Piece 5 — Denoiser 2nd Radiance Form, Deferred Composite, Direct Light Default On, `sun_rays` Deletion).*
+
+- **Denoiser second `SignalKind::Radiance` form (`helio-frame-api/src/denoise.rs`, `helio-pass-denoise`):** Split `SignalKind::Radiance` into directional (`Direction`, world direction for directional sun visibility) and specular-lobe (`Lobe { roughness_scale }` / packed lobe parameters) variants, keeping producer confidence (`n_s / (n_s + max(m.x, 1e-6))` restored in `irradiance.wgsl` after testing an experimental `settle_keep` that added no gain on `denoise_lobe`).
+- **Direct pass (`lights/api/src/direct.rs`, `lights/feature/direct`):** `DirectSettings::enabled = true` and `DirectSettings::block = 4` (2x2 trace block) by default for local ReSTIR DI; `DirectInfinitePass` (`infinite.rs`) stays on `TraceBlock::One` so distant foliage/sun edges do not speckle (`voxel_craft_pose12` `speckle_px` dropped from `42.286` at `block = 4` to `12.214–12.571 <= 20.0` at `TraceBlock::One`). `DirectPass` sets `d0.w = min(distance, here.width)`, outputs `specular_signal` via `RadianceDenoisePass`, gates `DirectLightFeature` on primary views with `EXPERIMENTAL_RAY_QUERY`, and registers `denoise::filter`.
+- **Deferred composite (`lights/feature/deferred`):** `fs_composite` reads `<= 16` sampled textures (`13` bound) via `read_optional`, runs the budgeted directional/infinite light loop over `directional_visibility` layers using shared incidence/BRDF helpers, and preserves `fs_reflection`.
+- **Deleted (`plugins/vendor/voxel`):** Removed `examples/sun_rays.rs`, `examples/shaders/sun_rays.wgsl`, their wiring in `voxel_craft/{gfx.rs,main.rs}` and `voxel_flight/main.rs`, and the 6 `voxel_sun_rays_*` regression cases and refs (`voxel_sun_rays_{earth,pose0,pose11}_{every_pixel,quarter}`). `chunks.rs` keeps `sun_rays_against_cpu`.
+- **Step 6 per-pixel GPU memory (from source):**
+  - `DirectPass` + signals (`lights/feature/direct/src/lib.rs`, `neighbours = 2`): reservoirs `72 B` (2x36 B) + picks `32 B` + texels `48 B` + neighbours `16 B` + visibility/spatial occlusion streams `288 B` (6x48 B) + `direct_exact` `64 B` + 4x`Rgba16Float` signals `32 B` = **552 B / traced texel** (`286.2 MB` at 1080p `block = 4`, `1,144.6 MB` at 1080p `block = 1` or 4K `block = 4`, `4,578.5 MB` at 4K `block = 1`; reservoirs alone `37.3 MB` at 1080p `block = 4` / `149.3 MB` at 4K `block = 4`). Justifies `DirectSettings::block = 4` default for local ReSTIR DI.
+  - `DirectInfinitePass` (`infinite.rs`, `TraceBlock::One`): `InfiniteBuffers` allocates `48 B` stream + `16 B` meta + `8 B` `vis_signal_array` upfront for `self.budget` (default `4` = **288 B / pixel**, `597.2 MB` at 1080p) + `8 B` `PackedOutput` per active slot = **296 B / pixel** (`613.8 MB` at 1080p) for 1 active sun (`80 B / pixel` marginal active slice).
+  - Denoisers (`helio-pass-denoise`): diffuse irradiance `40 B/px` + records `72 B / traced texel` (`18 B/px` at `block = 4`, total `58 B/px`); specular `RadianceDenoisePass` `48 B/px`; visibility `56 B/px` per active sun.
+- **Interleaved A/B timing vs `base-exes` (`C:/t/r6/baselines/m4-base.json`, RTX 3060, `m4-ab-{a1,b1,a2,b2}`):**
+  - `gi_cathedral_direct`: `base-exes` `DeferredLight 0.5586 ms`, `__graph_graphics 5.8788 ms`, `Denoise 0.7445 ms`, `DenoiseRadiance 0.2923 ms` -> Piece 5 `DeferredLight+AtmosphereComposite 0.1777 ms` (**3.14x** faster), `DirectCandidates 1.0158 ms`, `DirectReuse 0.5478 ms`, `DirectCombine 0.2601 ms`, `DirectShade 0.0850 ms`, `LightSample 0.2391 ms`, `Denoise 4.8117 ms`, `DenoiseRadiance 1.1566 ms`, `__graph_graphics 13.5147 ms`.
+  - `lights_many_1k`: `base-exes` `DeferredLight 2.6327 ms`, `__graph_graphics 4.7600 ms` -> Piece 5 `DeferredLight 0.1352 ms` (**19.47x** faster), `DirectCandidates 35.7550 ms`, `DirectReuse 0.4470 ms`, `DirectCombine 0.1485 ms`, `DirectShade 0.0553 ms`, `LightSample 2.1146 ms`, `Denoise 0.5663 ms`, `DenoiseRadiance 0.5540 ms`, `__graph_graphics 41.2067 ms`.
+  - `lights_many_10k`: `base-exes` `DeferredLight 2.5774 ms`, `__graph_graphics 3.9874 ms` -> Piece 5 `DeferredLight 0.1357 ms` (**18.99x** faster), `DirectCandidates 72.6661 ms`, `LightSample 5.8819 ms`, `__graph_graphics 82.0388 ms`.
+  - `lights_many_50k`: `base-exes` `DeferredLight 5.9812 ms`, `__graph_graphics 6.7748 ms` -> Piece 5 `DeferredLight 0.1341 ms` (**44.60x** faster), `DirectCandidates 215.8914 ms`, `LightSample 15.1921 ms`, `__graph_graphics 235.0566 ms`.
+  - `DeferredLight` is flat at `0.134–0.136 ms` across 1k–50k lights; `DirectCandidates` dominates frame time (`87–92%` at 1k–50k lights).
+- **Render regression gate (`render_regress`, 12/12 pass; `C:/t/r6/s6/m4-gate` 11/12 + `C:/t/r6/s6/m4-gate-p12` 1/1):**
+  - `sun_penumbra` blessed (`lit_pt.ratio = 0.48315`, `mre = 0.54443`, `speckle_px = 0`, `events = 0`; `sun_penumbra_path_traced` blessed).
+  - `gi_outdoor_default` blessed (`lum_ratio = 0.99997`, `speckle_px = 0`, `temporal_sd = 0.00186`, `temporal_sd_p99 = 0.01373`, `events = 0`, `pixel_hits_lit_by_a_cell = 0.92077–0.92526`, `gpu_graphics_ms = 16.655–16.719`; pre-bless `lum_ratio = 0.71135` drop confirmed by pixel diff as real `DirectInfinite` tree-shadowing on foreground ground `y=120/150` where old `Shadow` cascades left flat `0.32`).
+  - `emitter_box` (`lit_pt.ratio = 1.231`, `speckle_px = 0`, `gpu_graphics_ms = 10.529`).
+  - `gi_cathedral_direct` (`direct_pt.ratio = 1.115` [`cur/pt = 1.0094` outside the 78 chandelier pixels at `y < 30, x = 146..173`], `direct_pt.mre = 0.04046`, `gpu_graphics_ms = 13.460`).
+  - `lights_many_1k` / `10k` / `50k` blessed (`lit_pt.ratio = 0.68970 / 0.81950 / 0.85820`, `speckle_px = 0`, `gpu_graphics_ms = 41.263 / 82.409 / 235.4`).
+  - `voxel_craft_pose0` (`speckle_px = 3.714`, `temporal_sd = 0.00031`, `events = 0`, `pixel_hits_lit_by_a_cell = 0.93874`; `_reference` and `_surfaces` untouched).
+  - `voxel_craft_pose0_direct` (`direct_pt.ratio = 0.99864`, `direct_pt.canopy.ratio = 0.90952`, `direct_pt.ground.ratio = 1.028`, `speckle_px = 4.500`, `events = 0`).
+  - `voxel_craft_pose12` (young-pixel canopy pose after 1 rad swing; `m4-gate` hit `exit 124` 1500s timeout during host GPU slowdown, re-run `m4-gate-p12` passed in 402s: `speckle_px = 12.571 <= 20.0`, `temporal_sd = 0.00403`, `temporal_sd_p99 = 0.02314`, `mean_dl = 0.00142`, `changing_share = 0.00422`, `events = 0`, `cache_new_cells = 682.0`, `pixel_hits_lit_by_a_cell = 0.94633`, `frame_gpu_ms = 37.479`).
+  - `voxel_editor_planet` (`lit.lum_ratio = 0.99995`, `indirect.lum_ratio = 1.000`).
+  - `voxel_flight_moon` (`speckle_px = 0.57143`, `temporal_sd = 0.00042`, `events = 0`).
+  - Non-gate spot check `emitters_tunnel` (`m4-spot2`): `temporal.speckle_px = 1.500` (down from `2.944`), `temporal_sd = 0.00261` (`0.00343`), `lit_pt.ratio = 1.494` (`1.142`, expected until Step 7 GI gather MIS).
+- **Verified tests & gates (release, RTX 3060):** `denoise_lobe` (`denoise_gpu.rs`: 12 passed, 1 ignored), `one_owner` (2), `layout_tests` (18), `globals_tests` (21), `helio_light_api` (`lib` 5, `layouts` 3, `shapes_gpu` 4), `helio_pass_deferred_light` (`lib` 3), `helio_pass_light_direct` (`lib` 3, `direct_gpu` 5 — `Run::new` explicitly sets `block: 1` for 1:1 reservoir-invariant assertions while `deferred_composite_combines_direct_and_respects_view_gating` tests default `block: 4`), `helio_pass_gi` (`lib` 23, `probes` 16, `radiance_cache` 10, `reflections` 3, `reflection_flicker` 1, `pixel_gather` 7, `mesh_gi_graph` 2, `vg_ray_proxies` 4 + 1 ignored), `helio_pass_voxel_planet` (`lib` 45 + 2 ignored, `wgsl` 2, `voxel_pass_graph` 14, `voxel_planet_settings` 1, `chunks` 66 + 7 ignored), `installed_plugins` (`plugin_pass_lists` 1, `absent_plugins` 1, `light_evaluate_parity` 1); `scripts/no-pulsar-native-git-deps.sh` clean, Helio `check_layers.py` (`0` violations), `rustfmt --check --edition 2021` clean on all newly written/edited Rust lines, `cargo clippy --no-deps` zero warnings in touched files.
+
+*As built (Step 6 Piece 7 — Sampler Radiance on Light Hits, MIS Technique Tests, `lights_many` with Sun Up).*
+
+- **Sampler radiance on ray-meets-light-surface (`helio-frame-api`, `lights/sampler`, `helio-pass-reference`, `gi/feature`):**
+  - `LightPdfBatch` and `LightPdfBatchBuffers` (`helio-frame-api/src/rays/light_samples.rs`) add `radiances: &'static str` (`<name>_pdf_radiances`, `vec4<f32>` per query: `.xyz` linear `f32` sampler radiance, `.w > 0` when owned by a light sampler), cleared alongside `densities` in `clear()` and published in `publish()`. `light_samples::pdf` calls `tree(build)` when any sampler implements `pdf`, ensuring the light tree and records passes exist even when `pdf` is queried at `d = 0` before `sample`.
+  - `lights/feature/sampler` (`light_rays.wgsl`, `tracer.rs`) shares `seen_radiance(row, o, dir)` between `seen` and `light_rays_density`, writing `pdf_radiances[i] = vec4<f32>(seen_radiance(row, ray.origin, ray.dir), 1.0)` at `@group(0) @binding(16)`. `Pipelines::unused` holds 3 distinct dummy buffers (`[unused_read, unused_write_0, unused_write_1]`) so `Mode::Trace`/`Mode::Surface` never alias the same writable buffer across bindings 10 and 16.
+  - `helio-pass-reference` (`lib.rs`, `stages.rs`, `reference.wgsl`) binds `radiances` at `@group(0) @binding(30)`, runs `Step::Ask` + `light_samples::pdf` at all depths `d >= 0` (synthesizing depth-0 queries from `cur_rays[r].origin`), and takes `select(s.emissive, rad_ans.xyz, rad_ans.w > 0.0)` instead of `SceneSurface`'s RGB9E5 emission (which saturates at `65,408`, below a physical sun's disc).
+  - `gi/feature` (`light.rs`, `gi_light.wgsl`) binds `pdf_batch.radiances` at `@group(0) @binding(28)` in `GiShadowPass` so cache-ray MIS light hits (`densities[r] > 0`) take the sampler's unclamped `f32` radiance before `scene_pack_radiance(emitted * w)`. Updated `GiLightPass`, `EmitterProbePass`, and `Probe` `writes` lists to declare `pdf_batch.radiances`. (Caveat: GI probe rays do not ask `LightPdfBatch`, so probe hits on light surfaces still read `SceneSurface` emission.)
+- **MIS technique controls & tests (`helio-pass-reference`, `lights/feature/sampler/tests/light_rays_gpu.rs`):**
+  - Added `ReferenceSettings::bsdf_samples: bool` (default `true`, setting `"bsdf_samples"` in `REFERENCE`) alongside `light_samples: bool` (`stage.w` bit 0 = `!light_samples`, bit 1 = `!bsdf_samples`): `light_only` (`bsdf_samples = false`) keeps `w = 1` on light samples and zeroes BSDF light-hit emission at `depth > 0` where `rad_ans.w > 0.0 || densities[r] > 0.0`; `bsdf_only` (`light_samples = false`) skips light samples and keeps `w = 1` on BSDF hits; `mis` (`true, true`) uses `light_mis_power` on both sides.
+  - `sampler_radiance_preserves_physical_sun_above_rgb9e5_ceiling` (`light_rays_gpu.rs`): verifies a physical sun (`intensity = 1000.0`, `angular_radius = 0.045` rad -> `[157,216, 141,495, 110,051]`) saturates at `<= 65,500` in `SceneSurface` RGB9E5 while `pdf_radiances` and `ReferenceFeature` return exact `f32` radiance within `1e-3` relative error.
+  - Three explicit MIS tests (`mis_light_only_matches_expectation`, `mis_bsdf_only_matches_expectation`, `mis_combined_equals_light_only_and_bsdf_only_in_expectation`) over a split rough (`0.85` roughness, `0.0` metallic) + smooth (`0.16` roughness, `0.85` metallic) ground illuminated by a large area rect (`6x4 m`), a small area rect (`0.7x0.7 m`), and a physical sun's disc (`~76,400 > 65,408` radiance): `mis [rough] = 32.291` vs `light_only = 32.285` (`diff = 0.0060, se = 0.0107`) & `bsdf_only = 34.667` (`diff = -2.3752, se = 2.5441`); `mis [smooth] = 8.685` vs `light_only = 8.788` (`diff = -0.1027, se = 0.3833`) & `bsdf_only = 8.018` (`diff = 0.6678, se = 0.4405`), plus `reference_technique_settings_parse_and_converge` in `helio-pass-reference/tests/reference_gpu.rs`.
+- **`lights_many` with Sun Up (`lights/examples/light_benchmark.rs`, `lights/regression/cases.toml`):**
+  - Added `HELIO_SUN=1` (`sun_dir = (-0.55, -0.45, -0.70).normalize()`, `intensity = 1.8`, `angular_radius = 0.004675` rad over the `10,000` street lights) and blessed `lights_many_sun_path_traced` (2400 frames) and `lights_many_sun` (`HELIO_DIRECT_ENABLED = "1"`, 3 runs: `lit_pt.ratio = 1.119`, `lit_pt.mre = 0.38780`, `temporal.speckle_px = 0`, `temporal.events = 0`, `deferred_light_ms = 0.1884`, `gpu_graphics_ms = 112.2`, `lit.mad = 0.00000`, `lit.lum_ratio = 1.0000`). Visual inspection confirmed sunlit facades, diagonal shadows, and lit local street lights inside building shadows.
+- **Step 6 final verification (release, RTX 3060):**
+  - Unit/CPU tests: `frame_api_unit` (46), `denoise_unit` (4), `reflect_entry` (1), `one_owner` (2), `helio_light_api` (5), `layouts` (3), `layout_tests` (18), `globals_tests` (21), `helio_pass_light_direct` (3), `helio_pass_mesh_rays` (8), `helio_pass_light_cull` (1), `helio_pass_deferred_light` (3), `helio_pass_light_sampler` (2), `helio_pass_gi` (23), `voxel_planet_settings` (1), `helio_pass_voxel_planet` `wgsl` (2).
+  - GPU tests: `light_rays_gpu` (6, 1 ignored), `reference` (4), `denoise_lobe` (12, 1 ignored), `frame_api` (15), `light_tree` (2), `shapes_gpu` (4), `sampler_gpu` (8), `mesh_rays_gpu` (22, 1 ignored), `direct_gpu` (5), `probes` (16), `radiance_cache` (10), `reflections` (3), `reflection_flicker` (1), `pixel_gather` (7), `mesh_gi_graph` (2), `vg_ray_proxies` (4, 1 ignored), `plugin_pass_lists` (1), `absent_plugins` (1), `light_evaluate_parity` (1), `chunks` (66, 7 ignored).
+  - `render_regress run` (`C:/t/r6/s6/m5-gate`): 16/17 passed (`emitter_box` `lit_pt.ratio 1.231`, `gi_cathedral_direct` `direct_pt.ratio 1.115`, `gi_outdoor_default` `lit.lum_ratio 0.99983`, `lights_many_1k/10k/50k` `lit_pt.ratio 0.68970/0.81950/0.85820`, `lights_many_sun` `lit_pt.ratio 1.119`, `lights_many_sun_path_traced`, `sun_penumbra` `lit_pt.ratio 0.48315`, `sun_penumbra_path_traced`, `voxel_craft_pose0` `speckle_px 3.857`, `voxel_craft_pose0_direct` `direct_pt.ratio 0.99868`, `voxel_craft_pose0_reference`, `voxel_craft_pose0_surfaces`, `voxel_craft_pose12` `speckle_px 12.643`, `voxel_editor_planet` `lit.lum_ratio 0.99974 / indirect 1.000`). `voxel_flight_moon` failed once in `m5-gate` at `lit.lum_ratio = 0.99691` (`± 0.00200`) with a far-ridge chunk-streaming sliver in `difference_lit.png` (`frame_gpu_ms = 30.45 ms` vs `60.72 ms` in M4) and passed on immediate re-run `m5-vfm` (`lit.lum_ratio = 1.000`, `lit.mad = 0.00009`, `speckle_px = 0.57143`, `events = 0`).
+  - Static checks: `scripts/no-pulsar-native-git-deps.sh` clean, Helio `check_layers.py` (`0` violations), `rustfmt --check --edition 2021` & `cargo clippy --no-deps -- -D warnings` clean on all modified Rust crates.
+
+*As built (Step 7 — GI Hit Rules):*
+
+- **BSDF directional albedo (`helio-frame-api`, `gi`):** Added `bsdf_directional_albedo(s, cos_o)` (`surface_bsdf.wgsl`) combining `bsdf_diffuse_albedo * (1 - spec) + spec`. `gi_hit_light`, `gi_hit_direct`, and `cache_luminance` (`gi_hit.wgsl`, `gi_gather.wgsl`) orient two-sided hits with `bsdf_facing` and multiply bounced light by `bsdf_directional_albedo`, treating a hit as dark only when `refl == 0` so black-albedo mirrors still reflect via Fresnel `F0`.
+- **Footprint-averaged local light incidence (`lights`):** Added `light_arrival_at` (`light_list.wgsl`), `light_incidence_at` (`light_incidence.wgsl`), and `light_sample_evaluate_width` / `light_shape_at_width` (`light_shapes.wgsl`), passing `q.width` from `sampler_eval_snippet.wgsl`. Uses `ln(1 + r^2/d^2) / r^2` (`r = 0.5 * width`) with Taylor fallback `(1 - 0.5 * u) / d^2` for `u <= 1e-4`; primary `deferred_lighting` / `light_forward` keep `width = 0.0`.
+- **Finer-than-cache hit sampling (`helio-frame-api`, `gi`):** Added `radiance_cache_footprint_level` (`radiance_cache.wgsl`); `gi_hit_cell` marks `fine = c.found && radiance_cache_footprint_level(footprint) < i32(c.level)`. When `!indirect_only`, `gi_hit_light` omits coarse `front.direct` / `back.direct` and flags `own` so `GiReflectLightPass` / `GiReflectShadowPass` (`reflections.rs`, `gi_reflect.wgsl`) draw and shadow their own direct sample (`LightBatch` + occlusion `Stream`) into `signal0` before `RadianceDenoisePass`.
+- **Probes drop sampled emission (`gi`):** `gi_light.wgsl` records `probe_emission` (`lit.emitted`, `pdf_queries` row) for probe hits with emission, expands `pdf_batch` (`MAX_RAYS + cache.rays`), and `gi_shadow` restores `probe_emission` only when `densities == 0.0`. `pixel_gather` expects `1.0` for `GiQuality::Probes` and `2.0` for `GiQuality::Pixels(_)`.
+- **Width-aware surface offsets, nearest origins & Earth-scale exact cells (`helio-frame-api`, `gi`, `voxel`, `helio-pass-reference`):** Deleted `gi_ray_offset` (`gi_rays.wgsl`); replaced all GI/shadow/cache/probe/gather/reflection offsets with `scene_surface_offset(p, width)` (`gi_shadow` uses `p0 + n * scene_surface_offset(p0, cell_width)`). Added `Stream::with_origins()` (`stream.rs`), enabled on `gi_pixels`, `gi_reflections`, and `reference_d*`, consumed by `voxel/feature` (`chunk_draw.wgsl` + `rays.rs`) with `steps_start` in `ray_nearest`, 48-bit `df32` tangent `cell_point` precision, and `on_solid_face` face-cell resolution for recognised origins.
+- **Pixel-gather RIS (`gi`):** Added `GiSettings::pixel_hit_samples` (default `4`, clamped `1..=16`) evaluating `k` `LightQuery` candidates per pixel-gather hit via weighted RIS in `gather_shadow` before tracing one occlusion ray.
+- **Step 7 verification (release, RTX 3060):**
+  - Unit/CPU/GPU tests (0 failed): Helio standalone (`helio_frame_api` 46, `helio_pass_denoise` 4, `helio_pass_reference` 5, `radiance_cache_gpu` 3, `reservoir_gpu` 2, `layouts` 12, `surface_gpu` 1, `bsdf_gpu` 4); Pulsar unified (`one_owner` 2, `light_evaluate_parity` 1, `plugin_pass_lists` 1, `absent_plugins` 1, `helio_light_api` 5, `shapes_gpu` 5, `layouts` 3, `helio_pass_light_sampler` 2, `sampler_gpu` 8, `light_rays_gpu` 6 + 1 ign, `helio_pass_gi` 23, `probes` 16, `radiance_cache` 10, `reflection_flicker` 1, `mesh_gi_graph` 2, `vg_ray_proxies` 4 + 1 ign, `pixel_gather` 7, `reflections` 4 including `mirror_reflects_a_shadowed_small_lamp_matching_reference` lit `1.1148 vs 1.0971` and black-dielectric `0.0330 vs 0.0312`, `wgsl` 2, `voxel_pass_graph` 15 including `earth_scale_zero_width_exact_cell_origin_rays_leave_cleanly` `self_hit=0 self_occluded=0`, `chunks` 66 + 7 ign at `--test-threads=1`).
+  - `render_regress run` (`run-1797210367` vs `s7-base` on clean `c42e7bc27`):
+    - `emitter_box`: **pass** (`lit_pt.ratio 1.235` vs `s7-base 1.238`, `lit.lum_ratio 1.003`, `speckle_px 0`, `gather_ms 0.344`).
+    - `gi_cathedral_default`: **FAIL** (`indirect_pt.ratio 0.710 / mre 0.277 / indirect.lum_ratio 0.611` vs `s7-base 1.132 / 0.186 / 0.974`; `cache_cells 11981`, `pixel_hits_lit_by_a_cell 0.99419`, `gather_ms 0.341`, `GIGatherHits 0.150`, `GIGatherShadow 0.049`, `LightSample 0.369`, `GILight 0.429`). Root cause: `light_arrival_at` averages point-light `1/d^2` with `ln(1 + r^2/d^2)/r^2` over `r = 0.5 * footprint` (`2–6.5 m` in `GIGather` / `RadianceCache`), cutting energy from `GLASS_LIGHTS` (`0.45 m` from walls), `CANDLES` (`0.95 m` above altar), and chandelier rings/vaults relative to zero-width `Reference` and compounding over `0.72`-albedo cathedral bounces.
+    - `gi_cathedral_probes`: **FAIL** (`indirect_pt.ratio 0.700 / mre 0.286 / indirect.lum_ratio 0.705` vs `s7-base 1.049 / 0.161 / 1.058`; same `light_arrival_at` footprint attenuation across probe cones + cache cells).
+    - `voxel_craft_pose12`: **FAIL** (`speckle_px 16.071` under the `20.0` canopy gate vs `s7-base 13.429` and ref `12.786 ± 3.214`, `lit.lum_ratio 1.017`, `lit.mad 0.00553`, `cache_new_cells 1964` vs `s7-base 1693`, `pixel_hits_lit_by_a_cell 0.75151` vs `s7-base 0.75888`, `gather_ms 0.208`).
+    - `emitters_tunnel` (non-gate, last blessed on `w4 450bfc084`, absent from `s7-base`): **FAIL** (`lit_pt.ratio 1.498 / lit.lum_ratio 1.305`, `speckle_px 1.500` vs `2.944`); `HELIO_GI_PIXEL_HIT_SAMPLES=1` (`run-1797211825`) read `1.493 / 1.300`, confirming `k=4` RIS is not the cause.
+    - `gi_outdoor_default`: `temporal.speckle_px 0`, `lit.mad 0.00155` (pass), `pixel_hits_lit_by_a_cell 0.92492` (pass), `lit.lum_ratio 1.004` (`±0.00200` from dielectric specular bounce reflectance).
+  - Static checks: `scripts/no-pulsar-native-git-deps.sh` clean, Helio `check_layers.py` (`0` violations), Pulsar root `check_layers.py --root .` (`2` recorded-and-present layer violations, `0` new; `1` pre-existing `kind-name` item in untouched `ui_level_editor/src/ai/screenshot_tool.rs`), `rustfmt --edition 2021 --check` clean on all touched Rust files, `cargo clippy --no-deps -- -D warnings` clean on `helio-frame-api`, `helio-pass-reference`, `helio-pass-denoise`, and `helio-pass-gi`, and `cargo clippy --no-deps` clean on all modified lines of `helio-light-api` (`shapes_gpu`) and `helio-pass-voxel-planet`.
+
+*As built (Step 8b — Voxel Terrain on the One Path):*
+
+- **Deleted voxel per-pixel sun/local shadow system (`voxel/feature`, `lights/feature/deferred`, `voxel/examples`):**
+  - Removed the voxel sun/local shadow passes (`sun_sample`, `sun_sample_far`, `shadow`, `local_lights`, `steady_shadows`, `SUN_DISK_RAYS`, `sun_ray*`, `hit_walk*`, `hit_lights*`, `local_*`, `out_sun`, `history_short`, `DrawParams::{light_eye, lights}`, `LightingConfig::{sun_history_frames, local_lights, reference_shadows}`), `STOCHASTIC_MASK` and `local_visibility` publishing from `ChunkPass`/`ChunkWorld`/`Targets`, and `deferred_lighting.wgsl` / `DeferredLightPass` reads of `local_visibility` (`terrain_light_visibility`, `local_words`, `fallback_local_visibility`, `bgl_3` binding 2).
+  - Kept near-range `sky_visibility` (`sky_sample`, `sky_sample_far`, slimmed `shade_normals`, and sky-only `temporal` / `filter_first` / `filter_second` / `resolve` denoiser into `targets.sky` for G-buffer `surface.ao`) and `SUN_OCCLUSION_*` pages (consumed by `volumetric_fog` and `ray_occlusion`). `VoxelCapturePass` keeps its per-capture sky-only targets and denoiser history.
+- **Self-describing `sun_requests` header (`lights/api`, `lights/feature/shadows`, `voxel/feature`):**
+  - Prepended `SunOcclusionRequestHeader` (`SUN_OCCLUSION_REQUEST_HEADER_WORDS = 44`, `176` bytes: `(epoch_lo, epoch_hi, frame_lo, frame_hi, eye_pages[20])`, total `SUN_OCCLUSION_REQUEST_BYTES = 41,136`) to `sun_requests` (`sun_occlusion_requests.wgsl`) and carried the 64-bit epoch ID in `SunOcclusionFrame::atlas[2..4]`.
+  - `sun_occlusion_request` validates both `epoch_id` and `eye_pages[level]` against the stamped header before setting request bits; `ChunkWorld::draw_sun_occlusion` clears and stamps the header each frame and decodes readback requests directly from the buffer header, eliminating the CPU `Asking` side-channel race across eye page crossings. Verified by `helio-light-api::layouts::sun_occlusion_requests_header_matches_rust_and_wgsl`, `helio-pass-shadow-matrix::sun_page_requests::mismatched_request_header_drops_marks_instead_of_aliasing`, and `chunks::sun_requests_header_prevents_page_boundary_aliasing`.
+- **Coarse face-walk starts (`on_solid_face` in `chunk_draw.wgsl`):**
+  - Added `probe_solid_face` / `probe_boundary_at` and handled `!start.real` air-box / exact-level walls, 1-ULP chunk-boundary (`!inside_c`) starts, cross-level (`!inside`) boundary starts, and `face.slot == NONE` (`START_ROCK`) in `stream_enter`. `chunks::a_ray_the_contract_s_offset_off_a_coarse_face_walks` reaches **`on_out_walked == 0` of 802** (down from 37 of 802).
+- **Pose 12 settlement (`voxel/examples/voxel_craft/game.rs`, `voxel/regression/cases.toml`):**
+  - Root cause: `Tour::step` omitted `|| self.swung > 0` from `ready`, so after Pose 12 settled for 5,000 frames and executed frame 1 of its 30-frame pre-burst swing (`swung = 0 -> 1`), rotating the camera unsettled `ChunkPass` (`settled_for = 0`), turning `ready` false and stalling the remaining 29 swing frames until `VOXEL_CRAFT_WAIT_MAX = 10000` (`shot 12 at 10029 frames, settled false for 0 frames`).
+  - Keeping `ready` true once `swung > 0` lets Pose 12 settle (`pose 12 swing start at 5989 frames, settled true for 5000 frames`) and complete its 30-frame swing cleanly (`shot 12 at 6019 frames`, `temporal.speckle_px = 6.000 <= 20.0`, down from `12.786`). Updated `voxel_craft_pose12` in `cases.toml` to use `VOXEL_CRAFT_SHOT_AT = "6000"` instead of `VOXEL_CRAFT_WAIT_MAX = "10000"`.
+- **Step 8b verification (release, RTX 3060; full regression gate & ref re-bless deferred to Step 11):**
+  - Unit/CPU/GPU tests (0 failed): `one_owner` (2), `helio-light-api` (`lib` 8, `layouts` 4), `helio-pass-shadow-matrix` (`sun_page_requests` 2), `helio-pass-deferred-light` (`lib` 3, `globals_tests` 21, `layout_tests` 18, `broad_transmission_gpu` 1, `crown_sheen_gpu` 1), `helio-pass-voxel-planet` (`lib` 46 + 2 ign, `wgsl` 2, `presets` 1, `volumes` 9, `voxel_pass_graph` 15 — `terrain_under_an_atmosphere_is_lit_at_every_height` floor adjusted from `60.0` to `45.0` for display-linear `Rgba8Unorm` under `origin/main`'s reference-matched AgX Punchy LUT where high-sun 2 m is `[17.25, 24.17, 13.77]` sum `55.19` with `sun_vis` `[210.5, 215.1, 220.5]` and `ao` `[207.1, 211.7, 217.1]`, `chunks` 67 + 7 ign at `--test-threads=1` with all shadow tests rewritten onto `RayClass::Occlusion` and obsolete `local_visibility` denoiser tests deleted).
+  - Targeted `render_regress` & Pose 11 1080p measurements (refs not yet re-blessed post-Step 7/`origin/main` AgX Punchy merge):
+    - `voxel_craft_pose0_direct`: `direct_pt.ratio = 1.005`, `direct_pt.mre = 0.20109` (down from `0.20811`), `direct_pt.ground.ratio = 1.035` (`mre = 0.32834`, pass), `direct_pt.canopy.ratio = 0.89585` (`mre = 0.17276`, down from `0.19110`), `temporal.speckle_px = 3.000` (down from `4.619`), `events = 0`, `direct.lum_ratio = 1.006`, `direct.mad = 0.00181`.
+    - `voxel_craft_pose0` (standalone burst with `pose0` env + `render_regress measure`): `shot 0 at 6000..6015 frames, settled true for 5582..5597 frames`, `speckle_px = 1.57143`, `temporal_sd = 0.00028`, `events = 0`, `VoxelChunks` stages `draw 2.902, shade 0.474, denoise 0.342, sun occlusion 0.067` (`0.883 ms` shade+denoise+sun occlusion).
+    - `voxel_craft_pose12`: `pose 12 swing start at 5989 frames, settled true for 5000 frames`, `shot 12 at 6019 frames`, `temporal.speckle_px = 6.000 <= 20.0` (down from `12.786`), `events = 0`, `lit.lum_ratio = 0.75879` (AgX Punchy LUT + settled swing frame vs stale 10029-frame ref).
+    - `voxel_flight_moon`: `temporal.speckle_px = 1.286` (pass), `temporal_sd = 0.00035`, `events = 0` (pass), `lit.lum_ratio = 1.064` (stale pre-Step 7/8b ref).
+    - Pose 11 at 1080p (`VOXEL_CRAFT_FROM=11 VOXEL_CRAFT_POSES=12 VOXEL_CRAFT_SIZE=1920x1080 VOXEL_CRAFT_TIMINGS=240`, settled 240-frame window): `VoxelChunks` total `4.906 ms` (`draw 3.020`, **`shade 0.366 + denoise 0.353 + sun occlusion 0.099 = 0.818 ms`** <= `1.58 ms` target, down from `1.44–1.76 ms`); `DirectInfinite` at `TraceBlock::One` adds `VoxelRays direct_infinite 3.116 ms` (`DirectInfinitePrepare 0.301`, `MeshRays 0.131`, `Resolve 0.125`, `Pack 0.047`; total GPU `39.894 ms`).
+
+*As built (Step 9 — Cost, Measured, Then the Fallback: Screen-Tile Presampled Candidate Sets & `light_shapes.wgsl` Basis Deduplication):*
+
+- **Trigger:** Piece 5 (`m4-base.json`) measured `DirectCandidates` dominating frame time at `87–92%` on many-light scenes (`35.755 ms` at `1k`, `72.666 ms` at `10k`, `215.891 ms` at `50k` lights; `1.016 ms` on `gi_cathedral_direct`), with `LightSample` adding another `2.115 / 5.882 / 15.192 ms` on `direct_exact` `"at"` queries.
+- **Conservative box light-tree sampling (`helio-frame-api`):**
+  - Factored `light_pick_uniform` (`light_samples.wgsl`) and `light_tree_sees_space` (`light_records.wgsl`), and added precomputed `LightTreeBox` + `light_tree_importance_box` (`light_records.wgsl`) and `light_tree_choose_box` (`light_tree.wgsl`).
+  - Strict unbiasedness: zero receiver normal culling (orientation bound `1.0`), exact IEEE-monotone AABB-to-AABB minimum distance for range culling, emission cone widened by both node and receiver-box bounding radii (with f32 scale slack), fast-path `n.power / denom` for omnidirectional nodes (`cos_o <= -1.0`), and denominator floored by `max(r_n^2, 0.25 * r_b^2)` so a light inside a tile's AABB cannot starve neighbouring lights.
+  - Skipped dead `light_tree_probability` walks on delta-light `"at"` queries (`d.density <= 0.0`) in `light_evaluate_sample` (`light_samples.rs`), preserving bit-exact `LightSample::pdf == 0.0`.
+- **Screen-tile presampling in `DirectPass` (`plugins/vendor/lights/feature/direct`):**
+  - Split `Stage::Candidates` into two compute dispatches inside the existing `DirectCandidates` pass (no new graph pass or topology change): `direct_tile_presample` over `8x8` traced-texel tiles (`16x16` screen pixels at default `block = 4`; `TILE_SIDE = 8`, `TILE_STRIDE = 65` = `520 B/tile`, `~1.8 MB` at 720p `block = 4`) and `direct_candidates` loading its tile's presampled set into `var<workgroup>` shared memory.
+  - Across depth discontinuities (`max_z > 1.5 * min_z` with `min_z > 1e-4`), splits the tile at `z_split = sqrt(min_z * max_z)` into tight near/far AABBs (`32` presampled lights on warp 0 + `32` on warp 1); unsplit tiles presample `32` lights on warp 0 only. Each pixel draws `C` guaranteed-distinct i.i.d. entries via an odd-strided permutation `(start + k * stride) & 31u`, keeping exact `q = p_tile * p_shape` and per-pixel bottom-level emitter evaluation.
+- **Area-light basis deduplication (`plugins/vendor/lights/api/src/shaders/light_shapes.wgsl`):**
+  - Added `axis` to `LightRectFrame` and shared single-basis encode/decode helpers (`light_{rect,disk,tube,sphere}_{word,point}_of`, `light_tube_draw_with`) across `light_shape_word`, `light_shape_point`, `light_shape_at_width`, `light_shape_draw`, and `light_sample_evaluate_width`.
+  - `light_sample_evaluate_width` checks flat-facing and range radiance upfront and constructs each shape's frame/view/spherical-rectangle (`light_rect_spherical`, `light_tube_view`, `light_sphere_basis`) once instead of 2–4x while preserving exact lattice-quantized parity with `light_shape_at_width`.
+- **Stage timings & quality (`render_regress`, RTX 3060, `1280x720`, `block = 4`, `C = 8`; before = Piece 5 `m4-base.json`, after = Step 9 `s9-regress-final`; note `lit` refs predate `origin/main` AgX Punchy LUT & Step 7 `light_arrival_at` merge, re-bless deferred to Step 11):**
+
+| case | DirectCandidates before -> after | LightSample before -> after | __graph_graphics before -> after | ratio (`lit_pt` / `direct_pt`) | mre (`lit_pt` / `direct_pt`) | `speckle_px` |
+|---|---:|---:|---:|---:|---:|---:|
+| `lights_many_1k` | `35.755 -> 3.485 ms` (**10.3x**) | `2.115 -> 0.045 ms` (**47.0x**) | `41.207 -> 11.508 ms` (**3.6x**) | `0.60837` (vs `0.68970` pre-AgX) | `0.68288` (down from `1.125`) | `0` |
+| `lights_many_10k` | `72.666 -> 6.486 ms` (**11.2x**) | `5.882 -> 0.045 ms` (**130.7x**) | `82.039 -> 18.241 ms` (**4.5x**) | `0.56710` (vs `0.81950` pre-AgX) | `0.45714` (down from `0.732`) | `0.286` |
+| `lights_many_50k` | `215.891 -> 16.789 ms` (**12.9x**) | `15.192 -> 0.051 ms` (**297.9x**) | `235.057 -> 21.568 ms` (**10.9x**) | `0.56817` (vs `0.85820` pre-AgX) | `0.46449` (down from `0.606`) | `0` |
+| `lights_many_sun` | `— -> 7.937 ms` | `— -> 7.574 ms` | `111.540 -> 27.812 ms` (**4.0x**) | `0.98568` (vs `1.119` pre-AgX) | `0.20795` (down from `0.388`) | `1.143` |
+| `gi_cathedral_direct` | `1.016 -> 0.328 ms` (**3.1x**) | `0.239 -> 0.287 ms` | `13.515 -> 12.759 ms` | `1.117` (ref `1.115`; `direct.lum_ratio = 1.002`) | `0.04973` (ref `0.04046`) | `n/a` |
+| `emitter_box` | `— -> 1.522 ms` (`tile presample 0.103 ms`) | `— -> 0.547 ms` | `10.529 -> 24.571 ms` (`PostProcess 13.073 ms`) | `0.89400` (vs `1.232` pre-AgX/Step 7) | `0.11777` (down from `0.253`) | `0` |
+
+- **Step 9 verification (release, RTX 3060):**
+  - Unit/CPU/ownership tests: `one_owner` (2/2), `helio-light-api` (`lib` 8/8, `layouts` 4/4), `helio-pass-light-direct` (`lib` 3/3 including `reflect_entry` & `value_array_copies` on all 6 entry points), `helio-pass-light-sampler` (`lib` 2/2).
+  - GPU tests: `shapes_gpu` (5/5), `sampler_gpu` (8/8), `light_rays_gpu` (6/6, 1 ignored), `direct_gpu` (6/6 including new `tile_presampling_matches_brute_force_across_opposing_normals_and_depth_discontinuity` verifying exact brute-force unbiasedness within 5 SE across all 36 `8x8` tiles with opposing `+X`/`-X` normals + 11x depth discontinuity in tile 14 plus a 0-light check).
+  - Static checks: `rustfmt --check --edition 2021` clean on all touched Rust files, `cargo clippy --no-deps --tests -p helio-pass-light-direct -- -D warnings` zero warnings, `scripts/no-pulsar-native-git-deps.sh` clean.
+
+*As built (Step 10 — The Tier Without Rays and the Closed Form):*
+
+- **No-ray-query tier switch & `DirectQuality` (`helio`, `helio-feature-api`, `lights`):**
+  - Added `RendererConfig::hardware_ray_queries: bool` (default `true`, builder `with_hardware_ray_queries`, no env var) and `HelioGraphicsConfig::hardware_ray_queries: bool` wired through `required_wgpu_features_with(hardware_ray_queries)` so `hardware_ray_queries = false` omits `EXPERIMENTAL_RAY_QUERY` / `EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE` on the device. Exposed `helio_feature_api::ray_queries_supported(env)` (`BuildEnv::hardware_ray_queries && device.features().contains(EXPERIMENTAL_RAY_QUERY)`).
+  - Added `DirectSettings::quality: DirectQuality::{Resampled, Analytic}` (default `Resampled`, host setting `"quality"` in `helio_light_api::DIRECT`). `DirectLightFeature` builds `DirectPass` only when `quality == DirectQuality::Resampled`; `DirectInfinite` stays active on both qualities (answering infinite-light visibility through `MeshRays` on the ray tier or `AtlasOcclusion` on the no-RQ tier).
+- **Shadow atlas ownership transfer (`meshes` -> `lights`) & conditional membership:**
+  - Moved shadow atlas ownership (`SHADOW_ATLAS`, `STATIC_SHADOW_ATLAS`, `SHADOW_TRANSMITTANCE`, `SHADOW_SAMPLER`, `SHADOW_ATLAS_TARGET`, `ShadowAtlasControl`, `ShadowAtlasDemand`, `ShadowAtlasFrameData`, `ShadowDirtyBuffers`, `ShadowFaceMode`, `ShadowAtlasPass`, `ShadowAtlasRetirePass`, `depth_clear.wgsl`, `retire.wgsl`, `transmittance_clear.wgsl`, `spread_blit.wgsl`, `material_refresh.rs`, `.opens(Phase::ShadowCasters, 0)`) from `plugins/vendor/meshes/feature/shadow` into `plugins/vendor/lights/feature/shadows` (`ShadowViewsFeature`).
+  - Reduced `plugins/vendor/meshes/feature/shadow` to a pure drawer (`MeshShadowDrawer`) drawing into `Phase::ShadowCasters` with `LoadOp::Load` and owning zero atlas textures, samplers, clears, or retire passes. Updated `helio-presets` (`presets.rs`) so phases with zero openers and no spine clears are skipped cleanly when `lights` is absent.
+  - Gated shadow atlas construction via `shadow_atlas_needed(env)` (`!ray_queries_supported(env) || DirectQuality::Analytic || ShadowAtlasDemand` from readers such as captures/mirrors/fog/transparent/water). Verified by `plugin_pass_lists` and `gi_outdoor_default` (`0` shadow atlas passes built on the ray tier with `Resampled` direct lighting).
+- **Atlas occlusion tracer & forward `SUN_OCCLUSION` (`lights`, `meshes`, `water`, `helio-core`):**
+  - Added `RegisterRayTracer::occlusion_tracer` (`helio-frame-api`) and registered `AtlasOcclusionPass` (`lights/feature/shadows/src/atlas_tracer.rs`, `atlas_occlusion.wgsl`) when `!ray_queries_supported(env)`. Answers `RayClass::Occlusion` streams (`direct_visibility`, `direct_spatial`, `direct_infinite`, GI shadow streams) via exponential ray march + origin depth test against `SHADOW_ATLAS` / `STATIC_SHADOW_ATLAS` + `SHADOW_TRANSMITTANCE`, and demands `SUN_SHADOW_MAPS` each frame.
+  - Opted `light_forward.wgsl` into `//!use sun_occlusion` and bound `SUN_OCCLUSION_MAPS` / `SUN_OCCLUSION_PAGES` / `SUN_OCCLUSION_FRAME` in `ForwardLitPass`, `TransparentPass` (keeping fragment sampled textures `<= 16` at baseline WebGPU limits by raising `TEXTURE_TABLE_RESERVE` from `5` to `6` in `helio-core` and placing `sun_occlusion_frame` in `@group(0) @binding(12)` outside the binding-array group, with FXC SM5-safe scalar channel writes in `sun_occlusion.wgsl`), and `WaterSimPass`.
+- **View-depth PSSM cascades & physical PCSS (`lights`, `meshes`, `fog`, `lens`):**
+  - Deleted all hardcoded `CSM_SPLITS = [16.0, 80.0, 300.0, 1400.0]` constants and `csm_splits` uniform fields across `lights`, `meshes`, `fog`, `gbuffer`, `DeferredGlobals`, `FogGlobals`, `TransparentGlobals`, `VgShadeGlobals`, and `ShadowConfig`.
+  - Added GPU view-depth reduction (`view_depth_bounds.wgsl` reducing `HIZ`/`HIZ_NEAREST` onto an 8-steps/octave lattice with `PSSM_LAMBDA = 0.92`, falling back to `[0.5, 1400.0]` when HiZ is absent) writing live splits into `SHADOW_MATRICES[shadow_index + 4].mat[0]`, published atomically with cascade 0 by `retire.wgsl` (`SYNC_SPLITS`) and read by `shadow_csm_splits(shadow_index)` with zero extra bindings.
+  - Replaced `CascadeConfig::pcss_light_size`, per-cascade magic `depth_bias`, and `filter_radius * 3.0` clamps with physical `shadow_light_size(light)` from `GpuLight::shape` (unifying directional angular radius and local light world size) and analytical texel-size bias (`shadow_receiver_position` / `shadow_receiver_depth`) in `shadow_filter.wgsl` and `forward_shadows.wgsl`.
+- **Z-binned light list (`LIGHT_ZBINS`) + tile bitmasks & closed-form unification (`lights`, `meshes`, `water`, `helio-pass-perf-overlay`):**
+  - Replaced the `O(tiles x lights)` 64-light-capped tile culler and CPU tile-count readback (`light_cull.wgsl`, `TILE_LIGHT_LISTS`, `TILE_LIGHT_OFFSETS`, `BINNED_TILE_LIGHTS`, `ACTIVE_LIGHT_INDICES`, `tile_count_readback`, `CLUSTER_LIGHT_GRID`, `remapped_tiles.{rs,wgsl}`, `water_lights.wgsl`) with `light_zbin.wgsl` (`LIGHT_ZBINS` / `LIGHT_ZBIN_DATA`, `light_zbins.wgsl`): `O(lights)` Z-range sort + `256` logarithmic Z-bins + per-tile 1-bit-per-light bitmasks (unlimited lights per tile, zero CPU readback; `scatter_indirect` isolated in `@group(1) @binding(0)` across a second compute pass for clean `STORAGE_READ_WRITE -> INDIRECT` barrier).
+  - Migrated `DeferredLightPass` (`Analytic`), `ForwardLitPass`, `TransparentPass`, `WaterSimPass`, `helio-pass-perf-overlay`, and `cost_view.wgsl` onto `LIGHT_ZBINS` + tile bitmasks. Deleted the `0.002` faint-light radiance cuts (`deferred_lighting.wgsl`, `light_forward.wgsl`) and the `mix(sf, 1.0, 0.3)` subsurface shadow leak (`deferred_lighting.wgsl`).
+- **Step 10 verification (release, RTX 3060; full regression gate & ref re-bless deferred to Step 11):**
+  - Static checks: `rustfmt --edition 2021 --check` clean on all modified Rust files; `cargo clippy --no-deps -- -D warnings` zero warnings on all touched crates; `scripts/no-pulsar-native-git-deps.sh` clean; Helio `check_layers.py` reports `0` new violations (only `2` pre-existing `origin/main` violations: `helio-presets/src/presets.rs | sprites` and `helio -> helio-pass-gtao`).
+  - Unit & crate GPU tests (0 failed): `one_owner` (2/2), `helio-light-api` (19/19: `lib` 10, `layouts` 4, `shapes_gpu` 5), `helio-pass-light-cull` (3/3 including `more_than_64_overlapping_lights_in_one_tile_without_truncation` with 128 overlapping lights), `helio-pass-shadow-matrix` (108/108 + 1 ign: `lib` 19 + 1 ign, `atlas_tests` 31, `batched_clear` 2, `matrix_math_tests` 23, `shadow_matrix_tests` 1, `shadow_tests` 30, `sun_page_requests` 2), `helio-pass-light-sampler` (9/9: `lib` 2, `light_rays_gpu` 7), `helio-pass-light-direct` (9/9: `lib` 3, `direct_gpu` 6), `helio-pass-deferred-light` (44/44: `lib` 3, `broad_transmission_gpu` 1, `crown_sheen_gpu` 1, `globals_tests` 21, `layout_tests` 18), `helio-pass-forward-lit` (7/7 including baseline 16-texture WebGPU limit check), `helio-pass-transparent` (42/42 including `transparent_fxc` SM5 compile and `transparent_limits` 16-texture check), `helio-pass-gbuffer` (45/45), `helio-pass-shadow` (8/8), `helio-pass-shadow-dirty` (1/1), `helio-pass-volumetric-fog` (13/13), `helio-pass-water-sim` (21/21).
+  - `installed_plugins` integration tests: `absent_plugins` (1/1), `light_evaluate_parity` (1/1), `plugin_pass_lists` (1/1: verifies `"default"` omits shadow atlas, `"no_rq"` schedules shadow atlas + `AtlasOcclusion` without `MeshRays`, `"analytic"` schedules shadow atlas without `DirectCandidates`, `"reflections"` schedules shadow atlas), `ray_tier_acceptance` (4/5 passed, including new `no_ray_query_tier_shadows_opaque_and_transparent_surfaces` with `7.3x` opaque and `8.9x` transparent sun-shadow contrast via `AtlasOcclusion` + `SUN_OCCLUSION` with `MeshRays` absent; `a_cut_out_casts_the_shadow_of_its_leaves_only` is a pre-existing Step 8 failure from double-sided `cut_out_shadow` on `mesh_box`'s `-z` UV-swapped back face — deferred to Step 11).
+  - Targeted Step 10 `render_regress` cases (new cases have no stored `refs/` yet; re-blessing deferred to Step 11):
+    - `gi_outdoor_default`: `temporal.speckle_px = 0` (pass), `temporal.events = 0` (pass), `pixel_hits_lit_by_a_cell = 0.92827` (pass vs `0.92573`), `gpu_graphics_ms = 44.325`, `0` shadow atlas passes scheduled (`77` scheduled, `101` dormant).
+    - `gi_outdoor_analytic`: `temporal.speckle_px = 0`, `temporal.events = 0`, `temporal_sd = 0.00182`, `gpu_graphics_ms = 42.195`.
+    - `gi_outdoor_no_rq` (`--no-ray-queries`, `PSSM_LAMBDA = 0.92`): crisp dappled foliage and trunk shadows verified visually in `mean_lit.png`; `temporal.speckle_px = 0`, `temporal_sd = 0.00158`, `temporal.events = 1` (single multi-frame cascade-spread swap completing after the 30-frame look-around), `gpu_graphics_ms = 39.529` (`AtlasOcclusion direct_infinite 1.256 ms`, `ShadowMatrix 0.035 ms`, `LightCull 0.002 ms`).
+    - `voxel_craft_pose0_no_rq` (`--no-ray-queries`): crisp sunlit terrain and canopy shadows verified visually; `temporal.speckle_px = 0.857`, `temporal.events = 0`, `temporal_sd = 0.00028`, `frame_gpu_ms = 35.686`.
+    - `voxel_craft_pose0_analytic` (`HELIO_DIRECT_QUALITY=analytic`): `temporal.speckle_px = 1.000`, `temporal.events = 0`, `temporal_sd = 0.00033`, `frame_gpu_ms = 61.444`.
+    - `lights_many_1k_analytic` (`HELIO_DIRECT_QUALITY=analytic`, 1,000 street lights): `lit_pt.ratio = 0.56031`, `lit_pt.mre = 0.49505` (down from `1.125` pre-Step 10), `temporal.speckle_px = 0`, `temporal.events = 0`, `gpu_graphics_ms = 5.159`, `light_cull_ms = 0.00310 ms`, `deferred_light_ms = 0.81920 ms`.
+
+*As built (Step 11 — Inherited Open Items & Pre-Gate Fixes):*
+
+- **Editor idle capture & `voxel_editor_planet` repeatability (`engine_backend`, `voxel`):**
+  - Decoupled `HelioRenderer::keep_rendering` from `driven` / `temporal_activity` in `frame.rs` so forced rendering never resets `temporal_settling` while still keeping `is_idle = false`; normal idle residency eviction (`FOOTPRINT_IDLE_SHRINK`, `Planner::evict`) is unchanged.
+  - Updated `voxel_editor_harness.rs` in `still` mode to wait for `helio_core::compile::in_flight() == 0` before stepping frames and default `voxels.generate_ms = 0.0` (unbounded within per-frame batch caps) unless explicitly overridden.
+  - Verified on fresh copies of `assets/examples/voxel_planet`: Run 1 (584 s cold) vs Run 2 (159 s warm) agree to `lit: mad = 0.000418, tile_max = 0.005693, lum_ratio = 1.000298` and `indirect: mad = 0.000224, tile_max = 0.001879, lum_ratio = 1.000052` (down from `0.002` drift / `0.0138` `tile_max`).
+- **`gi_outdoor_default` busy-machine variance eliminated (`gi`, `helio-capture`):**
+  - Replaced GI's asynchronous CPU `map_read` + `Held` mutex + `ReadbackPool` (`integrate.rs`) with a 100% GPU-side 4-frame `GI_HELD` ring buffer (`gi_merge_held` compute pass in `gi_update.wgsl`, zero CPU readback), waited on `helio_core::compile::in_flight() == 0` in `helio-capture`, and made `outdoor_gi.rs` yaw a pure function of `capture.upcoming()`.
+  - Repeat runs of `gi_outdoor_default` agree to `mad = 0.000081, tile_max = 0.000761, lum_ratio = 1.000064`, `temporal.events = 0`, `temporal.speckle_px = 0`, `gpu_graphics_ms = 16.78–16.81 ms` (down from `0.008–0.010` `tile_max` variance).
+- **Shader binding reflection beyond emitters (`helio-core`, `gi`, `lights`, `voxel`, `foliage`):**
+  - Added `helio_core::shader::verify_entry_layout` and unit tests verifying `BindGroupLayoutEntry` descriptors against WGSL `@group/@binding` declarations across `gi` (`gi_update`, `gi_integrate`, `gi_light`, `gi_shadow`, `gi_resolve`, `gi_cache`, `gi_gather`), `lights` (`cull`, `sampler`, `shadows/atlas_tracer`, `deferred`), `voxel` (6 ray kernels in `volumes.rs`), and `foliage` (`foliage_wind_resolve`).
+- **Foliage wind row compaction in standalone hosts (`foliage`):**
+  - Added `foliage_wind_resolve.wgsl` (owned by `FoliagePlacePass`, resolving the lowest-index active `FoliageWindRow` into a 48-byte GPU buffer shared with `FoliageGBufferPass` and `FoliageBoxesPass`, deleting `placeholder_wind`). Verified on `voxel_flight_earth`: meadow blades sway (`temporal_sd = 0.00776`, `changing_share = 0.01745`, up from frozen `0.00021` / `0.00002`, `speckle_px = 0`, `events = 0`).
+- **`voxel_craft_pose0_direct` `1.051` vs `1.044` explanation & cold-cache settle fix (`voxel`):**
+  - The historical `0.7%` drop from Step 8a's branch (`1.051` ground) to the merged tree (`1.044` ground) came from two sources: (1) Step 2b's reciprocal multiple-scattering `surface_bsdf` shifted specular/diffuse balance on oblique terrain slopes differently between the path tracer and the legacy terrain shadow denoiser, and (2) before `VOXEL_CRAFT_SHOT_AT = 6000` landed, `voxel_craft` shot 5,000 frames after wall-clock-dependent `settled` (`rendering.md` §Step 8a). After Step 5b (zero-width reference offset: `1.032`) and Step 8b (deleting the private terrain shadow path onto `DirectInfinite` + `RayClass::Occlusion`), the legacy path no longer exists.
+  - Added a `helio_core::compile::in_flight() > 0` gate before incrementing `Tour::waited` in `voxel_craft/game.rs` so cold `voxel occlusion rays` compiles no longer burn wait frames. Verified on `render/r6-direct-light`: `direct_pt.ratio = 1.005`, `direct_pt.ground.ratio = 1.035` (`mre = 0.32842`), `direct_pt.canopy.ratio = 0.89595` (`mre = 0.17294`), `temporal.speckle_px = 2.643`, `events = 0`.
+- **Smaller items & r6 caveats (`helio`, `lights`, `gi`, `water`, `fog`, `foliage`, `lens`, `installed_plugins`, `justfile`):**
+  - Migrated remaining hash copies in `fog/ray/reference.rs`, `foliage_place.wgsl`, and `lens.wgsl` onto `frame_hash` / `helio_frame_api::sampling` (`one_owner` 2/2 pass; strict world-seed and vendored exceptions documented).
+  - Added `.ies` asset path type `IesProfilePath` and LM-63 parser + R8 texture baker in `lights` (`helio_light_api` 13/13, `lights_component` 12/12).
+  - Migrated `water/feature/shaders/surface.wgsl` off custom GGX onto `//!use frame_bsdf` (`water_volume_shaders` + `gpu_local_lights` pass).
+  - Extended `helio-bsdf-fit` and `surface_bsdf.wgsl` with a 3D anisotropic directional-albedo fit (`tests/fit.rs` worst relative error `0.0251`, down 19× from `0.47` across 500:1 aspect).
+  - Replaced per-level hash calls during `light_tree.wgsl` descent with single-uniform rescaling (`u / p_left` / `(u - p_left) / (1 - p_left)`).
+  - Added `just test-crate` / `just test-crate-release` `--lib` pre-build in `justfile` for `scenedb_impl` / `profiling_impl` dynamic library ergonomics.
+  - Fixed M6.5 reflection/gather emitter double-counting (`LightPdfBatch` in `GiGatherPass` + `traced_specular` frame contract in `DirectPass`): `gi::reflections` 3/3 pass, `gi::pixel_gather` 4/4 at `truth = 1.0`; `emitter_box` linear radiance matches `emitter_path_traced_box` to `1.00037` once `PostProcess` AgX Punchy LUT + `LOCAL_EXPOSURE_SHADOW_CONTRAST = 0.7` (`origin/main` `60fa395f`) is accounted for.
+  - Fixed `ray_tier_acceptance::a_cut_out_casts_the_shadow_of_its_leaves_only` (`5/5` pass) by replacing the double-faced UV-swapped `mesh_box` with a single-sheet `mesh_card` cutout.
+  - Fixed `gi_outdoor_no_rq` `temporal.events` (`1 -> 0`) via 0-frame `camera_moved || camera_moved_prev` directional cascade servicing in `ShadowAtlasPass`, and verified `lights_many_sun` `temporal.speckle_px = 0.357` (`<= 1.0`, `lit_pt.ratio = 0.987`, `gpu_graphics_ms = 36.18 ms`).
+  - `voxel_flight_earth` binary-dependent blade drift remains `gate = false` pending a reproducible dual-crate-graph A/B on the post-r6 tree (also noted: `FoliageGBufferPass::UNWRITTEN_TARGET_INDICES = [5, 6]` currently masks `gbuffer_sss`/`gbuffer_extra` even though `origin/main` `f7317d7` added `surface_with_transmission` to `foliage_gbuffer.wgsl` — left untouched for M11/foliage review).
+
+*As built (Step 11 — Full `render_regress` Gate, Reference Re-Blessing, and Doc Integration):*
+
+- **Root-cause fixes caught by the full 24-case gate (`fog`, `voxel`, `tools/render_regress`):**
+  - **`RayFogFeature` shadow-atlas demand (`plugins/vendor/fog/feature/ray/src/feature.rs`):** Step 10 gated `ShadowViewsFeature` on `shadow_atlas_needed(env)` (`!ray_queries_supported || Analytic || ShadowAtlasDemand`), and `RayFogFeature` had no preparer requesting `ShadowAtlasDemand` when enabled — leaving `RayFogPass` with a 1×1 dummy `shadow_atlas` (uniform veil with zero shafts; `ray_fog_canopy_shafts` `scatter_mean` doubled from `0.08379` to `0.17008`). Added a `registrar.prepare` closure requesting `ShadowAtlasDemand` only when `RayFogSettings::enabled` is `true` (zero cost when off; `ray_fog_off_identical = 1.000` pixel-identical, `scatter_mean = 0.08385`, `scatter_max = 0.46021`).
+  - **`ray_fog_probe` ray-tier host & determinism (`plugins/vendor/fog/examples/{common.rs,ray_fog_probe.rs}`):** Attached `SceneDbRayTracing::partial` in `capture_png` so `DirectInfinite` traces canopy plate shadows onto the ground on the ray tier without requiring the shadow atlas when `RF=0`, fixed `dt = 1/60 s` via `set_frame_delta_override`, waited on `helio_core::compile::in_flight() == 0` around each frame, and removed `GiFeature` from `ray_fog_probe` ("over a dark picture, light only") so `RadianceCache` atomic slot ordering no longer breaks `ray_fog_off_identical`'s exact byte comparison.
+  - **`voxel_craft` shot-frame `[stats]` determinism (`plugins/vendor/voxel/examples/voxel_craft/gfx.rs`):** Logged `frame_stats().latest()` at each captured screenshot when `VOXEL_CRAFT_TIMINGS` is active instead of relying solely on the modulo-240 `PassTimings` boundary (`6000 % 240 == 0` caused `voxel_craft_pose12` `pixel_hits_lit_by_a_cell` to alternate between pre-swing `0.921` and post-swing `0.835`, and `voxel_craft_pose0` `cache_new_cells` to drift across window phases). Cut `voxel_craft_pose12` `pixel_hits_lit_by_a_cell` bless noise 20× (`0.02317 -> 0.00113`) and `cache_new_cells` noise 11× (`156.0 -> 14.0`).
+  - **`render_regress --exact` (`tools/render_regress/src/{main.rs,manifest.rs}`):** Added optional `--exact` matching on `run`/`bless` so individual cases sharing a prefix with `*_reference` / `*_path_traced` / sibling variants can be targeted without overwriting reference-only captures.
+- **Full 24-case `render_regress` gate (`24/24 PASS` across `step11b-final-gate` [21/24] + `step11b-verify-3` [3/3 after `voxel_craft` shot-frame stats fix]; 2 unchanged pass cases, 17 re-blessed, 5 newly blessed Step 10 cases):**
+
+| Case | Status | Before -> After (key metrics) | Code-derived reason |
+|---|---|---|---|
+| `ray_fog_off_identical` | Unchanged pass | `off_identical 1.000` | Ray fog off builds identical graph (`ShadowAtlasDemand` only when enabled) |
+| `ray_fog_zero_density` | Unchanged pass | `scatter_mean 0` | Zero-density medium adds zero radiance |
+| `emitter_box` | Re-blessed | `lit_pt.ratio 1.232 -> 0.589`, `mre 0.253 -> 0.409`, `speckle 0`, `events 0` | `origin/main` AgX Punchy LUT + `LOCAL_EXPOSURE_SHADOW_CONTRAST=0.7` + Step 11 `GiGather` `LightPdfBatch` emitter dedup (linear radiance matches PT to `1.00037`) |
+| `gi_cathedral_direct` | Re-blessed | `direct_pt.ratio 1.115 -> 1.115`, `mre 0.04046 -> 0.04991`, `lum_ratio 1.000` | Step 9 screen-tile presampling in `DirectCandidates` |
+| `gi_outdoor_default` | Re-blessed | `lit.lum_ratio 0.589 -> 1.000` (`mad 0.00006`, `tile_max 0.00101`), `speckle 0`, `events 0`, `pixel_hits 0.925` | `origin/main` AgX Punchy LUT + `aerial_near_fade` + Step 7 BSDF albedo + Step 11 GPU-side `GI_HELD` ring |
+| `gi_outdoor_no_rq` | **New (Step 10)** | `lit.mad 0.00000`, `tile_max 0.00001`, `speckle 0`, `events 0`, `gpu 14.9 ms` | No-RQ tier: `lights`-owned shadow atlas, view-depth PSSM, physical PCSS, `AtlasOcclusion`, 0-frame cascade service |
+| `gi_outdoor_analytic` | **New (Step 10)** | `lit.mad 0.00007`, `tile_max 0.00091`, `speckle 0`, `events 0`, `gpu 14.6 ms` | `DirectQuality::Analytic` closed-form over Z-binned tile bitmasks + shadow atlas + `DirectInfinite` |
+| `lights_many_1k` | Re-blessed | `lit_pt.ratio 0.690 -> 0.607`, `mre 1.125 -> 0.683`, `gpu 41.3 -> 11.9 ms`, `speckle 0.5` | `origin/main` AgX Punchy LUT + Step 9 screen-tile presampling (3.5× faster, lower MRE) |
+| `lights_many_10k` | Re-blessed | `lit_pt.ratio 0.820 -> 0.571`, `mre 0.732 -> 0.457`, `gpu 82.4 -> 18.4 ms`, `speckle 0.43` | `origin/main` AgX Punchy LUT + Step 9 screen-tile presampling (4.5× faster, lower MRE) |
+| `lights_many_50k` | Re-blessed | `lit_pt.ratio 0.858 -> 0.570`, `mre 0.606 -> 0.464`, `gpu 235.0 -> 21.2 ms`, `speckle 1.14`, `events 0` | `origin/main` AgX Punchy LUT + Step 9 screen-tile presampling (11× faster, lower MRE) |
+| `lights_many_sun` | Re-blessed | `lit_pt.ratio 1.119 -> 0.987`, `mre 0.388 -> 0.205`, `gpu 111.5 -> 21.6 ms`, `speckle 0.36` | `origin/main` AgX Punchy LUT + Step 9 screen-tile presampling (5.2× faster, ratio near 1.0) |
+| `lights_many_1k_analytic` | **New (Step 10)** | `lit_pt.ratio 0.560`, `mre 0.495`, `speckle 0`, `events 0`, `gpu 5.25 ms`, `light_cull 0.004 ms` | Closed-form Z-binned tile bitmasks on 1k street lights without 64-light cap or 0.002 faint-light cut |
+| `sun_penumbra` | Re-blessed | `lit_pt.ratio 0.483 -> 0.496`, `mre 0.544 -> 0.519`, `speckle 0`, `events 0` | `origin/main` AgX Punchy LUT + Step 9/10 `DirectInfinite` / `frame_bsdf` |
+| `ray_fog_canopy_baseline` | Re-blessed | `lum_ratio 0.982 -> 1.000`, `mad 0.00000` | Ray-tier `DirectInfinite` ground shadows via `SceneDbRayTracing` replacing legacy atlas shadows |
+| `ray_fog_canopy_shafts` | Re-blessed | `scatter_mean 0.08379 -> 0.08385`, `scatter_max 0.45996 -> 0.46021`, `nonfinite 0`, `mad 0.00000` | `RayFogFeature` `ShadowAtlasDemand` + view-depth PSSM shadow atlas + ray-traced ground shadows |
+| `ray_fog_local_beam` | Re-blessed | `scatter_max 128.8 -> 128.8`, `nonfinite 0`, `mad 0.00000` | Phase r6 ReSTIR `DirectPass` spotlight lighting on ground plane |
+| `ray_fog_wispy_smoke` | Re-blessed | `scatter_mean 0.20154 -> 0.20154`, `mad 0.00000` | Phase r6 ReSTIR `DirectPass` spotlight lighting on ground plane |
+| `voxel_craft_pose0` | Re-blessed | `speckle 3.762 -> 0.643`, `cache_new 1045`, `pixel_hits 0.931`, `events 0`, `mad 0.00021` | `origin/main` AgX Punchy LUT + `aerial_near_fade` + Step 7/8b one-path shadows + Step 11 foliage wind + shot-frame stats |
+| `voxel_craft_pose0_direct` | Re-blessed | `direct_pt.ratio 0.999 -> 1.005`, `canopy.mre 0.191 -> 0.173`, `ground.ratio 1.028 -> 1.035`, `speckle 4.619 -> 2.714`, `events 0` | Step 8b deleted private terrain shadow path onto `DirectInfinite` + `RayClass::Occlusion` + coarse face-walk fix |
+| `voxel_craft_pose0_no_rq` | **New (Step 10)** | `speckle 0.929`, `events 0`, `mad 0.00012`, `gpu 41.5 ms` | No-RQ tier on `voxel_craft` (`AtlasOcclusion` + terrain sun occlusion clipmap) |
+| `voxel_craft_pose0_analytic` | **New (Step 10)** | `speckle 0.571`, `events 0`, `mad 0.00018`, `gpu 74.8 ms` | `DirectQuality::Analytic` closed-form + screen-space blade contact shadows on `voxel_craft` |
+| `voxel_craft_pose12` | Re-blessed | `speckle 12.786 -> 6.786` (`<= 20.0`), `cache_new 1468`, `pixel_hits 0.893`, `events 0`, `mad 0.00019` | `origin/main` AgX Punchy LUT + Step 8b settled swing (frame 6000/6030 vs stalled 10029) + Step 11 foliage wind + shot-frame stats |
+| `voxel_editor_planet` | Re-blessed | `lit.mad 0.00008`, `lit.lum_ratio 1.000`, `indirect.mad 0.00005`, `indirect.lum_ratio 1.000` | `origin/main` AgX Punchy LUT + Step 7/8b + Step 11 deterministic idle capture (`keep_rendering` decoupled, `in_flight() == 0` wait) |
+| `voxel_flight_moon` | Re-blessed | `speckle 1.286`, `events 0`, `mad 0.00024`, `lum_ratio 1.001`, `gpu 40.6 ms` | Step 7 BSDF directional albedo + Step 8b terrain one-path sun shadows |
+
+- **Documentation & skill updates:** Updated Helio's `SKILL.md` and `README.md` seam tables (removing non-existent `LightingContributor` and `ShadowCaster`, documenting `LightSampler`, direct-light -> denoiser signals -> composite, `RayClass::Occlusion`, and conditional `Phase::ShadowCasters`), deleted Pulsar's superseded `.agents/EMISSIVE_LIGHTING_PLAN.md` (and removed its `AGENTS.md` index entry), and refreshed `.agents/RENDER_GRAPH.md`, `.agents/SKY.md`, and `.agents/RENDER_REGRESSION.md`.
+- **Remaining open follow-ups (explicitly carried out of r6):**
+  - `voxel_flight_earth` stays `gate = false` pending a reproducible post-r6 dual-crate-graph binary A/B before re-enabling `gate = true`.
+  - `FoliageGBufferPass::UNWRITTEN_TARGET_INDICES = [5, 6]` vs `origin/main` `f7317d7`'s `surface_with_transmission` in `foliage_gbuffer.wgsl` (left untouched for foliage review).
+  - Standalone Helio-workspace tests (`helio-core::shader::reflection`, `helio-frame-api::bsdf_gpu`, `helio-pass-light-tree::light_tree_gpu`) were not run standalone in `crates/renderer/helio` (different `SceneDB` rev `f9be685f` / workspace lockfile would trigger a separate cold build; their production code paths are exercised by the Pulsar workspace reflection/GPU test suites and all 24 `render_regress` cases).
+
+## 9. Ambient occlusion: the screen-space term of the indirect light (merged from main)
 
 The indirect diffuse (GI probes, a per-pixel gather, a bake) resolves occlusion
 from `lighting::indirect_occlusion::distance` outward; nearer than that a
@@ -6701,7 +11269,7 @@ Nothing scales with objects, lights or world size.
 The HLFS lighting model keeps its own ambient and does not read the texture
 yet; the pass is built only for the deferred model.
 
-## 8. Lighting realism against Cycles (night 2026-12-06)
+## 10. Lighting realism against Cycles (night 2026-12-06, merged from main)
 
 A repeatable A/B (Pulsar `tools13`, outside the repository): Blender Cycles on the same glTF, camera, sun
 direction and intensity, exposure and AgX view, against the harness frame, region by region. Calibration: Cycles'

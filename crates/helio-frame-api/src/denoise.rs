@@ -96,6 +96,31 @@
 //!
 //! What a later kind adds: a [`SignalKind`] variant with its two tables and
 //! its snippet; [`Signal`], [`filter`] and the registration stay.
+//!
+//! **Visibility** ([`SignalKind::Visibility`]): scalar visibility over a
+//! light cone of half-angle `alpha` (an infinite light's disc), written as
+//! running `(S, U, d, confidence)` where `S` is the sum of visible disc
+//! samples and `U` is the sum of unweighted disc samples (so `S / U` is the
+//! occlusion ratio independent of light brightness), `d` is the blocker
+//! distance (`>= VISIBILITY_MISS` when unoccluded), and `w` is optional
+//! confidence:
+//!
+//! | input | format | x | y | z | w |
+//! |---|---|---|---|---|---|
+//! | 0 | `Rgba16Float` | `S` (visible) | `U` (unweighted) | blocker distance (m; `VISIBILITY_MISS`: none) | confidence in [0, 1] |
+//! | 1 | `Rgba16Float` | optional `1x1` `2 * tan(alpha)` | override active (> 0) | 0 | 0 |
+//!
+//! The denoiser runs a single-texture pipeline (`A`, `M`, `N`) with spatial
+//! penumbra radius `max(2 * d * tan(alpha), RADIUS_MIN_PIXELS * footprint)`
+//! and no `a + b . n` normal reconstruction. Its single output, at the
+//! internal resolution:
+//!
+//! | output | format | x | y | z | w |
+//! |---|---|---|---|---|---|
+//! | 0 | `Rgba16Float` | `S` | `U` | 1 / blocker distance (harmonic mean) | samples' worth `N` (< 0: none) |
+//!
+//! Read with [`VISIBILITY_SNIPPET`]'s `denoise_visibility_ratio(out0)` (`S / U`
+//! in `[0, 1]`, falling back to `1.0` when `U <= 0`).
 
 use std::sync::Arc;
 
@@ -125,14 +150,45 @@ pub const IRRADIANCE_SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(IRRADIANCE_MARKER, "shaders/denoise_irradiance.wgsl");
 
 /// What a signal holds.
+/// Blocker distance meaning "unoccluded" in [`SignalKind::Visibility`]
+/// (`DENOISE_VISIBILITY_MISS` in WGSL).
+pub const VISIBILITY_MISS: f32 = 65504.0;
+
+/// Marker opting a shader into [`VISIBILITY_SNIPPET`].
+pub const VISIBILITY_MARKER: &str = "//!use frame_denoise_visibility";
+/// The visibility signal's encodings (`shaders/denoise_visibility.wgsl`):
+/// `denoise_visibility_ratio` (`S / U` in `[0, 1]`, `1.0` when `U <= 0`),
+/// `denoise_visibility_samples`, `denoise_visibility_input`.
+pub const VISIBILITY_SNIPPET: ShaderSnippet =
+    helio_core::wgsl_snippet!(VISIBILITY_MARKER, "shaders/denoise_visibility.wgsl");
+
+/// A kind of signal a denoiser handles (module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SignalKind {
     /// Irradiance as first-order harmonics of luminance and two chroma terms
     /// (module docs).
     Irradiance,
-    /// The radiance along a sampled direction of a specular lobe (module
-    /// docs).
-    Radiance,
+    /// The radiance along a sampled direction or lobe estimate (module docs).
+    Radiance(RadianceSample),
+    /// Scalar visibility `(S, U, blocker_distance, confidence)` over a cone of
+    /// half-angle `alpha` (module docs).
+    Visibility {
+        /// Cone half-angle `alpha` in radians stored via `f32::to_bits`.
+        angular_radius_bits: u32,
+    },
+}
+
+/// How a [`SignalKind::Radiance`] producer generated its direction (`signal1.xyz`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RadianceSample {
+    /// Sample drawn from the surface's own specular lobe (e.g. GI reflections).
+    /// Neighbours reweight via `lobe_density(g, toward) / lobe_density(theirs, wi)`.
+    #[default]
+    Direction,
+    /// Lobe estimate (e.g. ReSTIR DI direct specular): `signal1.xyz` is a light
+    /// direction or zero, not drawn from `lobe_density(theirs, wi)`. Neighbours
+    /// reject below `g`'s horizon and weight by geometric lobe likeness.
+    Lobe,
 }
 
 /// A radiance sample's hit distance where its ray met nothing: the largest a
@@ -249,11 +305,47 @@ impl Signal {
         }
     }
 
-    /// A radiance signal `name` traced at one pixel of each `block`.
+    /// A radiance signal `name` traced at one pixel of each `block` with
+    /// directions drawn from the pixel's specular lobe (`RadianceSample::Direction`).
     pub fn radiance(name: &'static str, block: TraceBlock) -> Self {
         Self {
-            kind: SignalKind::Radiance,
+            kind: SignalKind::Radiance(RadianceSample::Direction),
             ..Self::irradiance(name, block)
+        }
+    }
+
+    /// A radiance signal `name` traced at one pixel of each `block` as a lobe
+    /// estimate (`RadianceSample::Lobe`, e.g. ReSTIR DI direct specular).
+    pub fn radiance_lobe(name: &'static str, block: TraceBlock) -> Self {
+        Self {
+            kind: SignalKind::Radiance(RadianceSample::Lobe),
+            ..Self::irradiance(name, block)
+        }
+    }
+
+    /// A visibility signal `name` traced at one pixel of each `block` for a
+    /// light cone of half-angle `angular_radius` (radians).
+    pub fn visibility(name: &'static str, block: TraceBlock, angular_radius: f32) -> Self {
+        let clamped = if angular_radius.is_finite() {
+            angular_radius.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            kind: SignalKind::Visibility {
+                angular_radius_bits: clamped.to_bits(),
+            },
+            ..Self::irradiance(name, block)
+        }
+    }
+
+    /// Cone half-angle `alpha` (radians) if this is a visibility signal.
+    pub fn angular_radius(&self) -> Option<f32> {
+        match self.kind {
+            SignalKind::Visibility {
+                angular_radius_bits,
+            } => Some(f32::from_bits(angular_radius_bits)),
+            _ => None,
         }
     }
 
@@ -273,7 +365,9 @@ impl Signal {
     /// The format of input `i` and output `i`.
     pub fn format(&self, _i: usize) -> ResourceFormat {
         match self.kind {
-            SignalKind::Irradiance | SignalKind::Radiance => ResourceFormat::Rgba16Float,
+            SignalKind::Irradiance | SignalKind::Radiance(_) | SignalKind::Visibility { .. } => {
+                ResourceFormat::Rgba16Float
+            }
         }
     }
 }
@@ -407,6 +501,45 @@ mod tests {
             "const DENOISE_SETTLED_SAMPLES: f32 = {:.1};",
             SETTLED_SAMPLES
         )));
+    }
+
+    #[test]
+    fn a_visibility_signal_carries_its_angle_and_names() {
+        let s = Signal::visibility("direct_vis_0", TraceBlock::One, 0.01);
+        assert_eq!(s.angular_radius(), Some(0.01));
+        assert_eq!(s.inputs, ["direct_vis_0_signal0", "direct_vis_0_signal1"]);
+        assert_eq!(
+            s.outputs,
+            ["direct_vis_0_denoised0", "direct_vis_0_denoised1"]
+        );
+        assert_eq!(s.format(0), ResourceFormat::Rgba16Float);
+        assert_eq!(
+            Signal::irradiance("test", TraceBlock::One).angular_radius(),
+            None
+        );
+        let text = include_str!("shaders/denoise_visibility.wgsl");
+        assert!(text.contains(&format!(
+            "const DENOISE_VISIBILITY_MISS: f32 = {:.1};",
+            VISIBILITY_MISS
+        )));
+    }
+
+    #[test]
+    fn a_radiance_lobe_signal_distinguishes_its_kind_and_confidence() {
+        let dir = Signal::radiance("refl", TraceBlock::Four);
+        let lobe = Signal::radiance_lobe("direct_specular", TraceBlock::One).with_confidence();
+        assert_eq!(dir.kind, SignalKind::Radiance(RadianceSample::Direction));
+        assert_eq!(lobe.kind, SignalKind::Radiance(RadianceSample::Lobe));
+        assert!(!dir.confidence && lobe.confidence);
+        assert_eq!(
+            lobe.inputs,
+            ["direct_specular_signal0", "direct_specular_signal1"]
+        );
+        assert_eq!(
+            lobe.outputs,
+            ["direct_specular_denoised0", "direct_specular_denoised1"]
+        );
+        assert_eq!(lobe.format(0), ResourceFormat::Rgba16Float);
     }
 
     #[test]

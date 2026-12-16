@@ -11,5 +11,5 @@ default = []
 winit = ["dep:winit", "winit/wayland", "winit/wayland-dlopen", "winit/x11"]
 
 [dependencies]
-glam = { workspace = true, features = ["libm"] }
+glam = { workspace = true }
 winit = { workspace = true, optional = true }

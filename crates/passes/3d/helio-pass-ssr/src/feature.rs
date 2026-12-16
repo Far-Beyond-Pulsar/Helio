@@ -1,7 +1,7 @@
 //! Screen-space reflections as a feature: the trace publishes an
 //! indirect-specular layer of the frame. Where the lighting model composites
 //! the layers itself (deferred) the trace is a lighting input; where it does
-//! not (HLFS) the trace runs after lighting, over the lit colour, and its
+//! not (`SpecularLayers::CompositedAfter`) the trace runs after lighting, over the lit colour, and its
 //! composite adds the layer. Builds nothing while [`SsrSettings::enabled`]
 //! is off.
 
@@ -32,12 +32,13 @@ fn enabled(env: &BuildEnv<'_>) -> bool {
 fn add_trace(build: &mut NodeBuild<'_, '_>) -> Option<&'static str> {
     let layer = claim_specular_layer(build.env)?;
     let (iw, ih) = build.env.internal_size();
-    let pass = SsrPass::new(
+    let pass = SsrPass::new_with_ray_queries(
         build.env.device,
         build.env.queue,
         build.env.camera_buffer,
         iw,
         ih,
+        helio_feature_api::ray_queries_supported(build.env),
     )
     .with_output(layer);
     build.graph.add_pass(Box::new(pass));
@@ -82,7 +83,7 @@ impl Feature for SsrFeature {
                 "ssr_composite",
                 "Reflections: Screen-Space over the Lit Colour",
                 CATEGORY,
-                "Traces screen-space reflections of the lit colour and adds them to it, for lighting that does not composite specular layers itself (HLFS).",
+                "Traces screen-space reflections of the lit colour and adds them to it, for lighting that does not composite specular layers itself.",
                 |build| {
                     if !enabled(build.env)
                         || specular_layers(build.env) != SpecularLayers::CompositedAfter

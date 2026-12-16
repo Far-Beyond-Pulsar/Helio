@@ -3,7 +3,7 @@ name = "helio-spine"
 version = "0.1.0"
 edition = "2021"
 workspace = "../../"
-description = "Helio's spine as a feature: the passes no object kind owns (the shadow views, the background, the depth pyramid, light binning, lighting, TSR, the tone map) and the settings they read."
+description = "Helio's spine as a feature: the passes no object kind owns (the shadow views, the background, the depth pyramid, light binning, lighting, TSR, the tone map), the settings they read, and the frame's history and sampling masks it publishes."
 license = "MIT OR Apache-2.0"
 
 [dependencies]
@@ -15,3 +15,10 @@ helio-pass-hiz = { path = "../passes/3d/helio-pass-hiz" }
 helio-pass-history = { path = "../passes/3d/helio-pass-history" }
 helio-pass-tsr = { workspace = true }
 helio-pass-postprocess = { path = "../passes/3d/helio-pass-postprocess" }
+
+[dev-dependencies]
+# The masks' GPU reads (`tests/sampling_gpu.rs`).
+bytemuck = { workspace = true }
+pollster = { workspace = true }
+# The masks' spectral measures and their generator.
+helio-sampling-gen = { path = "../helio-sampling-gen" }

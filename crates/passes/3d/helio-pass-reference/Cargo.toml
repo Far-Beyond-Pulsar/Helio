@@ -17,3 +17,5 @@ log = { workspace = true }
 
 [dev-dependencies]
 pollster = { workspace = true }
+# The frame's light tree, offered in the tests as Helio's presets offer it.
+helio-pass-light-tree = { path = "../helio-pass-light-tree" }

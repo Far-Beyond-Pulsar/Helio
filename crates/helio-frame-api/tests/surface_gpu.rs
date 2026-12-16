@@ -5,6 +5,7 @@
 
 use helio_frame_api::gbuffer::SURFACE_SNIPPET;
 use helio_frame_api::rays::stream::{SNIPPET as STREAM, SURFACE_SNIPPET as ROWS};
+use helio_frame_api::sampling::HASH_SNIPPET;
 
 const SURFACES: u32 = 4096;
 /// `SurfaceData` as floats: albedo 4, normal 3, ao, roughness, metallic,
@@ -12,15 +13,14 @@ const SURFACES: u32 = 4096;
 /// rotation.
 const FIELDS: usize = 25;
 
-const KERNEL: &str = r#"//!use frame_ray_stream
+const KERNEL: &str = r#"//!use frame_hash
+//!use frame_ray_stream
 //!use frame_ray_surface
 //!use frame_surface
 @group(0) @binding(0) var<storage, read_write> out: array<f32>;
 
 fn h(x: u32) -> f32 {
-    var v = x * 747796405u + 2891336453u;
-    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
-    return f32(((v >> 22u) ^ v) >> 8u) / 16777216.0;
+    return frame_unit(frame_hash(x));
 }
 
 fn write(at: u32, s: SurfaceData) {
@@ -66,7 +66,8 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
 }
 
 fn run(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<f32> {
-    let source = helio_core::shader::resolve_with(KERNEL, &[STREAM, ROWS, SURFACE_SNIPPET]);
+    let source =
+        helio_core::shader::resolve_with(KERNEL, &[HASH_SNIPPET, STREAM, ROWS, SURFACE_SNIPPET]);
     #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,

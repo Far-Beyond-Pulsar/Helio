@@ -885,6 +885,17 @@ impl RenderGraph {
             .and_then(|(_, pass)| pass.as_any().downcast_ref::<T>())
     }
 
+    /// The first pass of type `T`, scheduled or dormant, matching `predicate`,
+    /// in build order.
+    pub fn find_pass_matching<T: RenderPass + 'static>(
+        &self,
+        mut predicate: impl FnMut(&T) -> bool,
+    ) -> Option<&T> {
+        self.all_passes()
+            .filter_map(|(_, pass)| pass.as_any().downcast_ref::<T>())
+            .find(|pass| predicate(pass))
+    }
+
     /// Build-order slot of the first pass of `type_id`, scheduled or dormant.
     fn first_slot_of(&self, type_id: TypeId) -> Option<usize> {
         let member = self

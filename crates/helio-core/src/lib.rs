@@ -212,7 +212,11 @@ pub const TEXTURE_TABLE_BINDINGS_LIMIT: usize = 16;
 /// Sampled-texture slots a stage that binds the texture table one binding per
 /// texture (no binding arrays) keeps for its own inputs: the most any reader
 /// needs, a G-buffer reader's five (depth and four G-buffer targets).
-pub const TEXTURE_TABLE_RESERVE: usize = 5;
+/// Sampled textures left free on the portable 16-texture path for each
+/// reader's own inputs (e.g. `TransparentPass` binds sky radiance, depth,
+/// two glass back-face depth layers, the medium volume, and terrain sun
+/// occlusion = 6 sampled textures beside the expanded material table).
+pub const TEXTURE_TABLE_RESERVE: usize = 6;
 
 /// Whether a device binds the texture table as one indexed binding array
 /// ([`TEXTURE_BINDING_ARRAYS`]); otherwise one binding per texture. WebGPU
