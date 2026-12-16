@@ -114,18 +114,17 @@ A contract is the seam between a component and the passes that read its data. Th
 
 ### Extension points
 
-The plan's extension-point traits (`GBufferContributor`, `ShadowCaster`, `LightingContributor`, `PostEffect`, ...) were not built as traits. Most became a place in the frame (an `ExtensionPoint` a node is placed at) or a contract in `helio-frame-api`, and two need no frame seam:
+The original plan's extension-point traits (`GBufferContributor`, `PostEffect`, ...) were not built as traits, and `LightingContributor` and `ShadowCaster` do not exist: a light kind plugs in through `LightSampler`, direct lighting flows through the frame's denoiser signals into the composite, and shadows are `RayClass::Occlusion` ray streams answered by every registered `Tracer` (`Phase::ShadowCasters` is drawn only where the shadow atlas is built — on the no-ray-query tier, in `DirectQuality::Analytic`, for captures, or when a pass explicitly demands `ShadowAtlasDemand`). Each seam is a place in the frame or a contract in `helio-frame-api`:
 
-| Planned seam | What it is on main |
+| Seam | What it is on main |
 |---|---|
-| `GBufferContributor` | A drawer of `Phase::GBuffer`, writing the layout in `helio_frame_api::gbuffer` |
-| `ShadowCaster` | A drawer of `Phase::ShadowCasters`, drawn for every shadow face the lights pick |
-| `RayProxySource` | The frame's TLAS payload, `helio_frame_api::rays::SCENE_RAYS`, published by whatever builds it |
-| `LightingContributor` | A publisher of a lighting input (`helio_frame_api::lighting`: `INDIRECT_DIFFUSE`, `INDIRECT_SPECULAR_LAYERS`, `SUN_VISIBILITY`, `TRANSMISSION`, ...) at `Slot::LightingInputs`, or a `LightingModel` |
-| `ParticipatingMedia` | A publisher of `helio_frame_api::media` at `Slot::Media` |
-| `PostEffect` | A node on the scene colour chain (`helio_frame_api::color::current` and `advance`) at `Slot::Resolved` or `Slot::Display` |
-| `SurfaceQuery` | No frame seam: a kind that offers its surface implements the reader's api (foliage's ground, `helio-foliage-api`, which voxel terrain implements) |
-| `HistoryInvalidation` | No frame seam: TSR is a spine pass, a host resets its history on a cut (`TsrPass::reset_history`), and producers describe their shading through the reactive and stochastic masks |
+| G-buffer surfaces | A drawer of `Phase::GBuffer`, writing the layout in `helio_frame_api::gbuffer` |
+| Light kinds & direct light | A `LightSampler` (`helio_frame_api::rays::light_samples`) publishing records into the frame's two-level light tree and inline `frame_light_evaluate` snippet; the direct-light pass writes diffuse/specular/visibility signals through `helio_frame_api::denoise`, read by the deferred composite (and lighting inputs at `Slot::LightingInputs`: `INDIRECT_DIFFUSE`, `INDIRECT_SPECULAR_LAYERS`, `DIRECTIONAL_VISIBILITY`, `SUN_VISIBILITY`, `TRANSMISSION`, `INDIRECT_OCCLUSION`) |
+| Shadows & ray tracing | Every kind registers a `Tracer` (`helio_frame_api::rays::stream`: `RayClass::Nearest` and `RayClass::Occlusion`, plus `helio_frame_api::rays::SCENE_RAYS` for the TLAS); `Phase::ShadowCasters` is opened by `lights` (`ShadowViewsFeature`) and drawn by casters only where the shadow atlas is built (no-ray-query tier, `Analytic`, captures, or explicit `ShadowAtlasDemand`) |
+| Participating media | A publisher of `helio_frame_api::media` at `Slot::Media` |
+| Post effects | A node on the scene colour chain (`helio_frame_api::color::current` and `advance`) at `Slot::Resolved` or `Slot::Display` |
+| Surface queries | No frame seam: a kind that offers its surface implements the reader's api (foliage's ground, `helio-foliage-api`, which voxel terrain and meshes implement) |
+| History & reprojection | Frame pixel history (`helio_frame_api::history`: `HistoryReprojection`, `HistoryPixels`) plus TSR (`TsrPass::reset_history`) and the G-buffer reactive/stochastic masks |
 
 Slots (`helio_frame_api::Slot`): `Prepare`, `Visibility`, `Geometry`, `LightingInputs`, `Lighting`, `Media`, `Resolved`, `Display`, `Output`. A node joins one with `FrameNode::in_slot(slot, order)`. Host inputs, resources a host supplies every frame, are declared by the feature that reads them (`helio_frame_api::host_input`, placed at `HOST_INPUTS`).
 
