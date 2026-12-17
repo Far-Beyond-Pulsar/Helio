@@ -1,0 +1,18 @@
+[package]
+name = "helio-pass-editor-markers"
+version = "0.1.0"
+edition = "2021"
+description = "Helio render pass: the editor's markers (another participant's camera model and name tag) drawn inside the scene over the final image"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+helio-frame-api = { path = "../../../helio-frame-api" }
+helio-feature-api = { path = "../../../helio-feature-api" }
+helio-core = { workspace = true }
+# The engine's one on-screen font (its glyph atlas); no font of our own.
+helio-pass-debug-overlay = { path = "../helio-pass-debug-overlay" }
+bytemuck = { workspace = true, features = ["derive"] }
+wgpu = { workspace = true }
+
+[dev-dependencies]
+naga = { version = "30.0.0", features = ["wgsl-in"] }

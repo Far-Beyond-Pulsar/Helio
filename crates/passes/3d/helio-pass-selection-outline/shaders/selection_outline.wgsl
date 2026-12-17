@@ -14,8 +14,12 @@
 
 @group(0) @binding(0) var selection_mask: texture_2d<f32>;
 @group(0) @binding(1) var scene_depth: texture_2d<f32>;
+// Who selected what the mask holds: 1 the local selection, else the remote
+// participant's color as 0x80RRGGBB (0 where nothing is).
+@group(0) @binding(2) var selection_owner: texture_2d<u32>;
 
-// The line: yellow, two output pixels wide, a third as strong where hidden.
+// The line: yellow for the local selection (another participant's color for
+// theirs), two output pixels wide, a third as strong where hidden.
 const COLOR: vec3<f32> = vec3<f32>(1.0, 0.78, 0.06);
 const WIDTH: f32 = 2.0;
 const HIDDEN_ALPHA: f32 = 0.35;
@@ -35,6 +39,28 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VSOut {
     out.clip_pos = vec4<f32>(uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
     out.uv = uv;
     return out;
+}
+
+/// The owner texel under `uv` (0 outside the texture).
+fn owner_at(uv: vec2<f32>) -> u32 {
+    if any(uv < vec2(0.0)) || any(uv >= vec2(1.0)) {
+        return 0u;
+    }
+    let size = vec2<i32>(textureDimensions(selection_owner));
+    let p = clamp(vec2<i32>(uv * vec2<f32>(size)), vec2(0), size - 1);
+    return textureLoad(selection_owner, p, 0).r;
+}
+
+/// The line's color for a mask owner value.
+fn owner_color(owner: u32) -> vec3<f32> {
+    if owner <= 1u {
+        return COLOR;
+    }
+    return vec3<f32>(
+        f32((owner >> 16u) & 255u),
+        f32((owner >> 8u) & 255u),
+        f32(owner & 255u),
+    ) / 255.0;
 }
 
 /// The depth texel under `uv` (0 outside the texture).
@@ -57,12 +83,17 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let pixel = vec2<f32>(abs(dpdx(in.uv.x)), abs(dpdy(in.uv.y)));
     // The nearest selected depth within `WIDTH` pixels: two rings of eight.
     var nearest = 0.0;
+    var owner = 0u;
     for (var ring = 1; ring <= 2; ring = ring + 1) {
         let r = WIDTH * f32(ring) / 2.0;
         for (var i = 0; i < 8; i = i + 1) {
             let angle = f32(i) * 0.7853982;
             let offset = vec2<f32>(cos(angle), sin(angle)) * r * pixel;
-            nearest = max(nearest, depth_at(selection_mask, in.uv + offset));
+            let d = depth_at(selection_mask, in.uv + offset);
+            if d > nearest {
+                nearest = d;
+                owner = owner_at(in.uv + offset);
+            }
         }
     }
     if nearest <= 0.0 {
@@ -70,5 +101,5 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     }
     let scene = depth_at(scene_depth, in.uv);
     let visible = nearest >= scene * (1.0 - DEPTH_TOLERANCE);
-    return vec4<f32>(COLOR, select(HIDDEN_ALPHA, 1.0, visible));
+    return vec4<f32>(owner_color(owner), select(HIDDEN_ALPHA, 1.0, visible));
 }

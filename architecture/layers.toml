@@ -97,6 +97,8 @@ helio-pass-perf-overlay = { layer = "feature", group = "debug" }
 helio-pass-buffer-view = { layer = "feature", group = "debug" }
 # The editor's selection outline over the mask every kind draws into.
 helio-pass-selection-outline = { layer = "feature", group = "debug" }
+# The editor's markers (another participant's camera model and name tag) over the final image; the debug overlay's font.
+helio-pass-editor-markers = { layer = "feature", group = "debug" }
 # The reference path tracer over the frame's ray streams and light samples.
 helio-pass-reference = { layer = "feature", group = "reference" }
 # The frame's denoiser (helio_frame_api::denoise) over frame contracts alone.

@@ -19,6 +19,9 @@
 //! - [`lighting`]: the inputs a lighting model reads, as generic contracts
 //!   with stand-ins: indirect diffuse and specular, the sun's visibility and
 //!   transmittance, transmission, the sky, the light list, view remaps.
+//! - [`editor_markers`]: what an editor shows in the scene that is not scene
+//!   content (another participant's camera and its name tag), published by the
+//!   host as one view payload.
 //! - [`selection`]: the editor's selection rows and the mask the selected
 //!   geometry is drawn into, for the selection outline.
 //! - [`view`]: the views a frame renders (its camera and the captures
@@ -48,6 +51,7 @@ pub mod color;
 pub mod denoise;
 pub mod depth;
 pub mod diagnostics;
+pub mod editor_markers;
 pub mod gbuffer;
 pub mod history;
 mod host;
@@ -72,6 +76,7 @@ pub const FRAME_BUFFERS: &[&str] = &[
     helio_core::CAMERA_BUFFER_KEY.as_str(),
     lighting::ENVIRONMENT_PROBES,
     selection::OBJECT_SELECTED.name(),
+    selection::OBJECT_REMOTE_SELECTED.name(),
 ];
 pub use phase::{
     phase_settings, Attachment, AttachmentFormat, FrameNode, Phase, PhaseList, PhaseViews, Slot,
