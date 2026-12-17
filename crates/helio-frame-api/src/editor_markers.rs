@@ -1,6 +1,7 @@
 //! Editor markers: things an editor shows inside the 3D scene that are not
-//! scene content, each a posed model with a name tag (another participant's
-//! viewport camera in a shared editing session is the first user).
+//! scene content, each a posed avatar (a head, a view plane, a laser and a name tag;
+//! another participant's viewport camera in a shared editing session is the
+//! first user).
 //!
 //! The host publishes the whole set as one payload ([`EDITOR_MARKERS`], a
 //! view payload: it belongs to the viewport that shows it, never to the
@@ -30,8 +31,8 @@ pub const MAX_MARKERS: usize = 32;
 /// The most label characters drawn; a longer label is cut.
 pub const MAX_LABEL_CHARS: usize = 32;
 
-/// One marker: a camera model at a place, looking a way, in a color, with a
-/// name tag above it.
+/// One marker: an avatar at a place, looking a way, in a color, with a name
+/// tag above it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditorMarker {
     /// Whoever the host keys markers by (a participant); the pass does not
@@ -45,7 +46,8 @@ pub struct EditorMarker {
     /// horizon, both in radians.
     pub yaw: f32,
     pub pitch: f32,
-    /// The tint, `0x00RRGGBB`: the body, the tag's pill and the model's rim.
+    /// The tint, `0x00RRGGBB`: the view plane, the laser, the tag text and the
+    /// head's rim.
     pub color: u32,
     /// The name on the tag.
     pub label: String,

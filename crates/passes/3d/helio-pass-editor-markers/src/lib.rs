@@ -1,34 +1,47 @@
-//! The editor's markers: a camera model and a name tag for each marker the
-//! host published ([`helio_frame_api::editor_markers`]), drawn inside the
-//! scene over the final image. In a shared editing session the markers are the
-//! other participants' viewport cameras.
+//! The editor's markers: a presence avatar for each marker the host published
+//! ([`helio_frame_api::editor_markers`]), drawn inside the scene over the final
+//! image. In a shared editing session the markers are the other participants'
+//! viewport cameras.
 //!
-//! One pass, [`EditorMarkersPass`], in the Display slot (editor only):
+//! One pass, [`EditorMarkersPass`], in the Display slot (editor only). Each marker
+//! is four parts, in the participant's colour:
 //!
-//! - **The model** is a signed distance field (body, lens barrel with a glass
-//!   dome, bezel, hood, two reels, eyepiece) sphere-traced inside the marker's
-//!   bounding quad: an exact silhouette at any size, a true depth per pixel,
-//!   four taps and a soft fringe for anti-aliasing (the final image has none
-//!   after it), tinted in the marker's colour with a rim and a specular glass.
-//! - **The tag** is a billboarded pill of constant pixel size, anchored above
-//!   the model, with the label in the engine's one on-screen font (the debug
-//!   overlay's atlas, one font texel to two pixels).
-//! - **The scene's depth** dims what it hides ([`shaders/editor_markers.wgsl`]),
-//!   as the selection outline does: occluded parts and tags stay readable.
+//! - **The head** is a translucent hologram head (skull, jaw, nose, eye sockets,
+//!   ears, neck) as a signed distance field sphere-traced inside its bounding
+//!   quad: an exact silhouette at any size, a true depth per pixel, four taps
+//!   and a soft fringe for anti-aliasing (the final image has none after it).
+//!   Frost white drawn toward the colour, rim-lit by a fresnel term, with a wire
+//!   grid (rings and meridians) computed from the object-space position.
+//! - **The view plane** is the participant's viewport: a 16:9 rectangle 1.2 m in
+//!   front of the head, about 1 m wide, a translucent fill with a faint grid and
+//!   scanlines and a two pixel border. It is intersected analytically per pixel
+//!   (its footprint sets the edge's anti-aliasing), so its edge is exact.
+//! - **The laser** runs from the plane's centre along the look direction, about
+//!   7 m, fading out, a thin core with a soft glow. The vertex stage marches it
+//!   against the scene's depth (24 samples and a 5 step bisection) and ends it,
+//!   with a dot, where the scene stops it.
+//! - **The tag** is a billboard of constant pixel size above the head: the name
+//!   as glowing text in the colour with a soft dark halo, no pill, in the engine's
+//!   one on-screen font (the debug overlay's atlas, one font texel to two pixels).
+//!
+//! The scene's depth dims what it hides ([`shaders/editor_markers.wgsl`]), as the
+//! selection outline does: occluded parts and tags stay readable.
 //!
 //! How others do it: another engine's editor draws other users' viewports as
-//! proxy actors (a mesh plus a billboard text component) in its overlay layer,
-//! and Unity's scene view draws camera gizmos and handle labels the same way.
-//! Triangle proxies need an anti-aliasing resolve of their own after the
-//! temporal one; this model is analytic, so it needs none, and a marker costs
-//! one quad rather than a mesh.
+//! proxy actors (a mesh, a screen quad and a billboard text component) in its
+//! overlay layer, and Unity's scene view draws camera gizmos and handle labels
+//! the same way. Triangle proxies need an anti-aliasing resolve of their own after
+//! the temporal one; these parts are analytic (a field, a plane, a segment, a
+//! font), so they need none, and a marker costs four quads rather than meshes.
 //!
 //! What it costs: at most [`helio_frame_api::editor_markers::MAX_MARKERS`]
-//! markers, two instanced quads each. The model's trace runs only on pixels
-//! inside the bounding quad (about 4 taps of up to 56 field evaluations); the
-//! tag is a few texture loads per pixel. Both records stop outside the editor
-//! (`RenderPass::set_editor_mode`) and while the host publishes no markers. The
-//! pass writes nothing to disk and uploads only what changed.
+//! markers, four instanced quads each. The head's trace runs only on pixels
+//! inside its bounding quad (about 4 taps of up to 56 field evaluations); the plane
+//! and the laser are a few arithmetic operations per pixel of their own quads; the tag a
+//! few texture loads. The parts of a marker draw far to near of the eye, then the
+//! next marker. All stop outside the editor (`RenderPass::set_editor_mode`) and
+//! while the host publishes no markers. The pass writes nothing to disk and uploads
+//! only what changed.
 
 pub mod feature;
 pub use feature::EditorMarkersFeature;
@@ -134,7 +147,9 @@ pub fn marker_rows(markers: &EditorMarkers, origin: [f64; 3], eye: [f32; 3]) -> 
 /// Draws the editor's markers over the final image.
 pub struct EditorMarkersPass {
     editor: bool,
-    model_pipeline: wgpu::RenderPipeline,
+    head_pipeline: wgpu::RenderPipeline,
+    plane_pipeline: wgpu::RenderPipeline,
+    laser_pipeline: wgpu::RenderPipeline,
     tag_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: Option<wgpu::BindGroup>,
@@ -144,6 +159,9 @@ pub struct EditorMarkersPass {
     font: wgpu::TextureView,
     /// What the buffers hold, to upload only a change.
     rows: Vec<GpuMarker>,
+    /// The eye (frame space) the rows were ordered for: the parts of a marker
+    /// draw far to near of it.
+    eye: [f32; 3],
     uploaded_params: GpuParams,
     /// Whether the shader encodes sRGB (the target stores colour as is).
     encode: bool,
@@ -240,7 +258,9 @@ impl EditorMarkersPass {
                 },
             )
         };
-        let model_pipeline = pipeline("Editor Markers Model", "vs_model", "fs_model");
+        let head_pipeline = pipeline("Editor Markers Head", "vs_head", "fs_head");
+        let plane_pipeline = pipeline("Editor Markers View Plane", "vs_plane", "fs_plane");
+        let laser_pipeline = pipeline("Editor Markers Laser", "vs_laser", "fs_laser");
         let tag_pipeline = pipeline("Editor Markers Tag", "vs_tag", "fs_tag");
         let font = helio_pass_debug_overlay::create_font_texture(device, queue)
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -258,7 +278,9 @@ impl EditorMarkersPass {
         });
         Self {
             editor: false,
-            model_pipeline,
+            head_pipeline,
+            plane_pipeline,
+            laser_pipeline,
             tag_pipeline,
             bind_group_layout,
             bind_group: None,
@@ -267,9 +289,16 @@ impl EditorMarkersPass {
             params,
             font,
             rows: Vec::new(),
+            eye: [0.0; 3],
             uploaded_params: GpuParams::default(),
             encode: !target_format.is_srgb(),
         }
+    }
+
+    /// Whether `eye` is on the side of the head the camera looks toward.
+    fn eye_in_front(row: &GpuMarker, eye: [f32; 3]) -> bool {
+        let d = [eye[0] - row.position[0], eye[1] - row.position[1], eye[2] - row.position[2]];
+        d[0] * row.back[0] + d[1] * row.back[1] + d[2] * row.back[2] < 0.0
     }
 
     fn idle(&self) -> bool {
@@ -296,6 +325,7 @@ impl RenderPass for EditorMarkersPass {
         let rows = published.as_deref().map_or_else(Vec::new, |markers| {
             marker_rows(markers, ctx.world_origin.to_array(), [eye[0], eye[1], eye[2]])
         });
+        self.eye = [eye[0], eye[1], eye[2]];
         let params = GpuParams {
             viewport: [ctx.width as f32, ctx.height as f32],
             encode: u32::from(self.encode),
@@ -381,12 +411,27 @@ impl RenderPass for EditorMarkersPass {
         let Some(mut rp) = ctx.render_cmds() else {
             return Ok(());
         };
-        let count = self.rows.len() as u32;
         rp.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[]);
-        rp.set_pipeline(&self.model_pipeline);
-        rp.draw(0..6, 0..count);
-        rp.set_pipeline(&self.tag_pipeline);
-        rp.draw(0..6, 0..count);
+        for (i, row) in self.rows.iter().enumerate() {
+            let i = i as u32;
+            // The view plane and the laser lie in front of the head: seen from
+            // the front they are nearer than it, from behind they are farther.
+            let from_front = Self::eye_in_front(row, self.eye);
+            let order = if from_front {
+                [&self.head_pipeline, &self.plane_pipeline, &self.laser_pipeline]
+            } else {
+                [&self.laser_pipeline, &self.plane_pipeline, &self.head_pipeline]
+            };
+            for pipeline in order {
+                rp.set_pipeline(pipeline);
+                // The head is a 20 x 14 sphere of triangles (1680 vertices);
+                // the plane and the laser are one quad each.
+                let verts = if std::ptr::eq(pipeline, &self.head_pipeline) { 1680 } else { 6 };
+                rp.draw(0..verts, i..i + 1);
+            }
+            rp.set_pipeline(&self.tag_pipeline);
+            rp.draw(0..6, i..i + 1);
+        }
         Ok(())
     }
 
