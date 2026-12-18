@@ -92,6 +92,9 @@ pub(crate) fn build_graph(
             .map(|&index| flat.nodes[index].kind.clone())
             .collect(),
     ));
+    if purpose == Purpose::Probe {
+        env.insert_setting(helio_feature_api::PinProbe);
+    }
     for prepare in registry.preparers() {
         prepare(env);
     }
