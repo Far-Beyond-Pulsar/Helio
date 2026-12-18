@@ -23,8 +23,13 @@ impl Feature for EditorMarkersFeature {
                  model and name tag) in the scene, over the final image, dimmed where the \
                  scene hides them. Editor only.",
                 |build| {
-                    let pass =
-                        EditorMarkersPass::new(build.env.device, build.env.queue, build.env.frame.surface_format);
+                    let frame = &build.env.frame;
+                    let pass = EditorMarkersPass::new(
+                        build.env.device,
+                        build.env.queue,
+                        frame.surface_format,
+                        [frame.width, frame.height],
+                    );
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },

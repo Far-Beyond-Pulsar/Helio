@@ -165,14 +165,18 @@ pub struct EditorMarkersPass {
     uploaded_params: GpuParams,
     /// Whether the shader encodes sRGB (the target stores colour as is).
     encode: bool,
+    /// The size of the final image the markers draw into.
+    output: [u32; 2],
 }
 
 impl EditorMarkersPass {
-    /// `target_format`: the format of `ctx.target`, the final image.
+    /// `target_format` and `output`: the format and size of `ctx.target`, the
+    /// final image.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
+        output: [u32; 2],
     ) -> Self {
         let shader = helio_core::shader::module(
             device,
@@ -292,6 +296,7 @@ impl EditorMarkersPass {
             eye: [0.0; 3],
             uploaded_params: GpuParams::default(),
             encode: !target_format.is_srgb(),
+            output,
         }
     }
 
@@ -327,7 +332,9 @@ impl RenderPass for EditorMarkersPass {
         });
         self.eye = [eye[0], eye[1], eye[2]];
         let params = GpuParams {
-            viewport: [ctx.width as f32, ctx.height as f32],
+            // The target's size: `ctx.width` is the render resolution, smaller
+            // than the final image when it is upscaled.
+            viewport: [self.output[0] as f32, self.output[1] as f32],
             encode: u32::from(self.encode),
             count: rows.len() as u32,
         };
@@ -435,7 +442,8 @@ impl RenderPass for EditorMarkersPass {
         Ok(())
     }
 
-    fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::RenderSize) {
+    fn on_resize(&mut self, _device: &wgpu::Device, size: helio_core::RenderSize) {
+        self.output = size.output;
         self.bind_group = None;
         self.bind_group_key = None;
     }
