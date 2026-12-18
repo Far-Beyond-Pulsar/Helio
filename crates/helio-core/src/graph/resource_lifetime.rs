@@ -99,9 +99,12 @@ impl RenderGraph {
         for w in &writes {
             let mut last_read = w.pass_index;
             // A pass can publish a pooled view under a logical name (water's
-            // output becomes pre_aa). Reusing that allocation before the
-            // logical consumers finish creates read/write aliasing on GPU.
-            let aliases = &builders[w.pass_index].published_aliases;
+            // output becomes pre_aa; a quiet pass publishes its input as its
+            // output). Reusing that allocation before the logical consumers
+            // finish creates read/write aliasing on GPU. Any pass may declare
+            // such a publication, and they chain (`pre_aa` as `fogged_hdr` as
+            // `ray_fogged_hdr`), so follow them to every name the view can have.
+            let names = published_names(&w.name, builders);
             for (j, builder) in builders.iter().enumerate() {
                 for d in builder.declarations() {
                     // Reading a `write_group` name (e.g. the G-buffer group) reads
@@ -110,11 +113,7 @@ impl RenderGraph {
                         *group == d.name && members.iter().any(|m| *m == w.name)
                     });
                     if d.access == crate::graph::ResourceAccess::Read
-                        && (d.name == w.name
-                            || reads_group
-                            || aliases.iter().any(|(allocation, published)| {
-                                *allocation == w.name && *published == d.name
-                            }))
+                        && (reads_group || names.iter().any(|name| *name == d.name))
                         && j > last_read
                     {
                         last_read = j;
@@ -340,9 +339,88 @@ impl RenderGraph {
     }
 }
 
+/// `allocation` and every name its view can be published under, through any
+/// chain of the passes' [`ResourceBuilder::publish_alias`] declarations.
+fn published_names<'a>(allocation: &'a str, builders: &[ResourceBuilder]) -> Vec<&'a str> {
+    let mut names = vec![allocation];
+    // `names` only grows and holds no name twice, so this ends.
+    let mut next = 0;
+    while next < names.len() {
+        let current = names[next];
+        for &(from, to) in builders.iter().flat_map(|b| &b.published_aliases) {
+            if from == current && !names.contains(&to) {
+                names.push(to);
+            }
+        }
+        next += 1;
+    }
+    names
+}
+
 #[cfg(test)]
 mod publication_alias_tests {
     use super::*;
+
+    #[test]
+    fn a_chain_of_publications_is_followed_to_every_name() {
+        let builder = |aliases: &[(&'static str, &'static str)]| {
+            let mut builder = ResourceBuilder::new();
+            for &(from, to) in aliases {
+                builder.publish_alias(from, to);
+            }
+            builder
+        };
+        // Declared out of order, by passes that write neither end, with a cycle.
+        let builders = [
+            builder(&[("fogged", "ray_fogged")]),
+            builder(&[("pre_aa", "fogged"), ("ray_fogged", "pre_aa")]),
+        ];
+        assert_eq!(published_names("pre_aa", &builders), ["pre_aa", "fogged", "ray_fogged"]);
+        assert_eq!(published_names("other", &builders), ["other"]);
+    }
+
+    /// Two quiet passes publish the lit image onward: it must stay allocated
+    /// until whatever reads the last name is done (the black viewport).
+    #[test]
+    #[ignore = "requires a GPU device"]
+    fn a_twice_published_view_is_not_reused_before_its_last_reader() {
+        pollster::block_on(async {
+            let instance = wgpu::Instance::new(crate::wgpu_instance_descriptor().with_env());
+            let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+            let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+            let device = std::sync::Arc::new(device);
+            let queue = std::sync::Arc::new(queue);
+            let mut graph = RenderGraph::new(&device, &queue);
+            let write = |builder: &mut ResourceBuilder, name| {
+                builder.write_color_raw(
+                    name,
+                    wgpu::TextureFormat::Rgba16Float,
+                    crate::graph::ResourceSize::MatchSurface,
+                );
+            };
+            let mut lit = ResourceBuilder::new();
+            write(&mut lit, "pre_aa");
+            let mut fog = ResourceBuilder::new();
+            fog.read("pre_aa");
+            write(&mut fog, "fogged");
+            fog.publish_alias("pre_aa", "fogged");
+            let mut ray = ResourceBuilder::new();
+            ray.read("fogged");
+            write(&mut ray, "ray_fogged");
+            ray.publish_alias("fogged", "ray_fogged");
+            let mut composite = ResourceBuilder::new();
+            composite.read("ray_fogged");
+            write(&mut composite, "composited");
+            graph.build_resource_lifetimes(&[lit, fog, ray, composite]);
+            assert_eq!(graph.resources["pre_aa"].last_read_pass, 3);
+            graph.assign_chain_aware_alias_groups();
+            assert_ne!(
+                graph.resources["pre_aa"].alias_group,
+                graph.resources["composited"].alias_group
+            );
+        });
+    }
+
     #[test]
     #[ignore = "requires a GPU device"]
     fn published_view_outlives_its_allocation_name() {

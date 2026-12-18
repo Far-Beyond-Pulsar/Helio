@@ -175,7 +175,9 @@ impl ResourceBuilder {
 
     /// Keep an allocation alive through consumers of another name under
     /// which this pass publishes its view. This declares lifetime only; the
-    /// pass still performs the registry publication itself.
+    /// pass still performs the registry publication itself. Every pass that
+    /// may publish its input as its output declares it, so a chain of them
+    /// keeps the first image alive.
     pub fn publish_alias(&mut self, allocation: &'static str, published: &'static str) {
         self.published_aliases.push((allocation, published));
     }
