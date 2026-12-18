@@ -104,7 +104,9 @@ pub struct Setting {
     pub applies: Applies,
 }
 
-/// Settings one owner reads.
+/// Settings one owner reads. Its [`Group::key`] is its identity: a group
+/// declared as a `const` (a contract crate keeps no statics) has no one
+/// address.
 #[derive(Debug)]
 pub struct Group {
     /// Stable id (a config namespace's owner).
@@ -215,7 +217,7 @@ pub struct Resolved {
 
 impl PartialEq for Resolved {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.group, other.group) && self.values == other.values
+        self.group.key == other.group.key && self.values == other.values
     }
 }
 
@@ -273,7 +275,7 @@ impl Resolved {
     /// Whether the values a rebuild reads are the same in both: if not, the
     /// host rebuilds the renderer for `self`.
     pub fn same_graph(&self, other: &Resolved) -> bool {
-        std::ptr::eq(self.group, other.group) && self.rebuild_changes(other).next().is_none()
+        self.group.key == other.group.key && self.rebuild_changes(other).next().is_none()
     }
 
     /// The keys of the settings that differ and rebuild the renderer
