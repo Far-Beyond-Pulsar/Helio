@@ -11201,6 +11201,32 @@ WGSL constant in the attribute).
   - `FoliageGBufferPass::UNWRITTEN_TARGET_INDICES = [5, 6]` vs `origin/main` `f7317d7`'s `surface_with_transmission` in `foliage_gbuffer.wgsl` (left untouched for foliage review).
   - Standalone Helio-workspace tests (`helio-core::shader::reflection`, `helio-frame-api::bsdf_gpu`, `helio-pass-light-tree::light_tree_gpu`) were not run standalone in `crates/renderer/helio` (different `SceneDB` rev `f9be685f` / workspace lockfile would trigger a separate cold build; their production code paths are exercised by the Pulsar workspace reflection/GPU test suites and all 24 `render_regress` cases).
 
+### As built: every light once (18 Dec)
+
+- **No footprint-averaged incidence.** Step 7's `ln(1 + r^2/d^2) / r^2` over a
+  disk as wide as the ray's footprint is removed: a sampled light is read at
+  its point whatever `LightQuery::width` is. The rule did not conserve energy
+  (the disk's mean of the inverse square, times the cosine and visibility of
+  its centre, is not the disk's mean irradiance), read the cathedral's
+  indirect diffuse at 0.70-0.71 of the reference (footprints of 2-6 m, lights
+  0.45-1 m from surfaces) and biased the path tracer past its first bounce,
+  which passes its cone's width in the same field. Step 7's gate and the
+  "footprint-averaged local light incidence" entry above are superseded.
+  Fireflies near a light are an estimator's concern; not yet measured
+  without the rule.
+- **Empty light rows are not infinite lights.** A zeroed row reads as a
+  directional light; only a lit one is recorded `LIGHT_RECORD_INFINITE`.
+  Before, thousands of empty rows filled the infinite budget's candidates,
+  the sun went unflagged and was lit by both the resampled path and its
+  channel.
+- **`DIRECTIONAL_VISIBILITY` composes.** `DirectInfinitePack` multiplies the
+  term an earlier producer published for the same direction (the impostor
+  casters' traced shadows).
+- **Without the denoised direct path** (the closed-form setting, traced sun
+  rays) the deferred pass adds the listed infinite lights, each times its
+  visibility, in a second additive draw (`fs_infinite`); `fs_main` has no
+  sampled-texture slot left for the channel and skips the listed lights.
+
 ## 9. Ambient occlusion: the screen-space term of the indirect light (merged from main)
 
 The indirect diffuse (GI probes, a per-pixel gather, a bake) resolves occlusion
