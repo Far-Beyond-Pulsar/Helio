@@ -65,9 +65,9 @@ const BOUND_RADIUS: f32 = 1.3;
 
 // The view plane, in local units: a 16:9 rectangle this far in front of the
 // head (about 1 m wide at 1.2 m in the world at the default scale).
-const PLANE_DIST: f32 = 1.9;
-const PLANE_HX: f32 = 1.1;
-const PLANE_HY: f32 = 0.61875;
+const PLANE_DIST: f32 = 3.4;
+const PLANE_HX: f32 = 1.5;
+const PLANE_HY: f32 = 0.84375;
 const PLANE_BORDER_PX: f32 = 2.0;
 
 // The laser: its length in local units (about 7 m at the default scale) and
