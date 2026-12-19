@@ -149,9 +149,9 @@ fn test_draw(q: LightQuery, light: u32) -> LightDraw {
         let d = length(to_light);
         let x = d / test_scene.range.x;
         let point = test_scene.point.w * max(0.0, 1.0 - x * x * x * x) / (d * d);
-        return LightDraw(vec3<f32>(point), d, to_light / d, 0.0, 0u);
+        return LightDraw(vec3<f32>(point), d, to_light / d, 0.0, 0u, false);
     }
-    return LightDraw(vec3<f32>(test_scene.sun.w), LIGHT_SAMPLE_FAR, test_scene.sun.xyz, 0.0, 0u);
+    return LightDraw(vec3<f32>(test_scene.sun.w), LIGHT_SAMPLE_FAR, test_scene.sun.xyz, 0.0, 0u, false);
 }
 
 fn test_at(q: LightQuery, light: u32, point: u32) -> LightDraw {

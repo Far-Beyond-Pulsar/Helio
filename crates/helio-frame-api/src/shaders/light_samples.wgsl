@@ -250,10 +250,13 @@ struct LightDraw {
     dir: vec3<f32>,
     density: f32,
     point: u32,
+    // Nothing between shadows this light (its author turned shadows off): the
+    // consumer's visibility is one, and it traces no ray for it.
+    unshadowed: bool,
 }
 
 fn light_draw_none() -> LightDraw {
-    return LightDraw(vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, 0u);
+    return LightDraw(vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, 0u, false);
 }
 
 // A density question (`LightPdfQuery`): the point a ray left (frame space,

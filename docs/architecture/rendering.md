@@ -1910,6 +1910,24 @@ Every comparison here is to be rerun at integration with
 - The reference restarts on SceneDB content and the camera; state outside
   SceneDB (a voxel edit, a GI setting) does not restart it.
 
+#### A light that casts no shadow
+
+`GpuLight::ray_traced_shadows` is the one answer to whether rays toward a
+light are traced: traced unless the author turned shadows off or disabled
+both caster kinds, whether or not the light has a shadow map (the WGSL is
+`light_traces_shadows`, and the shadow admission writes the same default
+into rows with no authored intent). A sampler says it in
+`LightDraw.unshadowed`; a consumer then traces no ray and takes visibility
+one (the direct and infinite-direct passes; the sun rays read
+`light_traces_shadows` themselves). Open: the GI paths that shade the
+`LightSample` batch still trace toward a light whose shadows are off.
+
+#### An object that is mirrored while placed
+
+Object batches are grouped by winding. A placement-only gather flags rows
+whose mirroring changed (`object_transform_mirrors`); the flag is read back
+without blocking and the next frame regroups (`WindingWatch`).
+
 #### Integration
 
 The steps merged (Helio 299854c5 and the plugins' `render/r2-hit-surfaces`),
