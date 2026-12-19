@@ -29,6 +29,8 @@ only point to it, so change the skill rather than copying rules here.
 |---|---|
 | `docs/architecture/layered-rewrite.md` | Layers, rules, buffer contracts, extension points, and why this shape |
 | `docs/architecture/plugin-migration.md` | Every object kind is a plugin; what Helio is; the plugin table; "As built" notes per phase |
+| `docs/architecture/rendering.md` | The rendering roadmap (phases r1 onward): ray streams, surfaces at hits, the denoiser and radiance cache, direct light; "As built" per phase |
+| `docs/architecture/fluids.md` | The fluid system (water, air, clouds, smoke): one conserved state in two tiers, substances, columns/cells/graph, the gameplay components, presenters, phases f0 onward |
 | `architecture/layers.toml` | The layer gate (`just arch`); `architecture/layer-violations.txt` only shrinks |
 
 ## Key commands
