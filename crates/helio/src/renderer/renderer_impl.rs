@@ -389,6 +389,18 @@ impl Renderer {
         self.pending_rebuild = true;
     }
 
+    /// Takes `config`, a host's changed settings, and rebuilds the graph from it
+    /// as [`Self::request_graph_rebuild`] does: off the frame thread with
+    /// [`Self::set_blocking_builds`] off, the graph that renders drawing on
+    /// until the new one is ready, its passes' persistent state carried over.
+    /// The renderer keeps what has its own setter: output size and format,
+    /// render scale, temporal preset, debug mode and XR.
+    pub fn reconfigure(&mut self, config: RendererConfig) {
+        self.render_mode = config.render_mode;
+        self.graph_config = config;
+        self.request_graph_rebuild();
+    }
+
     /// Overrides the graph-derived per-frame camera-jitter setting.
     ///
     /// Graphs containing a temporal reconstruction pass enable jitter
@@ -723,7 +735,7 @@ impl Renderer {
     /// Whether a pass needs more frames to finish what it shows: a host
     /// that renders on demand keeps rendering while this holds.
     pub fn needs_frame(&self) -> bool {
-        self.graph.needs_frame() || self.pipeline_build.is_some()
+        self.graph.needs_frame() || self.pending_rebuild || self.pipeline_build.is_some()
     }
 
     /// The passes' diagnostics lines, for a host's log.

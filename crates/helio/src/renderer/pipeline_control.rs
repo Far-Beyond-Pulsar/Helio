@@ -185,11 +185,11 @@ impl Renderer {
     }
 
     /// Whether a pipeline change is on its way: asked for and not yet started
-    /// ([`set_pipeline`](Self::set_pipeline), taken at the next frame boundary)
-    /// or building. A host that reports the outcome of a change waits for this
+    /// ([`set_pipeline`](Self::set_pipeline) or a rebuild, taken at the next
+    /// frame boundary) or building. A host that reports the outcome of a change waits for this
     /// to be `false`, then reads [`pipeline_status`](Self::pipeline_status).
     pub fn pipeline_change_pending(&self) -> bool {
-        self.pending_pipeline.is_some() || self.pipeline_build.is_some()
+        self.pending_pipeline.is_some() || self.pending_rebuild || self.pipeline_build.is_some()
     }
 
     /// The id of the pipeline the renderer was last given, whether it built or

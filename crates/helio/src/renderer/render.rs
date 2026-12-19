@@ -360,11 +360,9 @@ impl Renderer {
         self.graph
             .profiler_mut()
             .end_gpu_pass(&mut clear_encoder, "__renderer_target_clear");
-        {
-            helio_core::cpu_scope!("Helio: queue.submit (target clear)");
-            self.queue.submit(std::iter::once(clear_encoder.finish()));
-        }
-        self.stats.submitted();
+        // It goes out in the graph's first submission.
+        self.graph.submit_with_next_frame(clear_encoder.finish());
+        let mut derived = false;
 
         let _graph_start = Instant::now();
         let scene_input = {
@@ -382,19 +380,31 @@ impl Renderer {
             // screen reads none.
             if self.pipeline_status.is_ready() {
                 helio_core::cpu_scope!("Helio: scene derivations");
-                scene_input.run_derivations(&mut self.scene_derivations);
+                if let Some(work) = scene_input.run_derivations(&mut self.scene_derivations) {
+                    self.graph.submit_with_next_frame(work);
+                    derived = true;
+                }
             }
             scene_input
         };
-        {
+        // A host that keeps drawing while pipelines build does so while view
+        // graphs build too.
+        self.graph.set_blocking_view_builds(self.blocking_builds);
+        let executed = {
             helio_core::cpu_scope!("Helio: RenderGraph execute");
-            self.last_submission = Some(self.graph.execute_with_registry(
-                &scene_input,
-                target,
-                depth,
-                &mut resource_registry,
-            )?);
+            self.graph
+                .execute_with_registry(&scene_input, target, depth, &mut resource_registry)
+        };
+        // A frame that failed before submitting still owes the host's work;
+        // then what waits on it having been submitted.
+        self.graph.submit_host_work(&self.queue);
+        self.stats.submitted();
+        if derived {
+            for derivation in &mut self.scene_derivations {
+                derivation.after_submit();
+            }
         }
+        self.last_submission = Some(executed?);
         drop(resource_registry);
         self.graph_time_ms = _graph_start.elapsed().as_secs_f64() as f32 * 1000.0;
 

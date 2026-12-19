@@ -450,8 +450,9 @@ pub trait RenderPass: AsAny + MaybeSend + MaybeSync {
 
     /// Whether the pass renders secondary views this frame
     /// ([`Self::render_views`]). Asked after `prepare`; when it is `true`
-    /// the graph submits everything recorded before the pass, then calls
-    /// `render_views`, then the pass's `execute`. See [`crate::view`].
+    /// the graph calls `render_views`, then the pass's `execute`, and
+    /// submits what was recorded before a view only when one renders. See
+    /// [`crate::view`].
     fn renders_views(&self) -> bool {
         false
     }
