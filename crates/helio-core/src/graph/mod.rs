@@ -10,6 +10,7 @@ mod routing;
 mod scheduling;
 mod stepping;
 mod swap;
+mod transient_pool;
 
 pub use attachments::{
     attachment_format, resolve_attachment_view, AttachmentSlot, ColorAttachmentIntent,
@@ -34,3 +35,4 @@ pub use swap::{
     align_pass_sequences, plan_selective_swap, type_in_crate, type_name_of, PassIdentity, SwapPlan,
     SwapPolicy,
 };
+pub use transient_pool::{TransientBufferDesc, TransientBufferPool};

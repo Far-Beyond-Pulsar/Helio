@@ -4,6 +4,9 @@
 
 // Blocker distance meaning "unoccluded" (past f16::MAX).
 const DENOISE_VISIBILITY_MISS: f32 = 65504.0;
+// Conservative finite blocker distance when a far-field occluder blocks a ray
+// without reporting an exact hit distance (never map to `DENOISE_VISIBILITY_MISS`).
+const DENOISE_VISIBILITY_FAR: f32 = 256.0;
 
 // Filtered visibility ratio `S / U` in [0, 1] (`1.0` when `U <= 0`).
 fn denoise_visibility_ratio(out0: vec4<f32>) -> f32 {

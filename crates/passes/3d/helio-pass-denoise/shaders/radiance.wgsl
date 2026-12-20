@@ -238,6 +238,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     var confidence = 0.0;
     var count = 0u;
     var hit = 0.0;
+    var hit_weights = 0.0;
     let lobe_estimate = (params.flags & 4u) != 0u;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
@@ -279,7 +280,12 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             if w <= 0.0 { continue; }
             sum += sample.rgb * w;
             square += sample.rgb * sample.rgb * w;
-            hit += min(sample.w, MISS) * w;
+            // Only accumulate finite hit distances so DIRECT_NO_HIT / MISS
+            // never corrupts virtual-point reprojection with 65.5 km sky distance.
+            if sample.w > 0.0 && sample.w < 0.99 * MISS {
+                hit += sample.w * w;
+                hit_weights += w;
+            }
             weights += w;
             confidence += w * select(1.0, saturate(s1.w), (params.flags & 1u) != 0u);
             count += 1u;
@@ -287,7 +293,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let fresh = weights > 1e-3;
     let current = sum / max(weights, 1e-6);
-    let current_hit = hit / max(weights, 1e-6);
+    let current_hit = select(MISS, hit / max(hit_weights, 1e-6), hit_weights > 1e-6);
 
     var previous = Previous(vec4<f32>(0.0), 0.0, 0.0, 0.0);
     if (params.flags & 2u) != 0u {
@@ -295,7 +301,11 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         var image = Previous(vec4<f32>(0.0), 0.0, 0.0, 0.0);
         let smooth_share = 1.0 - smoothstep(0.2, 0.5, g.roughness);
         let reflected_at = select(surface.hit, current_hit, fresh);
-        if smooth_share > 0.0 && reflected_at > 0.0 && reprojection.info.x != 0u {
+        // Never feed MISS / DIRECT_NO_HIT (65504.0) into virtual-point
+        // reprojection; fall back to surface-motion reprojection on unlit or
+        // shadowed pixels.
+        let has_finite_hit = reflected_at > 0.0 && reflected_at < 0.99 * MISS;
+        if smooth_share > 0.0 && has_finite_hit && reprojection.info.x != 0u {
             // The reflected image: the hit's distance further along the
             // view ray.
             let virtual_point = g.x * (1.0 + reflected_at / max(length(g.x), 1e-4));
@@ -366,7 +376,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     // The lobe's width on screen: its spread over the hit's distance, seen
     // at the reflected image's.
-    let hit = min(max(b.x, 0.0), 1.0e4);
+    let hit = select(0.0, b.x, b.x > 0.0 && b.x < 0.99 * MISS);
     let alpha = g.roughness * g.roughness;
     var radius = hit * alpha / (params.pixel_scale * (g.depth + hit) + 1e-6);
     // Short histories reach further, in proportion to how rough the lobe is.
@@ -375,27 +385,50 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     // A pixel with no light yet takes its neighbours'.
     if a.w <= 0.0 { radius = MAX_STEP; }
     radius = min(radius, 2.0 * MAX_STEP);
-    // The first iteration steps half as far as the second.
-    let step = i32(round(radius * select(0.5, 0.25, iteration.x == 0u)));
-    if step < 1 {
+    // Roughness-aware anisotropic screen step (NRD ReBLUR pattern): at grazing
+    // angles on flat floors, vertical view-depth foreshortens faster than
+    // horizontal, so scale the screen step axis by foreshortening to keep the
+    // filter isotropic in world space and prevent horizontal streaks.
+    let view_dir = -normalize(g.x);
+    let cos_v = saturate(abs(dot(g.nv, view_dir)));
+    let step_scale = select(0.5, 0.25, iteration.x == 0u);
+    let base_step = radius * step_scale;
+    // Project normal foreshortening per screen axis: avoid stretching strictly
+    // horizontally when the surface is nearly edge-on vertically.
+    let aniso_x = mix(max(abs(g.nv.x), 0.35), 1.0, cos_v);
+    let aniso_y = mix(max(abs(g.nv.y), 0.35), 1.0, cos_v);
+    let step_xy = vec2<i32>(
+        i32(round(base_step * min(aniso_y / max(aniso_x, 0.35), 1.0))),
+        i32(round(base_step * min(aniso_x / max(aniso_y, 0.35), 1.0))),
+    );
+    if max(step_xy.x, step_xy.y) < 1 {
         textureStore(out_a, p, a);
         textureStore(out_b, p, b);
         return;
     }
     let own = select(0.0, 1.0, a.w > 0.0);
+    let center_luma = dot(a.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     var sum = a.rgb * own;
     var lengths = max(a.w, 0.0) * own;
     var weights = own;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             if x == 0 && y == 0 { continue; }
-            let q = p + vec2<i32>(x, y) * step;
+            let q = p + vec2<i32>(x * max(step_xy.x, 1), y * max(step_xy.y, 1));
             if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.size)) { continue; }
             let other = textureLoad(in_a, q, 0);
             if other.w <= 0.0 { continue; }
             let there = guide(q);
             if there.sky { continue; }
             let other_hit = textureLoad(in_b, q, 0).x;
+            let other_luma = dot(other.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            // Suppress extreme isolated specular micro-speckles from smearing
+            // across dark grazing floors (symmetric gate).
+            let hi_l = max(other_luma, center_luma);
+            let lo_l = min(other_luma, center_luma);
+            if a.w > 0.0 && hi_l > 64.0 * max(lo_l, 1e-3) && hi_l > 0.5 {
+                continue;
+            }
             // 1/2 a step of the B-spline a ring.
             let ring = (2.0 - f32(abs(x))) * (2.0 - f32(abs(y))) / 4.0;
             let w = ring * surface_stops_weight(g.x, g.nv, there.x, there.nv, footprint(g))

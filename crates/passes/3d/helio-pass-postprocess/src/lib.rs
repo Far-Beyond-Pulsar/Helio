@@ -27,7 +27,9 @@ use bytemuck;
 use helio_core::graph::ResourceBuilder;
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 
+mod agx_lut;
 pub mod gpu_types;
+pub use agx_lut::{agx_lut_f16, create_agx_lut_texture, AGX_LUT_HEIGHT, AGX_LUT_WIDTH};
 pub use gpu_types::*;
 
 mod lut_builder;
@@ -343,6 +345,8 @@ pub struct PostProcessPass {
     fallback_velocity_view: wgpu::TextureView,
     /// 1x1x1 identity LUT bound at b19 when no LUT is loaded.
     fallback_lut_view: wgpu::TextureView,
+    /// Baked 1024x2 R16Float AgX contrast LUT bound at b27.
+    agx_lut_view: wgpu::TextureView,
     /// The grading LUT ([`ColorGradingLut`]); identity without.
     color_grading_lut: Option<wgpu::TextureView>,
     custom_params_buf: wgpu::Buffer,
@@ -393,7 +397,10 @@ fn uber_pipelines(
                     compilation_options: wgpu::PipelineCompilationOptions {
                         constants: &[
                             ("DEBUG_VIEW", f64::from(u8::from(debug_view))),
-                            ("MOTION_BLUR_MAX_SAMPLES", f64::from(motion_blur.max_samples)),
+                            (
+                                "MOTION_BLUR_MAX_SAMPLES",
+                                f64::from(motion_blur.max_samples),
+                            ),
                         ],
                         ..Default::default()
                     },
@@ -716,6 +723,8 @@ impl PostProcessPass {
                     },
                     count: None,
                 },
+                // Baked AgX base / punchy contrast LUT (1024x2 R16Float).
+                sampled_tex_entry(27, fv, false),
             ],
         });
 
@@ -1025,6 +1034,9 @@ impl PostProcessPass {
             ..Default::default()
         });
 
+        let agx_lut_texture = agx_lut::create_agx_lut_texture(device, queue);
+        let agx_lut_view = agx_lut_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
         let custom_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("PostProcess Custom Params"),
             size: 64 * 16,
@@ -1094,6 +1106,7 @@ impl PostProcessPass {
             fallback_glare_view,
             fallback_velocity_view,
             fallback_lut_view,
+            agx_lut_view,
             color_grading_lut: None,
             custom_params_buf,
             custom_params: Vec::new(),
@@ -1499,6 +1512,10 @@ impl PostProcessPass {
                 wgpu::BindGroupEntry {
                     binding: 25,
                     resource: wgpu::BindingResource::TextureView(&self.local_exposure.sampled_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 27,
+                    resource: wgpu::BindingResource::TextureView(&self.agx_lut_view),
                 },
             ],
         }));

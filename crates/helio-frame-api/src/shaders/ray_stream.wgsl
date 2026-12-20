@@ -222,11 +222,17 @@ fn scene_occlusion_far_answered(row: SceneHit) -> bool {
     return (row.b & SCENE_OCCLUSION_FAR) != 0u;
 }
 
-// Occlusion row `row` once a far field let `through` pass, marked answered.
-fn scene_occlusion_far(row: SceneHit, through: vec3<f32>) -> SceneHit {
-    var out = scene_occlusion(row, through);
+// Occlusion row `row` once a far field let `through` pass at conservative
+// blocker distance `distance` (0 or less when unoccluded), marked answered.
+fn scene_occlusion_far_at(row: SceneHit, through: vec3<f32>, distance: f32) -> SceneHit {
+    var out = scene_occlusion_at(row, through, distance);
     out.b |= SCENE_OCCLUSION_FAR;
     return out;
+}
+
+// Occlusion row `row` once a far field let `through` pass, marked answered.
+fn scene_occlusion_far(row: SceneHit, through: vec3<f32>) -> SceneHit {
+    return scene_occlusion_far_at(row, through, 1.0);
 }
 
 // The origin word of the surface at nearest hit `hit` (its tracer and

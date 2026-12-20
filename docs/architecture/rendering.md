@@ -11335,3 +11335,77 @@ display-space range of cell luminance (p90/p10, EV +4) 6.5 / 5.3 -> 7.7 / 6.4 st
 Left: the project's `gi.quality = probes` leaves the deepest places 2-5x bright (probe leakage), `pixels_16` (the
 plugin default) is within 1.2-2.7x for +1.2 ms; the default post local exposure (shadow contrast 0.7) lifts
 shadows and costs about 2 stops of range (0.5: 3.3 stops).
+
+
+## As built (r6 post-merge regression fixes)
+
+Post-merge regression audit and Tier 1-3 fixes across Helio, Lights, Voxel,
+Foliage, and Fog (branch `render/r6-fixes`):
+
+- **AgX Punchy LUT GPU texture (`helio-pass-postprocess`):** replaced dynamic
+  `const array<f32, 129>` indexing (`agx_lut_at`) with a hardware-filtered
+  `1024x2` `R16Float` texture (`agx_lut.rs`, 4 KiB). `PostProcess` dropped from
+  `13.073 ms` to `0.2765-0.2898 ms` at 720p (45-47x faster) and
+  `0.4198-0.4229 ms` at 1080p, preserving AgX Punchy output
+  (`lum_ratio = 1.000-1.006`).
+- **Non-RT gating (`lights/feature/direct`):** gated `DirectPass` and
+  `DirectInfinite` on `ray_queries_supported(env)` so devices without ray
+  queries use the native shadow atlas and Z-binned analytic lighting instead of
+  software-marched ReSTIR DI. `gi_outdoor_no_rq` improved `39.907 -> 9.037 ms`
+  (4.4x faster) and `temporal_sd 0.00141 -> 0.00012` (11.7x lower).
+- **VRAM gating, lazy allocation, and transient pooling:**
+  - `DirectInfinitePass` allocates strictly for live directional light slots
+    (never defaulting `read_suns == None` to `budget = 4`) and gates
+    `direct_vis_k` denoisers per active slot (`lights_many_sun` runs 1
+    visibility denoiser instead of 4; `sun_penumbra` runs `31 scheduled / 109
+    dormant` with no `DirectPass`).
+  - `LightRecordsPass` publishes live `(local, directional)` counts in
+    `LiveLightCounts` (`need_readback` prevents dropped toggles); sun-only
+    scenes skip `DirectPass`, `direct_diffuse`, and `direct_specular` while
+    `DeferredLight` falls back to 1x1 black textures.
+  - `DenoisePass` and `RadianceDenoisePass` allocate per-view targets lazily
+    and evict idle views after `IDLE_VIEW_FRAMES = 60` (keeping separate
+    `begin_compute_pass` scopes per dependent stage for wgpu UAV/state
+    barriers).
+  - `TransientBufferPool` (`helio-core::graph`) aliases disjoint intra-frame
+    buffers in `DirectPass` and `DirectInfinitePass`.
+  - `DirectPass` trims `@group(0)` bindings per stage to 2-7 live storage
+    buffers.
+  - `RayFogFeature` uses TLAS + `SUN_OCCLUSION_*` on the ray tier (dropping
+    the 160 MiB `ShadowAtlasDemand`; `ray_fog_canopy_shafts` `28.192 ->
+    21.077 ms`, `scatter_max = 0.45996`, `nonfinite = 0`) and unifies
+    `ShadowAtlasDemand` checks in `lights/feature/shadows`.
+- **Voxel contour stripes, trunk bands, and far blocker distance
+  (`voxel/feature`):** restored receiver slope normal + `0.5 * cell` lift into
+  `sun_occlusion_read_level`, picked the closest exposed/solid face in
+  `on_solid_face`, resolved owner chunk keys + `2e-3 * axis_m` face exit in
+  `stream_enter`, preserved `max(base_start, skip_along)` in `steps_face`,
+  raised `sky_visibility` lift from `0.01 * cell` to `max(0.05 * cell,
+  scene_surface_offset(...))`, and emitted finite conservative blocker
+  distances via `scene_occlusion_far_at` / `DENOISE_VISIBILITY_FAR = 256.0`.
+- **Direct lighting, denoiser stability, foliage, and macOS BVHs:**
+  - Decoupled temporal confidence from single-sample occlusion flicker, raised
+    `M` cap `8 -> 20` with an 8x8 workgroup boiling filter, derived geometric
+    face normals from `gbuf_depth` for sun ray offsets, switched sun disc
+    sampling to STBN (`frame_sample2`), matched `bsdf_albedo_dir` demod/remod
+    and restored local `Lo_sheen`/`Lo_coat`.
+  - Scoped `irradiance.wgsl` `1.5 * side` `record_radius` floor to young pixels
+    (`< 4` frames) while keeping `d0.w = min(distance, here.width)` so sharp
+    lamp cutoffs stay crisp (`lights_many_1k` `11.863 -> 6.395 ms`,
+    `lum_ratio = 1.005`, `lit_pt.ratio = 0.60765`).
+  - Kept `DirectSettings::infinite_block = 1` default (`"4"`/`"16"` selectable)
+    for thin-leaf canopy stability (`voxel_craft_pose0` `speckle_px = 1.571`,
+    `pose12` `4.857`, down from `6.500`).
+  - Added symmetric outlier firefly stop and finite-hit virtual-point fallback
+    plus grazing-anisotropic filtering in `radiance.wgsl` (`s0.w = 0.0` for
+    unlit surfaces, `-1.0` for sky).
+  - Re-enabled foliage G-buffer targets `[5, 6]` (`UNWRITTEN_TARGET_INDICES =
+    []`) so two-sided flags and leaf transmission reach deferred lighting.
+  - Scoped `StaticBuild::FastBuild` in `helio-core/src/acceleration.rs` to
+    macOS 15.7.x on Apple M4 instead of all macOS.
+- **Verified deltas:** `emitter_box` `24.633 -> 10.784 ms` (-56.2%, all pass);
+  `gi_outdoor_default` `16.646 -> 10.422 ms` (-37.4%); `lights_many_50k`
+  `23.708 -> 22.194 ms` (`speckle_px 1.143 -> 0.286`); `lights_many_sun`
+  `lit_pt.ratio = 0.98742`, `lum_ratio = 1.000`, `speckle_px = 0`;
+  `sun_penumbra` `lit_pt.ratio = 0.49604`, `mre 0.51916 -> 0.51250`,
+  `lum_ratio = 1.000`.

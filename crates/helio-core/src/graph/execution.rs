@@ -1,6 +1,6 @@
 use crate::graph::executor::{format_bpp, format_name};
 use crate::graph::resource::GraphTexturePool;
-use crate::graph::PipelineFormatCache;
+use crate::graph::{PipelineFormatCache, TransientBufferPool};
 use crate::{
     PassContext, PrepareContext, Profiler, RenderFrameStorage, RenderPass, Result, SceneInput,
 };
@@ -8,9 +8,9 @@ use std::any::TypeId;
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
-use super::stepping;
 use super::resource_lifetime::ResourceLifetime;
 use super::scheduling::{compute_parallel_layers, CachedPass, PrePassAction};
+use super::stepping;
 use super::{DebugPassInfo, DebugResourceInfo, FrameDebugData};
 
 /// Per-frame vectors reused across successful frames. They are drained before
@@ -230,6 +230,7 @@ pub struct RenderGraph {
     pass_index_map: HashMap<TypeId, usize>,
     profiler: Profiler,
     pub(crate) pool: GraphTexturePool,
+    pub(crate) transient_buffers: TransientBufferPool,
     /// Dynamic-rendering pipeline cache shared by every pass's `PassContext`
     /// this frame, keyed by runtime attachment formats. See
     /// [`PipelineFormatCache`] for why a `RefCell` here doesn't violate the
@@ -447,6 +448,7 @@ impl RenderGraph {
             pass_index_map: HashMap::new(),
             profiler: Profiler::new(device, queue),
             pool: GraphTexturePool::new(),
+            transient_buffers: TransientBufferPool::new(),
             pipeline_cache: PipelineFormatCache::with_device(device),
             reflected_pipelines: Vec::new(),
             resources: HashMap::new(),
@@ -868,8 +870,8 @@ impl RenderGraph {
             .or_insert(self.passes.len());
         // The owner the pass is built under (its node's, `crate::vram`), or the
         // renderer's when it is added outside any.
-        let owner = crate::vram::current()
-            .map_or(crate::vram::HELIO, |owner| crate::vram::intern(&owner));
+        let owner =
+            crate::vram::current().map_or(crate::vram::HELIO, |owner| crate::vram::intern(&owner));
         self.pass_owners.insert(pass_key(&*pass), owner);
         self.passes.push(pass);
         self.member_slots.push(self.next_slot);
@@ -1821,6 +1823,7 @@ impl RenderGraph {
         #[cfg(not(target_arch = "wasm32"))]
         profiling::profile_scope!("RenderGraph::execute_with_registry");
         self.frame_storage.reset();
+        self.transient_buffers.begin_frame();
         assert!(
             self.locked,
             "RenderGraph::execute() requires lock() to be called first"
@@ -2099,7 +2102,8 @@ impl RenderGraph {
                     let _prepare_scope = profiling::is_profiling_enabled().then(|| {
                         profiling::ProfileScope::new(format!("{}::prepare", $pass.name()))
                     });
-                    let _vram_owner = crate::vram::root_scope(pass_owner(&self.pass_owners, &**$pass));
+                    let _vram_owner =
+                        crate::vram::root_scope(pass_owner(&self.pass_owners, &**$pass));
                     $pass.prepare(&prepare_ctx)?;
                 }
 
@@ -2193,6 +2197,7 @@ impl RenderGraph {
                             registry: &*registry,
                             owns_device: self.owns_device,
                             resource_pool: &self.pool,
+                            transient_buffers: &self.transient_buffers,
                             subpass_index: 0,
                             subpass_count: 0,
                             active_render_pass: None,
@@ -2211,7 +2216,8 @@ impl RenderGraph {
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         profiling::profile_scope!(pass.name());
-                        let _vram_owner = crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
+                        let _vram_owner =
+                            crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
                         pass.execute(&mut ctx)?;
                     }
 
@@ -2220,8 +2226,9 @@ impl RenderGraph {
                     {
                         // Named: a pass's publish is outside its execute scope and was the frame's unnamed time.
                         #[cfg(not(target_arch = "wasm32"))]
-                        let _publish_scope = profiling::is_profiling_enabled()
-                            .then(|| profiling::ProfileScope::new(format!("{}::publish", pass.name())));
+                        let _publish_scope = profiling::is_profiling_enabled().then(|| {
+                            profiling::ProfileScope::new(format!("{}::publish", pass.name()))
+                        });
                         pass.publish(registry);
                     }
                     let recorded = execute_start.elapsed();
@@ -2381,6 +2388,7 @@ impl RenderGraph {
                             registry: &*registry,
                             owns_device: self.owns_device,
                             resource_pool: &self.pool,
+                            transient_buffers: &self.transient_buffers,
                             subpass_index: c.subpass_index,
                             subpass_count: c.subpass_count,
                             active_render_pass: chain_rp
@@ -2401,7 +2409,8 @@ impl RenderGraph {
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         profiling::profile_scope!(pass.name());
-                        let _vram_owner = crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
+                        let _vram_owner =
+                            crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
                         pass.execute(&mut ctx)?;
 
                         if pass_index + 1 >= c.chain_range.end {
@@ -2461,6 +2470,7 @@ impl RenderGraph {
                                 registry: &*registry,
                                 owns_device: self.owns_device,
                                 resource_pool: &self.pool,
+                                transient_buffers: &self.transient_buffers,
                                 subpass_index: 0,
                                 subpass_count: 0,
                                 active_render_pass: Some(&mut rp as *mut _ as *mut _),
@@ -2474,12 +2484,15 @@ impl RenderGraph {
                             };
                             {
                                 #[cfg(not(target_arch = "wasm32"))]
-                                profiling::profile_scope!("RenderGraph: apply reflected bind groups");
+                                profiling::profile_scope!(
+                                    "RenderGraph: apply reflected bind groups"
+                                );
                                 ctx.apply_reflected_bind_groups();
                             }
                             #[cfg(not(target_arch = "wasm32"))]
                             profiling::profile_scope!(pass.name());
-                            let _vram_owner = crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
+                            let _vram_owner =
+                                crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
                             pass.execute(&mut ctx)?;
                         }
                     }
@@ -2525,6 +2538,7 @@ impl RenderGraph {
                         registry: &*registry,
                         owns_device: self.owns_device,
                         resource_pool: &self.pool,
+                        transient_buffers: &self.transient_buffers,
                         subpass_index: 0,
                         subpass_count: 0,
                         active_render_pass: None,
@@ -2543,7 +2557,8 @@ impl RenderGraph {
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     profiling::profile_scope!(pass.name());
-                    let _vram_owner = crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
+                    let _vram_owner =
+                        crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
                     pass.execute(&mut ctx)?;
                 }
 
@@ -2558,17 +2573,13 @@ impl RenderGraph {
                 }
 
                 {
-
                     // Named: a pass's publish is outside its execute scope and was the frame's unnamed time.
 
                     #[cfg(not(target_arch = "wasm32"))]
-
                     let _publish_scope = profiling::is_profiling_enabled()
-
                         .then(|| profiling::ProfileScope::new(format!("{}::publish", pass.name())));
 
                     pass.publish(registry);
-
                 }
                 let recorded = execute_start.elapsed();
                 segment_recording += recorded;
@@ -2662,7 +2673,11 @@ impl RenderGraph {
                 let labels = std::iter::repeat_n("host work".to_owned(), host_buffers)
                     .chain(uploads_recorded.then(|| "graph uploads".to_owned()))
                     .chain(stepping::stream_labels(segments, "compute", "end of frame"))
-                    .chain(stepping::stream_labels(segments, "graphics", "end of frame"))
+                    .chain(stepping::stream_labels(
+                        segments,
+                        "graphics",
+                        "end of frame",
+                    ))
                     .collect();
                 stepping.wait_for_earlier_work(scene.device());
                 let index = stepping.submit(
