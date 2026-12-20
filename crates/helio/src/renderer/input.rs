@@ -77,19 +77,27 @@ impl<'a> SceneInputAdapter<'a> {
     }
 
     /// Run the renderer's scene derivations, publishing their outputs into
-    /// this frame's scene buffers. Returns their work, to be submitted ahead
-    /// of the graph; each derivation's `after_submit` is due after that.
+    /// this frame's scene buffers, and submit their work at once.
+    ///
+    /// Not held back for the graph's submission: a pass may read these buffers
+    /// with a submit of its own in `prepare` (`SceneRowLiveness`), and would
+    /// read them unwritten, take the scene for empty and never look again.
     pub(crate) fn run_derivations(
         &mut self,
         derivations: &mut [Box<dyn helio_core::SceneDerivation>],
-    ) -> Option<wgpu::CommandBuffer> {
-        helio_core::run_scene_derivations(
+    ) {
+        if let Some(commands) = helio_core::run_scene_derivations(
             derivations,
             &self.device,
             &self.queue,
             &mut self.buffers,
             self.world_origin,
-        )
+        ) {
+            self.queue.submit(std::iter::once(commands));
+            for derivation in derivations {
+                derivation.after_submit();
+            }
+        }
     }
 }
 

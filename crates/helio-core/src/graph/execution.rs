@@ -46,13 +46,13 @@ const FINISH_BREAKDOWN_ENV: &str = "HELIO_FINISH_BREAKDOWN";
 
 /// Recording time (summed pass `execute` spans) after which the graphics
 /// encoder is cut into a new segment. wgpu's `finish` costs several times
-/// what recording the same commands did, so this yields segments of roughly
-/// half a millisecond of finishing each.
+/// what recording the same commands did: small segments spread that over the
+/// finish threads. Hosts set it ([`RenderGraph::set_finish_segment_budget`]).
 const DEFAULT_FINISH_SEGMENT_BUDGET: std::time::Duration = std::time::Duration::from_micros(100);
 
-/// Upper bound on resident encoder-finish threads.
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_FINISH_WORKERS: usize = 4;
+/// Resident encoder-finish threads unless the host asks otherwise
+/// ([`RenderGraph::set_finish_workers`]).
+const DEFAULT_FINISH_WORKERS: usize = 4;
 
 /// Reply index a finished compute encoder is tagged with; graphics segments
 /// use their position in submission order.
@@ -90,12 +90,12 @@ struct EncoderFinishPool {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl EncoderFinishPool {
-    fn new() -> Self {
+    fn new(workers: usize) -> Self {
         // Leave a core for the render thread, which records meanwhile.
         let count = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(1))
             .unwrap_or(2)
-            .clamp(1, MAX_FINISH_WORKERS);
+            .clamp(1, workers.max(1));
         let (jobs_tx, jobs_rx) = mpsc::channel::<FinishJob>();
         let jobs_rx = Arc::new(Mutex::new(jobs_rx));
         let workers = (0..count)
@@ -269,6 +269,8 @@ pub struct RenderGraph {
     /// Recording time after which the graphics encoder is cut into a new
     /// segment for the finish pool.
     finish_segment_budget: std::time::Duration,
+    /// Most finish threads the pool is built with.
+    finish_workers: usize,
     /// Per pass, its reflected bind groups from the last frame and what they
     /// bind, so an unchanged group is reused instead of recreated. A group's
     /// key includes its layout, so a rebuilt pipeline invalidates it.
@@ -467,6 +469,7 @@ impl RenderGraph {
             #[cfg(not(target_arch = "wasm32"))]
             encoder_finish_pool: OnceLock::new(),
             finish_segment_budget: DEFAULT_FINISH_SEGMENT_BUDGET,
+            finish_workers: DEFAULT_FINISH_WORKERS,
             reflected_group_cache: Vec::new(),
             finish_breakdown_enabled: std::env::var_os(FINISH_BREAKDOWN_ENV)
                 .is_some_and(|value| value != "0"),
@@ -551,6 +554,19 @@ impl RenderGraph {
     /// every pass boundary outside a fused chain.
     pub fn set_finish_segment_budget(&mut self, budget: std::time::Duration) {
         self.finish_segment_budget = budget;
+    }
+
+    /// The most threads that finish encoder segments. A change rebuilds the
+    /// pool at the next frame; asking for the same count costs nothing.
+    pub fn set_finish_workers(&mut self, workers: usize) {
+        let workers = workers.max(1);
+        if workers != self.finish_workers {
+            self.finish_workers = workers;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.encoder_finish_pool = OnceLock::new();
+            }
+        }
     }
 
     /// The last frame's per-pass finish cost; empty unless
@@ -1913,7 +1929,7 @@ impl RenderGraph {
         let finish_pool = (!finish_breakdown).then(|| {
             Arc::clone(
                 self.encoder_finish_pool
-                    .get_or_init(|| Arc::new(EncoderFinishPool::new())),
+                    .get_or_init(|| Arc::new(EncoderFinishPool::new(self.finish_workers))),
             )
         });
         #[cfg(not(target_arch = "wasm32"))]

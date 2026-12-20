@@ -311,6 +311,16 @@ impl Renderer {
             );
         }
 
+        // What the host recorded for this frame runs first
+        // ([`Renderer::submit_with_frame`]).
+        for work in self.host_work.drain(..) {
+            self.graph.submit_with_next_frame(work);
+        }
+        self.graph
+            .set_finish_workers(self.cpu_options.encode_workers);
+        self.graph
+            .set_finish_segment_budget(self.cpu_options.finish_segment_budget);
+
         // Target clear + cull-stats clear are batched into a single command
         // buffer/submit. Each `queue.submit()` is a real driver sync point
         // (validation, fence work) — issuing two of them back-to-back for a
@@ -362,7 +372,6 @@ impl Renderer {
             .end_gpu_pass(&mut clear_encoder, "__renderer_target_clear");
         // It goes out in the graph's first submission.
         self.graph.submit_with_next_frame(clear_encoder.finish());
-        let mut derived = false;
 
         let _graph_start = Instant::now();
         let scene_input = {
@@ -380,10 +389,7 @@ impl Renderer {
             // screen reads none.
             if self.pipeline_status.is_ready() {
                 helio_core::cpu_scope!("Helio: scene derivations");
-                if let Some(work) = scene_input.run_derivations(&mut self.scene_derivations) {
-                    self.graph.submit_with_next_frame(work);
-                    derived = true;
-                }
+                scene_input.run_derivations(&mut self.scene_derivations);
             }
             scene_input
         };
@@ -395,15 +401,9 @@ impl Renderer {
             self.graph
                 .execute_with_registry(&scene_input, target, depth, &mut resource_registry)
         };
-        // A frame that failed before submitting still owes the host's work;
-        // then what waits on it having been submitted.
+        // A frame that failed before submitting still owes the host's work.
         self.graph.submit_host_work(&self.queue);
         self.stats.submitted();
-        if derived {
-            for derivation in &mut self.scene_derivations {
-                derivation.after_submit();
-            }
-        }
         self.last_submission = Some(executed?);
         drop(resource_registry);
         self.graph_time_ms = _graph_start.elapsed().as_secs_f64() as f32 * 1000.0;

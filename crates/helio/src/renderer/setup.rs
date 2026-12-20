@@ -231,6 +231,8 @@ impl Renderer {
             delta_time: 0.0,
             graph_time_ms: 0.0,
             last_submission: None,
+            cpu_options: Default::default(),
+            host_work: Vec::new(),
             frame_times: vec![0.0; 200],
             frame_times_cursor: 0,
             enable_jitter: false,

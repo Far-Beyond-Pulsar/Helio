@@ -42,6 +42,27 @@ use super::debug::DebugDrawState;
 /// Mono, stereo, and a few application-owned auxiliary views.
 const MAX_VIEW_HISTORY: usize = 16;
 
+/// How the graph spends CPU time on a frame. None of these changes the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuOptions {
+    /// Most threads finishing command-encoder segments.
+    pub encode_workers: usize,
+    /// Pass recording time after which the graphics encoder is cut.
+    pub finish_segment_budget: std::time::Duration,
+    /// Host work goes out with the frame's submission.
+    pub fold_host_submits: bool,
+}
+
+impl Default for CpuOptions {
+    fn default() -> Self {
+        Self {
+            encode_workers: 8,
+            finish_segment_budget: std::time::Duration::from_micros(100),
+            fold_host_submits: false,
+        }
+    }
+}
+
 pub struct Renderer {
     pub(crate) device: Arc<wgpu::Device>,
     pub(crate) queue: Arc<wgpu::Queue>,
@@ -163,6 +184,13 @@ pub struct Renderer {
     /// What the host published for the next frames' features to read
     /// ([`Self::set_scene_payloads`]).
     pub(crate) scene_payloads: helio_core::ScenePayloads,
+    /// The CPU cost knobs of the graph ([`Self::set_cpu_options`]), applied to
+    /// whichever graph draws the frame.
+    pub(crate) cpu_options: CpuOptions,
+    /// Host work waiting for the next frame's submission
+    /// ([`Self::submit_with_frame`]). Held here, not in the graph: the graph
+    /// may be replaced before the frame draws.
+    pub(crate) host_work: Vec<wgpu::CommandBuffer>,
     /// Shader hot-reload bookkeeping (see `shader_reload.rs`).
     #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
     pub(crate) shader_reload: super::shader_reload::ShaderReloadState,
@@ -642,6 +670,31 @@ impl Renderer {
     /// again costs nothing.
     pub fn set_pass_stepping(&mut self, enabled: bool) {
         self.graph.set_pass_stepping(enabled);
+    }
+
+    /// The CPU cost knobs (`rendering.encode_workers`, ...). None of them
+    /// changes the image.
+    pub fn set_cpu_options(&mut self, options: CpuOptions) {
+        self.cpu_options = options;
+    }
+
+    /// Submit `work` the host recorded for the next frame: with the frame's own
+    /// submission, ahead of everything it records, or at once when
+    /// [`CpuOptions::fold_host_submits`] is off. A host that may not draw the
+    /// frame calls [`Self::flush_host_work`] before recording the next one.
+    pub fn submit_with_frame(&mut self, work: wgpu::CommandBuffer) {
+        if self.cpu_options.fold_host_submits {
+            self.host_work.push(work);
+        } else {
+            self.queue.submit(std::iter::once(work));
+        }
+    }
+
+    /// Submit what [`Self::submit_with_frame`] queued and no frame took.
+    pub fn flush_host_work(&mut self) {
+        if !self.host_work.is_empty() {
+            self.queue.submit(self.host_work.drain(..));
+        }
     }
 
     /// Per-pass `CommandEncoder::finish` cost for the last frame; see

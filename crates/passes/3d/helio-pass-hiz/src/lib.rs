@@ -98,6 +98,16 @@ pub struct HiZBuildPass {
 
     /// Which depth the farthest pyramid holds and which depth the next copy reads.
     farthest_source: PyramidSource,
+
+    /// Set for a mid-frame pyramid ([`HiZBuildPass::mid_frame`]): the graph texture it writes.
+    mid_frame: Option<MidFrame>,
+}
+
+/// A mid-frame pyramid's names.
+#[derive(Clone, Copy)]
+struct MidFrame {
+    pass: &'static str,
+    output: &'static str,
 }
 
 /// What a frame's depth was drawn from: everything the CPU knows that decides
@@ -154,6 +164,27 @@ impl PyramidSource {
 }
 
 impl HiZBuildPass {
+    /// A farthest-depth pyramid of the frame's depth AS IT STANDS where the node is placed (a kind that
+    /// tests what it draws next against what was drawn so far), written to the graph texture `output` and
+    /// named `name`. Built every frame; no nearest pyramid, no sampler. On an adapter without depth
+    /// copies nothing is written: a zeroed pyramid is farthest under reversed depth and hides nothing.
+    pub fn mid_frame(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        name: &'static str,
+        output: &'static str,
+    ) -> Self {
+        let mut pass = Self::new(device, queue, width, height);
+        pass.mid_frame = Some(MidFrame { pass: name, output });
+        pass
+    }
+
+    fn farthest_key(&self) -> &'static str {
+        self.mid_frame.map_or(helio_frame_api::depth::HIZ, |mid| mid.output)
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Self {
         let hiz_sampler = Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("HiZ Sampler"),
@@ -324,6 +355,7 @@ impl HiZBuildPass {
             width,
             height,
             farthest_source: PyramidSource::default(),
+            mid_frame: None,
         }
     }
 
@@ -445,10 +477,15 @@ fn build_mip_uniforms(
 
 impl RenderPass for HiZBuildPass {
     fn name(&self) -> &'static str {
-        "HiZBuild"
+        self.mid_frame.map_or("HiZBuild", |mid| mid.pass)
     }
 
     fn reads(&self) -> &'static [&'static str] {
+        // A mid-frame pyramid takes the depth where it stands: waiting for every depth producer would
+        // order it after the draws that read it.
+        if self.mid_frame.is_some() {
+            return &[helio_frame_api::gbuffer::DEPTH];
+        }
         // The signature orders this pass after every depth-draw producer, so
         // `execute` sees this frame's value.
         &[
@@ -458,6 +495,10 @@ impl RenderPass for HiZBuildPass {
     }
 
     fn writes(&self) -> &'static [&'static str] {
+        // A mid-frame output is declared in `declare_resources`.
+        if self.mid_frame.is_some() {
+            return &[];
+        }
         &[
             helio_frame_api::depth::HIZ,
             helio_frame_api::depth::HIZ_NEAREST,
@@ -469,12 +510,15 @@ impl RenderPass for HiZBuildPass {
         // Both are R32Float, which the resource pool automatically gives a full
         // mip chain (see graph::resource_lifetime).
         builder.write_color_raw(
-            helio_frame_api::depth::HIZ,
+            self.farthest_key(),
             wgpu::TextureFormat::R32Float,
             ResourceSize::MatchSurface,
         );
         builder
             .with_extra_usage(wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_DST);
+        if self.mid_frame.is_some() {
+            return;
+        }
         builder.write_color_raw(
             helio_frame_api::depth::HIZ_NEAREST,
             wgpu::TextureFormat::R32Float,
@@ -524,11 +568,15 @@ impl RenderPass for HiZBuildPass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         // ── Lazy init: build mip views and bind groups from graph-owned texture ──
+        if self.mid_frame.is_some() && !self.depth_copy_supported {
+            return Ok(());
+        }
+        let farthest_key = self.farthest_key();
         if self.mip_views.is_empty() {
             let hiz_texture = ctx
                 .resource_pool
-                .get_texture(helio_frame_api::depth::HIZ)
-                .expect("HiZ texture 'hiz' must be declared as a graph resource");
+                .get_texture(farthest_key)
+                .expect("the farthest HiZ texture must be declared as a graph resource");
             let mip_count = mip_levels(self.width, self.height).min(MAX_MIP_LEVELS);
 
             // Create per-mip single-level views
@@ -580,7 +628,7 @@ impl RenderPass for HiZBuildPass {
         }
 
         // ── Lazy init: nearest pyramid views + bind groups ───────────────────
-        if self.nearest_mip_views.is_empty() {
+        if self.mid_frame.is_none() && self.nearest_mip_views.is_empty() {
             let tex = ctx
                 .resource_pool
                 .get_texture(helio_frame_api::depth::HIZ_NEAREST)
@@ -635,12 +683,17 @@ impl RenderPass for HiZBuildPass {
 
         let hiz_texture = ctx
             .resource_pool
-            .get_texture(helio_frame_api::depth::HIZ)
-            .expect("HiZ texture 'hiz' must be declared as a graph resource");
-        let hiz_nearest_texture = ctx
-            .resource_pool
-            .get_texture(helio_frame_api::depth::HIZ_NEAREST)
-            .expect("HiZ texture 'hiz_nearest' must be declared as a graph resource");
+            .get_texture(farthest_key)
+            .expect("the farthest HiZ texture must be declared as a graph resource");
+        let hiz_nearest_texture = if self.mid_frame.is_some() {
+            None
+        } else {
+            Some(
+                ctx.resource_pool
+                    .get_texture(helio_frame_api::depth::HIZ_NEAREST)
+                    .expect("HiZ texture 'hiz_nearest' must be declared as a graph resource"),
+            )
+        };
         let copy_extent = wgpu::Extent3d {
             width: self.width.max(1),
             height: self.height.max(1),
@@ -657,16 +710,18 @@ impl RenderPass for HiZBuildPass {
         // read it, and they declare that before the frame executes. The depth
         // copy feeds both pyramids, so it is needed only when one of them is
         // rebuilt this frame.
-        let nearest_wanted =
-            helio_core::is_demanded(ctx.registry, helio_frame_api::depth::HIZ_NEAREST);
-        let farthest_rebuild = self.farthest_source.begin_frame(DepthInputs {
-            camera_generation: ctx.camera_generation,
-            scene_signature: ctx.scene_buffers.content_signature(),
-            draw_signature: ctx
-                .registry
-                .get(helio_core::resource_keys::depth_draw_signature())
-                .unwrap_or(0),
-        });
+        let nearest_wanted = self.mid_frame.is_none()
+            && helio_core::is_demanded(ctx.registry, helio_frame_api::depth::HIZ_NEAREST);
+        // A mid-frame pyramid holds this frame's depth: nothing to reuse it by.
+        let farthest_rebuild = self.mid_frame.is_some()
+            || self.farthest_source.begin_frame(DepthInputs {
+                camera_generation: ctx.camera_generation,
+                scene_signature: ctx.scene_buffers.content_signature(),
+                draw_signature: ctx
+                    .registry
+                    .get(helio_core::resource_keys::depth_draw_signature())
+                    .unwrap_or(0),
+            });
 
         if self.depth_copy_supported && (nearest_wanted || farthest_rebuild) {
             let depth_texture = ctx
@@ -688,7 +743,7 @@ impl RenderPass for HiZBuildPass {
                 },
                 copy_extent,
             );
-            if nearest_wanted {
+            if let Some(hiz_nearest_texture) = hiz_nearest_texture.filter(|_| nearest_wanted) {
                 cmds.copy_buffer_to_texture(
                     wgpu::TexelCopyBufferInfo {
                         buffer: &self.depth_copy_buffer,
@@ -800,6 +855,9 @@ impl RenderPass for HiZBuildPass {
         //
         // The graph routes "hiz" texture view via pre_pass_actions before execute().
         // We only need to publish the sampler (not owned by the graph).
+        if self.mid_frame.is_some() {
+            return;
+        }
         let hiz_sampler: &'a wgpu::Sampler = unsafe { std::mem::transmute(&*self.hiz_sampler) };
         frame.write(
             helio_core::ResourceKey::new(helio_frame_api::depth::HIZ_SAMPLER),

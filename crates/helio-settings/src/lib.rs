@@ -504,6 +504,49 @@ pub static RENDERER: Group = Group {
             false,
             "Diagnostic for GPU timeouts and driver resets: runs each render pass on its own and              names the slow ones in the log. Makes rendering much slower while on",
         )),
+        live(integer(
+            "encode_workers",
+            "Encoder Finish Threads",
+            "CPU Frame",
+            (1, 16),
+            8,
+            "Threads that finish the frame's command encoders while the render thread records, \
+             never more than the cores less one. The image does not depend on it",
+        )),
+        live(integer(
+            "finish_segment_budget_us",
+            "Encoder Segment Budget (microseconds)",
+            "CPU Frame",
+            (0, 5000),
+            100,
+            "Pass recording time after which the graphics encoder is cut into a new segment to \
+             finish on another thread; 0 cuts at every pass. The image does not depend on it",
+        )),
+        live(toggle(
+            "fold_host_submits",
+            "Fold Host Submits",
+            "CPU Frame",
+            false,
+            "Send the GPU work the scene's content records before a frame (skinning, \
+             acceleration structures) with the frame's own submission instead of one of its own",
+        )),
+        live(toggle(
+            "skip_unchanged_work",
+            "Skip Unchanged Work",
+            "CPU Frame",
+            true,
+            "Reuse resolved project settings and per-renderer content state while nothing they are \
+             made of changed",
+        )),
+        live(integer(
+            "frames_in_flight",
+            "Frames in Flight",
+            "CPU Frame",
+            (1, 3),
+            2,
+            "Frames of one renderer the GPU may still be working on when the next starts. 3 can \
+             hide an uneven frame and adds a frame of latency; 1 is the least latency",
+        )),
     ],
 };
 
