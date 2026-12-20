@@ -466,13 +466,20 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(out_n, b, vec4<f32>(length, 0.0, 0.0, 0.0));
         return;
     }
-    let s = clamp(round(sqrt(DENOISE_SETTLED_SAMPLES / max(length, 1.0))), 1.0, 4.0);
-    let step = i32(s) << iteration.x;
+    // Dense-first a-trous with UE5 MegaLights 4-frame disocclusion boost:
+    // young pixels (length < 4) step by 1 then 2 blocks (contiguous footprint,
+    // no sparse ±16..32 px dotted rosette holes); settled pixels (>= 4) step by 1.
+    let s = select(1.0, 2.0, length < 4.0 && iteration.x > 0u);
+    let step = i32(s);
     // One radius for every tap: the harmonic mean hit distance of the
     // footprint's records, each counted alike (a record's own ray lengths
     // go with its light, so a radius of its own would weigh it by its
     // light; pooled over the footprint, one record moves it by a ninth).
+    // Also collect footprint luminance statistics for symmetric extreme-outlier
+    // (firefly) rejection so single-pixel 80,000 lm spikes never stamp rosettes
+    // or bleed warm discs across shadowed walls while preserving mean energy.
     var pooled = 0.0;
+    var sum_y = 0.0;
     var counted = 0.0;
     for (var j = 0; j < 9; j++) {
         let q = b + vec2<i32>(j % 3 - 1, j / 3 - 1) * step;
@@ -483,10 +490,30 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         if tap_a.w < 0.0 {
             continue;
         }
-        pooled += select(textureLoad(in_b, q, 0).w, tap_a.z, DENOISE_VISIBILITY);
+        if DENOISE_VISIBILITY {
+            pooled += tap_a.z;
+        } else {
+            let tap_b = textureLoad(in_b, q, 0);
+            pooled += tap_b.w;
+            sum_y += luma_at(tap_a.x, tap_b.xyz, g.n);
+        }
         counted += 1.0;
     }
-    let radius = record_radius(g, pooled / max(counted, 1.0));
+    var radius = record_radius(g, pooled / max(counted, 1.0));
+    // Only boost minimum radius to 1.5 blocks for young/disoccluded pixels
+    // (UE5 MegaLights 4-frame rule). Expanding it unconditionally on a
+    // recurrent filter melts sharp local-light cutoffs outward over time.
+    if !DENOISE_VISIBILITY && length < 4.0 {
+        radius = max(radius, 1.5 * f32(params.side) * footprint(g));
+    }
+    let mean_y = sum_y / max(counted, 1.0);
+    var center_y = 0.0;
+    if !DENOISE_VISIBILITY {
+        let ca = textureLoad(in_a, b, 0);
+        if ca.w >= 0.0 {
+            center_y = luma_at(ca.x, textureLoad(in_b, b, 0).xyz, g.n);
+        }
+    }
     var sum_a = vec4<f32>(0.0);
     var sum_b = vec4<f32>(0.0);
     var sum_luma = 0.0;
@@ -524,6 +551,16 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         } else {
             let fb = textureLoad(in_b, q, 0);
             let y = luma_at(fa.x, fb.xyz, g.n);
+            // Symmetric binary firefly stop: isolate extreme single-pixel spikes
+            // (ratio > 64x and > 4x footprint mean) without biasing normal
+            // heavy-tailed means (0/1 symmetric weights keep energy exact).
+            if any(o != vec2<i32>(0)) {
+                let hi = max(y, center_y);
+                let lo = min(y, center_y);
+                if hi > 64.0 * max(lo, 1e-3) && hi > 4.0 * max(mean_y, 1e-3) {
+                    continue;
+                }
+            }
             sum_a += w * vec4<f32>(fa.x, fa.yz * y, 0.0);
             sum_luma += w * y;
             sum_b += w * fb;

@@ -154,6 +154,10 @@ pub const IRRADIANCE_SNIPPET: ShaderSnippet =
 /// (`DENOISE_VISIBILITY_MISS` in WGSL).
 pub const VISIBILITY_MISS: f32 = 65504.0;
 
+/// Conservative finite blocker distance for far-field occlusion answers where
+/// no exact hit distance was recorded (`DENOISE_VISIBILITY_FAR` in WGSL).
+pub const VISIBILITY_FAR: f32 = 256.0;
+
 /// Marker opting a shader into [`VISIBILITY_SNIPPET`].
 pub const VISIBILITY_MARKER: &str = "//!use frame_denoise_visibility";
 /// The visibility signal's encodings (`shaders/denoise_visibility.wgsl`):

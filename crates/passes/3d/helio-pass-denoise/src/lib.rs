@@ -398,6 +398,10 @@ struct View {
 /// Views a denoiser keeps history for at once.
 const MAX_VIEWS: usize = 8;
 
+/// Frames an inactive view (closed tab or skipped visibility slot) keeps its
+/// allocated GPU targets before eviction releases VRAM.
+pub(crate) const IDLE_VIEW_FRAMES: u64 = 60;
+
 struct Kernels {
     shared_layout: wgpu::BindGroupLayout,
     temporal_layout: wgpu::BindGroupLayout,
@@ -736,6 +740,9 @@ impl RenderPass for DenoisePass {
         let id = ctx.camera_data.jitter_frame[3].to_bits();
         let size = [ctx.width.max(1), ctx.height.max(1)];
         let views = self.views.get_mut().unwrap();
+        // Evict idle views (closed/background editor tabs and inactive
+        // visibility slots) so their VRAM is returned promptly.
+        views.retain(|v| ctx.frame_num.saturating_sub(v.used) <= IDLE_VIEW_FRAMES);
         let index = match views.iter().position(|v| v.id == id) {
             Some(i) => i,
             None => {
@@ -745,14 +752,13 @@ impl RenderPass for DenoisePass {
                 }
                 views.push(View {
                     id,
-                    used: 0,
+                    used: ctx.frame_num,
                     size,
                     targets: None,
                 });
                 views.len() - 1
             }
         };
-        views[index].used = ctx.frame_num;
         views[index].size = size;
         if views[index]
             .targets
@@ -801,6 +807,7 @@ impl RenderPass for DenoisePass {
         let Some(entry) = self.active.and_then(|i| views.get_mut(i)) else {
             return Ok(());
         };
+        entry.used = ctx.frame_num;
         let size = entry.size;
         let targets = entry.targets.get_or_insert_with(|| {
             let side = self.signal.block.side();
@@ -913,7 +920,7 @@ impl RenderPass for DenoisePass {
                      ctx: &mut PassContext,
                      scope: &'static str,
                      pipeline: &wgpu::ComputePipeline,
-                     stage: &[&wgpu::BindGroup],
+                     group: &wgpu::BindGroup,
                      groups: [u32; 2]| {
             ctx.begin_gpu_scope(cmds, scope);
             {
@@ -923,10 +930,8 @@ impl RenderPass for DenoisePass {
                 });
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, Some(&shared), &[]);
-                for group in stage {
-                    pass.set_bind_group(1, Some(*group), &[]);
-                    pass.dispatch_workgroups(groups[0], groups[1], 1);
-                }
+                pass.set_bind_group(1, Some(group), &[]);
+                pass.dispatch_workgroups(groups[0], groups[1], 1);
             }
             ctx.end_gpu_scope(cmds, scope);
         };
@@ -935,7 +940,7 @@ impl RenderPass for DenoisePass {
             ctx,
             "Denoise: temporal",
             &k.temporal,
-            &[&temporal],
+            &temporal,
             pixel_groups,
         );
         if let Some(records) = &records {
@@ -944,7 +949,7 @@ impl RenderPass for DenoisePass {
                 ctx,
                 "Denoise: records",
                 &k.records,
-                &[records],
+                records,
                 traced_groups,
             );
         }
@@ -953,7 +958,15 @@ impl RenderPass for DenoisePass {
             ctx,
             "Denoise: spatial",
             &k.spatial,
-            &[&spatial[0], &spatial[1]],
+            &spatial[0],
+            traced_groups,
+        );
+        stage(
+            &mut cmds,
+            ctx,
+            "Denoise: spatial",
+            &k.spatial,
+            &spatial[1],
             traced_groups,
         );
         stage(
@@ -961,7 +974,7 @@ impl RenderPass for DenoisePass {
             ctx,
             "Denoise: reconstruct",
             &k.reconstruct,
-            &[&reconstruct],
+            &reconstruct,
             pixel_groups,
         );
         targets.primed = true;

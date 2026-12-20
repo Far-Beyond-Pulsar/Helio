@@ -804,6 +804,14 @@ pub struct LightEvaluation {
     empty_info: wgpu::Buffer,
     samplers: Vec<BoundSampler>,
     cache: helio_core::gpu_cache::GpuCache,
+    last_frame: Option<u64>,
+    last_bg: Option<(
+        u64,
+        wgpu::Buffer,
+        wgpu::Buffer,
+        wgpu::Buffer,
+        wgpu::BindGroup,
+    )>,
     counts: ShaderResourceCounts,
     reads: &'static [&'static str],
     optional_reads: &'static [&'static str],
@@ -1246,6 +1254,7 @@ impl LightEvaluation {
             0,
             bytemuck::bytes_of(&frame),
         );
+        self.last_bg = None;
         for sampler in &mut self.samplers {
             sampler.binder.prepare(ctx);
         }
@@ -1253,8 +1262,6 @@ impl LightEvaluation {
 
     /// Builds or fetches from cache the bind group for `@group(self.group)`.
     pub fn bind_group(&mut self, ctx: &helio_core::PassContext<'_>) -> wgpu::BindGroup {
-        self.cache.end_frame();
-        let mut entries = Vec::with_capacity(self.total_bindings);
         let nodes = ctx
             .registry
             .buffer_binding(LIGHT_TREE_NODES)
@@ -1267,6 +1274,16 @@ impl LightEvaluation {
             .registry
             .buffer_binding(LIGHT_TREE_INFO)
             .unwrap_or(&self.empty_info);
+        if let Some((frame, ref ln, ref ll, ref li, ref bg)) = self.last_bg {
+            if frame == ctx.frame_num && ln == nodes && ll == leaves && li == info {
+                return bg.clone();
+            }
+        }
+        if self.last_frame != Some(ctx.frame_num) {
+            self.cache.end_frame();
+            self.last_frame = Some(ctx.frame_num);
+        }
+        let mut entries = Vec::with_capacity(self.total_bindings);
         entries.push(wgpu::BindGroupEntry {
             binding: 0,
             resource: nodes.as_entire_binding(),
@@ -1288,14 +1305,22 @@ impl LightEvaluation {
             debug_assert_eq!(bound.len(), sampler.bindings_len as usize);
             entries.extend(bound);
         }
-        self.cache.bind_group(
+        let bg = self.cache.bind_group(
             ctx.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("Light evaluation"),
                 layout: &self.layout,
                 entries: &entries,
             },
-        )
+        );
+        self.last_bg = Some((
+            ctx.frame_num,
+            nodes.clone(),
+            leaves.clone(),
+            info.clone(),
+            bg.clone(),
+        ));
+        bg
     }
 
     /// Expands `source` with `own` snippets, `frame_light_evaluate`, and all
@@ -1463,6 +1488,8 @@ pub fn evaluation(env: &mut BuildEnv<'_>, group: u32) -> Option<LightEvaluation>
         empty_info,
         samplers: bound_samplers,
         cache: helio_core::gpu_cache::GpuCache::new(),
+        last_frame: None,
+        last_bg: None,
         counts,
         reads: crate::static_names(&reads),
         optional_reads: crate::static_names(&optional_reads),
@@ -1571,6 +1598,19 @@ pub fn id_of(env: &mut BuildEnv<'_>, name: &str) -> Option<SamplerId> {
 pub fn content(env: &mut BuildEnv<'_>) -> ContentFn {
     let samplers: Vec<ContentFn> = supported(env)
         .into_iter()
+        .map(|(_, sampler)| sampler.content)
+        .collect();
+    Arc::new(move |scene| samplers.iter().any(|holds| holds(scene)))
+}
+
+/// Like [`content`], excluding the sampler named `exclude` (e.g. so a direct
+/// light consumer can combine local-only presence for the `"lights"` sampler
+/// with every other sampler's content check without counting directional-only
+/// `LIGHT_LIST` tables).
+pub fn content_excluding(env: &mut BuildEnv<'_>, exclude: &str) -> ContentFn {
+    let samplers: Vec<ContentFn> = supported(env)
+        .into_iter()
+        .filter(|(_, sampler)| sampler.name != exclude)
         .map(|(_, sampler)| sampler.content)
         .collect();
     Arc::new(move |scene| samplers.iter().any(|holds| holds(scene)))

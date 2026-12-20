@@ -273,6 +273,10 @@ pub struct PassContext<'a> {
     /// Graph-owned texture pool.
     pub resource_pool: &'a crate::graph::GraphTexturePool,
 
+    /// Graph-owned transient buffer aliasing pool (disjoint stages within a
+    /// frame reuse the same physical `wgpu::Buffer`s).
+    pub transient_buffers: &'a crate::graph::TransientBufferPool,
+
     /// Active render pass, or None if not in a render pass.
     /// Set by the executor BEFORE calling execute(). The pass draws into
     /// this instead of calling begin_render_pass().

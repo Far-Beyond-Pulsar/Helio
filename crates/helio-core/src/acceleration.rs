@@ -281,14 +281,18 @@ pub enum StaticBuild {
 }
 
 impl StaticBuild {
-    /// [`Self::FastBuild`] on macOS (see [`Self::FastTrace`]), else
+    /// Returns [`Self::FastBuild`] only on macOS 15.7.x running on Apple M4
+    /// (where `BVHTopDownBuilder` fails to create its internal compute pipeline
+    /// and aborts the process); every other macOS version, chip, and OS gets
     /// [`Self::FastTrace`].
-    pub const fn platform_default() -> Self {
-        if cfg!(target_os = "macos") {
-            Self::FastBuild
-        } else {
-            Self::FastTrace
+    pub fn platform_default() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            if macos_affected_bvh_top_down_builder() {
+                return Self::FastBuild;
+            }
         }
+        Self::FastTrace
     }
 
     fn flag(self) -> wgpu::AccelerationStructureFlags {
@@ -297,6 +301,32 @@ impl StaticBuild {
             Self::FastBuild => wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD,
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_affected_bvh_top_down_builder() -> bool {
+    static AFFECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AFFECTED.get_or_init(|| {
+        let version = std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .unwrap_or_default();
+        let mut parts = version.trim().split('.');
+        let major = parts.next().and_then(|s| s.parse::<u32>().ok());
+        let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
+        if !(major == Some(15) && minor == Some(7)) {
+            return false;
+        }
+        let brand = std::process::Command::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .unwrap_or_default();
+        brand.contains("M4")
+    })
 }
 
 /// 0 = the platform's, 1 = FastTrace, 2 = FastBuild.

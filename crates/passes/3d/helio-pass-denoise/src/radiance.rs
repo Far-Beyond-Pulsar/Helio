@@ -19,7 +19,9 @@ use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult}
 use helio_frame_api::denoise::{self, Signal};
 use helio_frame_api::history;
 
-use crate::{buffer_entry, texture_entry, DenoiseSettings, Params, HALF, PARAMS_BYTES};
+use crate::{
+    buffer_entry, texture_entry, DenoiseSettings, Params, HALF, IDLE_VIEW_FRAMES, PARAMS_BYTES,
+};
 
 /// The snippets `radiance.wgsl` is built with.
 pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
@@ -85,7 +87,8 @@ impl Targets {
 struct View {
     id: u32,
     used: u64,
-    targets: Targets,
+    size: [u32; 2],
+    targets: Option<Targets>,
 }
 
 struct Kernels {
@@ -277,7 +280,7 @@ impl RadianceDenoisePass {
     /// The active view's outputs (for tests and tools that read them back).
     pub fn textures(&self) -> Option<[wgpu::Texture; 2]> {
         let views = self.views.lock().unwrap();
-        Some(views.get(self.active?)?.targets.textures.clone())
+        Some(views.get(self.active?)?.targets.as_ref()?.textures.clone())
     }
 }
 
@@ -300,14 +303,17 @@ impl RenderPass for RadianceDenoisePass {
     }
 
     fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::graph::RenderSize) {
-        self.views.get_mut().unwrap().clear();
-        self.active = None;
+        for view in self.views.get_mut().unwrap() {
+            view.targets = None;
+        }
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let id = ctx.camera_data.jitter_frame[3].to_bits();
         let size = [ctx.width.max(1), ctx.height.max(1)];
         let views = self.views.get_mut().unwrap();
+        // Evict idle views (closed/background editor tabs or inactive signals).
+        views.retain(|v| ctx.frame_num.saturating_sub(v.used) <= IDLE_VIEW_FRAMES);
         let index = match views.iter().position(|v| v.id == id) {
             Some(i) => i,
             None => {
@@ -317,19 +323,21 @@ impl RenderPass for RadianceDenoisePass {
                 }
                 views.push(View {
                     id,
-                    used: 0,
-                    targets: Targets::new(ctx.device, size),
+                    used: ctx.frame_num,
+                    size,
+                    targets: None,
                 });
                 views.len() - 1
             }
         };
         let view = &mut views[index];
-        view.used = ctx.frame_num;
-        if view.targets.size != size {
-            view.targets = Targets::new(ctx.device, size);
+        view.size = size;
+        if view.targets.as_ref().is_some_and(|t| t.size != size) {
+            view.targets = None;
         }
         self.active = Some(index);
-        let params = Params::of(ctx, &self.signal, &self.settings, view.targets.primed);
+        let primed = view.targets.as_ref().is_some_and(|t| t.primed);
+        let params = Params::of(ctx, &self.signal, &self.settings, primed);
         ctx.write_buffer(&self.kernels.params, 0, bytemuck::bytes_of(&params));
         Ok(())
     }
@@ -368,7 +376,11 @@ impl RenderPass for RadianceDenoisePass {
         let Some(view) = self.active.and_then(|i| views.get_mut(i)) else {
             return Ok(());
         };
-        let targets = &mut view.targets;
+        view.used = ctx.frame_num;
+        let size = view.size;
+        let targets = view
+            .targets
+            .get_or_insert_with(|| Targets::new(ctx.device, size));
         let k = &self.kernels;
         self.cache.end_frame();
         let device = ctx.device;
@@ -423,16 +435,21 @@ impl RenderPass for RadianceDenoisePass {
         ];
         let groups = [targets.size[0].div_ceil(8), targets.size[1].div_ceil(8)];
         let mut cmds = ctx.graphics_cmds();
-        for (scope, pipeline, stage) in [
+        for (scope, pipeline, group) in [
             (
                 "Denoise reflections: temporal",
                 &k.temporal,
-                std::slice::from_ref(&temporal_group),
+                &temporal_group,
             ),
             (
                 "Denoise reflections: spatial",
                 &k.spatial,
-                spatial_groups.as_slice(),
+                &spatial_groups[0],
+            ),
+            (
+                "Denoise reflections: spatial",
+                &k.spatial,
+                &spatial_groups[1],
             ),
         ] {
             ctx.begin_gpu_scope(&mut cmds, scope);
@@ -443,10 +460,8 @@ impl RenderPass for RadianceDenoisePass {
                 });
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, Some(&shared), &[]);
-                for group in stage {
-                    pass.set_bind_group(1, Some(group), &[]);
-                    pass.dispatch_workgroups(groups[0], groups[1], 1);
-                }
+                pass.set_bind_group(1, Some(group), &[]);
+                pass.dispatch_workgroups(groups[0], groups[1], 1);
             }
             ctx.end_gpu_scope(&mut cmds, scope);
         }
@@ -461,10 +476,14 @@ impl RenderPass for RadianceDenoisePass {
             return;
         }
         let views = self.views.lock().unwrap();
-        let Some(view) = self.active.and_then(|i| views.get(i)) else {
+        let Some(targets) = self
+            .active
+            .and_then(|i| views.get(i))
+            .and_then(|v| v.targets.as_ref())
+        else {
             return;
         };
-        for (name, texture) in self.signal.outputs.iter().zip(&view.targets.history) {
+        for (name, texture) in self.signal.outputs.iter().zip(&targets.history) {
             frame.write_texture_binding(*name, texture, "DenoiseRadiance");
         }
     }
