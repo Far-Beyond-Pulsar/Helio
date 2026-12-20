@@ -63,6 +63,32 @@ impl Default for CpuOptions {
     }
 }
 
+/// How temporal upscaling reconstructs the output (`rendering`, "Upscaling").
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UpscaleOptions {
+    /// How much of `log2(render scale)` is added to the level material and
+    /// impostor textures are read at: 0 none, 1 the levels the output
+    /// resolution would read, more sharper.
+    pub texture_sharpening: f32,
+    /// TSR's history length while still, in frames at native resolution.
+    pub history_frames: f32,
+    /// TSR's history length at a pixel a frame of motion and beyond.
+    pub moving_history_frames: f32,
+    /// TSR's reconstruction filter sigma in output pixels.
+    pub filter_sigma: f32,
+}
+
+impl Default for UpscaleOptions {
+    fn default() -> Self {
+        Self {
+            texture_sharpening: 1.0,
+            history_frames: 64.0,
+            moving_history_frames: 4.0,
+            filter_sigma: 0.4,
+        }
+    }
+}
+
 pub struct Renderer {
     pub(crate) device: Arc<wgpu::Device>,
     pub(crate) queue: Arc<wgpu::Queue>,
@@ -187,6 +213,8 @@ pub struct Renderer {
     /// The CPU cost knobs of the graph ([`Self::set_cpu_options`]), applied to
     /// whichever graph draws the frame.
     pub(crate) cpu_options: CpuOptions,
+    /// [`Self::set_upscale_options`].
+    pub(crate) upscale_options: UpscaleOptions,
     /// Host work waiting for the next frame's submission
     /// ([`Self::submit_with_frame`]). Held here, not in the graph: the graph
     /// may be replaced before the frame draws.
@@ -277,7 +305,7 @@ impl Renderer {
             ),
             None => camera.view_proj_in(self.world_origin),
         };
-        let uniforms = helio_core::GpuCameraUniforms::new(
+        let mut uniforms = helio_core::GpuCameraUniforms::new(
             camera.view_in(self.world_origin),
             camera.proj,
             camera.position_in(self.world_origin),
@@ -289,6 +317,7 @@ impl Renderer {
         )
         .with_view_id(camera.view_id)
         .with_coordinate_space(camera.coordinate_space);
+        uniforms.view_info[0] = self.texture_lod_bias_bits();
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniforms));
         self.prev_view_proj_by_view.insert(
@@ -676,6 +705,17 @@ impl Renderer {
     /// changes the image.
     pub fn set_cpu_options(&mut self, options: CpuOptions) {
         self.cpu_options = options;
+    }
+
+    pub fn set_upscale_options(&mut self, options: UpscaleOptions) {
+        self.upscale_options = options;
+    }
+
+    /// `GpuCameraUniforms::view_info.x`: the bias (an `f32`'s bits) added to
+    /// the texture level a render pixel reads, never positive.
+    pub(crate) fn texture_lod_bias_bits(&self) -> u32 {
+        let scale = self.render_scale.clamp(0.25, 1.0);
+        (self.upscale_options.texture_sharpening.max(0.0) * scale.log2()).to_bits()
     }
 
     /// Submit `work` the host recorded for the next frame: with the frame's own

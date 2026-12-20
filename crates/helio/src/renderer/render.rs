@@ -179,6 +179,14 @@ impl Renderer {
         let rays = self.scene_payloads.take(&helio_frame_api::rays::SCENE_RAYS);
         helio_core::cpu_scope!("Helio::Renderer::submit_frame");
         self.last_submission = None;
+        let upscale = self.upscale_options;
+        if let Some(tsr) = self.find_pass_mut::<helio_pass_tsr::TsrPass>() {
+            tsr.set_tuning(
+                upscale.history_frames,
+                upscale.moving_history_frames,
+                upscale.filter_sigma,
+            );
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let depth: &wgpu::TextureView = if multiview {
             self.xr_depth_view.as_ref().ok_or_else(|| {
@@ -600,7 +608,7 @@ impl Renderer {
             // history).
             eye_camera.view_id = eye as u32 + 1;
             let origin = self.world_origin;
-            let eye_uniform = helio_core::GpuCameraUniforms::new(
+            let mut eye_uniform = helio_core::GpuCameraUniforms::new(
                 eye_camera.view_in(origin),
                 eye_camera.proj,
                 eye_camera.position_in(origin),
@@ -612,6 +620,7 @@ impl Renderer {
             )
             .with_view_id(eye_camera.view_id)
             .with_coordinate_space(eye_camera.coordinate_space);
+            eye_uniform.view_info[0] = self.texture_lod_bias_bits();
 
             // `cameras[0]` (the slot every shader samples) is this eye's camera.
             // Writing both slots to the same value keeps the storage buffer

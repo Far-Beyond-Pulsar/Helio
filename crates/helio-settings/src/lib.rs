@@ -402,6 +402,42 @@ pub static RENDERER: Group = Group {
             "Internal resolution while temporal super resolution is off",
         )),
         live(number(
+            "upscale_texture_sharpening",
+            "Texture Sharpening",
+            "Upscaling",
+            (0.0, 2.0, 0.05),
+            1.0,
+            "Read material and impostor textures sharper to suit a lower render scale, for the \
+             temporal upscaler to resolve. 0 off, 1 the detail the output resolution would read",
+        )),
+        live(number(
+            "upscale_history_frames",
+            "History Length (Still)",
+            "Upscaling",
+            (8.0, 128.0, 1.0),
+            64.0,
+            "Frames the upscaler accumulates where nothing moves, at native resolution. Longer is \
+             smoother and more detailed; shorter reacts faster",
+        )),
+        live(number(
+            "upscale_moving_history_frames",
+            "History Length (Moving)",
+            "Upscaling",
+            (1.0, 32.0, 1.0),
+            4.0,
+            "Frames kept at a pixel of motion per frame and beyond. Longer keeps detail in motion \
+             at the risk of trails",
+        )),
+        live(number(
+            "upscale_filter_width",
+            "Reconstruction Filter Width",
+            "Upscaling",
+            (0.25, 0.8, 0.01),
+            0.4,
+            "Width in output pixels of the filter samples accumulate through: narrower is sharper, \
+             wider is smoother with less aliasing",
+        )),
+        live(number(
             "camera_fov_y_degrees",
             "Viewport Field of View",
             "Quality",

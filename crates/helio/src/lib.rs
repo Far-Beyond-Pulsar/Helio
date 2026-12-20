@@ -33,7 +33,7 @@ pub use quark_commands::{register_helio_commands, HelioAction, HelioCommandBridg
 pub use renderer::{
     ray_queries_usable, recommended_instance_flags, required_experimental_features,
     required_experimental_features_with, required_wgpu_features, required_wgpu_features_with,
-    required_wgpu_limits, usable_adapter_features, CpuOptions, DebugBatch, DebugCameraUniform, DebugDrawPass,
+    required_wgpu_limits, usable_adapter_features, CpuOptions, UpscaleOptions, DebugBatch, DebugCameraUniform, DebugDrawPass,
     DebugDrawState, DebugVertex, GraphRebuilder, IntoGraph, NamedPipeline, PassBuildContext,
     PassGraphBuilderFn, PerfOverlayMode, PipelineFactory, PipelineFailure, PipelineInfo,
     PipelineStatus, RenderMode, RenderPipelineRegistry, Renderer, RendererBuilder, RendererConfig,

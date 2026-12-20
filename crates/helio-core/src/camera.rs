@@ -41,7 +41,7 @@ pub struct GpuCameraUniforms {
     /// with the prelude's `helio_view_clipped` in pipelines built for a
     /// clipped view ([`crate::view::ViewDescription::clipped`]).
     pub clip_plane: [f32; 4],
-    /// What view this is: `x` unused (0), `y` flags
+    /// What view this is: `x` the texture level bias of an upscaled view (an `f32`'s bits; 0 none), `y` flags
     /// ([`crate::view::VIEW_MIRRORED`], [`crate::view::VIEW_CLIPPED`]), `z`
     /// the view's depth in views (0 for the frame's own), `w` is the authored
     /// coordinate-space slot plus one (zero makes the view unrestricted).

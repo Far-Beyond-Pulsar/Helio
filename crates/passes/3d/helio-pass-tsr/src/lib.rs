@@ -166,7 +166,10 @@ struct TsrUniform {
     reactivity: f32,         // fraction of history confidence dropped per frame
     flags: u32,              // bit 0: reset, bit 1: transparency coverage, bit 2: motion vectors
     previous_jitter_uv: [f32; 2],
-    _pad: [f32; 2],
+    history_frames: f32,
+    moving_history_frames: f32,
+    filter_sigma: f32,
+    _pad: [f32; 3],
 }
 
 /// The snippets `tsr_main.wgsl` is built with.
@@ -312,6 +315,8 @@ pub struct TsrPass {
     _reactivity_fallback: wgpu::Texture,
     reactivity_fallback_view: wgpu::TextureView,
     /// Read [`STOCHASTIC_MASK`] (zero when off).
+    /// [`Self::set_tuning`]: history frames still and moving, filter sigma.
+    tuning: [f32; 3],
     stochastic_mask: bool,
     /// Read the G-buffer's motion vectors (`helio_frame_api::gbuffer::VELOCITY`) (none when off: the camera's motion).
     motion_vectors: bool,
@@ -690,6 +695,7 @@ impl TsrPass {
             previous_jitter_uv: [0.0; 2],
             previous_view_id: None,
             reactivity: 0.0,
+            tuning: [64.0, 4.0, 0.4],
             quality,
             surface_format: format,
         };
@@ -773,6 +779,16 @@ impl TsrPass {
     ///
     /// Expose this via post-process volumes so different regions of the level
     /// can have different TSR responsiveness.
+    /// History length in frames while still and at speed, and the
+    /// reconstruction filter's sigma in output pixels.
+    pub fn set_tuning(&mut self, history: f32, moving: f32, sigma: f32) {
+        let history = history.clamp(2.0, 256.0);
+        self.tuning = [history, moving.clamp(1.0, history), sigma.clamp(0.2, 1.0)];
+        if let Some(right) = &mut self.xr_right {
+            right.set_tuning(history, moving, sigma);
+        }
+    }
+
     pub fn set_reactivity(&mut self, factor: f32) {
         self.reactivity = factor.clamp(0.0, 1.0);
         if let Some(right) = &mut self.xr_right {
@@ -1275,7 +1291,10 @@ impl RenderPass for TsrPass {
             reactivity: self.reactivity,
             flags: reset | (u32::from(coverage) << 1),
             previous_jitter_uv: self.previous_jitter_uv,
-            _pad: [0.0; 2],
+            history_frames: self.tuning[0],
+            moving_history_frames: self.tuning[1],
+            filter_sigma: self.tuning[2],
+            _pad: [0.0; 3],
         };
 
         ctx.queue
