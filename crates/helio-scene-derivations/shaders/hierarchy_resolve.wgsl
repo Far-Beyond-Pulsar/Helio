@@ -91,7 +91,10 @@ fn linear_part(t: ObjectTransform) -> mat3x3<f32> {
 fn pair_add(a_hi: vec3<f32>, a_lo: vec3<f32>, b_hi: vec3<f32>, b_lo: vec3<f32>) -> array<vec3<f32>, 2> {
     let s = (a_hi + b_hi) * u.one;
     let b_virtual = (s - a_hi) * u.one;
-    let error = (a_hi - (s - b_virtual)) + (b_hi - b_virtual);
+    let a_virtual = (s - b_virtual) * u.one;
+    let a_dropped = (a_hi - a_virtual) * u.one;
+    let b_dropped = (b_hi - b_virtual) * u.one;
+    let error = a_dropped + b_dropped;
     let lo = error + a_lo + b_lo;
     let hi = (s + lo) * u.one;
     return array<vec3<f32>, 2>(hi, lo - (hi - s));

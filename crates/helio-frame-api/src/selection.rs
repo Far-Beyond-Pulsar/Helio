@@ -32,3 +32,34 @@ pub const OBJECT_SELECTED: BufferContract<ObjectSelectedRow> =
 /// the outline drawn from it holds still while the scene resolves
 /// temporally.
 pub const MASK_DEPTH: &str = "selection_depth";
+
+/// One row per object entity: the outline color (`0x80RRGGBB`) while another
+/// participant of a shared editing session has the object selected, 0
+/// otherwise. A kind reads it with [`OBJECT_SELECTED`]: the object is in the
+/// mask when either is set, and the mask records which.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ObjectRemoteSelectedRow {
+    pub color: u32,
+}
+
+/// The host's remote selection rows ([`ObjectRemoteSelectedRow`]).
+pub const OBJECT_REMOTE_SELECTED: BufferContract<ObjectRemoteSelectedRow> =
+    BufferContract::new("object_remote_selected");
+
+/// Who selected what the mask holds (`R32Uint`, as [`MASK_DEPTH`] in size,
+/// cleared to 0), written by every drawer next to the depth: 1 where the
+/// local selection is drawn, otherwise the remote row's `0x80RRGGBB`. The
+/// nearest selected surface wins, as in the depth. The outline takes its
+/// color from it.
+pub const MASK_OWNER: &str = "selection_owner";
+
+/// The mask value for an object with these rows: the local selection wins.
+/// (WGSL drawers do the same: `select(remote, 1u, local != 0u)`.)
+pub const fn mask_value(local: u32, remote: u32) -> u32 {
+    if local != 0 {
+        1
+    } else {
+        remote
+    }
+}

@@ -179,6 +179,14 @@ impl Renderer {
         let rays = self.scene_payloads.take(&helio_frame_api::rays::SCENE_RAYS);
         helio_core::cpu_scope!("Helio::Renderer::submit_frame");
         self.last_submission = None;
+        let upscale = self.upscale_options;
+        if let Some(tsr) = self.find_pass_mut::<helio_pass_tsr::TsrPass>() {
+            tsr.set_tuning(
+                upscale.history_frames,
+                upscale.moving_history_frames,
+                upscale.filter_sigma,
+            );
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let depth: &wgpu::TextureView = if multiview {
             self.xr_depth_view.as_ref().ok_or_else(|| {
@@ -311,6 +319,16 @@ impl Renderer {
             );
         }
 
+        // What the host recorded for this frame runs first
+        // ([`Renderer::submit_with_frame`]).
+        for work in self.host_work.drain(..) {
+            self.graph.submit_with_next_frame(work);
+        }
+        self.graph
+            .set_finish_workers(self.cpu_options.encode_workers);
+        self.graph
+            .set_finish_segment_budget(self.cpu_options.finish_segment_budget);
+
         // Target clear + cull-stats clear are batched into a single command
         // buffer/submit. Each `queue.submit()` is a real driver sync point
         // (validation, fence work) — issuing two of them back-to-back for a
@@ -360,11 +378,8 @@ impl Renderer {
         self.graph
             .profiler_mut()
             .end_gpu_pass(&mut clear_encoder, "__renderer_target_clear");
-        {
-            helio_core::cpu_scope!("Helio: queue.submit (target clear)");
-            self.queue.submit(std::iter::once(clear_encoder.finish()));
-        }
-        self.stats.submitted();
+        // It goes out in the graph's first submission.
+        self.graph.submit_with_next_frame(clear_encoder.finish());
 
         let _graph_start = Instant::now();
         let scene_input = {
@@ -386,15 +401,18 @@ impl Renderer {
             }
             scene_input
         };
-        {
+        // A host that keeps drawing while pipelines build does so while view
+        // graphs build too.
+        self.graph.set_blocking_view_builds(self.blocking_builds);
+        let executed = {
             helio_core::cpu_scope!("Helio: RenderGraph execute");
-            self.last_submission = Some(self.graph.execute_with_registry(
-                &scene_input,
-                target,
-                depth,
-                &mut resource_registry,
-            )?);
-        }
+            self.graph
+                .execute_with_registry(&scene_input, target, depth, &mut resource_registry)
+        };
+        // A frame that failed before submitting still owes the host's work.
+        self.graph.submit_host_work(&self.queue);
+        self.stats.submitted();
+        self.last_submission = Some(executed?);
         drop(resource_registry);
         self.graph_time_ms = _graph_start.elapsed().as_secs_f64() as f32 * 1000.0;
 
@@ -590,7 +608,7 @@ impl Renderer {
             // history).
             eye_camera.view_id = eye as u32 + 1;
             let origin = self.world_origin;
-            let eye_uniform = helio_core::GpuCameraUniforms::new(
+            let mut eye_uniform = helio_core::GpuCameraUniforms::new(
                 eye_camera.view_in(origin),
                 eye_camera.proj,
                 eye_camera.position_in(origin),
@@ -602,6 +620,7 @@ impl Renderer {
             )
             .with_view_id(eye_camera.view_id)
             .with_coordinate_space(eye_camera.coordinate_space);
+            eye_uniform.view_info[0] = self.texture_lod_bias_bits();
 
             // `cameras[0]` (the slot every shader samples) is this eye's camera.
             // Writing both slots to the same value keeps the storage buffer

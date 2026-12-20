@@ -77,7 +77,11 @@ impl<'a> SceneInputAdapter<'a> {
     }
 
     /// Run the renderer's scene derivations, publishing their outputs into
-    /// this frame's scene buffers, and submit their work ahead of the graph.
+    /// this frame's scene buffers, and submit their work at once.
+    ///
+    /// Not held back for the graph's submission: a pass may read these buffers
+    /// with a submit of its own in `prepare` (`SceneRowLiveness`), and would
+    /// read them unwritten, take the scene for empty and never look again.
     pub(crate) fn run_derivations(
         &mut self,
         derivations: &mut [Box<dyn helio_core::SceneDerivation>],

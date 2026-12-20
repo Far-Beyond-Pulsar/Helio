@@ -473,11 +473,26 @@ impl Profiler {
             .iter()
             .find(|t| t.name == "__graph_frame")
             .map(|t| t.duration_ns as f32 / 1_000_000.0);
-        let graph_gpu_ms: f32 = gpu_timings
-            .iter()
-            .filter(|timing| timing.name == "__graph_compute" || timing.name == "__graph_graphics")
-            .map(|timing| timing.duration_ns as f32 / 1_000_000.0)
-            .sum();
+        // The two envelopes overlap when the graph submits mid-frame (a view
+        // renders): each starts in the first encoder of its stream and ends
+        // in the last, around the other. Count the time covered by either,
+        // not their sum.
+        let graph_gpu_ms = self
+            .gpu
+            .completed_frames()
+            .find(|frame| Some(frame.frame_index) == self.gpu.last_completed_frame())
+            .map_or(0.0, |frame| {
+                covered_ms(
+                    frame
+                        .spans
+                        .iter()
+                        .filter(|span| {
+                            span.name == "__graph_compute" || span.name == "__graph_graphics"
+                        })
+                        .map(|span| (span.begin, span.end)),
+                    self.gpu.timestamp_period(),
+                )
+            });
         if graph_gpu_ms > 0.0 {
             self.gpu_frame_ms = Some(graph_gpu_ms);
         }
@@ -705,8 +720,36 @@ pub struct RenderTimingSnapshot {
     pub passes: Vec<RenderPassTiming>,
 }
 
+/// Milliseconds covered by any of `spans` (timestamp ticks of `period`
+/// nanoseconds): overlapping spans count once.
+fn covered_ms(spans: impl Iterator<Item = (u64, u64)>, period: f32) -> f32 {
+    let mut spans: smallvec::SmallVec<[(u64, u64); 4]> =
+        spans.filter(|(begin, end)| end >= begin).collect();
+    spans.sort_unstable();
+    let ms = |(begin, end): (u64, u64)| ((end - begin) as f32 * period) as u64 as f32 / 1_000_000.0;
+    let mut total = 0.0;
+    let mut open: Option<(u64, u64)> = None;
+    for (begin, end) in spans {
+        match open {
+            Some((first, last)) if begin < last => open = Some((first, last.max(end))),
+            _ => total += open.replace((begin, end)).map_or(0.0, ms),
+        }
+    }
+    total + open.map_or(0.0, ms)
+}
+
 #[cfg(all(test, feature = "profiling"))]
 mod tests {
+    #[test]
+    fn overlapping_graph_envelopes_count_once() {
+        let spans = [
+            (0, 8_000_000),
+            (2_000_000, 10_000_000),
+            (12_000_000, 13_000_000),
+        ];
+        assert_eq!(super::covered_ms(spans.into_iter(), 1.0), 11.0);
+    }
+
     use super::*;
 
     #[test]

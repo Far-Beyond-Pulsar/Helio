@@ -77,8 +77,8 @@
 //   trunks in streaks behind them, on foliage whose depth step 3's slope
 //   allowance matched.
 //   8. Accumulate as a weighted running mean: history weight vs this frame's
-//      kernel weight, capped at MAX_HISTORY_WEIGHT while still and toward
-//      MOVING_HISTORY_WEIGHT at a pixel per frame of motion, so repeated
+//      kernel weight, capped at tsr.history_frames while still and toward
+//      tsr.moving_history_frames at a pixel per frame of motion, so repeated
 //      reprojection does not blur (Karis-style TSR, FSR 2). Blending happens in a
 //      reversible max-channel tonemap, so a single bright sample cannot
 //      dominate (Karis).
@@ -103,19 +103,12 @@
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-// Reconstruction kernel: Gaussian sigma in output pixels. Converged, the
-// image is the scene filtered by this kernel (weights are accumulated, not
-// renormalized per frame), so it sets the trade between sharpness and
-// residual aliasing; 0.4 is close to a 1-pixel box with smooth tails.
-const KERNEL_SIGMA: f32 = 0.4;
-// Weighted running mean cap, in units of a sample landing on the pixel
-// centre. At native resolution a frame contributes about 1, so this is the
-// number of frames integrated once stable; upscaled frames contribute less
-// and integrate proportionally more of them. Change detection, not this
-// cap, bounds how long stale history survives.
-const MAX_HISTORY_WEIGHT: f32 = 64.0;
-// The cap at a pixel per frame of motion and beyond (Karis-style TSR's 4 samples).
-const MOVING_HISTORY_WEIGHT: f32 = 4.0;
+// The reconstruction kernel's sigma (`tsr.filter_sigma`) and the weighted
+// running mean's caps (`tsr.history_frames`, toward
+// `tsr.moving_history_frames` at a pixel per frame of motion) are settings.
+// Converged, the image is the scene filtered by the kernel (weights are
+// accumulated, not renormalized per frame); a cap is in units of a sample on
+// the pixel centre, and change detection, not the cap, bounds stale history.
 // What the box rejects keeps at least this much weight (of its clipped
 // value): Karis-style TSR's total shading rejection keeps about two samples.
 const REJECTED_HISTORY_WEIGHT: f32 = 2.0;
@@ -182,7 +175,12 @@ struct TsrUniform {
     reactivity:     f32,       // fraction of history confidence dropped per frame
     flags:          u32,       // bit 0: reset, bit 1: transparency coverage, bit 2: motion vectors
     previous_jitter_uv: vec2<f32>,
-    _pad: vec2<f32>,
+    history_frames: f32,
+    moving_history_frames: f32,
+    filter_sigma: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 }
 @group(0) @binding(6) var<uniform> tsr: TsrUniform;
 // The frame's reprojection of this view (`helio_frame_api::history`).
@@ -464,8 +462,8 @@ fn gather(in_pos: vec2<f32>, tile_origin: vec2<i32>) -> Neighbourhood {
     let row = FOOTPRINT.x;
     let nearest = vec2<i32>(floor(in_pos)) - origin; // 1 or 2 per axis
     let to_output = vec2<f32>(textureDimensions(history_frame)) / vec2<f32>(dims);
-    let kx = gaussian4(f32(origin.x), in_pos.x, to_output.x, KERNEL_SIGMA);
-    let ky = gaussian4(f32(origin.y), in_pos.y, to_output.y, KERNEL_SIGMA);
+    let kx = gaussian4(f32(origin.x), in_pos.x, to_output.x, tsr.filter_sigma);
+    let ky = gaussian4(f32(origin.y), in_pos.y, to_output.y, tsr.filter_sigma);
     let lx = gaussian4(f32(origin.x), in_pos.x, to_output.x, LOW_PASS_SIGMA);
     let ly = gaussian4(f32(origin.y), in_pos.y, to_output.y, LOW_PASS_SIGMA);
     var n: Neighbourhood;
@@ -833,7 +831,7 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     history_weight *= mix(min(1.0, 1.0 / (clip.w * clip.w)), 1.0, protection);
     history_weight = max(history_weight, min(kept_weight, REJECTED_HISTORY_WEIGHT));
     // Accumulation (step 8).
-    history_weight = min(history_weight, mix(MAX_HISTORY_WEIGHT, MOVING_HISTORY_WEIGHT, saturate(velocity)));
+    history_weight = min(history_weight, mix(tsr.history_frames, tsr.moving_history_frames, saturate(velocity)));
     let rectified = mix(clip.xyz, history_colour, protection);
     let total = history_weight + n.weight;
     let alpha = n.weight / max(total, 1.0e-6);
@@ -846,7 +844,7 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     var out: TsrOutput;
     out.color = vec4<f32>(linear_rgb(blended), output_alpha);
     out.view_depth = current_depth;
-    out.state = vec4<f32>(min(total, MAX_HISTORY_WEIGHT), lock, new_residual_fast, learnt_deviation);
+    out.state = vec4<f32>(min(total, tsr.history_frames), lock, new_residual_fast, learnt_deviation);
     // Learnt at rest only: moving, the spread is the reprojection's.
     let learn = alpha * still;
     out.noise = vec4<f32>(sqrt((1.0 - learn) * (variance + learn * dot(spread, spread))), learnt_coarse_deviation,

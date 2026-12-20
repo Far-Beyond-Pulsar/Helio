@@ -46,13 +46,13 @@ const FINISH_BREAKDOWN_ENV: &str = "HELIO_FINISH_BREAKDOWN";
 
 /// Recording time (summed pass `execute` spans) after which the graphics
 /// encoder is cut into a new segment. wgpu's `finish` costs several times
-/// what recording the same commands did, so this yields segments of roughly
-/// half a millisecond of finishing each.
+/// what recording the same commands did: small segments spread that over the
+/// finish threads. Hosts set it ([`RenderGraph::set_finish_segment_budget`]).
 const DEFAULT_FINISH_SEGMENT_BUDGET: std::time::Duration = std::time::Duration::from_micros(100);
 
-/// Upper bound on resident encoder-finish threads.
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_FINISH_WORKERS: usize = 4;
+/// Resident encoder-finish threads unless the host asks otherwise
+/// ([`RenderGraph::set_finish_workers`]).
+const DEFAULT_FINISH_WORKERS: usize = 4;
 
 /// Reply index a finished compute encoder is tagged with; graphics segments
 /// use their position in submission order.
@@ -90,12 +90,12 @@ struct EncoderFinishPool {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl EncoderFinishPool {
-    fn new() -> Self {
+    fn new(workers: usize) -> Self {
         // Leave a core for the render thread, which records meanwhile.
         let count = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(1))
             .unwrap_or(2)
-            .clamp(1, MAX_FINISH_WORKERS);
+            .clamp(1, workers.max(1));
         let (jobs_tx, jobs_rx) = mpsc::channel::<FinishJob>();
         let jobs_rx = Arc::new(Mutex::new(jobs_rx));
         let workers = (0..count)
@@ -270,6 +270,8 @@ pub struct RenderGraph {
     /// Recording time after which the graphics encoder is cut into a new
     /// segment for the finish pool.
     finish_segment_budget: std::time::Duration,
+    /// Most finish threads the pool is built with.
+    finish_workers: usize,
     /// Per pass, its reflected bind groups from the last frame and what they
     /// bind, so an unchanged group is reused instead of recreated. A group's
     /// key includes its layout, so a rebuilt pipeline invalidates it.
@@ -302,6 +304,12 @@ pub struct RenderGraph {
     views: HashMap<(&'static str, u64), ViewSlot>,
     /// Builds the graphs of those views (the graph builder's).
     view_source: Option<Arc<dyn crate::ViewGraphSource>>,
+    /// View graphs being built off the frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    view_builds: HashMap<(&'static str, u64), ViewGraphBuild>,
+    /// Whether a missing view graph is built in the frame that asks for it
+    /// ([`Self::set_blocking_view_builds`]).
+    blocking_view_builds: bool,
     /// The frame's views, shared with every view graph this one runs.
     view_frame: Arc<Mutex<crate::view::ViewFrame>>,
     /// What view this graph renders.
@@ -309,6 +317,9 @@ pub struct RenderGraph {
     /// Resources supplied by whoever executes the graph, never allocated
     /// (a capture's colour target, seeded as the scene colour).
     imports: std::collections::HashSet<&'static str>,
+    /// Host command buffers for the next frame's first submission
+    /// ([`Self::submit_with_next_frame`]).
+    host_work: Vec<wgpu::CommandBuffer>,
     /// Optional resources passes declared for the current frame; see
     /// [`crate::FrameDemands`].
     frame_demands: crate::FrameDemands,
@@ -460,6 +471,7 @@ impl RenderGraph {
             #[cfg(not(target_arch = "wasm32"))]
             encoder_finish_pool: OnceLock::new(),
             finish_segment_budget: DEFAULT_FINISH_SEGMENT_BUDGET,
+            finish_workers: DEFAULT_FINISH_WORKERS,
             reflected_group_cache: Vec::new(),
             finish_breakdown_enabled: std::env::var_os(FINISH_BREAKDOWN_ENV)
                 .is_some_and(|value| value != "0"),
@@ -477,9 +489,13 @@ impl RenderGraph {
             scene_frame: None,
             views: HashMap::new(),
             view_source: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            view_builds: HashMap::new(),
+            blocking_view_builds: true,
             view_frame: Arc::clone(&view_frame),
             view_description: crate::ViewDescription::PRIMARY,
             imports: std::collections::HashSet::new(),
+            host_work: Vec::new(),
             frame_demands: crate::FrameDemands::default(),
             resize_pending: false,
             graph_data: None,
@@ -540,6 +556,19 @@ impl RenderGraph {
     /// every pass boundary outside a fused chain.
     pub fn set_finish_segment_budget(&mut self, budget: std::time::Duration) {
         self.finish_segment_budget = budget;
+    }
+
+    /// The most threads that finish encoder segments. A change rebuilds the
+    /// pool at the next frame; asking for the same count costs nothing.
+    pub fn set_finish_workers(&mut self, workers: usize) {
+        let workers = workers.max(1);
+        if workers != self.finish_workers {
+            self.finish_workers = workers;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.encoder_finish_pool = OnceLock::new();
+            }
+        }
     }
 
     /// The last frame's per-pass finish cost; empty unless
@@ -759,6 +788,31 @@ impl RenderGraph {
         self.imports.contains(name)
     }
 
+    /// Submits `work` ahead of everything the next
+    /// [`Self::execute_with_registry`] records, in that frame's own first
+    /// submission: a host's small command buffers (a target clear, scene
+    /// derivations) cost no submit of their own. Call
+    /// [`Self::submit_host_work`] after executing, for a frame that failed.
+    pub fn submit_with_next_frame(&mut self, work: wgpu::CommandBuffer) {
+        self.host_work.push(work);
+    }
+
+    /// Submits what [`Self::submit_with_next_frame`] queued and no frame took.
+    pub fn submit_host_work(&mut self, queue: &wgpu::Queue) {
+        if !self.host_work.is_empty() {
+            queue.submit(self.host_work.drain(..));
+        }
+    }
+
+    /// Whether a view graph that does not exist yet is built in the frame
+    /// that asks for it (the default: tests and offline tools get their view
+    /// in that frame), or off the frame while the requester shows its
+    /// fallback. A host that must keep drawing sets `false`: building one
+    /// compiles pipelines and can take seconds.
+    pub fn set_blocking_view_builds(&mut self, blocking: bool) {
+        self.blocking_view_builds = blocking;
+    }
+
     /// Sets what builds the graphs of the views this graph's passes render
     /// ([`crate::view`]): the graph builder's.
     pub fn set_view_source(&mut self, source: Arc<dyn crate::ViewGraphSource>) {
@@ -952,7 +1006,26 @@ impl RenderGraph {
 
     /// Whether any pass needs more frames ([`RenderPass::needs_frame`]).
     pub fn needs_frame(&self) -> bool {
-        self.all_passes().any(|(_, pass)| pass.needs_frame())
+        self.all_passes().any(|(_, pass)| pass.needs_frame()) || self.awaits_view_graphs()
+    }
+
+    /// Whether a view graph is being built, or is built and was asked for in
+    /// the last frame: frames keep coming until it renders.
+    fn awaits_view_graphs(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let building = self.view_builds.values().any(|build| {
+                build.graph.is_pending()
+                    || (matches!(build.graph.ready(), Some(Ok(_)))
+                        && Some(build.requested_frame) == self.scene_frame)
+            });
+            if building {
+                return true;
+            }
+        }
+        self.views
+            .values()
+            .any(|slot| slot.graph.awaits_view_graphs())
     }
 
     /// Every pass's diagnostics line ([`RenderPass::diagnostics`]).
@@ -1859,7 +1932,7 @@ impl RenderGraph {
         let finish_pool = (!finish_breakdown).then(|| {
             Arc::clone(
                 self.encoder_finish_pool
-                    .get_or_init(|| Arc::new(EncoderFinishPool::new())),
+                    .get_or_init(|| Arc::new(EncoderFinishPool::new(self.finish_workers))),
             )
         });
         #[cfg(not(target_arch = "wasm32"))]
@@ -2167,72 +2240,42 @@ impl RenderGraph {
 
                 prepare_pass!(pass, pass_index);
 
-                // Views the pass renders ([`crate::view`]): everything
-                // recorded so far goes out first, so a view reads this
-                // frame's work (shadows, batches, probes, the requester's
-                // depth), and the views' own submissions follow it.
+                // Views the pass renders ([`crate::view`]). Its own work
+                // goes into the graph's encoders; the graph submits what it
+                // recorded only when a view actually renders
+                // (`GraphViews::flush`), so a pass that renders none this
+                // frame costs no extra submission.
                 if pass.renders_views() {
                     close_chain!();
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let mut first_panic = None;
-                        for _ in 0..finishes_in_flight {
-                            match finish_reply_rx.recv() {
-                                Ok((index, Ok(buffer))) if index != COMPUTE_SEGMENT => {
-                                    graphics_segments[index] = Some(buffer)
-                                }
-                                Ok((_, Ok(_))) => {}
-                                Ok((_, Err(payload))) => {
-                                    first_panic.get_or_insert(payload);
-                                }
-                                Err(_) => panic!("helio encoder-finish thread exited mid-frame"),
-                            }
-                        }
-                        finishes_in_flight = 0;
-                        if let Some(payload) = first_panic {
-                            std::panic::resume_unwind(payload);
-                        }
-                    }
-                    let done_compute =
-                        std::mem::replace(&mut compute_encoder, new_encoder("Compute Graph"));
-                    let done_graphics =
-                        std::mem::replace(&mut encoder, new_encoder("Render Graph"));
-                    let mut recorded: Vec<wgpu::CommandBuffer> = Vec::new();
-                    recorded.extend(self.uploads.record_deferred(scene.device()));
-                    let uploads_recorded = !recorded.is_empty();
-                    recorded.append(&mut compute_segments);
-                    recorded.push(done_compute.finish());
-                    recorded.extend(graphics_segments.drain(..).map(|segment| {
-                        segment.expect("every graphics segment is finished before submit")
-                    }));
-                    recorded.push(done_graphics.finish());
-                    if let Some(stepping) = &mut self.pass_stepping {
-                        let segments = &self.finish_breakdown[submitted_segments..];
-                        let open = format!("{} before its views", pass.name());
-                        let labels = uploads_recorded
-                            .then(|| "graph uploads".to_owned())
-                            .into_iter()
-                            .chain(stepping::stream_labels(segments, "compute", &open))
-                            .chain(stepping::stream_labels(segments, "graphics", &open))
-                            .collect();
-                        stepping.wait_for_earlier_work(scene.device());
-                        stepping.submit(scene.device(), scene.queue(), labels, recorded);
-                        submitted_segments = self.finish_breakdown.len();
-                    } else {
-                        scene.queue().submit(recorded);
-                    }
-                    segment_passes.clear();
-                    segment_recording = std::time::Duration::ZERO;
-
                     let mut runner = GraphViews {
                         device: scene.device(),
                         queue: scene.queue(),
                         views: &mut self.views,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        builds: &mut self.view_builds,
+                        blocking: self.blocking_view_builds,
                         source: self.view_source.as_ref(),
                         frame: &self.view_frame,
                         stats: self.profiler.frame_stats().cloned(),
                         requester: pass.name(),
                         step_passes: self.pass_stepping.is_some(),
+                        recorded: RecordedStreams {
+                            encoder: &mut encoder,
+                            compute_encoder: &mut compute_encoder,
+                            compute_segments: &mut compute_segments,
+                            graphics_segments: &mut graphics_segments,
+                            segment_passes: &mut segment_passes,
+                            segment_recording: &mut segment_recording,
+                            uploads: &self.uploads,
+                            host_work: &mut self.host_work,
+                            pass_stepping: &mut self.pass_stepping,
+                            finish_breakdown: &self.finish_breakdown,
+                            submitted_segments: &mut submitted_segments,
+                            #[cfg(not(target_arch = "wasm32"))]
+                            finishes_in_flight: &mut finishes_in_flight,
+                            #[cfg(not(target_arch = "wasm32"))]
+                            finish_replies: &finish_reply_rx,
+                        },
                     };
                     let mut views = crate::ViewContext {
                         device: scene.device(),
@@ -2248,12 +2291,10 @@ impl RenderGraph {
                         target,
                         depth,
                         description: self.view_description,
-                        encoder: None,
                         runner: &mut runner,
                     };
                     let _scope = self.profiler.scope(pass.name());
                     pass.render_views(&mut views)?;
-                    views.finish();
                 }
 
                 // execute()
@@ -2622,14 +2663,15 @@ impl RenderGraph {
             command_buffers.insert(0, uploads);
             uploads_recorded = true;
         }
+        let host_buffers = self.host_work.len();
+        command_buffers.splice(0..0, self.host_work.drain(..));
         let submission_index = {
             #[cfg(not(target_arch = "wasm32"))]
             profiling::profile_scope!("RenderGraph: queue.submit (graph)");
             if let Some(stepping) = &mut self.pass_stepping {
                 let segments = &self.finish_breakdown[submitted_segments..];
-                let labels = uploads_recorded
-                    .then(|| "graph uploads".to_owned())
-                    .into_iter()
+                let labels = std::iter::repeat_n("host work".to_owned(), host_buffers)
+                    .chain(uploads_recorded.then(|| "graph uploads".to_owned()))
                     .chain(stepping::stream_labels(segments, "compute", "end of frame"))
                     .chain(stepping::stream_labels(
                         segments,
@@ -3279,11 +3321,145 @@ impl SceneInput for ViewScene<'_> {
     }
 }
 
+/// A view graph being built off the frame.
+#[cfg(not(target_arch = "wasm32"))]
+struct ViewGraphBuild {
+    description: crate::ViewDescription,
+    imports: Vec<&'static str>,
+    camera_buffer: wgpu::Buffer,
+    /// The last scene frame a pass asked for it.
+    requested_frame: u64,
+    graph: crate::compile::Compiling<std::result::Result<Mutex<Option<RenderGraph>>, String>>,
+}
+
+/// What a view graph is built from, owned so the build can run off the frame.
+struct ViewGraphInputs {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    source: Arc<dyn crate::ViewGraphSource>,
+    frame: Arc<Mutex<crate::view::ViewFrame>>,
+    description: crate::ViewDescription,
+    width: u32,
+    height: u32,
+    imports: Vec<&'static str>,
+    camera_buffer: wgpu::Buffer,
+    stats: crate::FrameStats,
+}
+
+impl ViewGraphInputs {
+    fn build(self) -> std::result::Result<RenderGraph, String> {
+        let mut graph = self.source.build(&crate::ViewBuild {
+            device: &self.device,
+            queue: &self.queue,
+            description: self.description,
+            width: self.width,
+            height: self.height,
+            camera_buffer: &self.camera_buffer,
+            stats: &self.stats,
+        })?;
+        for name in &self.imports {
+            graph.import_resource(name);
+        }
+        graph.view_description = self.description;
+        graph.view_source = Some(self.source);
+        graph.view_frame = self.frame;
+        graph.owns_device = false;
+        // A view's draws are the frame's: they count into its stats.
+        graph.profiler_mut().set_frame_stats(Some(self.stats));
+        graph.lock(self.width, self.height);
+        Ok(graph)
+    }
+}
+
+/// The requesting graph's recording, as its pass's view requests see it: the
+/// pass's own work goes into the current encoder, and [`Self::flush`] submits
+/// everything recorded so far ahead of a view.
+struct RecordedStreams<'g> {
+    encoder: &'g mut wgpu::CommandEncoder,
+    compute_encoder: &'g mut wgpu::CommandEncoder,
+    compute_segments: &'g mut Vec<wgpu::CommandBuffer>,
+    graphics_segments: &'g mut Vec<Option<wgpu::CommandBuffer>>,
+    segment_passes: &'g mut Vec<&'static str>,
+    segment_recording: &'g mut std::time::Duration,
+    uploads: &'g crate::upload::FrameUploads,
+    host_work: &'g mut Vec<wgpu::CommandBuffer>,
+    pass_stepping: &'g mut Option<stepping::PassStepping>,
+    finish_breakdown: &'g [FinishSegment],
+    submitted_segments: &'g mut usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    finishes_in_flight: &'g mut usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    finish_replies: &'g mpsc::Receiver<FinishReply>,
+}
+
+impl RecordedStreams<'_> {
+    fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, requester: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut first_panic = None;
+            for _ in 0..*self.finishes_in_flight {
+                match self.finish_replies.recv() {
+                    Ok((index, Ok(buffer))) if index != COMPUTE_SEGMENT => {
+                        self.graphics_segments[index] = Some(buffer)
+                    }
+                    Ok((_, Ok(_))) => {}
+                    Ok((_, Err(payload))) => {
+                        first_panic.get_or_insert(payload);
+                    }
+                    Err(_) => panic!("helio encoder-finish thread exited mid-frame"),
+                }
+            }
+            *self.finishes_in_flight = 0;
+            if let Some(payload) = first_panic {
+                std::panic::resume_unwind(payload);
+            }
+        }
+        let new_encoder = |label: &'static str| {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
+        };
+        let done_compute = std::mem::replace(self.compute_encoder, new_encoder("Compute Graph"));
+        let done_graphics = std::mem::replace(self.encoder, new_encoder("Render Graph"));
+        let mut recorded: Vec<wgpu::CommandBuffer> = std::mem::take(self.host_work);
+        let host_buffers = recorded.len();
+        recorded.extend(self.uploads.record_deferred(device));
+        let uploads_recorded = recorded.len() != host_buffers;
+        recorded.append(self.compute_segments);
+        recorded.push(done_compute.finish());
+        recorded.extend(
+            self.graphics_segments
+                .drain(..)
+                .map(|segment| segment.expect("every graphics segment is finished before submit")),
+        );
+        recorded.push(done_graphics.finish());
+        if let Some(stepping) = self.pass_stepping.as_mut() {
+            let segments = &self.finish_breakdown[*self.submitted_segments..];
+            let open = format!("{requester} before its views");
+            let labels = std::iter::repeat_n("host work".to_owned(), host_buffers)
+                .chain(uploads_recorded.then(|| "graph uploads".to_owned()))
+                .chain(stepping::stream_labels(segments, "compute", &open))
+                .chain(stepping::stream_labels(segments, "graphics", &open))
+                .collect();
+            stepping.wait_for_earlier_work(device);
+            stepping.submit(device, queue, labels, recorded);
+            *self.submitted_segments = self.finish_breakdown.len();
+        } else {
+            queue.submit(recorded);
+        }
+        self.segment_passes.clear();
+        *self.segment_recording = std::time::Duration::ZERO;
+    }
+}
+
 /// Runs one pass's view requests against the graph's retained views.
 struct GraphViews<'g> {
     device: &'g Arc<wgpu::Device>,
     queue: &'g Arc<wgpu::Queue>,
     views: &'g mut HashMap<(&'static str, u64), ViewSlot>,
+    #[cfg(not(target_arch = "wasm32"))]
+    builds: &'g mut HashMap<(&'static str, u64), ViewGraphBuild>,
+    /// Build a missing view graph in the frame instead of off it.
+    blocking: bool,
+    recorded: RecordedStreams<'g>,
     source: Option<&'g Arc<dyn crate::ViewGraphSource>>,
     frame: &'g Arc<Mutex<crate::view::ViewFrame>>,
     stats: Option<crate::FrameStats>,
@@ -3292,7 +3468,107 @@ struct GraphViews<'g> {
     step_passes: bool,
 }
 
+impl GraphViews<'_> {
+    /// The view graph for `key`, when it can render now. With builds off the
+    /// frame, a missing or outdated one starts building and `None` is returned
+    /// until it is done (the requester shows its fallback).
+    fn view_graph(
+        &mut self,
+        key: (&'static str, u64),
+        frame_num: u64,
+        source: &Arc<dyn crate::ViewGraphSource>,
+        description: crate::ViewDescription,
+        imports: Vec<&'static str>,
+        (width, height): (u32, u32),
+    ) -> Result<Option<(RenderGraph, wgpu::Buffer)>> {
+        let inputs = |camera_buffer: wgpu::Buffer, imports: Vec<&'static str>| ViewGraphInputs {
+            device: Arc::clone(self.device),
+            queue: Arc::clone(self.queue),
+            source: Arc::clone(source),
+            frame: Arc::clone(self.frame),
+            description,
+            width,
+            height,
+            imports,
+            camera_buffer,
+            stats: self
+                .stats
+                .clone()
+                .unwrap_or_else(|| crate::FrameStats::new(self.device)),
+        };
+        let camera_buffer = || {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("View camera"),
+                size: 2 * std::mem::size_of::<crate::GpuCameraUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let refused = |message: String| {
+            crate::Error::InvalidPassConfig(format!(
+                "the {:?} view `{}` asked for does not build: {message}",
+                description.kind, key.0
+            ))
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.blocking {
+            let outdated = self
+                .builds
+                .get(&key)
+                .is_none_or(|build| build.description != description || build.imports != imports);
+            if outdated {
+                let camera_buffer = camera_buffer();
+                let inputs = inputs(camera_buffer.clone(), imports.clone());
+                let graph = crate::compile::Compiling::start(
+                    self.device,
+                    format!("{:?} view graph of {}", description.kind, key.0),
+                    move |_| {
+                        crate::shader::batched(|| inputs.build())
+                            .map(|graph| Mutex::new(Some(graph)))
+                            .inspect_err(|message| {
+                                log::error!("a view graph does not build: {message}")
+                            })
+                    },
+                );
+                self.builds.insert(
+                    key,
+                    ViewGraphBuild {
+                        description,
+                        imports,
+                        camera_buffer,
+                        requested_frame: frame_num,
+                        graph,
+                    },
+                );
+            }
+            let build = self.builds.get_mut(&key).expect("inserted above");
+            build.requested_frame = frame_num;
+            // A failed build stays, so it is not tried again every frame.
+            let built = match build.graph.ready() {
+                Some(Ok(built)) => built.lock().unwrap_or_else(|e| e.into_inner()).take(),
+                _ => None,
+            };
+            return Ok(built.map(|graph| {
+                let build = self.builds.remove(&key).expect("present");
+                (graph, build.camera_buffer)
+            }));
+        }
+        let _ = frame_num;
+        let camera_buffer = camera_buffer();
+        let graph = inputs(camera_buffer.clone(), imports)
+            .build()
+            .map_err(refused)?;
+        Ok(Some((graph, camera_buffer)))
+    }
+}
+
 impl crate::view::ViewRunner for GraphViews<'_> {
+    fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
+        self.recorded.encoder
+    }
+
     fn can_render(&self, requester: &crate::ViewDescription) -> bool {
         let frame = self
             .frame
@@ -3317,11 +3593,6 @@ impl crate::view::ViewRunner for GraphViews<'_> {
             clipped: request.camera.clip_plane != [0.0; 4],
             depth: parent.description.depth + 1,
         };
-        // Spend the budget.
-        self.frame
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .views_rendered += 1;
         let mut camera = request.camera;
         camera.view_info = [0, description.flags(), description.depth, 0];
         let (width, height) = (request.width.max(1), request.height.max(1));
@@ -3332,44 +3603,17 @@ impl crate::view::ViewRunner for GraphViews<'_> {
             .get(&key)
             .is_none_or(|slot| slot.description != description || slot.imports != imports);
         if stale {
-            let camera_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("View camera"),
-                size: 2 * std::mem::size_of::<crate::GpuCameraUniforms>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM
-                    | wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let stats = self
-                .stats
-                .clone()
-                .unwrap_or_else(|| crate::FrameStats::new(self.device));
-            let mut graph = source
-                .build(&crate::ViewBuild {
-                    device: self.device,
-                    queue: self.queue,
-                    description,
-                    width,
-                    height,
-                    camera_buffer: &camera_buffer,
-                    stats: &stats,
-                })
-                .map_err(|message| {
-                    crate::Error::InvalidPassConfig(format!(
-                        "the {:?} view `{}` asked for does not build: {message}",
-                        description.kind, self.requester
-                    ))
-                })?;
-            for name in &imports {
-                graph.import_resource(name);
-            }
-            graph.view_description = description;
-            graph.view_source = Some(Arc::clone(source));
-            graph.view_frame = Arc::clone(self.frame);
-            graph.owns_device = false;
-            // A view's draws are the frame's: they count into its stats.
-            graph.profiler_mut().set_frame_stats(Some(stats));
-            graph.lock(width, height);
+            let Some((graph, camera_buffer)) = self.view_graph(
+                key,
+                parent.frame_num,
+                source,
+                description,
+                imports.clone(),
+                (width, height),
+            )?
+            else {
+                return Ok(false);
+            };
             self.views.insert(
                 key,
                 ViewSlot {
@@ -3383,6 +3627,14 @@ impl crate::view::ViewRunner for GraphViews<'_> {
                 },
             );
         }
+        // Spend the budget.
+        self.frame
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .views_rendered += 1;
+        // The view reads this frame's work (shadows, batches, probes, the
+        // requester's depth): it goes out ahead of the view's submission.
+        self.recorded.flush(self.device, self.queue, self.requester);
         let slot = self.views.get_mut(&key).expect("inserted above");
         slot.rendered_frame = parent.frame_num;
         if slot.graph.render_size().internal != [width, height] {
@@ -3424,6 +3676,7 @@ impl crate::view::ViewRunner for GraphViews<'_> {
         // frame's: the view inherits what the primary graph published and
         // publishes none of its own.
         slot.graph.set_pass_stepping(self.step_passes);
+        slot.graph.blocking_view_builds = self.blocking;
         slot.graph
             .execute_with_registry(&scene, request.target, request.depth, &mut registry)?;
         Ok(true)

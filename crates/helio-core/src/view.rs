@@ -9,13 +9,16 @@
 //! coordinate spaces and the portals' chains.
 //!
 //! A pass asks for views at a pass boundary ([`crate::RenderPass::renders_views`]):
-//! the graph submits what it recorded so far (so a view reads this frame's
-//! shadows, object batches and probes), then calls the pass's
-//! [`crate::RenderPass::render_views`] with a [`ViewContext`]. Each request runs
+//! the graph calls the pass's [`crate::RenderPass::render_views`] with a
+//! [`ViewContext`], and when a request renders, first submits what it recorded
+//! so far (so the view reads this frame's shadows, object batches and probes);
+//! a frame that renders no view is not split. Each request runs
 //! a **view graph**: the frame's own members for that kind of view, made by
 //! the graph's builder ([`ViewGraphSource`]; the preset composes it as it
 //! composes the primary graph), retained per request key so its passes,
-//! pipelines and history survive frames. A view graph starts from the
+//! pipelines and history survive frames. A host that must keep drawing has it
+//! built off the frame ([`crate::RenderGraph::set_blocking_view_builds`]);
+//! requests are refused until it is done. A view graph starts from the
 //! requester's resources (the host's inputs and what once-per-frame passes
 //! published) and allocates only what it writes itself, except what the
 //! request seeds (its colour target as the scene colour).
@@ -184,9 +187,9 @@ impl ViewFrame {
 
 /// What [`crate::RenderPass::render_views`] gets: the requesting view's frame
 /// and an encoder for the pass's own work around its captures (a
-/// reflection's mips after it). Work recorded before a [`Self::render_view`] is
-/// submitted ahead of the view; what follows the last view is submitted
-/// when the call returns.
+/// reflection's mips after it). Work recorded before a [`Self::render_view`]
+/// that renders is submitted ahead of the view; the rest goes out with the
+/// frame.
 pub struct ViewContext<'a> {
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
@@ -204,19 +207,13 @@ pub struct ViewContext<'a> {
     pub depth: &'a wgpu::TextureView,
     /// What the requesting view is.
     pub description: ViewDescription,
-    pub(crate) encoder: Option<wgpu::CommandEncoder>,
     pub(crate) runner: &'a mut dyn ViewRunner,
 }
 
 impl ViewContext<'_> {
-    /// An encoder for the pass's own work around its captures.
+    /// The graph's encoder, for the pass's own work around its captures.
     pub fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
-        let device = self.device;
-        self.encoder.get_or_insert_with(|| {
-            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("View requests"),
-            })
-        })
+        self.runner.encoder()
     }
 
     /// Whether the frame's budget allows one more view below this one.
@@ -226,14 +223,12 @@ impl ViewContext<'_> {
 
     /// Renders `request` now: submits the work recorded so far, runs the
     /// view's graph (its own submission) and returns whether it ran. `false`
-    /// when the frame's budget ([`ViewBudget`]) is spent or the view would be
-    /// too deep: the requester shows its fallback.
+    /// when the frame's budget ([`ViewBudget`]) is spent, the view would be
+    /// too deep, or its graph is still being built: the requester shows its
+    /// fallback.
     pub fn render_view(&mut self, request: &ViewRequest<'_>) -> crate::Result<bool> {
         if !self.can_render() {
             return Ok(false);
-        }
-        if let Some(encoder) = self.encoder.take() {
-            self.queue.submit([encoder.finish()]);
         }
         let parent = ViewParent {
             queue: self.queue,
@@ -244,12 +239,6 @@ impl ViewContext<'_> {
             description: self.description,
         };
         self.runner.run(&parent, request)
-    }
-
-    pub(crate) fn finish(mut self) {
-        if let Some(encoder) = self.encoder.take() {
-            self.queue.submit([encoder.finish()]);
-        }
     }
 }
 
@@ -265,6 +254,8 @@ pub(crate) struct ViewParent<'a> {
 
 /// The graph that runs a pass's view requests.
 pub(crate) trait ViewRunner {
+    /// The requesting graph's current encoder.
+    fn encoder(&mut self) -> &mut wgpu::CommandEncoder;
     fn can_render(&self, requester: &ViewDescription) -> bool;
     fn run(&mut self, parent: &ViewParent<'_>, request: &ViewRequest<'_>) -> crate::Result<bool>;
 }

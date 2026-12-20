@@ -17,6 +17,7 @@ impl Feature for SelectionOutlineFeature {
 
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
         registrar.consumes(helio_frame_api::selection::OBJECT_SELECTED);
+        registrar.consumes(helio_frame_api::selection::OBJECT_REMOTE_SELECTED);
         registrar.node(
             pass_node(
                 "selection_mask_clear",

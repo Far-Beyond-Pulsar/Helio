@@ -42,6 +42,53 @@ use super::debug::DebugDrawState;
 /// Mono, stereo, and a few application-owned auxiliary views.
 const MAX_VIEW_HISTORY: usize = 16;
 
+/// How the graph spends CPU time on a frame. None of these changes the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuOptions {
+    /// Most threads finishing command-encoder segments.
+    pub encode_workers: usize,
+    /// Pass recording time after which the graphics encoder is cut.
+    pub finish_segment_budget: std::time::Duration,
+    /// Host work goes out with the frame's submission.
+    pub fold_host_submits: bool,
+}
+
+impl Default for CpuOptions {
+    fn default() -> Self {
+        Self {
+            encode_workers: 8,
+            finish_segment_budget: std::time::Duration::from_micros(100),
+            fold_host_submits: false,
+        }
+    }
+}
+
+/// How temporal upscaling reconstructs the output (`rendering`, "Upscaling").
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UpscaleOptions {
+    /// How much of `log2(render scale)` is added to the level material and
+    /// impostor textures are read at: 0 none, 1 the levels the output
+    /// resolution would read, more sharper.
+    pub texture_sharpening: f32,
+    /// TSR's history length while still, in frames at native resolution.
+    pub history_frames: f32,
+    /// TSR's history length at a pixel a frame of motion and beyond.
+    pub moving_history_frames: f32,
+    /// TSR's reconstruction filter sigma in output pixels.
+    pub filter_sigma: f32,
+}
+
+impl Default for UpscaleOptions {
+    fn default() -> Self {
+        Self {
+            texture_sharpening: 1.0,
+            history_frames: 64.0,
+            moving_history_frames: 4.0,
+            filter_sigma: 0.4,
+        }
+    }
+}
+
 pub struct Renderer {
     pub(crate) device: Arc<wgpu::Device>,
     pub(crate) queue: Arc<wgpu::Queue>,
@@ -163,6 +210,15 @@ pub struct Renderer {
     /// What the host published for the next frames' features to read
     /// ([`Self::set_scene_payloads`]).
     pub(crate) scene_payloads: helio_core::ScenePayloads,
+    /// The CPU cost knobs of the graph ([`Self::set_cpu_options`]), applied to
+    /// whichever graph draws the frame.
+    pub(crate) cpu_options: CpuOptions,
+    /// [`Self::set_upscale_options`].
+    pub(crate) upscale_options: UpscaleOptions,
+    /// Host work waiting for the next frame's submission
+    /// ([`Self::submit_with_frame`]). Held here, not in the graph: the graph
+    /// may be replaced before the frame draws.
+    pub(crate) host_work: Vec<wgpu::CommandBuffer>,
     /// Shader hot-reload bookkeeping (see `shader_reload.rs`).
     #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
     pub(crate) shader_reload: super::shader_reload::ShaderReloadState,
@@ -249,7 +305,7 @@ impl Renderer {
             ),
             None => camera.view_proj_in(self.world_origin),
         };
-        let uniforms = helio_core::GpuCameraUniforms::new(
+        let mut uniforms = helio_core::GpuCameraUniforms::new(
             camera.view_in(self.world_origin),
             camera.proj,
             camera.position_in(self.world_origin),
@@ -261,6 +317,7 @@ impl Renderer {
         )
         .with_view_id(camera.view_id)
         .with_coordinate_space(camera.coordinate_space);
+        uniforms.view_info[0] = self.texture_lod_bias_bits();
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniforms));
         self.prev_view_proj_by_view.insert(
@@ -387,6 +444,18 @@ impl Renderer {
     /// No-op for graphs installed without a rebuilder.
     pub fn request_graph_rebuild(&mut self) {
         self.pending_rebuild = true;
+    }
+
+    /// Takes `config`, a host's changed settings, and rebuilds the graph from it
+    /// as [`Self::request_graph_rebuild`] does: off the frame thread with
+    /// [`Self::set_blocking_builds`] off, the graph that renders drawing on
+    /// until the new one is ready, its passes' persistent state carried over.
+    /// The renderer keeps what has its own setter: output size and format,
+    /// render scale, temporal preset, debug mode and XR.
+    pub fn reconfigure(&mut self, config: RendererConfig) {
+        self.render_mode = config.render_mode;
+        self.graph_config = config;
+        self.request_graph_rebuild();
     }
 
     /// Overrides the graph-derived per-frame camera-jitter setting.
@@ -632,6 +701,42 @@ impl Renderer {
         self.graph.set_pass_stepping(enabled);
     }
 
+    /// The CPU cost knobs (`rendering.encode_workers`, ...). None of them
+    /// changes the image.
+    pub fn set_cpu_options(&mut self, options: CpuOptions) {
+        self.cpu_options = options;
+    }
+
+    pub fn set_upscale_options(&mut self, options: UpscaleOptions) {
+        self.upscale_options = options;
+    }
+
+    /// `GpuCameraUniforms::view_info.x`: the bias (an `f32`'s bits) added to
+    /// the texture level a render pixel reads, never positive.
+    pub(crate) fn texture_lod_bias_bits(&self) -> u32 {
+        let scale = self.render_scale.clamp(0.25, 1.0);
+        (self.upscale_options.texture_sharpening.max(0.0) * scale.log2()).to_bits()
+    }
+
+    /// Submit `work` the host recorded for the next frame: with the frame's own
+    /// submission, ahead of everything it records, or at once when
+    /// [`CpuOptions::fold_host_submits`] is off. A host that may not draw the
+    /// frame calls [`Self::flush_host_work`] before recording the next one.
+    pub fn submit_with_frame(&mut self, work: wgpu::CommandBuffer) {
+        if self.cpu_options.fold_host_submits {
+            self.host_work.push(work);
+        } else {
+            self.queue.submit(std::iter::once(work));
+        }
+    }
+
+    /// Submit what [`Self::submit_with_frame`] queued and no frame took.
+    pub fn flush_host_work(&mut self) {
+        if !self.host_work.is_empty() {
+            self.queue.submit(self.host_work.drain(..));
+        }
+    }
+
     /// Per-pass `CommandEncoder::finish` cost for the last frame; see
     /// [`helio_core::RenderGraph::set_finish_breakdown`]. Enable it with the
     /// `HELIO_FINISH_BREAKDOWN` environment variable so rebuilt graphs keep it.
@@ -723,7 +828,7 @@ impl Renderer {
     /// Whether a pass needs more frames to finish what it shows: a host
     /// that renders on demand keeps rendering while this holds.
     pub fn needs_frame(&self) -> bool {
-        self.graph.needs_frame() || self.pipeline_build.is_some()
+        self.graph.needs_frame() || self.pending_rebuild || self.pipeline_build.is_some()
     }
 
     /// The passes' diagnostics lines, for a host's log.

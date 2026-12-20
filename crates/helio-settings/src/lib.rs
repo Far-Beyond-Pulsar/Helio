@@ -104,7 +104,9 @@ pub struct Setting {
     pub applies: Applies,
 }
 
-/// Settings one owner reads.
+/// Settings one owner reads. Its [`Group::key`] is its identity: a group
+/// declared as a `const` (a contract crate keeps no statics) has no one
+/// address.
 #[derive(Debug)]
 pub struct Group {
     /// Stable id (a config namespace's owner).
@@ -215,7 +217,7 @@ pub struct Resolved {
 
 impl PartialEq for Resolved {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.group, other.group) && self.values == other.values
+        self.group.key == other.group.key && self.values == other.values
     }
 }
 
@@ -273,7 +275,7 @@ impl Resolved {
     /// Whether the values a rebuild reads are the same in both: if not, the
     /// host rebuilds the renderer for `self`.
     pub fn same_graph(&self, other: &Resolved) -> bool {
-        std::ptr::eq(self.group, other.group) && self.rebuild_changes(other).next().is_none()
+        self.group.key == other.group.key && self.rebuild_changes(other).next().is_none()
     }
 
     /// The keys of the settings that differ and rebuild the renderer
@@ -400,6 +402,42 @@ pub static RENDERER: Group = Group {
             "Internal resolution while temporal super resolution is off",
         )),
         live(number(
+            "upscale_texture_sharpening",
+            "Texture Sharpening",
+            "Upscaling",
+            (0.0, 2.0, 0.05),
+            1.0,
+            "Read material and impostor textures sharper to suit a lower render scale, for the \
+             temporal upscaler to resolve. 0 off, 1 the detail the output resolution would read",
+        )),
+        live(number(
+            "upscale_history_frames",
+            "History Length (Still)",
+            "Upscaling",
+            (8.0, 128.0, 1.0),
+            64.0,
+            "Frames the upscaler accumulates where nothing moves, at native resolution. Longer is \
+             smoother and more detailed; shorter reacts faster",
+        )),
+        live(number(
+            "upscale_moving_history_frames",
+            "History Length (Moving)",
+            "Upscaling",
+            (1.0, 32.0, 1.0),
+            4.0,
+            "Frames kept at a pixel of motion per frame and beyond. Longer keeps detail in motion \
+             at the risk of trails",
+        )),
+        live(number(
+            "upscale_filter_width",
+            "Reconstruction Filter Width",
+            "Upscaling",
+            (0.25, 0.8, 0.01),
+            0.4,
+            "Width in output pixels of the filter samples accumulate through: narrower is sharper, \
+             wider is smoother with less aliasing",
+        )),
+        live(number(
             "camera_fov_y_degrees",
             "Viewport Field of View",
             "Quality",
@@ -501,6 +539,49 @@ pub static RENDERER: Group = Group {
             "Advanced",
             false,
             "Diagnostic for GPU timeouts and driver resets: runs each render pass on its own and              names the slow ones in the log. Makes rendering much slower while on",
+        )),
+        live(integer(
+            "encode_workers",
+            "Encoder Finish Threads",
+            "CPU Frame",
+            (1, 16),
+            8,
+            "Threads that finish the frame's command encoders while the render thread records, \
+             never more than the cores less one. The image does not depend on it",
+        )),
+        live(integer(
+            "finish_segment_budget_us",
+            "Encoder Segment Budget (microseconds)",
+            "CPU Frame",
+            (0, 5000),
+            100,
+            "Pass recording time after which the graphics encoder is cut into a new segment to \
+             finish on another thread; 0 cuts at every pass. The image does not depend on it",
+        )),
+        live(toggle(
+            "fold_host_submits",
+            "Fold Host Submits",
+            "CPU Frame",
+            false,
+            "Send the GPU work the scene's content records before a frame (skinning, \
+             acceleration structures) with the frame's own submission instead of one of its own",
+        )),
+        live(toggle(
+            "skip_unchanged_work",
+            "Skip Unchanged Work",
+            "CPU Frame",
+            true,
+            "Reuse resolved project settings and per-renderer content state while nothing they are \
+             made of changed",
+        )),
+        live(integer(
+            "frames_in_flight",
+            "Frames in Flight",
+            "CPU Frame",
+            (1, 3),
+            2,
+            "Frames of one renderer the GPU may still be working on when the next starts. 3 can \
+             hide an uneven frame and adds a frame of latency; 1 is the least latency",
         )),
     ],
 };

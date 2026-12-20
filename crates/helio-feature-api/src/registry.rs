@@ -235,6 +235,13 @@ impl<'e> BuildEnv<'e> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlannedNodes(pub Vec<String>);
 
+/// The build is the pin probe (`helio_graph_asset::probe`): every node is
+/// built once to read what its passes declare, so a node whose pass a
+/// renderer would leave out on this device or with these settings builds it
+/// anyway. Never supplied to a pipeline or a view.
+#[derive(Clone, Copy, Debug)]
+pub struct PinProbe;
+
 /// What a node's build function works with.
 pub struct NodeBuild<'a, 'e> {
     pub graph: &'a mut RenderGraph,

@@ -271,10 +271,10 @@ fn test_kind(kind: Shared) -> LightSampler {
         evaluation: light_samples::SamplerEvaluation {
             prefix: "test",
             source: "fn test_draw(q: LightQuery, light: u32) -> LightDraw {\n\
-                     return LightDraw(vec3<f32>(1.0), 1.0, vec3<f32>(0.0, 1.0, 0.0), 1.0, light_tree_record(light_id_sampler(light), light_id_local(light)));\n\
+                     return LightDraw(vec3<f32>(1.0), 1.0, vec3<f32>(0.0, 1.0, 0.0), 1.0, light_tree_record(light_id_sampler(light), light_id_local(light)), false);\n\
                      }\n\
                      fn test_at(q: LightQuery, light: u32, point: u32) -> LightDraw {\n\
-                     return LightDraw(vec3<f32>(1.0), 1.0, vec3<f32>(0.0, 1.0, 0.0), 1.0, point);\n\
+                     return LightDraw(vec3<f32>(1.0), 1.0, vec3<f32>(0.0, 1.0, 0.0), 1.0, point, false);\n\
                      }\n\
                      fn test_density(q: LightQuery, light: u32, point: u32) -> f32 {\n\
                      return 1.0;\n\
@@ -1014,7 +1014,7 @@ fn skewed_tree_descent_remains_unbiased() {
     let samples = 200_000;
     let mut h = Harness::new(gpu, set, pts.clone(), samples);
     let tree = h.frame();
-    check_choice(&tree, 65, &pts, samples);
+    check_choice(&tree, 65, &pts, samples as usize);
 }
 
 fn check_sums(tree: &Tree, records: usize, points: &[Point]) {
