@@ -9,6 +9,9 @@ const DENOISE_VISIBILITY_MISS: f32 = 65504.0;
 const DENOISE_VISIBILITY_FAR: f32 = 256.0;
 
 // Filtered visibility ratio `S / U` in [0, 1] (`1.0` when `U <= 0`).
+// `U <= 0.0` (e.g. `(0.0, 0.0, DENOISE_VISIBILITY_MISS, 1.0)`) also marks
+// backface-culled, sky, or invalid taps excluded from denoiser pooling and
+// spatial/temporal filtering.
 fn denoise_visibility_ratio(out0: vec4<f32>) -> f32 {
     if out0.y <= 0.0 {
         return 1.0;
