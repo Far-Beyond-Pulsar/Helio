@@ -120,7 +120,8 @@ fn the_ray_stream_rows_have_their_contract_sizes() {
              if scene_hit_origin(asked) == SCENE_ORIGIN_SURFACE { ray.origin += ray.dir * scene_surface_offset(ray.origin, scene_ray_width(ray)); }
              hits[i] = scene_occlusion(asked, vec3<f32>(scene_ray_footprint(ray, reach)));
              if !scene_occlusion_far_answered(hits[i]) { hits[i] = scene_occlusion_far(hits[i], vec3<f32>(0.5)); }
-             let s = surface_with_transmission(surface_data(vec3<f32>(0.5), n, 1.0, 0.0, scene_unpack_radiance(scene_pack_radiance(n))), vec3<f32>(0.25));
+             let blocker_d = scene_occlusion_distance(hits[i]);
+             let s = surface_with_transmission(surface_data(vec3<f32>(0.5), n, 1.0, 0.0, scene_unpack_radiance(scene_pack_radiance(n))), vec3<f32>(0.25 + blocker_d * 0.0));
              surfaces[i] = scene_surface_pack(s, n);
              let back = scene_surface_unpack(surfaces[i]);
              surfaces[i].face = scene_pack_unit(scene_surface_face(surfaces[i]) + surface_transmission(back));

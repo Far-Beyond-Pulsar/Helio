@@ -308,6 +308,13 @@ impl SceneHit {
         [0, 10, 20].map(|shift| 1.0 - ((self.b >> shift) & 1023) as f32 / 1023.0)
     }
 
+    /// `scene_occlusion_distance`: nearest positive blocker distance on an
+    /// occlusion row (0 when unoccluded or no positive distance was recorded),
+    /// for both fully blocked (`t > 0`) and partially occluded (`t < 0`) rows.
+    pub fn occlusion_distance(&self) -> f32 {
+        self.t.abs()
+    }
+
     /// `scene_hit_origin`: the origin word naming the surface at this
     /// nearest hit (its tracer and payload, without [`Self::INSIDE`]), what
     /// an occlusion ray leaving that surface carries ([`Self::ask`]).
@@ -1112,6 +1119,30 @@ mod tests {
             c: 0,
         };
         assert_eq!(blocked.through(), [0.0; 3]);
+    }
+
+    #[test]
+    fn occlusion_distance_preserves_distance_for_full_and_partial_hits() {
+        let none = SceneHit::default();
+        assert_eq!(none.occlusion_distance(), 0.0);
+
+        let full = SceneHit {
+            t: 14.5,
+            a: 0,
+            b: 1023 | (1023 << 10) | (1023 << 20),
+            c: 0,
+        };
+        assert_eq!(full.occlusion_distance(), 14.5);
+
+        let partial = SceneHit {
+            t: -7.25,
+            a: 0,
+            b: 512 | (512 << 10) | (512 << 20) | SceneHit::FAR,
+            c: 0,
+        };
+        assert_eq!(partial.occlusion_distance(), 7.25);
+        assert!(partial.t < 0.0);
+        assert!(partial.far_answered());
     }
 
     /// An occlusion row's question: the light in `c`, the surface it leaves

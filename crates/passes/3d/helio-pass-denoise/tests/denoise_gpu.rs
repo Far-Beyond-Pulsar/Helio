@@ -1246,6 +1246,171 @@ fn visibility_penumbra_stays_sharp_near_contact_and_widens_with_distance() {
     );
 }
 
+/// `SignalKind::Visibility`: backface-culled (`U == 0, S == 0`) taps and
+/// unoccluded miss taps (`d == VISIBILITY_MISS`, `pooled_inv == 0`) must keep
+/// a finite minimum radius and never bleed dark shadow into neighbouring lit
+/// pixels.
+#[test]
+fn visibility_culled_pixels_and_miss_do_not_bleed_dark_into_lit_neighbors() {
+    let Some(gpu) = support::gpu() else { return };
+    let scene = wall_scene();
+    let view = front_view();
+    for block in [TraceBlock::One, TraceBlock::Four] {
+        let signal = Signal::visibility("test_vis_culled", block, 0.25);
+        let mut f = vis_fixture(gpu, signal);
+        let traced = signal.traced_size(SIZE);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        let half_x = traced[0] / 2;
+        for _ in 0..8 {
+            f.draw(&scene, &view, DVec3::ZERO);
+            let mut data = Vec::with_capacity((traced[0] * traced[1]) as usize);
+            for _by in 0..traced[1] {
+                for bx in 0..traced[0] {
+                    if bx < half_x {
+                        // Backface-culled / invalid sentinel: S=0, U=0, MISS.
+                        data.push([0.0f32, 0.0, denoise::VISIBILITY_MISS, 1.0]);
+                    } else {
+                        // Unoccluded lit pixel: S=1, U=1, MISS.
+                        data.push([1.0f32, 1.0, denoise::VISIBILITY_MISS, 1.0]);
+                    }
+                }
+            }
+            support::write_half(gpu, &tex0, &data);
+            f.run(&[(signal.inputs[0], &view0)]);
+        }
+        let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
+        let pixels = support::read(gpu, &out[0]);
+        let lit_start_x = (SIZE[0] / 2) as usize;
+        let mut min_vis = 1.0f32;
+        for (i, (px, hit)) in pixels.iter().zip(hits(&f)).enumerate() {
+            let x = i % SIZE[0] as usize;
+            if hit && x >= lit_start_x {
+                assert!(px[0].is_finite() && px[1].is_finite(), "non-finite output at {x}: {px:?}");
+                min_vis = min_vis.min(vis_ratio(*px));
+            }
+        }
+        assert!(
+            min_vis >= 0.99,
+            "{block:?}: culled/miss neighbor darkened lit surface to {min_vis}"
+        );
+    }
+}
+
+/// `SignalKind::Visibility`: a sudden step change from fully shadowed (`0.0`)
+/// to fully lit (`1.0`) after converging to `MAX_HISTORY` must clamp history
+/// and reset length so it converges within 2 frames without 32-frame smearing.
+#[test]
+fn visibility_step_change_converges_without_32_frame_smear() {
+    let Some(gpu) = support::gpu() else { return };
+    let scene = wall_scene();
+    let view = front_view();
+    for block in [TraceBlock::One, TraceBlock::Four] {
+        let signal = Signal::visibility("test_vis_step", block, 0.05);
+        let mut f = vis_fixture(gpu, signal);
+        let traced = signal.traced_size(SIZE);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        let count = (traced[0] * traced[1]) as usize;
+        let run_uniform = |f: &mut Fixture, vis: f32, dist: f32| {
+            f.draw(&scene, &view, DVec3::ZERO);
+            let data = vec![[vis, 1.0f32, dist, 1.0]; count];
+            support::write_half(gpu, &tex0, &data);
+            f.run(&[(signal.inputs[0], &view0)]);
+        };
+        converge(&mut f, |f| run_uniform(f, 0.0, 12.0));
+        // Step from fully occluded to fully unoccluded for 2 frames.
+        for _ in 0..2 {
+            run_uniform(&mut f, 1.0, denoise::VISIBILITY_MISS);
+        }
+        let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
+        let pixels = support::read(gpu, &out[0]);
+        let lens = lengths(&f);
+        let mut sum_vis = 0.0f64;
+        let mut hit_count = 0usize;
+        let mut max_len = 0.0f32;
+        for ((px, len), hit) in pixels.iter().zip(lens.iter()).zip(hits(&f)) {
+            if hit {
+                sum_vis += f64::from(vis_ratio(*px));
+                hit_count += 1;
+                max_len = max_len.max(*len);
+            }
+        }
+        let mean_vis = sum_vis / hit_count as f64;
+        assert!(
+            mean_vis >= 0.95,
+            "{block:?}: visibility smeared after step change (mean={mean_vis:.4}, max_len={max_len:.2})"
+        );
+        assert!(
+            max_len <= 3.0,
+            "{block:?}: history length did not reset after step change (max_len={max_len:.2})"
+        );
+    }
+}
+
+/// `SignalKind::Visibility`: 1-SPP binary Bernoulli shadows (`p = 0.2` and
+/// `p = 0.5`) must accumulate temporal history without collapsing `length -> 0`
+/// when a small local neighborhood happens to agree.
+#[test]
+fn visibility_bernoulli_penumbra_accumulates_without_binary_collapse() {
+    let Some(gpu) = support::gpu() else { return };
+    let scene = wall_scene();
+    let view = front_view();
+    for block in [TraceBlock::One, TraceBlock::Four] {
+        for p in [0.2f64, 0.5] {
+            let signal = Signal::visibility("test_vis_bernoulli", block, 0.05);
+            let mut f = vis_fixture(gpu, signal);
+            let traced = signal.traced_size(SIZE);
+            let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+            for _ in 0..(MAX_HISTORY as usize * 2) {
+                f.draw(&scene, &view, DVec3::ZERO);
+                let mut data = Vec::with_capacity((traced[0] * traced[1]) as usize);
+                for by in 0..traced[1] {
+                    for bx in 0..traced[0] {
+                        let u = random(by * traced[0] + bx, f.frame as u32);
+                        let vis = if u < p { 1.0f32 } else { 0.0 };
+                        data.push([vis, 1.0, 12.0, 1.0]);
+                    }
+                }
+                support::write_half(gpu, &tex0, &data);
+                f.run(&[(signal.inputs[0], &view0)]);
+            }
+            let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
+            let pixels = support::read(gpu, &out[0]);
+            let mut lens: Vec<f32> = lengths(&f)
+                .into_iter()
+                .zip(hits(&f))
+                .filter_map(|(l, hit)| hit.then_some(l))
+                .collect();
+            lens.sort_by(f32::total_cmp);
+            let median_len = lens[lens.len() / 2];
+            let mut sum = 0.0f64;
+            let mut sum_sq = 0.0f64;
+            let mut n = 0.0f64;
+            for (px, hit) in pixels.iter().zip(hits(&f)) {
+                if hit {
+                    let v = f64::from(vis_ratio(*px));
+                    sum += v;
+                    sum_sq += (v - p) * (v - p);
+                    n += 1.0;
+                }
+            }
+            let mean = sum / n;
+            let rms = (sum_sq / n).sqrt();
+            assert!(
+                median_len >= 24.0,
+                "{block:?} p={p}: temporal history collapsed (median_len={median_len:.2})"
+            );
+            assert!(
+                (mean - p).abs() < 0.03,
+                "{block:?} p={p}: biased visibility mean={mean:.4}"
+            );
+            assert!(
+                rms < 0.12,
+                "{block:?} p={p}: noisy Bernoulli output rms={rms:.4}"
+            );
+        }
+    }
+}
+
 /// `Signal::radiance_lobe(...).with_confidence()` denoises off-peak lobe
 /// estimates (without dividing by `lobe_density`) and honors `signal1.w`
 /// producer confidence for immediate history resets.

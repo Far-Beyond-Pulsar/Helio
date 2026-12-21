@@ -301,6 +301,10 @@ struct Targets {
     history: [wgpu::TextureView; 2],
     /// The temporal result, the same layout.
     temp: [wgpu::TextureView; 2],
+    /// Pure temporal visibility history (`DENOISE_VISIBILITY` only), ping-ponged
+    /// with `temp[0]` via `lengths_latest` so spatial post-blur never feeds back
+    /// into temporal accumulation.
+    vis_history: Option<wgpu::TextureView>,
     /// M (length), two: the temporal stage reads the
     /// history's and writes the other, which is the next frame's history's.
     lengths: [wgpu::TextureView; 2],
@@ -374,11 +378,17 @@ impl Targets {
                 ]
             })
             .collect();
+        // Append the decoupled visibility temporal buffer last so
+        // `DenoisePass::textures()` indices (`t[0]`, `t[1]`, `t[2 + latest]`)
+        // stay unchanged.
+        let vis_history =
+            visibility.then(|| texture("Denoise visibility temporal", size, HALF));
         let textures = made.into_inner();
         Self {
             size,
             history,
             temp,
+            vis_history,
             lengths,
             lengths_latest: 0,
             records,
@@ -840,15 +850,24 @@ impl RenderPass for DenoisePass {
         let [ta, tb] = &targets.temp;
         let latest = targets.lengths_latest;
         let (hm, tm) = (&targets.lengths[latest], &targets.lengths[latest ^ 1]);
+        // For visibility, ping-pong pure temporal history (`ta` <-> `vis_history`)
+        // using `lengths_latest` so spatial penumbra blur writes strictly to `ha`
+        // and never compounds back into temporal history.
+        let (hist_a, ta_out) = if let Some(vis_h) = &targets.vis_history {
+            let pair = [ta, vis_h];
+            (pair[latest], pair[latest ^ 1])
+        } else {
+            (ha, ta)
+        };
         let temporal = group(
             &k.temporal_layout,
             &[
                 texture_entry(0, signal0),
                 texture_entry(1, signal1),
-                texture_entry(2, ha),
+                texture_entry(2, hist_a),
                 texture_entry(3, hb),
                 texture_entry(4, hm),
-                texture_entry(5, ta),
+                texture_entry(5, ta_out),
                 texture_entry(6, tb),
                 texture_entry(7, tm),
             ],
@@ -860,7 +879,7 @@ impl RenderPass for DenoisePass {
             let g = group(
                 &k.records_layout,
                 &[
-                    texture_entry(8, ta),
+                    texture_entry(8, ta_out),
                     texture_entry(9, tb),
                     texture_entry(10, tm),
                     texture_entry(11, ra),
@@ -876,7 +895,7 @@ impl RenderPass for DenoisePass {
             let [a, b, n] = &targets.records[0];
             [a, b, n]
         } else {
-            [ta, tb, tm]
+            [ta_out, tb, tm]
         };
         let iteration =
             |i: usize, input: [&wgpu::TextureView; 3], output: &[wgpu::TextureView; 3]| {
@@ -902,7 +921,7 @@ impl RenderPass for DenoisePass {
         let reconstruct = group(
             &k.reconstruct_layout,
             &[
-                texture_entry(21, ta),
+                texture_entry(21, ta_out),
                 texture_entry(22, tb),
                 texture_entry(23, tm),
                 texture_entry(24, fa),
@@ -1079,9 +1098,10 @@ mod tests {
             signal.block.side(),
             true,
         );
-        // History A+B + 2 lengths + temp A+B + 3 * (records A+B + length) = 15 textures,
-        // where all 5 unused B textures are 1x1 dummies (~8 B each).
-        assert_eq!(targets.textures.len(), 15);
+        // History A+B + 2 lengths + temp A+B + 3 * (records A+B + length)
+        // + 1 decoupled visibility temporal A = 16 textures, where all 5 unused
+        // B textures are 1x1 dummies (~8 B each).
+        assert_eq!(targets.textures.len(), 16);
         let small_b = targets
             .textures
             .iter()

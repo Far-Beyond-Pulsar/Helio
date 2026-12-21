@@ -107,7 +107,7 @@
 //!
 //! | input | format | x | y | z | w |
 //! |---|---|---|---|---|---|
-//! | 0 | `Rgba16Float` | `S` (visible) | `U` (unweighted) | blocker distance (m; `VISIBILITY_MISS`: none) | confidence in [0, 1] |
+//! | 0 | `Rgba16Float` | `S` (visible) | `U` (unweighted; `<= 0`: backface-culled / invalid, excluded from filtering) | blocker distance (m; `VISIBILITY_MISS`: none) | confidence in [0, 1] |
 //! | 1 | `Rgba16Float` | optional `1x1` `2 * tan(alpha)` | override active (> 0) | 0 | 0 |
 //!
 //! The denoiser runs a single-texture pipeline (`A`, `M`, `N`) with spatial

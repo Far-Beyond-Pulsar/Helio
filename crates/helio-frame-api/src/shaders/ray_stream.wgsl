@@ -138,7 +138,11 @@ fn scene_ray_mask(ray: SceneRay) -> u32 {
 // (`SCENE_HIT_INSIDE`) and 27 bits of the tracer's own; `b` and `c` are the
 // tracer's own (what it needs to find the surface again: a triangle and its
 // barycentrics, a voxel and its face). Of an occlusion stream: `t` above 0
-// once nothing gets through, and in `b` the share of light stopped so far
+// once nothing gets through (at the nearest blocker distance), below 0 while
+// partially occluded (at nearest blocker distance `-t`, so subsequent tracers
+// checking `row.t > 0.0` keep tracing), 0 when unoccluded or when no positive
+// blocker distance was recorded (`scene_occlusion_distance`). In `b` the share
+// of light stopped so far
 // (`scene_occlusion_through`, bits 0..30) and whether a far field answered
 // it (`SCENE_OCCLUSION_FAR`); `a` and `c` are the consumer's, which the
 // tracers keep as they are (`scene_occlusion`). In `c` the light the ray
@@ -192,14 +196,38 @@ fn scene_occlusion_through(hit: SceneHit) -> vec3<f32> {
     return 1.0 - stopped;
 }
 
+// Nearest positive blocker distance recorded on an occlusion row (0 when
+// unoccluded or no positive distance was recorded), for both fully blocked
+// (`hit.t > 0`) and partially occluded (`hit.t < 0`) rows.
+fn scene_occlusion_distance(hit: SceneHit) -> f32 {
+    return abs(hit.t);
+}
+
 // Occlusion row `row` once a tracer's geometry let `through` pass of what
-// got by so far at blocker distance `distance` (when fully stopped): what the
-// row let through times `through`, its light and origin (`a`, `c`) kept.
+// got by so far at blocker distance `distance` (when this tracer blocks any
+// channel): what the row let through times `through`, its light and origin
+// (`a`, `c`) kept. Fully blocked rows store positive `t` (so tracers early-out
+// on `row.t > 0.0`); partially occluded rows store negative `-t` (so tracers
+// keep tracing while preserving the nearest blocker distance).
 fn scene_occlusion_at(row: SceneHit, through: vec3<f32>, distance: f32) -> SceneHit {
     let left = scene_occlusion_through(row) * through;
     let stopped = vec3<u32>(clamp(1.0 - left, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0 + 0.5);
     let blocked = all(stopped == vec3<u32>(1023u));
-    return SceneHit(select(0.0, max(distance, 1e-6), blocked), row.a, stopped.x | (stopped.y << 10u) | (stopped.z << 20u) | (row.b & SCENE_OCCLUSION_FAR), row.c);
+    let any_stopped = any(stopped > vec3<u32>(0u));
+    let occluding = any(through < vec3<f32>(1.0));
+    let d_clamped = max(distance, 1e-6);
+    let prev_t = abs(row.t);
+    let cur_t = select(
+        prev_t,
+        select(min(prev_t, d_clamped), d_clamped, prev_t <= 0.0),
+        occluding && distance > 0.0,
+    );
+    let out_t = select(
+        select(0.0, -cur_t, any_stopped && cur_t > 0.0),
+        max(cur_t, 1e-6),
+        blocked,
+    );
+    return SceneHit(out_t, row.a, stopped.x | (stopped.y << 10u) | (stopped.z << 20u) | (row.b & SCENE_OCCLUSION_FAR), row.c);
 }
 
 // Occlusion row `row` once a tracer's geometry let `through` pass of what
