@@ -28,6 +28,9 @@ pollster = { workspace = true }
 profiling = { workspace = true, optional = true }
 # Shader hot reload: native only (the watcher reads the source tree).
 notify = { workspace = true, optional = true }
+# The encoder-finish pool's jobs channel: every worker waits on it at the
+# same time (`graph::execution`), so an idle pool is idle to the host.
+crossbeam-channel = { workspace = true }
 
 [dev-dependencies]
 pollster = { workspace = true }

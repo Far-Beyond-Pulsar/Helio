@@ -16,6 +16,10 @@ blade-graphics = { git = "https://github.com/tristanpoland/blade", rev = "d85bd1
 blade-macros =   { git = "https://github.com/tristanpoland/blade", rev = "d85bd14a78ed7729abc298906e87332257674a02" }
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.33", features = ["bytemuck"] }
+# A channel every worker of a pool waits on at the same time (its `Receiver`
+# is `Sync`): helio-core's encoder-finish pool. Same version as Pulsar-Native's
+# root workspace so the two resolve to one copy.
+crossbeam-channel = "0.5"
 # The Linux backends are listed here, not left to whichever crate happens to
 # enable them: a crate that uses winit directly gets no backend otherwise, and
 # winit refuses to compile on Linux (Windows and macOS need no feature).

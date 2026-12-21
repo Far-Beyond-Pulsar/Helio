@@ -84,8 +84,33 @@ struct FinishJob {
 /// of thread ids.
 #[cfg(not(target_arch = "wasm32"))]
 struct EncoderFinishPool {
-    jobs: Option<mpsc::Sender<FinishJob>>,
+    jobs: Option<crossbeam_channel::Sender<FinishJob>>,
     workers: Vec<helio_tasks::Service>,
+}
+
+/// One encoder-finish worker: waits for segments until the pool is gone.
+///
+/// Every worker waits for work inside [`helio_tasks::TaskContext::wait`], so
+/// a host sees an idle pool as idle, not as threads stalled: the jobs channel
+/// is one every receiver waits on at the same time (its `Receiver` is
+/// `Sync`). A mutex around a single receiver would let one worker wait while
+/// the others park on the lock outside any wait, and the host would report
+/// them stalled while the pool has no work (Pulsar-Native#2309).
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_worker(ctx: &helio_tasks::TaskContext, jobs: crossbeam_channel::Receiver<FinishJob>) {
+    loop {
+        let job = ctx.wait(|| jobs.recv());
+        let Ok(job) = job else { break };
+        // A validation error panics through wgpu's default
+        // error handler; carry it back so it surfaces on the
+        // render thread as it did when finish ran there.
+        let finished =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                profiling::profile_scope!("RenderGraph: encoder.finish (segment)");
+                job.encoder.finish()
+            }));
+        let _ = job.reply.send((job.index, finished));
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -96,11 +121,10 @@ impl EncoderFinishPool {
             .map(|n| n.get().saturating_sub(1))
             .unwrap_or(2)
             .clamp(1, workers.max(1));
-        let (jobs_tx, jobs_rx) = mpsc::channel::<FinishJob>();
-        let jobs_rx = Arc::new(Mutex::new(jobs_rx));
+        let (jobs_tx, jobs_rx) = crossbeam_channel::unbounded::<FinishJob>();
         let workers = (0..count)
             .map(|i| {
-                let jobs_rx = Arc::clone(&jobs_rx);
+                let jobs_rx = jobs_rx.clone();
                 helio_tasks::spawn_service(
                     helio_tasks::ServiceSpec::new(
                         format!("Helio encoder finish {i}"),
@@ -109,22 +133,7 @@ impl EncoderFinishPool {
                     .owner("helio")
                     .role(helio_tasks::Role::Compute)
                     .pool("helio-encoder-finish"),
-                    move |ctx| loop {
-                        let job = match jobs_rx.lock() {
-                            Ok(rx) => ctx.wait(|| rx.recv()),
-                            Err(_) => break,
-                        };
-                        let Ok(job) = job else { break };
-                        // A validation error panics through wgpu's default
-                        // error handler; carry it back so it surfaces on the
-                        // render thread as it did when finish ran there.
-                        let finished =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                profiling::profile_scope!("RenderGraph: encoder.finish (segment)");
-                                job.encoder.finish()
-                            }));
-                        let _ = job.reply.send((job.index, finished));
-                    },
+                    move |ctx| finish_worker(ctx, jobs_rx),
                 )
                 .expect("failed to spawn helio encoder-finish thread")
             })
@@ -3694,4 +3703,99 @@ fn pass_owner(owners: &HashMap<usize, &'static str>, pass: &dyn RenderPass) -> &
         .get(&pass_key(pass))
         .copied()
         .unwrap_or(crate::vram::HELIO)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod finish_worker_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// What the worker told its host: the wait shape an idle pool must keep
+    /// (Pulsar-Native#2309).
+    #[derive(Default)]
+    struct Recording {
+        waits: Arc<AtomicUsize>,
+        wakes: Arc<AtomicUsize>,
+        beats: Arc<AtomicUsize>,
+    }
+
+    impl helio_tasks::ContextHooks for Recording {
+        fn heartbeat(&self) {
+            self.beats.fetch_add(1, Ordering::Relaxed);
+        }
+        fn set_idle(&self, idle: bool) {
+            if idle {
+                self.waits.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn set_phase(&self, _phase: &str) {}
+        fn stop_requested(&self) -> bool {
+            false
+        }
+    }
+
+    fn device() -> Option<wgpu::Device> {
+        let instance = wgpu::Instance::new(crate::wgpu_instance_descriptor());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        pollster::block_on(adapter.request_device(&Default::default()))
+            .ok()
+            .map(|(device, _)| device)
+    }
+
+    /// The worker waits for work inside `wait` — idle, then a heartbeat when
+    /// a job lands — and ends with the channel. An idle pool is idle to the
+    /// host, not stalled (Pulsar-Native#2309).
+    #[test]
+    fn an_encoder_finish_worker_waits_for_work_as_idle() {
+        let recording = Recording::default();
+        let waits = Arc::clone(&recording.waits);
+        let ctx = helio_tasks::TaskContext::new(Arc::new(recording));
+        let (jobs_tx, jobs_rx) = crossbeam_channel::unbounded::<FinishJob>();
+        // The pool is gone before the worker starts: it waits once and ends.
+        drop(jobs_tx);
+        finish_worker(&ctx, jobs_rx);
+        assert!(
+            waits.load(Ordering::Relaxed) >= 1,
+            "the worker waited for work inside `wait`"
+        );
+    }
+
+    /// A segment the worker finishes comes back through its reply channel,
+    /// as it did when `finish` ran on the render thread.
+    #[test]
+    fn an_encoder_finish_worker_finishes_a_segment() {
+        let Some(device) = device() else { return };
+        let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("finish worker test"),
+        });
+        let (reply_tx, reply_rx) = mpsc::channel::<FinishReply>();
+        let (jobs_tx, jobs_rx) = crossbeam_channel::unbounded::<FinishJob>();
+        jobs_tx
+            .send(FinishJob {
+                index: 7,
+                encoder,
+                reply: reply_tx,
+            })
+            .unwrap();
+        drop(jobs_tx);
+        let recording = Recording::default();
+        let wakes = Arc::clone(&recording.wakes);
+        let beats = Arc::clone(&recording.beats);
+        let ctx = helio_tasks::TaskContext::new(Arc::new(recording));
+        finish_worker(&ctx, jobs_rx);
+        let (index, finished) = reply_rx.recv().expect("the finished segment is reported");
+        assert_eq!(index, 7);
+        let _buffer = finished.expect("an empty encoder finishes");
+        assert_eq!(
+            wakes.load(Ordering::Relaxed),
+            1,
+            "the job woke the worker"
+        );
+        assert!(
+            beats.load(Ordering::Relaxed) >= 1,
+            "the job beat the worker"
+        );
+    }
 }
