@@ -34,6 +34,8 @@ crossbeam-channel = { workspace = true }
 
 [dev-dependencies]
 pollster = { workspace = true }
+# The transient pool's tests build a stub device (`wgpu::Device::noop`).
+wgpu = { workspace = true, features = ["noop"] }
 helio-pass-hiz = { workspace = true }
 helio-frame-api = { path = "../helio-frame-api" }
 helio-scene-derivations = { workspace = true }
