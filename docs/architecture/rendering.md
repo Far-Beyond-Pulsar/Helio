@@ -2685,6 +2685,8 @@ depth and normal) runs once a pixel.
    samples' (the temporal result's moments are the next frame's history
    moments, swapped, not copied), so the variance never sees the filter;
    the standard error is reported in the output, and no weight uses it.
+   *(Since "Lamp light stays in its pool" only for a signal that asks for
+   it; otherwise the next frame's history is the temporal result.)*
 
 The geometry weight, one function in every stage: irradiance caching's
 error bound (Ward, Rubinstein and Clear 1988; Tabellion and Lamorlette
@@ -3702,7 +3704,8 @@ one copy for the probes', the cache's and the pixels' rays.
    (`denoise_irradiance_add`, the direction toward the sample), its hit
    distance this frame's ray's, no nearer than the block's footprint; its
    confidence the reused reservoir's validation.
-8. `Denoise` (`Signal::irradiance("gi_pixels", block).with_confidence()`).
+8. `Denoise` (`Signal::irradiance("gi_pixels", block).with_confidence()`,
+   and `.with_filtered_history()` since "Lamp light stays in its pool").
 9. `GIResolve` (`gi_resolve_pixels`): the filtered irradiance at the pixel's
    normal times its near-field factor, divided by pi, into
    `INDIRECT_DIFFUSE`; the probes' where the gather has no light yet or a
@@ -11428,3 +11431,46 @@ Foliage, and Fog (branch `render/r6-fixes`):
   `lit_pt.ratio = 0.98742`, `lum_ratio = 1.000`, `speckle_px = 0`;
   `sun_penumbra` `lit_pt.ratio = 0.49604`, `mre 0.51916 -> 0.51250`,
   `lum_ratio = 1.000`.
+
+## As built: Lamp light stays in its pool
+
+Local lights showed light outside their range and cone, and wide, dim
+highlights: three steps of `helio-pass-denoise` moved light across edges of
+the light itself, which no guide (depth, normal, hit distance) shows.
+
+- *The spatial stage no longer feeds the history by default.* The next
+  frame's history is the temporal result, one scheme for direct light and
+  visibility (visibility had its own copy of it). The filter's footprint is
+  then a bound on how far light is carried (under four blocks once a history
+  is settled), where before it was added every frame. A history tap that
+  holds no sample yet is skipped: the filter used to have filled it from its
+  neighbours. Memory: 56 bytes a pixel a signal, 40 before.
+- *Indirect light keeps the feedback* (`Signal::filtered_history`, set by the
+  pixels' gather). It has no edges of its own that the stops miss, and rests
+  on the filter's accumulated work: without it `emitter_box` had 31% more
+  noise between frames (1.6 times at the 99th percentile) and voxel_craft
+  more speckles, with no smaller error.
+- *A lobe estimate is not blurred by its lobe.* The radiance filter's width
+  follows the lobe a sampled direction was drawn from; ReSTIR DI's specular
+  estimate is the light through the pixel's whole lobe, so its width is 0
+  once the history is settled. Traced reflections keep theirs.
+- *A lobe estimate is interpolated between traced pixels* by a tent of the
+  block, as irradiance is, where it was the equal mean of 3x3 blocks. What a
+  moved history is held to is still those 3x3 blocks' spread.
+- *The radiance history is stored without a rounding bias*, as irradiance's
+  is (`shaders/half_unbiased.wgsl`, now both shaders'). A half-float store
+  that truncates lost half a step a frame, which the running mean amplified:
+  a constant 1 read back 0.985 at 32 frames, traced reflections included.
+- *Not changed:* a radiance history still takes the short history's widened
+  filter, which the running mean forgets; the radiance filter's hit-distance
+  stop is relative to the pixel's own distance, so it is not symmetric.
+- *Tests:* `light_does_not_creep_past_its_own_edge`,
+  `a_lobe_estimate_keeps_its_edge` (`denoise_gpu.rs`).
+- *Measured* (RTX 3060, 1280x720; error against the reference, before and
+  after): still camera 1k lamps 1.406 to 0.156, 10k 0.330 to 0.110, 50k 0.242
+  to 0.123, sun 0.072 to 0.037, noise between frames unchanged. Moving camera
+  against the closed-form lighting of the same frame: 1k 0.602 to 0.338, 10k
+  at street level 0.070 to 0.041, a floor of roughness 0.2 0.089 to 0.061;
+  after a cut 1k 1.127 to 0.131. Direct light at street level flickers 17%
+  more in motion (0.0138 to 0.0161): the lobe blur also hid grain. Highlights
+  on a smooth floor break up in motion before and after. 9.4 MB more memory.

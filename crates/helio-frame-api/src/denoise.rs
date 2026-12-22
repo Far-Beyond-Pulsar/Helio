@@ -289,6 +289,14 @@ pub struct Signal {
     /// read changed. Without one the denoiser keeps history by geometry
     /// alone.
     pub confidence: bool,
+    /// An irradiance signal's next history is the filter's result, not the
+    /// pixel's own samples: the filter's work accumulates over frames, so
+    /// fewer samples settle, and so does its reach. For light without edges
+    /// of its own (indirect light: what changes it quickly is the surface,
+    /// which the filter's stops see). Not for direct light: no guide shows
+    /// a lamp's range or cone, and light would move past it by the filter's
+    /// footprint every frame.
+    pub filtered_history: bool,
     /// The producer's textures at the traced resolution ([`Self::traced_size`]).
     pub inputs: [&'static str; 2],
     /// The denoiser's textures at the internal resolution.
@@ -304,6 +312,7 @@ impl Signal {
             kind: SignalKind::Irradiance,
             block,
             confidence: false,
+            filtered_history: false,
             inputs: [resource("signal0"), resource("signal1")],
             outputs: [resource("denoised0"), resource("denoised1")],
         }
@@ -356,6 +365,13 @@ impl Signal {
     /// The signal with a producer's confidence ([`Self::confidence`]).
     pub fn with_confidence(mut self) -> Self {
         self.confidence = true;
+        self
+    }
+
+    /// The signal with the filter's result as its history
+    /// ([`Self::filtered_history`]).
+    pub fn with_filtered_history(mut self) -> Self {
+        self.filtered_history = true;
         self
     }
 
@@ -556,6 +572,7 @@ mod tests {
         );
         assert_eq!(s.traced_size([1920, 1081]), [480, 271]);
         assert!(!s.confidence && s.with_confidence().confidence);
+        assert!(!s.filtered_history && s.with_filtered_history().filtered_history);
         assert_eq!(TraceBlock::of_pixels(4), Some(TraceBlock::Four));
         assert_eq!(TraceBlock::of_pixels(3), None);
     }
