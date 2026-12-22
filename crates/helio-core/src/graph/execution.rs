@@ -222,6 +222,14 @@ pub struct RenderGraph {
     pass_owners: HashMap<usize, &'static str>,
     /// The gate passes added now are put under.
     current_gate: Option<crate::graph::MemberGate>,
+    /// Whether the passes added now do the frame's work
+    /// ([`Self::set_frame_work`]).
+    frame_work: bool,
+    /// What the frame's passes write: every view reads it.
+    frame_written: std::collections::HashSet<&'static str>,
+    /// What only the passes of this graph's own view write, as scheduled: a
+    /// view graph it runs takes none of it.
+    view_local: Vec<String>,
     /// Per-frame membership answers, kept to avoid an allocation a frame.
     membership_scratch: Vec<bool>,
     /// The readers behind [`SceneContent`](crate::graph::SceneContent).
@@ -442,6 +450,9 @@ impl RenderGraph {
             member_gates: Vec::new(),
             pass_owners: HashMap::new(),
             current_gate: None,
+            frame_work: false,
+            frame_written: std::collections::HashSet::new(),
+            view_local: Vec::new(),
             membership_scratch: Vec::new(),
             scene_rows: Default::default(),
             pass_index_map: HashMap::new(),
@@ -686,6 +697,8 @@ impl RenderGraph {
             return;
         }
         let started = std::time::Instant::now();
+        let old = self.render_size();
+        let replaced = self.pool.textures();
         self.set_size(size);
         self.resize_pending = true;
         if self.locked {
@@ -698,6 +711,12 @@ impl RenderGraph {
         for pass in self.all_passes_mut() {
             pass.on_resize(&device, size);
         }
+        // Passes' caches still hold bind groups over the old targets.
+        let old_sizes: Vec<[u32; 2]> = [old.internal, old.output]
+            .into_iter()
+            .filter(|was| *was != size.internal && *was != size.output)
+            .collect();
+        crate::gpu_cache::release_replaced(&replaced, &old_sizes);
         let passes = started.elapsed() - textures;
         self.gpu_render_bundles.clear();
         self.rebuild_gpu_render_bundles();
@@ -728,6 +747,7 @@ impl RenderGraph {
         // Cached reflected groups may bind the textures just dropped.
         self.reflected_group_cache.clear();
         self.collect_declarations();
+        self.view_local = self.view_local_names();
         for rl in self.resources.values_mut() {
             rl.chain_local = self
                 .subpass_chains
@@ -751,6 +771,7 @@ impl RenderGraph {
         // Cached reflected groups may bind the textures just dropped.
         self.reflected_group_cache.clear();
         self.collect_declarations();
+        self.view_local = self.view_local_names();
         let (writes, reads, _) = self.chain_read_write_sets();
         self.parallel_layers = compute_parallel_layers(&writes, &reads);
         self.allocate_textures();
@@ -861,8 +882,37 @@ impl RenderGraph {
         Ok(())
     }
 
+    /// Marks the passes added from now on as doing the frame's work, once
+    /// whatever views it renders (the shadow maps, the object batches, the
+    /// atmosphere's tables), until turned off. What they write is the frame's,
+    /// and a view graph reads it from its requester. Everything any other
+    /// pass writes is of the requester's view (its screen, its history) and
+    /// is not inherited ([`crate::view`]).
+    pub fn set_frame_work(&mut self, frame_work: bool) {
+        self.frame_work = frame_work;
+    }
+
+    /// Declares `name` the frame's although a per-view pass publishes it (the
+    /// world's data a pass serves beside its view's work): view graphs read
+    /// it from their requester ([`Self::set_frame_work`]). Call before `lock`.
+    pub fn declare_frame_resource(&mut self, name: &'static str) {
+        self.frame_written.insert(name);
+    }
+
     pub fn add_pass(&mut self, pass: Box<dyn RenderPass>) {
         assert!(!self.locked, "RenderGraph: cannot add_pass() after lock()");
+        if self.frame_work {
+            let mut declared = crate::graph::ResourceBuilder::new();
+            pass.declare_resources(&mut declared);
+            self.frame_written.extend(pass.writes());
+            self.frame_written.extend(
+                declared
+                    .declarations()
+                    .iter()
+                    .filter(|d| d.access == crate::graph::ResourceAccess::Write)
+                    .map(|d| d.name),
+            );
+        }
         let type_id = pass.as_any().type_id();
         self.pass_index_map
             .entry(type_id)
@@ -1029,8 +1079,15 @@ impl RenderGraph {
 
     /// Every pass's diagnostics line ([`RenderPass::diagnostics`]).
     pub fn diagnostics(&self) -> Vec<String> {
+        let views = self.all_passes().flat_map(|(_, pass)| {
+            let owner = pass_owner(&self.pass_owners, &**pass);
+            pass.debug_views()
+                .iter()
+                .map(move |view| (owner, pass.name(), view))
+        });
         self.all_passes()
             .filter_map(|(_, pass)| pass.diagnostics())
+            .chain(debug_view_conflicts(views))
             .collect()
     }
 
@@ -2254,6 +2311,7 @@ impl RenderGraph {
                         builds: &mut self.view_builds,
                         blocking: self.blocking_view_builds,
                         source: self.view_source.as_ref(),
+                        view_local: &self.view_local,
                         frame: &self.view_frame,
                         stats: self.profiler.frame_stats().cloned(),
                         requester: pass.name(),
@@ -2881,6 +2939,25 @@ impl RenderGraph {
         self.last_bundle_chain_gen.clear();
     }
 
+    /// The names of this graph's own view: what its members write, graph
+    /// textures and their groups included, less what the frame's passes write
+    /// and what the graph's executor supplies.
+    fn view_local_names(&self) -> Vec<String> {
+        let written = self
+            .passes
+            .iter()
+            .flat_map(|pass| pass.writes().iter().copied());
+        let groups = self.resource_groups.iter().map(|(_, group, _)| *group);
+        written
+            .chain(groups)
+            .chain(self.resources.keys().map(String::as_str))
+            .filter(|name| {
+                !self.frame_written.contains(*name) && !self.external_inputs.contains(*name)
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Schedules the current members: their declared resources, chains,
     /// pipelines and textures. Sizes are the graph's current ones. `report`
     /// prints the schedule.
@@ -2890,6 +2967,7 @@ impl RenderGraph {
         // Cached reflected groups may bind the textures just dropped.
         self.reflected_group_cache.clear();
         self.collect_declarations();
+        self.view_local = self.view_local_names();
         let (writes, reads, _) = self.chain_read_write_sets();
         self.parallel_layers = compute_parallel_layers(&writes, &reads);
 
@@ -3460,6 +3538,8 @@ struct GraphViews<'g> {
     blocking: bool,
     recorded: RecordedStreams<'g>,
     source: Option<&'g Arc<dyn crate::ViewGraphSource>>,
+    /// What the requesting graph's view alone writes.
+    view_local: &'g [String],
     frame: &'g Arc<Mutex<crate::view::ViewFrame>>,
     stats: Option<crate::FrameStats>,
     requester: &'static str,
@@ -3661,6 +3741,9 @@ impl crate::view::ViewRunner for GraphViews<'_> {
             world_origin: parent.world_origin,
         };
         let mut registry = parent.registry.inherit();
+        for name in self.view_local {
+            registry.remove(name);
+        }
         for (name, view) in request.seeds {
             registry.route_named_texture(name, view, "View request");
         }
@@ -3693,4 +3776,74 @@ fn pass_owner(owners: &HashMap<usize, &'static str>, pass: &dyn RenderPass) -> &
         .get(&pass_key(pass))
         .copied()
         .unwrap_or(crate::vram::HELIO)
+}
+
+/// A `WARNING:` line for each debug view id that names two different views:
+/// the id selects a view in every pass of a graph, so both switch on. `views`:
+/// each pass's (owner, pass name, view); the owner is the node or plugin it
+/// was built under ([`RenderGraph::add_pass`]). The same view (name and
+/// description) advertised by several passes is one view.
+fn debug_view_conflicts<'a>(
+    views: impl Iterator<Item = (&'a str, &'a str, &'a crate::DebugViewDescriptor)>,
+) -> Vec<String> {
+    let mut first = std::collections::BTreeMap::new();
+    let mut conflicts = Vec::new();
+    for (owner, pass, view) in views {
+        let (their_owner, their_pass, theirs) =
+            *first.entry(view.debug_mode).or_insert((owner, pass, view));
+        if (theirs.name, theirs.description) == (view.name, view.description) {
+            continue;
+        }
+        let line = format!(
+            "WARNING: debug views `{}` and `{}` share an id. Id {} is registered by pass {} \
+             ({}) and by pass {} ({}), so both switch on with it; give one another id.",
+            theirs.name, view.name, view.debug_mode, their_pass, their_owner, pass, owner,
+        );
+        if !conflicts.contains(&line) {
+            conflicts.push(line);
+        }
+    }
+    conflicts
+}
+
+#[cfg(test)]
+mod debug_view_conflict_tests {
+    use super::debug_view_conflicts;
+    use crate::DebugViewDescriptor;
+
+    const fn view(name: &'static str, debug_mode: u32) -> DebugViewDescriptor {
+        DebugViewDescriptor {
+            name,
+            debug_mode,
+            description: name,
+        }
+    }
+
+    #[test]
+    fn an_id_two_views_share_is_reported_with_both_owners() {
+        let levels = view("Levels", 35);
+        let links = view("Links", 35);
+        let other = view("Other", 36);
+        let found = debug_view_conflicts(
+            [
+                ("voxels", "VoxelPass", &levels),
+                ("voxels", "VoxelPass", &other),
+                ("portals", "PortalPass", &links),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        for part in ["WARNING:", "35", "Levels", "Links", "voxels", "portals"] {
+            assert!(found[0].contains(part), "{part}: {}", found[0]);
+        }
+        assert!(found[0].contains("VoxelPass") && found[0].contains("PortalPass"));
+    }
+
+    #[test]
+    fn one_view_advertised_by_several_passes_is_no_conflict() {
+        let shared = view("UV", 1);
+        let found =
+            debug_view_conflicts([("meshes", "A", &shared), ("meshes", "B", &shared)].into_iter());
+        assert!(found.is_empty(), "{found:?}");
+    }
 }

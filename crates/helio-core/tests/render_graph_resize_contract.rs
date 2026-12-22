@@ -9,6 +9,77 @@ struct ResizeProbePass {
 
 struct InternalAttachmentPass;
 
+/// [`InternalAttachmentPass`] that keeps a view of its target in a cache, as a
+/// pass keeps what it binds, and never clears it.
+#[derive(Default)]
+struct CachingPass {
+    cache: Arc<helio_core::gpu_cache::GpuCache>,
+}
+
+impl RenderPass for CachingPass {
+    fn name(&self) -> &'static str {
+        "Caching"
+    }
+
+    fn declare_resources(&self, builder: &mut ResourceBuilder) {
+        InternalAttachmentPass.declare_resources(builder);
+    }
+
+    fn render_pass_descriptor<'a>(
+        &'a self,
+        _target: &'a wgpu::TextureView,
+        _depth: &'a wgpu::TextureView,
+        resources: &'a helio_core::ResourceRegistry<'a>,
+    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        let pre_aa = resources
+            .read_texture_view(helio_core::ResourceKey::new("pre_aa"), "Graph")
+            .expect("graph must route its internal color attachment");
+        self.cache.view(pre_aa.texture());
+        None
+    }
+
+    fn execute(&mut self, _ctx: &mut PassContext) -> HelioResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_resize_releases_what_passes_cached_over_the_old_targets() {
+    pollster::block_on(async {
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let Some(adapter) = request_test_adapter(&instance).await else {
+            eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: render graph cache release contract");
+            return;
+        };
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                ..Default::default()
+            })
+            .await
+            .expect("available adapter must create a cache-release device");
+        let device = Arc::new(device);
+        let queue = Arc::new(queue);
+        let scene_input = support::SceneInputAdapter::new(Arc::clone(&device), Arc::clone(&queue));
+        let pass = CachingPass::default();
+        let cache = Arc::clone(&pass.cache);
+        let mut graph = RenderGraph::new(&device, &queue);
+        graph.add_pass(Box::new(pass));
+        graph.lock(32, 24);
+        // Scheduling probed the descriptor over targets it then replaced.
+        cache.clear();
+
+        let (target, depth) = frame_views(&device, 32, 24);
+        graph
+            .execute(&scene_input, &target, &depth)
+            .expect("the frame before the resize must execute");
+        assert_eq!(cache.len(), 1);
+
+        graph.set_render_size(64, 48);
+        assert!(cache.is_empty(), "the old target is still cached");
+    });
+}
+
 impl RenderPass for InternalAttachmentPass {
     fn name(&self) -> &'static str {
         "InternalAttachment"

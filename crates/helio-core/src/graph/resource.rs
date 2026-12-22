@@ -537,6 +537,14 @@ impl GraphTexturePool {
             .map(|&idx| &self.textures[idx].texture)
     }
 
+    /// The textures of the pool (aliased ones once per resource).
+    pub(crate) fn textures(&self) -> Vec<wgpu::Texture> {
+        self.textures
+            .iter()
+            .map(|entry| entry.texture.clone())
+            .collect()
+    }
+
     /// Number of logical graph resources currently mapped in the pool.
     pub fn resource_count(&self) -> usize {
         self.textures.len()
