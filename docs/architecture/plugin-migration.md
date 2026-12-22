@@ -3030,7 +3030,9 @@ Helio#393's frame owners.
   its own validation error scope (scopes are per thread in our wgpu fork) and
   `catch_unwind`, so a shader the backend rejects is the bundle's `failed()`
   reason; the frame asks `ready()`, never waits; `compile::in_flight()` counts
-  jobs process-wide; `wait()` is for tests and offline tools. The voxel world
+  jobs process-wide; `compile::started()` counts
+  every job ever started, so a test that judges one frame also sees a variant
+  asked for and built inside it; `wait()` is for tests and offline tools. The voxel world
   starts its compiles when content arrives (a volume's form and terrain
   program; the cross-volume passes once a second volume is held: engine PSO
   precaching at proxy creation) and neither generates nor draws until they are
