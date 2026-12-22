@@ -16,7 +16,10 @@
 //! [`failed`](Compiling::failed) reason rather than a panic on the frame
 //! thread. The frame asks [`ready`](Compiling::ready), which never waits.
 //! [`in_flight`] counts the jobs not finished in the process: what a host or
-//! a test waits on before it judges a frame.
+//! a test waits on before it judges a frame. A frame can ask for a variant
+//! that is built before the frame ends, drawing without it while `in_flight`
+//! reads zero at both ends, so a judged frame also has to leave [`started`]
+//! unchanged.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -26,6 +29,15 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 pub fn in_flight() -> usize {
     crate::runtime::shared()
         .compiles_in_flight
+        .load(Ordering::Acquire)
+}
+
+/// Compile jobs ever started in this process, finished or not. Unchanged
+/// across a frame that began with none [`in_flight`] means the frame asked
+/// for no pipeline, so it drew with every one it wanted.
+pub fn started() -> usize {
+    crate::runtime::shared()
+        .compiles_started
         .load(Ordering::Acquire)
 }
 
@@ -91,6 +103,9 @@ impl<T: Send + Sync + 'static> Compiling<T> {
         };
         crate::runtime::shared()
             .compiles_in_flight
+            .fetch_add(1, Ordering::AcqRel);
+        crate::runtime::shared()
+            .compiles_started
             .fetch_add(1, Ordering::AcqRel);
         // No threads on the web: the bundle builds where it is asked for.
         #[cfg(target_arch = "wasm32")]

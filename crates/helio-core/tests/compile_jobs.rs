@@ -3,7 +3,7 @@
 //! (not a panic on the asking thread), and the in-flight count returns to
 //! zero. Skips without a GPU adapter, like this crate's other hardware tests.
 
-use helio_core::compile::{in_flight, Compiling};
+use helio_core::compile::{in_flight, started, Compiling};
 
 const VALID: &str = "@compute @workgroup_size(1) fn main() {}";
 const INVALID: &str = "@compute @workgroup_size(1) fn main() { let x: u32 = 1.5; }";
@@ -53,6 +53,7 @@ fn a_bundle_compiles_off_the_asking_thread_and_failures_are_its_own() {
         return;
     };
     let asking = std::thread::current().id();
+    let started_before = started();
     let built = Compiling::start(&device, "valid test pipeline", move |device| {
         (pipeline(device, VALID), std::thread::current().id())
     });
@@ -73,4 +74,6 @@ fn a_bundle_compiles_off_the_asking_thread_and_failures_are_its_own() {
     assert_eq!(rejected.failed(), Some(reason));
 
     assert_eq!(in_flight(), 0, "every started job ended");
+    // Both jobs are over, and a frame spanning them can still tell they ran.
+    assert!(started() >= started_before + 2);
 }
