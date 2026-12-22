@@ -929,7 +929,12 @@ mod tests {
             pipelines_built: 1,
             ..inputs(1, 7, 42)
         };
-        for changed in [inputs(2, 7, 42), inputs(1, 8, 42), inputs(1, 7, 43), compiled] {
+        for changed in [
+            inputs(2, 7, 42),
+            inputs(1, 8, 42),
+            inputs(1, 7, 43),
+            compiled,
+        ] {
             let mut source = PyramidSource::default();
             run(&mut source, inputs(1, 7, 42), 4);
             assert_eq!(
