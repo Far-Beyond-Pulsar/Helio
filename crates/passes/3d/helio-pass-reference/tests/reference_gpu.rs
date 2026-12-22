@@ -856,3 +856,90 @@ fn reference_technique_settings_parse_and_converge() {
         );
     }
 }
+
+/// The reference is what other techniques are compared against: it declares
+/// every nearest stream and light batch exact (`rays::exact`) before the
+/// kinds build their passes, so none shades a hit with a stand-in.
+#[test]
+fn the_reference_asks_for_exact_surfaces_and_light_samples() {
+    use wgpu::util::DeviceExt;
+    let Some(gpu) = gpu() else { return };
+    let buffer = |usage| {
+        gpu.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: &[0; 512],
+                usage,
+            })
+    };
+    let scene = buffer(wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE);
+    let camera = buffer(wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE);
+    let stats = helio_core::FrameStats::new(&gpu.device);
+    let frame = FrameDesc {
+        width: SIZE,
+        height: SIZE,
+        internal_width: SIZE,
+        internal_height: SIZE,
+        surface_format: wgpu::TextureFormat::Rgba8Unorm,
+        xr: false,
+    };
+    let mut env = BuildEnv::new(
+        &gpu.device,
+        &gpu.queue,
+        frame,
+        &camera,
+        &camera,
+        &stats,
+        true,
+    )
+    .with_setting(ReferenceSettings {
+        max_depth: 3,
+        ..Default::default()
+    });
+
+    let streams = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = streams.clone();
+    let mut test_tracer = tracer(scene.clone());
+    test_tracer.surface = Arc::new(move |build: &mut NodeBuild<'_, '_>, stream: &Stream, _| {
+        let exact = helio_frame_api::rays::exact::required(build.env, stream.header);
+        seen.lock().unwrap().push((stream.name, exact));
+        Ok(())
+    });
+    let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = batches.clone();
+    let mut test_sampler = sampler(scene);
+    test_sampler.resolve = Some(Arc::new(
+        move |build: &mut NodeBuild<'_, '_>, batch: &light_samples::LightBatch, _| {
+            let exact = helio_frame_api::rays::exact::required(build.env, batch.header);
+            seen.lock().unwrap().push(exact);
+            Ok(())
+        },
+    ));
+    stream::offer(&mut env, test_tracer);
+    light_samples::offer(&mut env, test_sampler);
+    light_samples::offer_tree(&mut env, helio_pass_light_tree::tree());
+
+    let mut registry = NodeRegistry::new();
+    FeatureSet::new()
+        .with(ReferenceFeature)
+        .register_into(&mut registry);
+    let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
+    let node = registry
+        .get("helio.pass.reference")
+        .expect("the node is registered");
+    let params = node.effective_params(&Default::default());
+    node.run(&mut NodeBuild {
+        graph: &mut graph,
+        env: &mut env,
+        params: &params,
+        node_id: "reference",
+    })
+    .expect("the reference builds");
+
+    let streams = streams.lock().unwrap();
+    assert_eq!(streams.len(), 3, "a nearest stream a depth");
+    assert!(streams.iter().all(|(_, exact)| *exact), "{streams:?}");
+    let batches = batches.lock().unwrap();
+    assert_eq!(batches.len(), 3, "a light batch a depth");
+    assert!(batches.iter().all(|exact| *exact), "{batches:?}");
+}

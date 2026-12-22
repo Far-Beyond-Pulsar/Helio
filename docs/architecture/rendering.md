@@ -1609,7 +1609,11 @@ tracer over the streams and light batches, knowing no kind:
   each pixel's paths in 32-bit floats (a path that came back not finite is
   counted as no light); no cache, no denoiser, no clamp. A frame any tracer
   answered short of (`stream::Answers`: geometry it could not trace yet) is
-  traced but not summed.
+  traced but not summed. Its
+  streams and batches are exact (`rays::exact`): a kind shades no hit and no
+  light sample with a stand-in for its material. The meshes answer a frame
+  short while a material program is compiling, waits for its graph or failed,
+  or past the programs one evaluation takes, and report why.
 - **The sky** on a miss is the atmosphere's sky table back to radiance
   (GI's probe rays take it the same way); the sun's disc is not in it, the
   sun being a delta light the sampler samples, so it is counted once.
