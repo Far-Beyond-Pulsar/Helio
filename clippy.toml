@@ -1,9 +1,90 @@
-# Every shader goes through `helio_core::shader::module`/`module_with` so it
+# Clippy reads the nearest clippy.toml: this one holds for all of Helio, also
+# inside a Pulsar-Native checkout (whose root clippy.toml stops here).
+#
+# Shaders. Every shader goes through `helio_core::shader::module`/`module_with` so it
 # is registered for hot reload (feature `shader-hot-reload`) and expands the
 # shared prelude. A direct `create_shader_module` silently opts out of both.
-#
 # Sites that legitimately bypass it (runtime-generated WGSL, test fixtures)
 # carry `#[allow(clippy::disallowed_methods)]` with the reason beside it.
+#
+# Files. Helio does not open files: its host gives it the bytes, or a reader.
+# In Pulsar those come from `engine_fs`, which also serves remote projects and
+# packaged games; a direct call would only ever see the local disk. The files
+# that must touch the real disk carry the same `#[allow]` and are listed with
+# their reason in architecture/std-fs-allowed.txt, which only shrinks
+# (scripts/architecture/check_fs.py, `just arch`; CI denies the lint for the
+# libraries and binaries). Tests, benches and examples may use the disk.
 disallowed-methods = [
     { path = "wgpu::Device::create_shader_module", reason = "use helio_core::shader::module so the shader is hot-reloadable" },
+    # Files and folders.
+    { path = "std::fs::read", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::read_to_string", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::write", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::copy", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::rename", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::remove_file", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::remove_dir", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::remove_dir_all", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::create_dir", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::create_dir_all", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::read_dir", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::metadata", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::symlink_metadata", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::canonicalize", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::hard_link", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::read_link", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::set_permissions", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::File::open", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::File::create", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::File::create_new", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::File::options", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::OpenOptions::open", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::DirBuilder::create", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::fs::exists", reason = "take the bytes (or a reader) from the host" },
+    # Paths asking the disk.
+    { path = "std::path::Path::exists", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::path::Path::try_exists", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::path::Path::is_file", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::path::Path::is_dir", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::path::Path::metadata", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::path::Path::symlink_metadata", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::path::Path::read_dir", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::path::Path::canonicalize", reason = "take the bytes (or a reader) from the host" },
+    { path = "std::path::Path::read_link", reason = "take the bytes (or a reader) from the host" },
+    # The same through tokio.
+    { path = "tokio::fs::read", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::read_to_string", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::write", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::copy", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::rename", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::remove_file", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::remove_dir", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::remove_dir_all", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::create_dir", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::create_dir_all", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::read_dir", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::metadata", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::symlink_metadata", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::canonicalize", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::hard_link", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::read_link", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::set_permissions", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::File::open", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::File::create", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::File::create_new", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::File::options", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::OpenOptions::open", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::DirBuilder::create", reason = "take the bytes (or a reader) from the host" },
+    { path = "tokio::fs::try_exists", reason = "take the bytes (or a reader) from the host" },
+    # Memory-mapped files.
+    { path = "memmap2::Mmap::map", reason = "take the bytes (or a reader) from the host" },
+    { path = "memmap2::MmapMut::map_mut", reason = "take the bytes (or a reader) from the host" },
+    { path = "memmap2::MmapRaw::map_raw", reason = "take the bytes (or a reader) from the host" },
+    { path = "memmap2::MmapOptions::map", reason = "take the bytes (or a reader) from the host" },
+    { path = "memmap2::MmapOptions::map_exec", reason = "take the bytes (or a reader) from the host" },
+    { path = "memmap2::MmapOptions::map_mut", reason = "take the bytes (or a reader) from the host" },
+    { path = "memmap2::MmapOptions::map_copy", reason = "take the bytes (or a reader) from the host" },
+    { path = "memmap2::MmapOptions::map_copy_read_only", reason = "take the bytes (or a reader) from the host" },
+    { path = "memmap2::MmapOptions::map_raw", reason = "take the bytes (or a reader) from the host" },
+    { path = "memmap2::MmapOptions::map_raw_read_only", reason = "take the bytes (or a reader) from the host" },
 ]

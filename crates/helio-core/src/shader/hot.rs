@@ -246,6 +246,8 @@ fn state() -> MutexGuard<'static, State> {
 
 impl State {
     /// On-disk path of `file`, located once and cached.
+    // Reads the engine's own shader sources on this machine (std-fs-allowed.txt).
+    #[allow(clippy::disallowed_methods)]
     fn path_of(&mut self, file: &ShaderFile) -> Option<PathBuf> {
         if let Some(found) = self.paths.get(&path_key(file)) {
             return found.clone();
@@ -646,6 +648,8 @@ fn locate(file: &ShaderFile) -> Option<PathBuf> {
 /// with progressively fewer leading components of `file`'s directory
 /// (`crates/passes/x/src`, then `passes/x/src`, ... down to `src`). With the
 /// crate's manifest dir as a base the shortest suffix is enough.
+// Reads the engine's own shader sources on this machine (std-fs-allowed.txt).
+#[allow(clippy::disallowed_methods)]
 pub fn resolve_in(bases: &[PathBuf], file: &str, rel: &str) -> Option<PathBuf> {
     let dir = Path::new(file).parent()?;
     if dir.is_absolute() {
@@ -744,6 +748,8 @@ struct Affected {
 
 /// Processes a change to `path` (already canonical): reads it, validates every
 /// shader it affects against the candidate text, and accepts or rejects it.
+// Reads the engine's own shader sources on this machine (std-fs-allowed.txt).
+#[allow(clippy::disallowed_methods)]
 fn handle_change(path: &Path) {
     {
         let state = state();
@@ -880,6 +886,8 @@ fn from_disk() -> bool {
 /// A WGSL file a crate assembles itself (`include_str!`, not
 /// `include_wgsl!`): its text on disk at `manifest_dir`/`rel` while shaders
 /// start from disk (`HELIO_SHADER_FROM_DISK`), else `embedded`.
+// Reads the engine's own shader sources on this machine (std-fs-allowed.txt).
+#[allow(clippy::disallowed_methods)]
 pub fn source_text(
     manifest_dir: &str,
     rel: &str,
@@ -985,6 +993,8 @@ pub fn start_watcher(extra_roots: Vec<PathBuf>) -> bool {
     }
 }
 
+// Reads the engine's own shader sources on this machine (std-fs-allowed.txt).
+#[allow(clippy::disallowed_methods)]
 fn watch_loop(extra_roots: Vec<PathBuf>) {
     use notify::{RecursiveMode, Watcher};
 
