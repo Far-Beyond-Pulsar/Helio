@@ -332,8 +332,8 @@ struct Targets {
     /// (none for a signal traced at every pixel: its pixels are its
     /// records), then the spatial stage's ping-pong.
     records: Vec<[wgpu::TextureView; 3]>,
-    /// History was written for this view's previous frame.
-    primed: bool,
+    /// The frame the history was written in.
+    written: Option<u64>,
     /// The textures behind the views (tests read them back).
     textures: Vec<wgpu::Texture>,
 }
@@ -404,7 +404,7 @@ impl Targets {
             lengths,
             latest: 0,
             records,
-            primed: false,
+            written: None,
             textures,
         }
     }
@@ -413,6 +413,8 @@ impl Targets {
 struct View {
     id: u32,
     used: u64,
+    /// The view's latest frame, whether or not its signal came.
+    frame: Option<u64>,
     size: [u32; 2],
     targets: Option<Targets>,
 }
@@ -771,6 +773,7 @@ impl RenderPass for DenoisePass {
                 views.push(View {
                     id,
                     used: ctx.frame_num,
+                    frame: None,
                     size,
                     targets: None,
                 });
@@ -786,7 +789,12 @@ impl RenderPass for DenoisePass {
             views[index].targets = None;
         }
         self.active = Some(index);
-        let primed = views[index].targets.as_ref().is_some_and(|t| t.primed);
+        // `history::PIXELS` leads one frame of the view back. A history written
+        // before that (the signal's producer paused) is of other places and,
+        // after a longer pause, of light long gone.
+        let previous = views[index].frame.replace(ctx.frame_num);
+        let primed =
+            previous.is_some() && views[index].targets.as_ref().and_then(|t| t.written) == previous;
         let params = Params::of(ctx, &self.signal, &self.settings, primed);
         ctx.write_buffer(&self.kernels.params, 0, bytemuck::bytes_of(&params));
         Ok(())
@@ -802,8 +810,8 @@ impl RenderPass for DenoisePass {
             view(history::DEPTH),
             view(history::NORMAL),
         ) else {
-            // The producer or the history wrote nothing this frame: history
-            // is kept.
+            // The producer or the history wrote nothing this frame: the
+            // signal's own history starts over with its next frame.
             return Ok(());
         };
         let signal1_opt = view(self.signal.inputs[1]);
@@ -998,7 +1006,7 @@ impl RenderPass for DenoisePass {
             &reconstruct,
             pixel_groups,
         );
-        targets.primed = true;
+        targets.written = Some(ctx.frame_num);
         targets.latest = latest ^ 1;
         drop(views);
         self.ran = true;

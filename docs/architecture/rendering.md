@@ -11591,3 +11591,13 @@ shadow grey on opaque surfaces.
   keeps the reservoir's receiver and sets its confidence to 0, and the temporal
   stage hands that on before it tests the history, so the filter after it sees
   a young pixel and not a settled one.
+
+**The sun's cascades reach what the view shows.** `view_depth_bounds.wgsl` read
+one coarse level of the depth pyramids. A cell of the farthest pyramid that
+holds any sky says 0, so the horizon, which always shares its cells with the
+sky, was left out: level ground under open sky ended the last split at tens of
+metres, and the shadows past it came and went as the view turned. It measures
+level 2 now and reads the texels of the cells that touch the sky. It also
+measured depth along the view axis, where the readers pick a cascade by
+distance from the eye: in the corners of a wide view the shadows stopped short.
+Both ends are distances now.

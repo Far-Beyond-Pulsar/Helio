@@ -535,6 +535,42 @@ fn confidence_zero_restarts_a_pixel() {
     }
 }
 
+/// A producer that pauses for a frame leaves a history the frame's guides no
+/// longer lead to: the signal starts over with what it brings, and holds
+/// nothing of the light before the pause.
+#[test]
+fn a_history_older_than_the_view_s_last_frame_is_not_read() {
+    let Some(gpu) = support::gpu() else { return };
+    let signal = Signal::irradiance("test_pause", TraceBlock::One);
+    let mut f = fixture(gpu, signal);
+    let p = Producer::new(gpu, signal, 0.0);
+    let (scene, view) = (wall_scene(), front_view());
+    converge(&mut f, |f| {
+        frame(f, &p, &scene, &view, DVec3::ZERO, |_| Field::flat(1.0), 1.0)
+    });
+    f.draw(&scene, &view, DVec3::ZERO);
+    f.run(&[]);
+    frame(
+        &mut f,
+        &p,
+        &scene,
+        &view,
+        DVec3::ZERO,
+        |_| Field::flat(2.0),
+        1.0,
+    );
+    for ((length, light), hit) in lengths(&f).iter().zip(denoised(&f)).zip(hits(&f)) {
+        if hit {
+            assert!((length - 1.0).abs() < 1e-3, "length {length}");
+            let light = light.unwrap();
+            assert!(
+                (light / 2.0 - 1.0).abs() < 0.01,
+                "{light} of the new light's 2"
+            );
+        }
+    }
+}
+
 /// A signal traced at a quarter and a sixteenth of the pixels over a
 /// bumpy surface: every pixel takes the light by its own normal. The field
 /// is a + b . n with a constant: what remains is the half floats' rounding
