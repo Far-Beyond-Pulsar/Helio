@@ -2,13 +2,19 @@
 # Paths are relative to helio/crates. State that must be one per process is in
 # helio_core::runtime::Shared, never here.
 helio-core/src/runtime.rs 1 the one pointer to the host's Shared state, set by attach
+helio-core/src/acceleration.rs 1 whether this Mac's driver builds broken trees, asked of the system once: the same answer in every copy
+helio-core/src/graph/pipeline_cache.rs 1 warns once that the device has no driver cache: at worst each copy says it once
 helio-core/src/graph/scheduling.rs 1 interned pass-chain labels, bounded to 256: equal names compare equal in every copy; a known, bounded leak per copy
 helio-core/src/profiling/mod.rs 1 profiler instance ids: collide only across copies that each build a profiler, and a plugin never builds one (the render_runtimes service owns renderers)
+helio-core/src/shader/deferred.rs 3 the batch and the abandon flag of the build on this thread: a library's copy has no batch, so its pipelines compile on the spot, and the host's copy, which runs the graph build, checks the flag between nodes
 helio-core/src/shader/hot.rs 2 environment switches read once (enabled, from-disk): the same answer in every copy
+helio-core/src/shader/mod.rs 2 this thread's shader build cost, for the log only: the host's copy does not count what a library's passes compile
+helio-core/src/vram.rs 1 interned memory owner names: equal names compare equal in every copy; a known, bounded leak per copy
 helio-frame-api/src/lib.rs 2 interned name lists and names ('static str caches): equal names compare equal in every copy; a known, bounded leak per copy
+helio-frame-api/src/rays/light_samples.rs 1 interned composed shader text, by the samplers it is made of: every copy composes the same text; a known, bounded leak per copy
 helio-graph-asset/src/resources.rs 2 interned resource names: equal names compare equal in every copy; a known, bounded leak per copy
 helio-presets/src/presets.rs 2 the base node registry made once and a warn-once list: a library's graphs are built by the host from its registrations, so a second registry is never consulted
-helio-settings/src/lib.rs 2 read-only tables of constants
+helio-settings/src/lib.rs 3 read-only tables of constants
 helio-tasks/src/lib.rs 1 the task host, which the host installs into each copy through runtime::attach
 passes/3d/helio-pass-buffer-view/src/lib.rs 1 a read-only table of constants
 passes/3d/helio-pass-denoise/src/lib.rs 1 a read-only table of constants (the denoiser's settings group)

@@ -40,6 +40,7 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
     helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET,
+    helio_frame_api::lighting::indirect_occlusion::SNIPPET,
     helio_frame_api::lighting::sky::SKY_SNIPPET,
     helio_frame_api::lighting::sky::SKY_TABLE_SNIPPET,
     helio_frame_api::lighting::sky::SKY_RADIANCE_SNIPPET,
@@ -66,6 +67,7 @@ fn composed_sources() -> HashMap<PathBuf, String> {
         helio_scene_derivations::validation_sources(),
         helio_pass_postprocess::validation_sources(),
         helio_pass_perf_overlay::validation_sources(),
+        helio_pass_light_tree::validation_sources(),
     ]
     .into_iter()
     .flatten()
@@ -130,8 +132,12 @@ fn is_fragment(source: &str) -> bool {
 /// Maps a line number in resolved source back to the original file, so a
 /// diagnostic in a prelude-using shader points at a line that actually exists in
 /// the file the reader will open.
-fn describe_location(source: &str, rendered: &str) -> String {
-    let prepended = helio_core::shader::expanded_lines_with(source, SNIPPETS);
+fn describe_location(
+    source: &str,
+    snippets: &[helio_core::shader::ShaderSnippet],
+    rendered: &str,
+) -> String {
+    let prepended = helio_core::shader::expanded_lines_with(source, snippets);
     if prepended > 0 {
         format!(" (expanded: subtract {prepended} lines for the original file)")
     } else {
@@ -164,9 +170,13 @@ fn every_wgsl_shader_parses_and_validates() {
     for path in &shaders {
         let rel = path.strip_prefix(&root).unwrap_or(path);
         let canonical = path.canonicalize().expect("shader path should resolve");
-        let source = match composed.remove(&canonical) {
-            Some(source) => source,
-            None => std::fs::read_to_string(path).expect("shader should be readable"),
+        // A composed source holds its snippets already.
+        let (source, snippets) = match composed.remove(&canonical) {
+            Some(source) => (source, &[][..]),
+            None => (
+                std::fs::read_to_string(path).expect("shader should be readable"),
+                SNIPPETS,
+            ),
         };
 
         if is_fragment(&source) {
@@ -187,7 +197,7 @@ fn every_wgsl_shader_parses_and_validates() {
         }
 
         // Exactly what create_shader_module would receive.
-        let resolved = helio_core::shader::resolve_with(&source, SNIPPETS);
+        let resolved = helio_core::shader::resolve_with(&source, snippets);
 
         let module = match naga::front::wgsl::parse_str(&resolved) {
             Ok(m) => m,
@@ -195,7 +205,7 @@ fn every_wgsl_shader_parses_and_validates() {
                 failures.push(format!(
                     "{}:{}",
                     rel.display(),
-                    describe_location(&source, &e.emit_to_string(&resolved))
+                    describe_location(&source, snippets, &e.emit_to_string(&resolved))
                 ));
                 continue;
             }
@@ -207,7 +217,7 @@ fn every_wgsl_shader_parses_and_validates() {
             failures.push(format!(
                 "{}:{}",
                 rel.display(),
-                describe_location(&source, &format!("{e:?}"))
+                describe_location(&source, snippets, &format!("{e:?}"))
             ));
             continue;
         }

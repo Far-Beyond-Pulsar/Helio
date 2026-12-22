@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize};
 use std::sync::{mpsc, Mutex, OnceLock};
 
 use crate::graph::DriverCacheRecord;
@@ -34,6 +34,11 @@ pub(crate) struct Shared {
     pub(crate) driver_caches: Mutex<HashMap<usize, DriverCacheRecord>>,
     /// Pipeline compile jobs started and not finished.
     pub(crate) compiles_in_flight: AtomicUsize,
+    /// What static acceleration structures are built with
+    /// (`acceleration::set_default_static_build`): 0 the platform's choice,
+    /// 1 fast trace, 2 fast build. The host sets it; plugin libraries make the
+    /// managers that read it.
+    pub(crate) static_build: AtomicU8,
     // Read only by debug builds' upload report; kept in release builds so both
     // copies of this struct have one layout whichever profile built them.
     /// Bytes uploaded in the frame so far.
@@ -83,7 +88,7 @@ fn layout() -> u64 {
     eat(std::mem::align_of::<Shared>() as u64);
     eat(cfg!(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))) as u64);
     // Bump when `Shared`'s fields change meaning without changing size.
-    eat(1);
+    eat(2);
     hash
 }
 

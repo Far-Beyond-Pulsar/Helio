@@ -329,13 +329,13 @@ fn macos_affected_bvh_top_down_builder() -> bool {
     })
 }
 
-/// 0 = the platform's, 1 = FastTrace, 2 = FastBuild.
-static DEFAULT_STATIC_BUILD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
 /// What [`BlasPolicy::default`] builds static BLASes with: the host's choice
 /// ([`set_default_static_build`]), else the platform's.
 pub fn default_static_build() -> StaticBuild {
-    match DEFAULT_STATIC_BUILD.load(std::sync::atomic::Ordering::Relaxed) {
+    match crate::runtime::shared()
+        .static_build
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
         1 => StaticBuild::FastTrace,
         2 => StaticBuild::FastBuild,
         _ => StaticBuild::platform_default(),
@@ -351,7 +351,9 @@ pub fn set_default_static_build(build: Option<StaticBuild>) {
         Some(StaticBuild::FastTrace) => 1,
         Some(StaticBuild::FastBuild) => 2,
     };
-    DEFAULT_STATIC_BUILD.store(value, std::sync::atomic::Ordering::Relaxed);
+    crate::runtime::shared()
+        .static_build
+        .store(value, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A [`BlasManager`]'s memory, from the sizes the backend gave each
