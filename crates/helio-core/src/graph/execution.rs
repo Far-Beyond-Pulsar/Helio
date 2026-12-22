@@ -110,11 +110,10 @@ impl EncoderFinishPool {
                     .role(helio_tasks::Role::Compute)
                     .pool("helio-encoder-finish"),
                     move |ctx| loop {
-                        let job = match jobs_rx.lock() {
-                            Ok(rx) => ctx.wait(|| rx.recv()),
-                            Err(_) => break,
-                        };
-                        let Ok(job) = job else { break };
+                        // One worker waits on the queue and the others on its
+                        // lock: both are waiting for work, so both are idle.
+                        let job = ctx.wait(|| jobs_rx.lock().ok()?.recv().ok());
+                        let Some(job) = job else { break };
                         // A validation error panics through wgpu's default
                         // error handler; carry it back so it surfaces on the
                         // render thread as it did when finish ran there.
