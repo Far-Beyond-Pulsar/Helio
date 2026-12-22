@@ -42,10 +42,13 @@
 //!   sampler and uniform directions (a density the sampler does not draw by
 //!   would not integrate to 1 under it).
 //!
-//! The integral is estimated with uniformly distributed directions over the
-//! sphere (independent of the BSDF's own sampling). Tolerances: five
-//! standard errors of each estimate, from the samples' spread, plus the
-//! stated bounds.
+//! The integral is estimated without the BSDF's own sampling: from an even
+//! mixture of uniform directions over the sphere and reflections about GGX
+//! normals (Walter et al. 2007), both drawn and weighed by the kernel here.
+//! Uniform directions alone meet a lobe of roughness 0.05 a few times in two
+//! million: a handful of large values, whose spread is no standard error.
+//! Tolerances: five standard errors of each estimate, from the samples'
+//! spread, plus the stated bounds.
 
 use helio_frame_api::gbuffer::{BSDF_SNIPPET, SURFACE_SNIPPET};
 use helio_frame_api::sampling::HASH_SNIPPET;
@@ -56,9 +59,9 @@ const SAMPLES: u32 = 512;
 const CONFIGS: u32 = 28;
 const VIEWS: u32 = 5;
 /// Per thread, configuration and view: sum and sum of squares of the
-/// uniform estimate (luminance), of the sampled weight, the pdf's uniform
+/// evaluated estimate (luminance), of the sampled weight, the pdf's
 /// estimate, the largest weight, the pdf estimate's squares; sum and sum of
-/// squares of the diffuse lobe's uniform estimate, `bsdf_diffuse_reflectance_dir`
+/// squares of the diffuse lobe's estimate, `bsdf_diffuse_reflectance_dir`
 /// (luminance), the fitted albedo `E` at the view, the fit's bound.
 const STATS: usize = 12;
 
@@ -79,10 +82,26 @@ fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+// The solid-angle density of `reflect(-wo, h)` for `h` drawn by GGX's
+// distribution of widths `a` (Walter et al. 2007, eq. 14): written out here,
+// so that the estimate shares no density with the BSDF under test. All in the
+// surface's frame.
+fn ggx_reflection_pdf(wo: vec3<f32>, wi: vec3<f32>, a: vec2<f32>) -> f32 {
+    let sum = wo + wi;
+    // A normal across the view reflects it to its opposite, where the density
+    // has no bound: such a draw weighs nothing.
+    if dot(sum, sum) < 1e-12 { return 1e12; }
+    let h = normalize(sum);
+    let v = vec3<f32>(a.y * h.x, a.x * h.y, a.x * a.y * h.z);
+    let w = a.x * a.y / dot(v, v);
+    let d = a.x * a.y * w * w / 3.14159265;
+    return d * abs(h.z) / (4.0 * max(abs(dot(wo, h)), 1e-6));
+}
+
 // The configurations: 0-19 at roughness 0.05, 0.1, 0.3, 0.6, 1.0 (by fours)
 // a white dielectric (F0 4%), a white metal, the two anisotropic (widths
-// alpha / sqrt 2 and alpha sqrt 2, turned 0.7); 20 a white Lambertian
-// surface (F0 0); 21 a glossy dielectric; 22 a thin two-sided leaf; 23 and
+// alpha / sqrt 2 and alpha sqrt 2, at most `BSDF_MAX_ALPHA`, turned 0.7);
+// 20 a white Lambertian surface (F0 0); 21 a glossy dielectric; 22 a thin two-sided leaf; 23 and
 // 24 white dielectrics of F0 2% at roughness 0.3 and 0.45; 25 a white
 // subsurface surface.
 fn surface(config: u32) -> SurfaceData {
@@ -160,27 +179,39 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             specular_only.albedo = vec4<f32>(0.0, 0.0, 0.0, s.albedo.a);
             specular_only.subsurface_color = vec3<f32>(0.0);
             let alpha = bsdf_alphas(s);
-            let lo = bsdf_local_view(bsdf_frame(s), wo);
+            let frame = bsdf_frame(s);
+            let lo = bsdf_local_view(frame, wo);
             stats[9] = luminance(bsdf_diffuse_reflectance_dir(s, wo));
             stats[10] = bsdf_albedo_dir(lo, alpha).x;
             stats[11] = select(BSDF_ALBEDO_FIT_ERROR, BSDF_ALBEDO_ANISO_FIT_ERROR, alpha.x != alpha.y);
             for (var k = 0u; k < 512u; k++) {
                 let r = ((id.x * 512u + k) * 28u + config) * 5u + view;
-                // A uniform direction over the sphere.
-                let z = h(r * 8u) * 2.0 - 1.0;
+                // Half the directions uniform over the sphere, half reflected
+                // about a GGX normal: `tan theta_h = sqrt(u / (1 - u))`,
+                // stretched by the widths.
                 let phi = h(r * 8u + 1u) * 6.2831853;
-                let wi = vec3<f32>(sqrt(max(1.0 - z * z, 0.0)) * cos(phi), sqrt(max(1.0 - z * z, 0.0)) * sin(phi), z);
-                let uniform = luminance(bsdf_eval(s, wo, wi)) * 12.566371;
-                stats[0] += uniform;
-                stats[1] += uniform * uniform;
-                let diffuse = select(0.0, luminance(bsdf_eval(s, wo, wi) - bsdf_eval(specular_only, wo, wi)) * 12.566371, wi.z > 0.0);
+                var wi: vec3<f32>;
+                if h(r * 8u + 5u) < 0.5 {
+                    let z = h(r * 8u) * 2.0 - 1.0;
+                    wi = vec3<f32>(sqrt(max(1.0 - z * z, 0.0)) * cos(phi), sqrt(max(1.0 - z * z, 0.0)) * sin(phi), z);
+                } else {
+                    let u = h(r * 8u);
+                    let t = sqrt(u / max(1.0 - u, 1e-7));
+                    let m = normalize(vec3<f32>(alpha.x * t * cos(phi), alpha.y * t * sin(phi), 1.0));
+                    wi = bsdf_to_world(frame, reflect(-lo, m));
+                }
+                let mixture = 0.5 / 12.566371 + 0.5 * ggx_reflection_pdf(lo, bsdf_to_local(frame, wi), alpha);
+                let evaluated = luminance(bsdf_eval(s, wo, wi)) / mixture;
+                stats[0] += evaluated;
+                stats[1] += evaluated * evaluated;
+                let diffuse = select(0.0, luminance(bsdf_eval(s, wo, wi) - bsdf_eval(specular_only, wo, wi)) / mixture, wi.z > 0.0);
                 stats[7] += diffuse;
                 stats[8] += diffuse * diffuse;
                 let sample = bsdf_sample(s, wo, vec3<f32>(h(r * 8u + 2u), h(r * 8u + 3u), h(r * 8u + 4u)));
                 let w = luminance(sample.weight);
                 stats[2] += w;
                 stats[3] += w * w;
-                let density = bsdf_pdf(s, wo, wi) * 12.566371;
+                let density = bsdf_pdf(s, wo, wi) / mixture;
                 stats[4] += density;
                 stats[6] += density * density;
                 stats[5] = max(stats[5], max(sample.weight.r, max(sample.weight.g, sample.weight.b)));
@@ -255,13 +286,13 @@ fn dispatch(device: &wgpu::Device, queue: &wgpu::Queue, kernel: &str, floats: u6
     bytemuck::cast_slice::<u8, f32>(&mapped).to_vec()
 }
 
-/// A configuration and view's totals: (mean, standard error) of the uniform
+/// A configuration and view's totals: (mean, standard error) of the evaluated
 /// estimate and of the sampled weight, (mean, standard error) of the pdf's
 /// integral, the largest weight; (mean, standard error) of the diffuse
 /// lobe's integral, `bsdf_diffuse_reflectance`, the fitted albedo and the
 /// fit's bound.
 struct Totals {
-    uniform: [f64; 2],
+    evaluated: [f64; 2],
     sampled: [f64; 2],
     pdf: [f64; 2],
     most: f64,
@@ -293,7 +324,7 @@ fn totals(values: &[f32], config: u32, view: u32) -> Totals {
         [mean, ((squares / n - mean * mean).max(0.0) / n).sqrt()]
     };
     Totals {
-        uniform: stat(sums[0], sums[1]),
+        evaluated: stat(sums[0], sums[1]),
         sampled: stat(sums[2], sums[3]),
         pdf: stat(sums[4], sums[6]),
         most,
@@ -319,7 +350,7 @@ fn the_bsdf_conserves_energy_and_its_sampler_matches_it() {
     for config in 0..CONFIGS {
         for view in 0..VIEWS {
             let Totals {
-                uniform,
+                evaluated,
                 sampled,
                 pdf,
                 most,
@@ -331,14 +362,15 @@ fn the_bsdf_conserves_energy_and_its_sampler_matches_it() {
             let label = format!("config {config}, view {view}");
             println!(
                 "{label}: integral {:.4} (+-{:.4}), sampled {:.4} (+-{:.4}), pdf mass {:.4} (+-{:.4}), largest weight {most:.3}, fitted albedo {albedo:.4}",
-                uniform[0], uniform[1], sampled[0], sampled[1], pdf[0], pdf[1]
+                evaluated[0], evaluated[1], sampled[0], sampled[1], pdf[0], pdf[1]
             );
             // The two estimates of the same integral agree.
-            let tolerance = 5.0 * (uniform[1] * uniform[1] + sampled[1] * sampled[1]).sqrt() + 1e-4;
+            let tolerance =
+                5.0 * (evaluated[1] * evaluated[1] + sampled[1] * sampled[1]).sqrt() + 1e-4;
             assert!(
-                (uniform[0] - sampled[0]).abs() <= tolerance,
+                (evaluated[0] - sampled[0]).abs() <= tolerance,
                 "{label}: the evaluated integral {} and the sampled estimate {} disagree",
-                uniform[0],
+                evaluated[0],
                 sampled[0]
             );
             assert!(
