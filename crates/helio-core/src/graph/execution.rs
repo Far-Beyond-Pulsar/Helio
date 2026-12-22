@@ -2280,7 +2280,7 @@ impl RenderGraph {
                             ctx.apply_reflected_bind_groups();
                         }
                         #[cfg(not(target_arch = "wasm32"))]
-                        profiling::profile_scope!(pass.name());
+                        let _pass_scope = profiling::ProfileScope::new_static(pass.name());
                         let _vram_owner =
                             crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
                         pass.execute(&mut ctx)?;
@@ -2474,7 +2474,7 @@ impl RenderGraph {
                             ctx.apply_reflected_bind_groups();
                         }
                         #[cfg(not(target_arch = "wasm32"))]
-                        profiling::profile_scope!(pass.name());
+                        let _pass_scope = profiling::ProfileScope::new_static(pass.name());
                         let _vram_owner =
                             crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
                         pass.execute(&mut ctx)?;
@@ -2556,7 +2556,7 @@ impl RenderGraph {
                                 ctx.apply_reflected_bind_groups();
                             }
                             #[cfg(not(target_arch = "wasm32"))]
-                            profiling::profile_scope!(pass.name());
+                            let _pass_scope = profiling::ProfileScope::new_static(pass.name());
                             let _vram_owner =
                                 crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
                             pass.execute(&mut ctx)?;
@@ -2622,7 +2622,7 @@ impl RenderGraph {
                         ctx.apply_reflected_bind_groups();
                     }
                     #[cfg(not(target_arch = "wasm32"))]
-                    profiling::profile_scope!(pass.name());
+                    let _pass_scope = profiling::ProfileScope::new_static(pass.name());
                     let _vram_owner =
                         crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
                     pass.execute(&mut ctx)?;
