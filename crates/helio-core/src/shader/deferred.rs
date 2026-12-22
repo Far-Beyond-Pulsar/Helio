@@ -23,7 +23,10 @@
 //! costs one atomic load; before, the first use compiles what is queued. A
 //! pipeline the backend rejects fails the batch with the backend's reason
 //! (`batched` panics with it, as a rejected immediate pipeline would, and the
-//! build job reports a panic as the pipeline's failure).
+//! build job reports a panic as the pipeline's failure). A build that is
+//! abandoned (its token set) does not fail on the pipelines that never
+//! started: they are dropped with the build, and [`batched`] returns its
+//! result quietly (Pulsar-Native#2351).
 
 use std::cell::RefCell;
 use std::ops::Deref;
@@ -294,7 +297,9 @@ pub fn build_cancelled() -> bool {
 }
 
 /// Runs `build` with this thread's deferred pipelines queued, then compiles
-/// them side by side before returning. Panics with the first failure's reason.
+/// them side by side before returning. Panics with the first failure's
+/// reason, unless the build was abandoned: an abandoned build's pipelines
+/// that never started are not failures, and it returns its result quietly.
 pub fn batched<R>(build: impl FnOnce() -> R) -> R {
     let cancel = CANCEL.with(|cell| cell.borrow().clone());
     let batch = Arc::new(Batch {
@@ -336,7 +341,22 @@ pub fn batched<R>(build: impl FnOnce() -> R) -> R {
         Err(panic) => std::panic::resume_unwind(panic),
     };
     if let Some(reason) = everything.iter().find_map(|item| item.failure()) {
-        panic!("{reason}");
+        // An abandoned build's pipelines that never started end as failures
+        // nobody reads: the build was replaced and its graph is dropped with
+        // it, so the abandonment is news at debug level, not a failure. Only
+        // a build that was not abandoned fails on its pipelines (Pulsar-Native#2351).
+        let abandoned = batch
+            .cancel
+            .as_ref()
+            .is_some_and(|token| token.load(Ordering::Acquire));
+        if abandoned {
+            log::debug!(
+                target: "helio::pipeline",
+                "the build was abandoned; its pipelines compiled no further (first: {reason})"
+            );
+        } else {
+            panic!("{reason}");
+        }
     }
     result
 }
@@ -708,10 +728,11 @@ mod tests {
         });
     }
 
-    /// A build that is abandoned compiles nothing more: its queued pipelines
-    /// end as failures nobody reads, and the build is not held for them.
+    /// A build that is abandoned ends quietly: its pipelines that never
+    /// started compile no more and are not a failure the batch reports, and
+    /// the build's own result passes through (Pulsar-Native#2351).
     #[test]
-    fn an_abandoned_build_compiles_nothing_more() {
+    fn an_abandoned_build_ends_quietly() {
         let Some(device) = device() else { return };
         let module = module(&device, KERNEL);
         let token = Arc::new(AtomicBool::new(true));
@@ -721,12 +742,17 @@ mod tests {
                 for _ in 0..4 {
                     drop(pipeline(&device, &module));
                 }
+                7
             })
         }));
         set_build_cancel(None);
-        let reason = result.expect_err("the abandoned pipelines are the batch's failure");
-        let reason = reason.downcast_ref::<String>().cloned().unwrap_or_default();
-        assert!(reason.contains("abandoned"), "{reason}");
+        // No panic: the abandoned pipelines are not the batch's failure, and
+        // the build's result is what it made.
+        assert_eq!(
+            result.expect("an abandoned build does not panic"),
+            7,
+            "the build's result passes through"
+        );
     }
 
     /// A pipeline the backend rejects fails the batch with the reason.
