@@ -11158,7 +11158,7 @@ WGSL constant in the attribute).
   - Decoupled `HelioRenderer::keep_rendering` from `driven` / `temporal_activity` in `frame.rs` so forced rendering never resets `temporal_settling` while still keeping `is_idle = false`; normal idle residency eviction (`FOOTPRINT_IDLE_SHRINK`, `Planner::evict`) is unchanged.
   - Updated `voxel_editor_harness.rs` in `still` mode to wait for `helio_core::compile::in_flight() == 0` before stepping frames and default `voxels.generate_ms = 0.0` (unbounded within per-frame batch caps) unless explicitly overridden.
   - Verified on fresh copies of `assets/examples/voxel_planet`: Run 1 (584 s cold) vs Run 2 (159 s warm) agree to `lit: mad = 0.000418, tile_max = 0.005693, lum_ratio = 1.000298` and `indirect: mad = 0.000224, tile_max = 0.001879, lum_ratio = 1.000052` (down from `0.002` drift / `0.0138` `tile_max`).
-- **`gi_outdoor_default` busy-machine variance eliminated (`gi`, `helio-capture`):**
+- **`gi_outdoor_default` busy-machine variance eliminated (`gi`, `helio-capture`; the ring is since replaced by the CPU schedule, see "The bounce's light"):**
   - Replaced GI's asynchronous CPU `map_read` + `Held` mutex + `ReadbackPool` (`integrate.rs`) with a 100% GPU-side 4-frame `GI_HELD` ring buffer (`gi_merge_held` compute pass in `gi_update.wgsl`, zero CPU readback), waited on `helio_core::compile::in_flight() == 0` in `helio-capture`, and made `outdoor_gi.rs` yaw a pure function of `capture.upcoming()`.
   - Repeat runs of `gi_outdoor_default` agree to `mad = 0.000081, tile_max = 0.000761, lum_ratio = 1.000064`, `temporal.events = 0`, `temporal.speckle_px = 0`, `gpu_graphics_ms = 16.78–16.81 ms` (down from `0.008–0.010` `tile_max` variance).
 - **Shader binding reflection beyond emitters (`helio-core`, `gi`, `lights`, `voxel`, `foliage`):**
@@ -11567,3 +11567,27 @@ terrain far off is a real caster.
 **Not done here:** particles, lens flares and the neural fog and fluid passes
 read the atlas the same way glass did. Coloured glass still tints the sun's
 shadow grey on opaque surfaces.
+
+**The bounce's light**
+
+- *A frame says whether its pixels sample lights.* `light_samples::PixelsSampled`
+  (`rays/light_samples.rs`) is set by the pass that does, while the graph is
+  built, and read by the gather while it runs. An emitter that a pixel's ray
+  hits is counted by the gather only where nothing else samples it: with the
+  direct pass on, its light arrives as direct light, with it off (or the
+  analytic tier, which knows no emitters) the hit is all there is, and leaving
+  it out lost every glowing object's light. The gather's guide leaves it out by
+  the same rule.
+- *The traced specular layer names itself.* `traced_specular::TracedSpecular`
+  holds the roughness the traced layer reaches, set by its node after it has
+  its layer. It was an offer made before anyone knew whether a layer was left:
+  where a preset had none, the direct pass left emitters' highlights to a
+  reflection that was never drawn.
+- *A probe that came in keeps its place.* The CPU schedule updates it again
+  `READY_FRAMES` (4) after its first update, when that one can be read, then
+  goes back to the turn. It replaces the ring of held probes on the GPU, which
+  dropped the ones that did not fit when the camera moved fast.
+- *A light that goes out takes its history with it.* The gather's validation
+  keeps the reservoir's receiver and sets its confidence to 0, and the temporal
+  stage hands that on before it tests the history, so the filter after it sees
+  a young pixel and not a settled one.
