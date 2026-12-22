@@ -45,9 +45,8 @@ pub mod placement {
 
 /// A kind's placement: WGSL defining any of the row join's placement hooks
 /// (`placement_placed`, `placement_write_row`, `placement_source_header`,
-/// `placement_write`, `placement_request`, `placement_range`; see
-/// `row_join.wgsl` for what each does and what it may read). Hooks it leaves
-/// out keep their defaults. The kind's crate owns it, next to the rows it
+/// `placement_write`; see `row_join.wgsl` for what each does and what it may
+/// read). Hooks it leaves out keep their defaults. The kind's crate owns it, next to the rows it
 /// places.
 #[derive(Clone, Copy, Debug)]
 pub struct Placement {
@@ -113,7 +112,7 @@ impl Placement {
 }
 
 /// The hooks a placement may leave out, with their defaults.
-const DEFAULT_HOOKS: [(&str, &str); 6] = [
+const DEFAULT_HOOKS: [(&str, &str); 4] = [
     (
         "fn placement_placed(",
         "fn placement_placed(row: u32) -> bool { return true; }",
@@ -129,14 +128,6 @@ const DEFAULT_HOOKS: [(&str, &str); 6] = [
     (
         "fn placement_write(",
         "fn placement_write(row: u32, output: u32) {}",
-    ),
-    (
-        "fn placement_request(",
-        "fn placement_request(row: u32) -> u32 { return 0u; }",
-    ),
-    (
-        "fn placement_range(",
-        "fn placement_range(row: u32, slot: u32, offset: u32) {}",
     ),
 ];
 
@@ -191,11 +182,9 @@ struct Uniforms {
     source_offset: u32,
     copy_words: u32,
     gate_word: u32,
-    /// Particles the pool ranges are allocated from.
-    pool: u32,
     /// The bits of the gate word that place a row (all for a plain gate).
     gate_bits: u32,
-    _pad: [u32; 2],
+    _pad: [u32; 3],
     /// The frame's world origin as an f32 pair, subtracted from placed
     /// positions: every table is in the frame's space.
     origin_hi: [f32; 4],
@@ -223,7 +212,6 @@ pub struct RowTable {
     /// `gate_bits` for the row to be placed, or [`NO_GATE_WORD`].
     gate_word: u32,
     gate_bits: u32,
-    pool: u32,
     phase_period: f64,
     /// The kind's placement, if its rows need one.
     placement: Option<Placement>,
@@ -256,7 +244,6 @@ impl RowTable {
             copy_words: 0,
             gate_word: NO_GATE_WORD,
             gate_bits: u32::MAX,
-            pool: 0,
             phase_period: 0.0,
             placement: None,
             layers: Vec::new(),
@@ -306,12 +293,6 @@ impl RowTable {
             gate_bits: bits,
             ..self
         }
-    }
-
-    /// The size of the pool the placement allocates from
-    /// (`placement_request`, `placement_range`).
-    pub fn pool(self, pool: u32) -> Self {
-        Self { pool, ..self }
     }
 
     /// Rows carry the origin's X and Z modulo `period` (a world tiling's
@@ -582,22 +563,6 @@ impl RowJoin {
         }
     }
 
-    /// Allocate the pool ranges of table `key` ([`RowTable::pool`]) from
-    /// `pool` units from the next derivation on: for a pool whose size a host
-    /// sets while the scene lives. Its rows are placed again then.
-    pub fn set_pool(&mut self, key: BufferKey, pool: u32) {
-        for table in &mut self.tables {
-            if table.spec.key != key || table.spec.pool == pool {
-                continue;
-            }
-            table.spec.pool = pool;
-            for (layer, _) in &mut table.layers {
-                layer.pool = pool;
-            }
-            table.epoch += 1;
-        }
-    }
-
     /// Pack table `key` ([`RowTable::packed`]) into `capacity` rows from the
     /// next derivation on: for a limit a host sets while the scene lives.
     /// The rows get a buffer of that size and are placed again; readers
@@ -779,9 +744,8 @@ impl SceneDerivation for RowJoin {
                         source_offset: spec.source_offset,
                         copy_words: spec.copy_words,
                         gate_word: spec.gate_word,
-                        pool: spec.pool,
                         gate_bits: spec.gate_bits,
-                        _pad: [0; 2],
+                        _pad: [0; 3],
                         origin_hi,
                         origin_lo,
                         phase: spec.phase(ctx.world_origin),

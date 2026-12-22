@@ -2388,8 +2388,7 @@ the 60-minute limit on p16); the CPU tests of the same crates still run.
   only what kinds share (attachment, visibility, gates, slices, packing, the
   owner's world box); a kind's placement is its own WGSL hooks
   (`helio_scene_join::Placement`: `placement_placed`, `placement_write_row`,
-  `placement_source_header`, `placement_write`, `placement_request`,
-  `placement_range`), compiled into a pipeline per placement and kept in the
+  `placement_source_header`, `placement_write`), compiled into a pipeline per placement and kept in the
   kind's feature crate. How others do it: another engine's render proxies place
   themselves (`CreateSceneProxy`), each primitive type owning its upload;
   ours keeps the one GPU join but lets the owner write its placement, so a
@@ -3665,3 +3664,47 @@ its existing rigid routes using the engine's space producer extension.
   the scale vector instead of the axis' scale). Hidden owners still collide.
 - Pulsar's `.agents/COLLISION_SOURCES.md` has the layout, the cost and how a
   consumer plugs in.
+
+## As built: particles on one pool
+
+- **One shared pool, one draw.** Corona keeps every emitter's particles in one
+  pool (`project.particles`' `max_particles`) with a free list and two live
+  lists, all on the GPU: a particle takes a slot when it is born and gives it
+  back when it dies. No emitter holds a range, so the row join's range
+  allocator (`placement_request`, `placement_range`, `RowTable::pool`,
+  `RowJoin::set_pool`), which only the particles used, is gone. Dispatches and
+  the draw are indirect; nothing is read back.
+- **Who a component is outlives where its row lands.** The placed row carries
+  the component's row and generation, and the pass keeps what it knows of it
+  (bursts fired, restarts seen, last position) under that. Before, packing
+  moved a component to another slot whenever one before it was hidden, and its
+  whole `burst_total` fired again. A hidden owner's row stays placed and says
+  so, for the same reason.
+- **Two rows.** `corona_emitters` is one placed component (its owner's axes,
+  tint, size scale, each emitter's image); `particle_effect_emitters` is what
+  it plays, interned by content, so a hundred torches playing one effect hold
+  one copy.
+- **Particles are sorted** back to front across all emitters
+  (`helio_core`'s radix sort) and drawn in one instanced draw over the scene
+  colour before the temporal resolve, writing their coverage to
+  `REACTIVE_MASK`.
+- **Lit where it matters.** `lighting` mixes in the scene's light at each
+  particle: Z-binned lights and their shadow maps, the sky table or the GI
+  probes, once per visible particle in compute, and the fog between it and the
+  camera. No light, GI or fog plugin is needed: each is an optional read.
+- **`RenderPass::on_schedule`** (helio-core): each member learns which
+  resources earlier members of this schedule write. A resource several content
+  driven drawers add to (the reactive mask) has its first writer allocate it,
+  and which that is changes as drawers join and leave.
+- **Colliders** come from `helio_frame_api::collision` with the
+  `POINT_SIMULATIONS` effect; the pass names no producer. A component lists the
+  colliders its particles can reach in a step, and they test only those; a
+  particle's way through a step is walked by distance, so a fast one does not
+  pass a thin wall.
+- **A puff is lit between a surface and a medium**: the scene's light at the
+  particle, its side turned by half of what a solid ball would show, so smoke
+  in front of the sun is dim, not black.
+- **Effects are assets.** A `.particles` file holds up to eight emitters; the
+  component plays one, or its own fields as a single emitter, through the same
+  rows. The plugin's editor crate edits them, and a saved file reloads in
+  every scene playing it.

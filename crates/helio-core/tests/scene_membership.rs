@@ -2,7 +2,7 @@
 //! the schedule when a row is live and leaves when none is, keeping every
 //! other graph texture as it was; a resize keeps every pass and gives each
 //! both resolutions; passes added under a member gate are scheduled only
-//! while it is open.
+//! while it is open; and each member learns what the ones before it write.
 
 use bytemuck::Zeroable;
 use helio_core::graph::{ResourceBuilder, ResourceFormat, ResourceSize};
@@ -456,4 +456,76 @@ fn passes_under_a_gate_run_only_while_it_is_open() {
     let prepared = gated.prepared.load(Ordering::Relaxed);
     run(&mut graph, &mut scene, [16, 16], 2);
     assert_eq!(gated.prepared.load(Ordering::Relaxed), prepared);
+}
+
+/// Adds to `shared`: allocates it when nothing before it does, loads it
+/// otherwise (as the reactive mask's writers do).
+struct SharedWriter {
+    rows: Option<&'static str>,
+    first: bool,
+    told: Arc<Mutex<Vec<bool>>>,
+}
+
+impl RenderPass for SharedWriter {
+    fn name(&self) -> &'static str {
+        "Shared Writer"
+    }
+    fn is_member(&mut self, scene: &mut SceneContent<'_>) -> bool {
+        self.rows.is_none_or(|rows| scene.holds_rows(rows))
+    }
+    fn on_schedule(&mut self, written_before: &dyn Fn(&str) -> bool) {
+        self.first = !written_before("shared");
+        self.told.lock().unwrap().push(self.first);
+    }
+    fn writes(&self) -> &'static [&'static str] {
+        &["shared"]
+    }
+    fn declare_resources(&self, builder: &mut ResourceBuilder) {
+        if self.first {
+            builder.write_color(
+                "shared",
+                ResourceFormat::Rgba8Unorm,
+                ResourceSize::MatchSurface,
+            );
+        } else {
+            builder.read("shared");
+        }
+    }
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        assert!(ctx.resource_pool.get_view("shared").is_some());
+        Ok(())
+    }
+}
+
+/// The first writer of a shared resource changes with the members: each
+/// schedule tells every member whether one before it writes it.
+#[test]
+fn each_schedule_tells_a_member_what_is_written_before_it() {
+    let Some(gpu) = gpu() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: scene membership");
+        return;
+    };
+    let mut scene = RowScene::new(Arc::clone(&gpu.device), Arc::clone(&gpu.queue));
+    let told = [Arc::default(), Arc::default()];
+    let last = |of: &Arc<Mutex<Vec<bool>>>| *of.lock().unwrap().last().expect("told");
+    let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
+    for (rows, told) in [Some(ROWS), None].into_iter().zip(&told) {
+        graph.add_pass(Box::new(SharedWriter {
+            rows,
+            first: false,
+            told: Arc::clone(told),
+        }));
+    }
+    graph.lock(32, 24);
+    assert!(last(&told[1]), "the only member is the first writer");
+
+    scene.write_rows(7);
+    run(&mut graph, &mut scene, [32, 24], 4);
+    assert_eq!(graph.member_names().len(), 2);
+    assert!(last(&told[0]) && !last(&told[1]), "one joined before it");
+
+    scene.write_rows(0);
+    run(&mut graph, &mut scene, [32, 24], 4);
+    assert_eq!(graph.member_names().len(), 1);
+    assert!(last(&told[1]), "the first again once it left");
 }
