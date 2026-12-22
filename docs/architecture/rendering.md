@@ -11303,7 +11303,8 @@ occluded by the near term alone.
   normal that faces the eye, half the occlusion, and a stronger thin-occluder
   fall-back, so leaf cards are not darkened by the cards of their own crown.
 - Settings: `helio_settings::AMBIENT_OCCLUSION` (quality, radius, intensity),
-  read through `RendererConfig::with_ambient_occlusion`.
+  read through `helio_presets::AoSettings::from_settings`, which a host sets with
+  `RendererConfig::with_feature` (the renderer names no feature).
 
 ### What scales with what
 

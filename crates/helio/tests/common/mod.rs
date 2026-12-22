@@ -231,6 +231,8 @@ pub fn near(pixel: [u8; 4], color: [f32; 4]) -> bool {
     (0..3).all(|c| (i32::from(pixel[c]) - (color[c] * 255.0).round() as i32).abs() <= 2)
 }
 
+// Not every test binary that includes this harness skips for want of an adapter.
+#[allow(unused_macros)]
 macro_rules! gpu_or_skip {
     ($name:literal) => {{
         match $crate::common::gpu() {

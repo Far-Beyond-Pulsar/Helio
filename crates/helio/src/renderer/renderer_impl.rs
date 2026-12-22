@@ -575,6 +575,20 @@ impl Renderer {
         }
     }
 
+    /// The editor user's grid toggle and translation snap step (the ground
+    /// grid, and the guides passes draw from
+    /// [`helio_core::resource_keys::editor_guides`]). Returns whether either
+    /// changed, so a host that idles between frames draws one.
+    pub fn set_editor_grid(&mut self, shown: bool, step: f32) -> bool {
+        let Ok(mut s) = self.debug_state.lock() else {
+            return false;
+        };
+        let changed = s.editor_grid_shown != shown || s.editor_grid_step != step;
+        s.editor_grid_shown = shown;
+        s.editor_grid_step = step;
+        changed
+    }
+
     /// Hands every pass its own latest GPU time (passes whose output shows
     /// their cost use it). Returns whether any output changes, so a host that
     /// idles between frames knows to draw one.
