@@ -11353,6 +11353,25 @@ Foliage, and Fog (branch `render/r6-fixes`):
   queries use the native shadow atlas and Z-binned analytic lighting instead of
   software-marched ReSTIR DI. `gi_outdoor_no_rq` improved `39.907 -> 9.037 ms`
   (4.4x faster) and `temporal_sd 0.00141 -> 0.00012` (11.7x lower).
+  Corrected since: the gate also dropped the infinite lights' visibility,
+  which is the only sun shadow of a kind that is never in the atlas (terrain
+  lost its shadow on that tier). Without ray queries the direct pass now
+  builds the `Analytic` half alone, and only where a registered tracer
+  answers `RayClass::Occlusion` for a kind outside the atlas; a graph whose
+  casters are all in the atlas keeps the atlas alone. `DirectBuilt`
+  (`helio-light-api`) holds which quality was built, and the deferred pass
+  reads that rather than the setting.
+- **One write path per buffer (`lights/feature/deferred`):** the word that
+  tells the closed form to leave the listed infinite lights to `fs_infinite`
+  is written with the same `write_buffer` as the block it sits in. A queue
+  write lands before the submission's deferred copies, so the block's copy put
+  the word back to 0 and the closed form lit the sun a second time.
+- **Contact shadows of a traced sun, in the closed form:** `fs_infinite`
+  takes the smaller of the traced visibility and `contact_visibility` for a
+  light that traces shadows (`light_traces_shadows`: it needs no shadow map).
+  Procedural grass is in no tracer, so this march is its only sun shadow. The
+  resampled tier's composite does not march it, nor does the closed form that
+  stands in for it without ray queries (`set_traced_contact`).
 - **VRAM gating, lazy allocation, and transient pooling:**
   - `DirectInfinitePass` allocates strictly for live directional light slots
     (never defaulting `read_suns == None` to `budget = 4`) and gates
