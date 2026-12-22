@@ -27,9 +27,10 @@
 // 4. `reconstruct` (a pixel): the filtered records of the pixel's nearest
 //    2x2 blocks (tent times geometry, at the pixel's own normal), combined
 //    with the pixel's own temporal result by the samples each rests on. Its
-//    result is the signal's output and the history the next frame reads:
-//    the spatial stage is recurrent (its work accumulates over frames, as
-//    ReBLUR's post-blur history does). It reports the samples' worth behind
+//    result is the signal's output alone: the history the next frame reads
+//    is the temporal result, so the filter never reaches it. (Geometry does
+//    not show an edge of the light, a lamp's range or a shadow's; a filter
+//    fed back carried light past one by its footprint every frame.) It reports the samples' worth behind
 //    each estimate (`denoise_irradiance_samples`), what a reader leans its
 //    own prior on where that is short of DENOISE_SETTLED_SAMPLES.
 //
@@ -41,8 +42,8 @@
 //
 // Values are the linear irradiance a + b . n (`denoise_irradiance_linear`),
 // its chroma as ratios to luminance, 1 / hit distance; a pixel's state also
-// its history's length (f32: a running count). Layouts (the history's two
-// first are the outputs):
+// its history's length (f32: a running count). Layouts (A and B: the
+// temporal result's, the records' and the outputs'):
 //   A Rgba16Float (a, Co / Y, Cg / Y, the samples' worth behind the
 //                 estimate; -1: no light yet)
 //   B Rgba16Float (b, 1 / hit distance)
@@ -122,8 +123,8 @@ override DENOISE_VISIBILITY: bool = false;
 @group(1) @binding(23) var own_m: texture_2d<f32>;
 @group(1) @binding(24) var rec_a: texture_2d<f32>;
 @group(1) @binding(25) var rec_b: texture_2d<f32>;
-@group(1) @binding(26) var hist_a_out: texture_storage_2d<rgba16float, write>;
-@group(1) @binding(27) var hist_b_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(26) var out_a_final: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(27) var out_b_final: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(28) var rec_n: texture_2d<f32>;
 
 // An irradiance record is valid over a radius of its harmonic mean hit
@@ -418,12 +419,14 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 let w = taps.weights[i];
                 if w > 0.0 {
                     let t = history_tap(taps, i);
-                    let hs = load_history(t, g.n);
-                    if DENOISE_VISIBILITY && hs.a.y <= 0.0 {
+                    // A tap that holds no sample yet holds no light either:
+                    // it says nothing, not black.
+                    let samples = textureLoad(hist_m_in, t, 0).x;
+                    if samples <= 0.0 {
                         continue;
                     }
-                    history = state_add(history, state_scaled(hs, w));
-                    held += textureLoad(hist_m_in, t, 0).x * w;
+                    history = state_add(history, state_scaled(load_history(t, g.n), w));
+                    held += samples * w;
                     h_weight += w;
                 }
             }
@@ -439,8 +442,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    // NRD SIGMA-style visibility clamping over pure temporal history (spatial
-    // post-blur no longer feeds back into `hist_a_in`). Use a 5x5 same-surface
+    // NRD SIGMA-style visibility clamping of the history. Use a 5x5 same-surface
     // block neighborhood with a minimum count guard (`v_count >= 4`) so 1-SPP
     // binary soft penumbrae and isolated distant ridge pixels keep accumulating
     // cleanly, and softly shorten history via `smoothstep` over `[v_pad, 2*v_pad]`
@@ -594,8 +596,8 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     );
     var radius = record_radius(g, pooled_inv);
     // Only boost minimum radius to 1.5 blocks for young/disoccluded pixels
-    // (UE5 MegaLights 4-frame rule). Expanding it unconditionally on a
-    // recurrent filter melts sharp local-light cutoffs outward over time.
+    // (UE5 MegaLights 4-frame rule): a settled one needs no reach past the
+    // light's own scale, and more would soften local lights' cutoffs.
     if !DENOISE_VISIBILITY && length < 4.0 {
         radius = max(radius, 1.5 * f32(params.side) * footprint(g));
     }
@@ -721,7 +723,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let inv = 1.0 / total;
-    // Rounded without bias: the records reach the history (`reconstruct`).
+    // Rounded without bias, as every stored state (`half_unbiased`).
     let stream = 4u + 2u * iteration.x;
     // A weighted mean of independent estimates of n_q samples each holds
     // (sum w)^2 / sum (w^2 / n_q) samples' worth.
@@ -748,9 +750,9 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
     let m = textureLoad(own_m, p, 0);
     let g = guide(p);
     if g.sky {
-        textureStore(hist_a_out, p, vec4<f32>(0.0, 0.0, 0.0, -1.0));
+        textureStore(out_a_final, p, vec4<f32>(0.0, 0.0, 0.0, -1.0));
         if !DENOISE_VISIBILITY {
-            textureStore(hist_b_out, p, vec4<f32>(0.0));
+            textureStore(out_b_final, p, vec4<f32>(0.0));
         }
         return;
     }
@@ -855,8 +857,8 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    textureStore(hist_a_out, p, half4(a, p, 2u));
+    textureStore(out_a_final, p, half4(a, p, 2u));
     if !DENOISE_VISIBILITY {
-        textureStore(hist_b_out, p, half4(b, p, 3u));
+        textureStore(out_b_final, p, half4(b, p, 3u));
     }
 }

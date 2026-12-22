@@ -2685,6 +2685,8 @@ depth and normal) runs once a pixel.
    samples' (the temporal result's moments are the next frame's history
    moments, swapped, not copied), so the variance never sees the filter;
    the standard error is reported in the output, and no weight uses it.
+   *(The result is the output alone since "Lamp light stays in its pool":
+   the next frame's history is the temporal result.)*
 
 The geometry weight, one function in every stage: irradiance caching's
 error bound (Ward, Rubinstein and Clear 1988; Tabellion and Lamorlette
@@ -11409,3 +11411,30 @@ Foliage, and Fog (branch `render/r6-fixes`):
   `lit_pt.ratio = 0.98742`, `lum_ratio = 1.000`, `speckle_px = 0`;
   `sun_penumbra` `lit_pt.ratio = 0.49604`, `mre 0.51916 -> 0.51250`,
   `lum_ratio = 1.000`.
+
+## As built: Lamp light stays in its pool
+
+Local lights showed light outside their range and cone, and wide, dim
+highlights: three steps of `helio-pass-denoise` moved light across edges of
+the light itself, which no guide (depth, normal, hit distance) shows.
+
+- *The spatial stage no longer feeds the history.* `reconstruct`'s result is
+  the output alone; the next frame's history is the temporal result, one
+  scheme for every irradiance and visibility signal (visibility had its own
+  copy of it). The filter's footprint is then a bound on how far light is
+  carried (under four blocks once a history is settled), where before it was
+  added every frame. A history tap that holds no sample yet is skipped: the
+  filter used to have filled it from its neighbours. Memory: 56 bytes a
+  pixel a signal, 40 before.
+- *A lobe estimate is not blurred by its lobe.* The radiance filter's width
+  follows the lobe a sampled direction was drawn from; ReSTIR DI's specular
+  estimate is the light through the pixel's whole lobe, so its width is 0
+  once the history is settled. Traced reflections keep theirs.
+- *A lobe estimate is interpolated between traced pixels* by a tent of the
+  block, as irradiance is, where it was the equal mean of 3x3 blocks. What a
+  moved history is held to is still those 3x3 blocks' spread.
+- *Not changed:* a radiance history still takes the short history's widened
+  filter, which the running mean forgets; the radiance filter's hit-distance
+  stop is relative to the pixel's own distance, so it is not symmetric.
+- *Tests:* `light_does_not_creep_past_its_own_edge`,
+  `a_lobe_estimate_keeps_its_edge` (`denoise_gpu.rs`).

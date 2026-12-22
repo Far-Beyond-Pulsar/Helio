@@ -956,6 +956,58 @@ fn light_is_not_carried_past_an_occluder_s_foot() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+/// The first pixel column of the wall's unlit half in the edge tests: the
+/// light ends at the wall's middle, an edge no guide shows.
+const EDGE: usize = SIZE[0] as usize / 2;
+
+/// The most luminance in the columns from `EDGE + reach` on, and the least
+/// in the columns as far on the lit side.
+fn beyond_edge(columns: impl Iterator<Item = (usize, f64)>, reach: usize) -> (f64, f64) {
+    columns.fold((0.0, f64::MAX), |(dark, lit), (x, y)| {
+        if x >= EDGE + reach {
+            (dark.max(y), lit)
+        } else if x + reach < EDGE {
+            (dark, lit.min(y))
+        } else {
+            (dark, lit)
+        }
+    })
+}
+
+/// A wall lit on its left half (a lamp's cutoff: same plane, same normal,
+/// same hit distance either side). A settled output reaches a sample through
+/// the pixel's tent (under a block), two spatial steps of a block and the
+/// record's tent (under a block), under four blocks in all, and the history
+/// adds nothing: from four blocks past the edge the wall is black after
+/// eight histories. (Fed back into the history, the spatial stage carried
+/// light another three blocks a frame.)
+#[test]
+fn light_does_not_creep_past_its_own_edge() {
+    let Some(gpu) = support::gpu() else { return };
+    let field = |hit: &support::Hit| Field::flat(if hit.point.x < 0.0 { 1.0 } else { 0.0 });
+    let (scene, view) = (wall_scene(), front_view());
+    for block in [TraceBlock::One, TraceBlock::Four, TraceBlock::Sixteen] {
+        let signal = Signal::irradiance("test_edge", block);
+        let mut f = fixture(gpu, signal);
+        let p = Producer::new(gpu, signal, 0.0);
+        converge(&mut f, |f| {
+            frame(f, &p, &scene, &view, DVec3::ZERO, field, 1.0)
+        });
+        for _ in 0..7 * MAX_HISTORY as usize {
+            frame(&mut f, &p, &scene, &view, DVec3::ZERO, field, 1.0);
+        }
+        let out = denoised(&f);
+        let columns = out
+            .iter()
+            .enumerate()
+            .filter_map(|(i, y)| Some((i % SIZE[0] as usize, (*y)?)));
+        let (dark, lit) = beyond_edge(columns, 4 * block.side() as usize);
+        println!("{block:?}: most light past the edge {dark:.6}, least before it {lit:.4}");
+        assert!(dark < 1e-6, "{block:?}: {dark} past the light's edge");
+        assert!((lit - 1.0).abs() < 2e-3, "{block:?}: {lit} before the edge");
+    }
+}
+
 /// The stages' GPU cost at 1920x1080 internal, pipelined (two frames in
 /// flight, as a renderer runs), from the graph's GPU timings: the history's
 /// pixels pass and each denoiser stage, medians over 200 frames after 100.
@@ -1506,4 +1558,49 @@ fn radiance_lobe_form_filters_neighbours_and_honors_confidence() {
         max_len <= 1.0 + 1e-2,
         "confidence=0 did not reset lobe history length to ~1: {max_len}"
     );
+}
+
+/// The same edge in a lobe estimate (a lamp's specular): a pixel takes it
+/// from the traced pixels under a block away and no lobe's width blurs it,
+/// so once the short history's reach is forgotten (eight histories: its
+/// share is under e^-7) the wall is black from a block past the edge.
+#[test]
+fn a_lobe_estimate_keeps_its_edge() {
+    let Some(gpu) = support::gpu() else { return };
+    let (scene, view) = (wall_scene(), front_view());
+    for block in [TraceBlock::One, TraceBlock::Four, TraceBlock::Sixteen] {
+        let signal = Signal::radiance_lobe("test_lobe_edge", block).with_confidence();
+        let mut f = fixture(gpu, signal);
+        let traced = signal.traced_size(SIZE);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        let (tex1, view1) = make_half_tex(gpu, traced, signal.inputs[1]);
+        for _ in 0..8 * MAX_HISTORY as usize {
+            f.draw(&scene, &view, DVec3::ZERO);
+            let s0: Vec<[f32; 4]> = (0..traced[0] * traced[1])
+                .map(|i| {
+                    let b = [i % traced[0], i / traced[0]];
+                    let t = denoise::traced_pixel(b, f.frame as u32, block.side(), SIZE);
+                    let y = if (t[0] as usize) < EDGE { 1.0 } else { 0.0 };
+                    [y, y, y, 2.5]
+                })
+                .collect();
+            let s1 = vec![[0.0, 0.0, 1.0, 1.0]; s0.len()];
+            support::write_half(gpu, &tex0, &s0);
+            support::write_half(gpu, &tex1, &s1);
+            f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+        }
+        let pass = f
+            .graph
+            .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
+            .expect("radiance denoiser built");
+        let out = support::read(gpu, &pass.textures().unwrap()[0]);
+        let columns = out
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (i % SIZE[0] as usize, f64::from(t[0])));
+        let (dark, lit) = beyond_edge(columns, block.side() as usize);
+        println!("{block:?}: most light past the edge {dark:.6}, least before it {lit:.4}");
+        assert!(dark < 2e-3, "{block:?}: {dark} past the light's edge");
+        assert!(lit > 1.0 - 2e-3, "{block:?}: {lit} before the edge");
+    }
 }
