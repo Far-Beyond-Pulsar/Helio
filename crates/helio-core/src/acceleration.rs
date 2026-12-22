@@ -778,15 +778,6 @@ impl BlasManager {
         self.entries.get(&geometry_id).map(|entry| &entry.blas)
     }
 
-    /// The BLAS and its generation, which changes whenever the BLAS is
-    /// replaced (a new structure, a compaction) or built in place (a refit,
-    /// a deforming BLAS's rebuild).
-    fn handle(&self, geometry_id: u64) -> Option<(&wgpu::Blas, u64)> {
-        self.entries
-            .get(&geometry_id)
-            .map(|entry| (&entry.blas, entry.handle))
-    }
-
     fn forget(&mut self, entry: &Entry) {
         self.memory.count -= 1;
         self.memory.bytes -= entry.bytes;
@@ -827,6 +818,53 @@ impl BlasManager {
             self.memory.bytes -= removed.bytes;
             self.memory.bytes_before_compaction -= removed.bytes_before_compaction;
             self.revision = self.revision.wrapping_add(1);
+        }
+    }
+}
+
+/// Where a [`TlasManager`] finds the BLASes its instances name.
+pub trait BlasSource {
+    /// Changes whenever a BLAS of this source is built, replaced or evicted.
+    fn revision(&self) -> u64;
+    /// The BLAS of `geometry_id` and its generation, which changes whenever the BLAS is
+    /// replaced or built again in place.
+    fn handle(&self, geometry_id: u64) -> Option<(&wgpu::Blas, u64)>;
+}
+
+impl BlasSource for BlasManager {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn handle(&self, geometry_id: u64) -> Option<(&wgpu::Blas, u64)> {
+        self.entries
+            .get(&geometry_id)
+            .map(|entry| (&entry.blas, entry.handle))
+    }
+}
+
+/// Set in the ids of the [`LayeredBlas::shared`] layer, clear in those of
+/// [`LayeredBlas::own`].
+pub const SHARED_BLAS_ID: u64 = 1 << 63;
+
+/// One TLAS over two managers: its owner's own BLASes and ones shared by several owners.
+/// An id says which layer it is of ([`SHARED_BLAS_ID`]).
+pub struct LayeredBlas<'a> {
+    pub own: &'a BlasManager,
+    pub shared: &'a BlasManager,
+}
+
+impl BlasSource for LayeredBlas<'_> {
+    fn revision(&self) -> u64 {
+        // Both only ever count up, so their sum changes when either does.
+        self.own.revision.wrapping_add(self.shared.revision)
+    }
+
+    fn handle(&self, geometry_id: u64) -> Option<(&wgpu::Blas, u64)> {
+        if geometry_id & SHARED_BLAS_ID != 0 {
+            BlasSource::handle(self.shared, geometry_id)
+        } else {
+            BlasSource::handle(self.own, geometry_id)
         }
     }
 }
@@ -1101,11 +1139,11 @@ impl TlasManager {
     /// grows instead of dropping casters. Invalid input clears readiness so a
     /// caller cannot accidentally obtain the previous frame's TLAS via `tlas()`.
     /// The caller must record/submit geometry builds before this build and queries.
-    pub fn build(
+    pub fn build<S: BlasSource + ?Sized>(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         instances: &[TlasInstanceInput],
-        blas_manager: &BlasManager,
+        blas_manager: &S,
     ) -> Result<(), AccelerationError> {
         self.build_masked(encoder, instances, blas_manager, &[])
     }
@@ -1116,11 +1154,11 @@ impl TlasManager {
     /// The build is a refit when every slot keeps its BLAS id and custom data
     /// and the count is unchanged, unless [`TlasPolicy`] says the motion
     /// since the last full build calls for one; otherwise a full build.
-    pub fn build_masked(
+    pub fn build_masked<S: BlasSource + ?Sized>(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         instances: &[TlasInstanceInput],
-        blas_manager: &BlasManager,
+        blas_manager: &S,
         masks: &[u8],
     ) -> Result<(), AccelerationError> {
         if !self.rt_available {
@@ -1148,7 +1186,7 @@ impl TlasManager {
                 return Err(AccelerationError::TooManyInstances);
             }
             for input in instances {
-                if blas_manager.get_blas(input.geometry_id).is_none() {
+                if blas_manager.handle(input.geometry_id).is_none() {
                     return Err(AccelerationError::MissingBlas(input.geometry_id));
                 }
                 if input.transform.iter().any(|value| !value.is_finite()) {

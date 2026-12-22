@@ -179,7 +179,7 @@ The recipes are in the [`justfile`](justfile):
 
 ```sh
 just ci      # fmt-check, layer gate, check, clippy, nextest
-just arch    # the layer gate (Python 3.11+)
+just arch    # the layer gate and the file access gate (Python 3.11+)
 just co-change   # how often a change to one unit also changed others
 ```
 

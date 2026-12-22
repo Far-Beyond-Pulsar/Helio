@@ -11,6 +11,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+// A developer's generator: rewrites this repository's sources (std-fs-allowed.txt).
+#[allow(clippy::disallowed_methods)]
 fn main() {
     let mut file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../helio-frame-api/src/shaders/surface_bsdf.wgsl");

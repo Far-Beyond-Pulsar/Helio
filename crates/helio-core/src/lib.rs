@@ -125,6 +125,7 @@ pub use view::{
 };
 
 // Re-export managers
+pub use crate::acceleration::{BlasSource, LayeredBlas, SHARED_BLAS_ID};
 pub use crate::acceleration::{
     AccelerationError, BlasCounters, BlasGeometry, BlasManager, BlasMemory, BlasPolicy,
     BlasSegment, BlasWork, StaticBuild, TlasCounters, TlasInstanceInput, TlasManager, TlasPolicy,

@@ -383,6 +383,8 @@ impl ReferenceImage {
     /// its count of paths; the snapshot's colour), what
     /// `scripts/r2/reference_compare.py` reads. Waits for the GPU: a host's
     /// measurement, not a frame's work. Returns the files written.
+    // A measurement's dump on this machine (std-fs-allowed.txt).
+    #[allow(clippy::disallowed_methods)]
     pub fn write(
         &self,
         device: &wgpu::Device,
