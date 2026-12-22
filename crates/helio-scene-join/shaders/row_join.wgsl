@@ -43,12 +43,13 @@ struct JoinUniforms {
     source_offset: u32,
     /// Words copied after the headers; 0 copies as many as both rows hold.
     copy_words: u32,
-    /// A source word (from the row's start) that must be non-zero for the
-    /// row to be placed; `NO_GATE_WORD` for none.
+    /// A source word (from the row's start) that must share a bit with
+    /// `gate_bits` for the row to be placed; `NO_GATE_WORD` for none.
     gate_word: u32,
     /// Units of the pool `placement_request`/`placement_range` allocate.
     pool: u32,
-    _pad0: u32,
+    /// The gate word's bits that place a row (every bit for a plain gate).
+    gate_bits: u32,
     _pad1: u32,
     _pad2: u32,
     // The frame's world origin (hi + lo): placed positions are written
@@ -101,7 +102,8 @@ fn placed(row: u32) -> bool {
     if (row + 1u) * u.source_words > arrayLength(&sources) {
         return false;
     }
-    if u.gate_word != NO_GATE_WORD && sources[row * u.source_words + u.gate_word] == 0u {
+    if u.gate_word != NO_GATE_WORD
+        && (sources[row * u.source_words + u.gate_word] & u.gate_bits) == 0u {
         return false;
     }
     let owner = owners[row];

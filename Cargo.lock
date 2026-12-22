@@ -954,6 +954,7 @@ dependencies = [
  "glam",
  "helio-core",
  "helio-feature-api",
+ "helio-scene-join",
  "naga",
  "pollster",
  "wgpu",
@@ -1142,6 +1143,7 @@ dependencies = [
  "helio-core",
  "helio-frame-api",
  "helio-pass-history",
+ "helio-settings",
  "pollster",
  "wgpu",
 ]

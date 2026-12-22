@@ -193,7 +193,9 @@ struct Uniforms {
     gate_word: u32,
     /// Particles the pool ranges are allocated from.
     pool: u32,
-    _pad: [u32; 3],
+    /// The bits of the gate word that place a row (all for a plain gate).
+    gate_bits: u32,
+    _pad: [u32; 2],
     /// The frame's world origin as an f32 pair, subtracted from placed
     /// positions: every table is in the frame's space.
     origin_hi: [f32; 4],
@@ -217,9 +219,10 @@ pub struct RowTable {
     source_offset: u32,
     /// Words copied after the headers; 0 copies as many as both rows hold.
     copy_words: u32,
-    /// A source word (from the start of the row) that must be non-zero for
-    /// the row to be placed, or [`NO_GATE_WORD`].
+    /// A source word (from the start of the row) that must share a bit with
+    /// `gate_bits` for the row to be placed, or [`NO_GATE_WORD`].
     gate_word: u32,
+    gate_bits: u32,
     pool: u32,
     phase_period: f64,
     /// The kind's placement, if its rows need one.
@@ -252,6 +255,7 @@ impl RowTable {
             source_offset: 0,
             copy_words: 0,
             gate_word: NO_GATE_WORD,
+            gate_bits: u32::MAX,
             pool: 0,
             phase_period: 0.0,
             placement: None,
@@ -286,7 +290,22 @@ impl RowTable {
 
     /// A row is placed only when its word `gate_word` is non-zero.
     pub fn gated_on(self, gate_word: u32) -> Self {
-        Self { gate_word, ..self }
+        Self {
+            gate_word,
+            gate_bits: u32::MAX,
+            ..self
+        }
+    }
+
+    /// A row is placed only when its word `gate_word` has one of `bits`
+    /// set: a mask word several consumers share, each placing the rows
+    /// meant for it.
+    pub fn gated_on_bits(self, gate_word: u32, bits: u32) -> Self {
+        Self {
+            gate_word,
+            gate_bits: bits,
+            ..self
+        }
     }
 
     /// The size of the pool the placement allocates from
@@ -761,7 +780,8 @@ impl SceneDerivation for RowJoin {
                         copy_words: spec.copy_words,
                         gate_word: spec.gate_word,
                         pool: spec.pool,
-                        _pad: [0; 3],
+                        gate_bits: spec.gate_bits,
+                        _pad: [0; 2],
                         origin_hi,
                         origin_lo,
                         phase: spec.phase(ctx.world_origin),
