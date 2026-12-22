@@ -19,11 +19,14 @@
 //! A cache belongs to what binds through it (a chunk world, a pass), on that
 //! owner's device, and goes with it: nothing outlives its owner or device.
 //! The owner ends its frames ([`GpuCache::end_frame`]) where its frames
-//! happen, and clears the cache where it replaces what it binds (resize,
-//! pool growth), so a replaced texture or buffer goes with its bind groups
-//! at once. An entry unused for [`KEEP_FRAMES`] frames is dropped too, a
-//! bound on anything else. Entries hold what they name, so an id is never
-//! reused while an entry compares against it.
+//! happen, and clears the cache where it replaces what it binds (pool
+//! growth). An entry unused for [`KEEP_FRAMES`] frames is dropped, a bound on
+//! anything else. Entries hold what they name, so an id is never reused while
+//! an entry compares against it.
+//!
+//! Screen-sized targets need no owner's help: what replaces them (a graph or
+//! renderer resize) calls [`release_replaced`], which drops the entries over
+//! them in every cache of the process at once.
 //!
 //! [`BindGroupSlot`]: the one bind group of a binding site whose resources are
 //! replaced over time, for groups too large to keep old ones of (a texture
@@ -33,7 +36,7 @@
 //! [`ReadbackPool`]: `MAP_READ` buffers handed out by size and returned when
 //! dropped, for readbacks consumed in order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
@@ -96,7 +99,7 @@ struct Entry<V> {
 }
 
 #[derive(Default)]
-struct Caches {
+pub(crate) struct Caches {
     frame: u64,
     groups: HashMap<GroupKey, Entry<wgpu::BindGroup>>,
     views: HashMap<ViewKey, Entry<wgpu::TextureView>>,
@@ -114,9 +117,80 @@ pub struct Created {
 
 /// Bind groups, views and small immutable buffers kept across the frames of
 /// one owner (see the module doc).
-#[derive(Default)]
 pub struct GpuCache {
-    caches: Mutex<Caches>,
+    caches: Arc<Mutex<Caches>>,
+}
+
+impl Default for GpuCache {
+    fn default() -> Self {
+        let caches = Arc::default();
+        let mut all = lock(&crate::runtime::shared().gpu_caches);
+        all.retain(|cache| cache.strong_count() > 0);
+        all.push(Arc::downgrade(&caches));
+        Self { caches }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Textures that were replaced and will not be bound again (the targets of
+/// the size before a resize): drops every cached bind group and view over one,
+/// in every cache of the process, so their memory goes now and not after
+/// [`KEEP_FRAMES`] frames of each owner.
+///
+/// A cache that bound one belongs to what was resized, so its entries over its
+/// own writable targets (attachment or storage textures) of one of
+/// `old_sizes`, which it replaced in the same resize, go too. `old_sizes` are
+/// the sizes no longer drawn at.
+///
+/// Everything else stays: buffers, samplers, textures of other sizes, and the
+/// caches that bound none of `replaced`. Dropping an entry only drops this
+/// reference; wgpu keeps what recorded or submitted work uses alive until the
+/// GPU is done with it.
+pub fn release_replaced(replaced: &[wgpu::Texture], old_sizes: &[[u32; 2]]) {
+    if replaced.is_empty() {
+        return;
+    }
+    let replaced: HashSet<&wgpu::Texture> = replaced.iter().collect();
+    let caches: Vec<_> = lock(&crate::runtime::shared().gpu_caches)
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    for cache in caches {
+        lock(&cache).release(&replaced, old_sizes);
+    }
+}
+
+impl Caches {
+    fn release(&mut self, replaced: &HashSet<&wgpu::Texture>, old_sizes: &[[u32; 2]]) {
+        let before = self.groups.len() + self.views.len();
+        self.drop_over(|texture| replaced.contains(texture));
+        if before == self.groups.len() + self.views.len() {
+            return;
+        }
+        let writable =
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::STORAGE_BINDING;
+        self.drop_over(|texture| {
+            texture.usage().intersects(writable)
+                && old_sizes.contains(&[texture.width(), texture.height()])
+        });
+    }
+
+    /// Drops the bind groups and views over a texture `gone` names.
+    fn drop_over(&mut self, gone: impl Fn(&wgpu::Texture) -> bool) {
+        self.groups.retain(|key, _| {
+            !key.entries.iter().any(|(_, bound)| match bound {
+                Bound::View(view) => gone(view.texture()),
+                Bound::Views(views) => views.iter().any(|view| gone(view.texture())),
+                _ => false,
+            })
+        });
+        self.views.retain(|key, _| !gone(&key.texture));
+    }
 }
 
 fn get<K: Hash + Eq, V: Clone>(
@@ -225,9 +299,7 @@ impl GpuCache {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Caches> {
-        self.caches
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.caches)
     }
 
     /// The bind group `desc` describes: the cached one when the same layout
@@ -678,6 +750,83 @@ mod tests {
             ("devices", hub.devices.num_allocated),
         ];
         assert!(live.iter().all(|(_, n)| *n == 0), "still alive: {live:?}");
+    }
+
+    fn target(device: &wgpu::Device, size: u32, usage: wgpu::TextureUsages) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | usage,
+            view_formats: &[],
+        })
+    }
+
+    /// A resize drops what was bound over the replaced targets and the owner's
+    /// own old-sized ones, and nothing that does not depend on the size.
+    #[test]
+    fn a_resize_releases_old_targets_and_keeps_the_rest() {
+        let Some((device, _queue)) = gpu() else {
+            return;
+        };
+        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let frame = target(&device, 64, attachment);
+        let history = target(&device, 64, attachment);
+        let table = target(&device, 16, wgpu::TextureUsages::STORAGE_BINDING);
+        let asset = target(&device, 64, wgpu::TextureUsages::COPY_DST);
+        let layout = layout(&device);
+        let buffer = storage(&device, 64);
+
+        let owner = GpuCache::new();
+        for texture in [&frame, &history, &table, &asset] {
+            owner.view(texture);
+        }
+        group(&owner, &device, &layout, &buffer);
+        // An owner that bound none of the replaced targets keeps its own,
+        // whatever their size.
+        let other = GpuCache::new();
+        other.view(&history);
+
+        release_replaced(&[frame], &[[64, 64]]);
+        assert_eq!(owner.len(), 3, "the table, the asset and the buffer group");
+        assert_eq!(other.len(), 1);
+        let made = owner.created();
+        owner.view(&table);
+        owner.view(&asset);
+        group(&owner, &device, &layout, &buffer);
+        assert_eq!(owner.created(), made);
+    }
+
+    /// Two sizes drawn in turn through one owner (two views, two eyes) are
+    /// each made once: only a replaced target drops its entries.
+    #[test]
+    fn alternating_sizes_are_not_made_again() {
+        let Some((device, _queue)) = gpu() else {
+            return;
+        };
+        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let large = target(&device, 64, attachment);
+        let small = target(&device, 32, attachment);
+        let cache = GpuCache::new();
+        for _ in 0..50 {
+            for texture in [&large, &small] {
+                cache.view(texture);
+                cache.end_frame();
+            }
+        }
+        assert_eq!(cache.created().views, 2);
+        // Another renderer's resize, even from the same size.
+        release_replaced(&[target(&device, 64, attachment)], &[[64, 64]]);
+        cache.view(&large);
+        cache.view(&small);
+        assert_eq!(cache.created().views, 2);
     }
 
     #[test]

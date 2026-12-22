@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock, Weak};
 
 use crate::graph::DriverCacheRecord;
 
@@ -30,6 +30,9 @@ pub(crate) struct Shared {
     /// The shader hot reload registry and watcher.
     #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
     pub(crate) hot: crate::shader::hot::HotShared,
+    /// Every [`GpuCache`](crate::gpu_cache::GpuCache), for a resize to drop
+    /// what is over the targets it replaced, whichever copy made the cache.
+    pub(crate) gpu_caches: Mutex<Vec<Weak<Mutex<crate::gpu_cache::Caches>>>>,
     /// The driver pipeline caches, by device address.
     pub(crate) driver_caches: Mutex<HashMap<usize, DriverCacheRecord>>,
     /// Pipeline compile jobs started and not finished.
@@ -88,7 +91,7 @@ fn layout() -> u64 {
     eat(std::mem::align_of::<Shared>() as u64);
     eat(cfg!(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))) as u64);
     // Bump when `Shared`'s fields change meaning without changing size.
-    eat(2);
+    eat(3);
     hash
 }
 

@@ -686,6 +686,8 @@ impl RenderGraph {
             return;
         }
         let started = std::time::Instant::now();
+        let old = self.render_size();
+        let replaced = self.pool.textures();
         self.set_size(size);
         self.resize_pending = true;
         if self.locked {
@@ -698,6 +700,12 @@ impl RenderGraph {
         for pass in self.all_passes_mut() {
             pass.on_resize(&device, size);
         }
+        // Passes' caches still hold bind groups over the old targets.
+        let old_sizes: Vec<[u32; 2]> = [old.internal, old.output]
+            .into_iter()
+            .filter(|was| *was != size.internal && *was != size.output)
+            .collect();
+        crate::gpu_cache::release_replaced(&replaced, &old_sizes);
         let passes = started.elapsed() - textures;
         self.gpu_render_bundles.clear();
         self.rebuild_gpu_render_bundles();
