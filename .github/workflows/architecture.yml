@@ -22,6 +22,7 @@ jobs:
     - name: Layer check
       run: python scripts/architecture/check_layers.py
     - name: File access check
+      if: ${{ !cancelled() }}
       run: |
         python scripts/architecture/check_fs.py --self-test
         python scripts/architecture/check_fs.py
