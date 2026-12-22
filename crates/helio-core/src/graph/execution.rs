@@ -2082,6 +2082,9 @@ impl RenderGraph {
             // Every pass declares the optional resources it will read before
             // any pass executes, so producers earlier in the graph can skip
             // outputs nobody needs this frame.
+            #[cfg(not(target_arch = "wasm32"))]
+            let demands_scope =
+                profiling::ProfileScope::new_static("RenderGraph: declare frame demands");
             self.frame_demands.clear();
             // A view this graph renders reads what the frame produces once,
             // so what its passes need is this frame's need too.
@@ -2197,6 +2200,12 @@ impl RenderGraph {
                     }
                 }};
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            drop(demands_scope);
+            // Encloses every pass's spans: its own time is the graph's work between them
+            // (attachment descriptors, chain passes, contexts).
+            #[cfg(not(target_arch = "wasm32"))]
+            profiling::profile_scope!("RenderGraph: record passes");
             for (pass_index, pass) in self.passes.iter_mut().enumerate() {
                 // A chain's passes share one render pass on the encoder, so
                 // they stay in one segment until it closes. The final pass
@@ -2716,7 +2725,12 @@ impl RenderGraph {
         let mut command_buffers = command_buffers;
         // The passes' writes, copied ahead of everything (as queue writes).
         let mut uploads_recorded = false;
-        if let Some(uploads) = self.uploads.record_deferred(scene.device()) {
+        let deferred = {
+            #[cfg(not(target_arch = "wasm32"))]
+            profiling::profile_scope!("RenderGraph: record deferred uploads");
+            self.uploads.record_deferred(scene.device())
+        };
+        if let Some(uploads) = deferred {
             command_buffers.insert(0, uploads);
             uploads_recorded = true;
         }
