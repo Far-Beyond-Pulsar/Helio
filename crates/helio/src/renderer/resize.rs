@@ -33,6 +33,14 @@ impl Renderer {
         let internal_h = (((height as f32) * self.render_scale).ceil() as u32).max(1);
 
         let depth_start = Instant::now();
+        // The depth targets replaced below, which passes' caches bind.
+        let mut replaced = vec![self.depth_texture.clone()];
+        replaced.extend(self.full_res_depth_texture.clone());
+        let old_sizes: Vec<[u32; 2]> = replaced
+            .iter()
+            .map(|depth| [depth.width(), depth.height()])
+            .filter(|was| *was != [internal_w, internal_h] && *was != [width, height])
+            .collect();
         let (depth_texture, depth_view) =
             Self::create_depth_resources(&self.device, internal_w, internal_h);
         self.depth_texture = depth_texture;
@@ -64,6 +72,7 @@ impl Renderer {
             self.xr_depth_view_layer0 = Some(l0);
         }
 
+        helio_core::gpu_cache::release_replaced(&replaced, &old_sizes);
         self.clear_target_next_frame = true;
 
         // The graph resizes its textures in place and keeps every pass (and
