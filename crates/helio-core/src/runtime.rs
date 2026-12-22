@@ -37,6 +37,8 @@ pub(crate) struct Shared {
     pub(crate) driver_caches: Mutex<HashMap<usize, DriverCacheRecord>>,
     /// Pipeline compile jobs started and not finished.
     pub(crate) compiles_in_flight: AtomicUsize,
+    /// Pipeline compile jobs ever started.
+    pub(crate) compiles_started: AtomicUsize,
     /// What static acceleration structures are built with
     /// (`acceleration::set_default_static_build`): 0 the platform's choice,
     /// 1 fast trace, 2 fast build. The host sets it; plugin libraries make the
