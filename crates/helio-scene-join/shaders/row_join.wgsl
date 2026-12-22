@@ -12,7 +12,7 @@
 // row (`source_offset`, `copy_words`): the three foliage tables share one.
 //
 // What a kind's rows need beyond that (a decal's box transform, an emitter's
-// pool range, a sprite's 2D placement, water's sun and wind) is the kind's
+// axes, a sprite's 2D placement, water's sun and wind) is the kind's
 // own placement: WGSL hooks the kind's crate supplies
 // (`helio_scene_join::Placement`), compiled after this file, each with a
 // default for the hooks it leaves out:
@@ -22,8 +22,6 @@
 //                                                // writes the whole row (true: no copy)
 //   fn placement_source_header() -> u32          // source words skipped before the copy
 //   fn placement_write(row: u32, output: u32)    // after the copy
-//   fn placement_request(row: u32) -> u32        // pool units a packed row takes
-//   fn placement_range(row: u32, slot: u32, offset: u32) // its range of the pool
 //
 // Hooks read the bindings and helpers below (`u`, `owners`, `transforms`,
 // `sources`, `rows_out`, `directional_light`, `owner_bounds`, `source_base`,
@@ -46,12 +44,11 @@ struct JoinUniforms {
     /// A source word (from the row's start) that must share a bit with
     /// `gate_bits` for the row to be placed; `NO_GATE_WORD` for none.
     gate_word: u32,
-    /// Units of the pool `placement_request`/`placement_range` allocate.
-    pool: u32,
     /// The gate word's bits that place a row (every bit for a plain gate).
     gate_bits: u32,
     _pad1: u32,
     _pad2: u32,
+    _pad3: u32,
     // The frame's world origin (hi + lo): placed positions are written
     // relative to it, the frame's space every pass draws in.
     origin_hi: vec4<f32>,
@@ -195,21 +192,15 @@ fn cs_join_rows(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 var<workgroup> wg_placed: array<u32, 64>;
 var<workgroup> wg_base: u32;
-var<workgroup> wg_request: array<u32, 64>;
-var<workgroup> wg_pool_base: u32;
 
 /// One workgroup walks the source rows in order, 64 at a time; each placed
 /// row takes the next output slot until `capacity` is reached. The order is
 /// the source row order, so a volume keeps its slot from frame to frame
-/// while the rows before it are unchanged. A placement that allocates (a
-/// particle emitter) also gives each slotted row the next range of the
-/// table's pool (a prefix sum of the slotted rows' `placement_request`s), so
-/// ranges are contiguous, disjoint and stable the same way.
+/// while the rows before it are unchanged.
 @compute @workgroup_size(64)
 fn cs_compact_rows(@builtin(local_invocation_index) lid: u32) {
     if lid == 0u {
         wg_base = 0u;
-        wg_pool_base = 0u;
     }
     workgroupBarrier();
     let chunks = (u.rows + WORKGROUP - 1u) / WORKGROUP;
@@ -224,26 +215,12 @@ fn cs_compact_rows(@builtin(local_invocation_index) lid: u32) {
         }
         let base = wg_base;
         let slot = base + before;
-        let slotted = keep && slot < u.capacity;
-        var request = 0u;
-        if slotted {
-            request = placement_request(row);
-        }
-        wg_request[lid] = request;
         workgroupBarrier();
-        var pool_before = 0u;
-        for (var i = 0u; i < lid; i++) {
-            pool_before += wg_request[i];
-        }
-        let pool_base = wg_pool_base;
-        workgroupBarrier();
-        if slotted {
+        if keep && slot < u.capacity {
             write_row(row, slot);
-            placement_range(row, slot, pool_base + pool_before);
         }
         if lid == WORKGROUP - 1u {
             wg_base = slot + wg_placed[lid];
-            wg_pool_base = pool_base + pool_before + request;
         }
         workgroupBarrier();
     }

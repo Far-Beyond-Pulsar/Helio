@@ -96,5 +96,7 @@ pub struct ReactiveMask;
 /// drawers under [`ReactiveMask`], water while the scene holds water. The
 /// first writer of a frame allocates (`write_color_raw`, `R8Unorm`,
 /// `MatchSurface`) and clears it, later ones load it; the resolve reads it
-/// optionally and does no coverage work in frames without it.
+/// optionally and does no coverage work in frames without it. A drawer that
+/// is a member by its own content learns whether it is the first from
+/// `RenderPass::on_schedule`.
 pub const REACTIVE_MASK: &str = "transparency_reactivity";
