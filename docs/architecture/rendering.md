@@ -862,7 +862,7 @@ WGSL, and a GPU round trip of both surface encodings, `tests/surface_gpu.rs`):
 
 | Row | Bytes | Fields |
 |---|---|---|
-| `SceneRay` | 32 | `origin: vec3<f32>`, `t_max: f32`, `dir: vec3<f32>`, `cone: u32`: bits 0..11 the spread (a half float's top 11 bits), 11..15 the caster mask (`RAY_MASK_STATIC` 1, `RAY_MASK_MOVABLE` 2, `RAY_MASK_ALL` 0xf), 15..24 the space (`SCENE_SPACE_ANY` 0, or slot + 1), 24..32 the width (0 none, else `2^((bits - 160) / 8)` m) |
+| `SceneRay` | 32 | `origin: vec3<f32>`, `t_max: f32`, `dir: vec3<f32>`, `cone: u32`: bits 0..11 the spread (a half float's top 11 bits), 11..15 the caster mask (`RAY_MASK_STATIC` 1, `RAY_MASK_MOVABLE` 2, `RAY_MASK_SURFACES` both, `RAY_MASK_VOLUMES` 4, `RAY_MASK_ALL` 0xf), 15..24 the space (`SCENE_SPACE_ANY` 0, or slot + 1), 24..32 the width (0 none, else `2^((bits - 160) / 8)` m) |
 | `SceneHit` | 16 | unchanged |
 | `SceneSurface` | 32 | `normal` (shading, `scene_pack_unit`), `face` (same), `base_color` (RGBA8: albedo, metallic), `params` (RGBA8: roughness, ao, subsurface radius as r / (1 + r), flags), `emissive` (RGB9E5), `specular` (F0 10:10:10 unorm), `subsurface` (RGB9E5: subsurface colour, or the share let through from behind with `SURFACE_FLAG_TWO_SIDED`), `anisotropy` (aniso x 8 bits, y 8, rotation 16 as a fraction of a turn); unpacks with alpha 1 |
 | `LightQuery` | 32 | `position: vec3<f32>`, `width: f32` (footprint), `normal: u32` (packed), `random: u32` (two 16-bit uniforms: where on a light), `pick: u32` (uniform: the choices), `space: u32` (bits 0..16 the ray encoding, bit 31 `LIGHT_QUERY_ANY_SIDE`) |
@@ -11538,6 +11538,31 @@ one sample's confidence. Without reuse it does not run: nothing boils.
   `max(2 sigma, 3 / n)`. The mean of `n` rays that all agree can still be
   `3 / n` off (the rule of three); without it, a penumbra near 0 or 1 was
   pushed to the end.
+
+**One sun shadow on surfaces.** The direct pass's infinite lights
+(`direct_infinite`) trace every directional light's visibility on the primary
+view. The older sun ray pass (`SunRayPass`) stayed beside it, built only where
+the direct pass was off, and with it four settings that no default picture
+read: sun rays a pixel, cut-out tests, the ray range, canopy boxes. The pass and
+the settings are gone; what they did that the direct pass did not is in it now:
+
+- *`shadows.sun_mode` = `maps` works again.* The ray stream of the infinite
+  lights is asked `from_shadow_maps`: a kind that draws into the shadow maps
+  leaves the stream alone (no pass, no cost), the lights' atlas tracer answers
+  for it, and a kind that draws none (voxel terrain) still traces. It is what a
+  device without ray queries gets, so there is no second look to keep.
+- *A shadow ray meets surfaces only* (`RAY_MASK_SURFACES`). A far canopy's
+  boxes dim light for a crowd of crowns; each is a cell's bounds, so on a slope
+  it holds air, and the direct pass had brought back the straight-edged dark
+  bands the sun ray pass had been cured of. Only the light at a bounce's hit
+  asks for them (`RAY_MASK_VOLUMES`). The meshes test it on the candidate: the
+  acceleration structure's own mask is full.
+- *The canopy cover grid* (`shadows.sun_far_cover`, `sun_far_cover_from`) dims
+  the sun past the traced crowns again, in the pack stage: exact at every pixel
+  and nothing to denoise. `CANOPY_COVER_SNIPPET` (helio-mesh-api) reads it.
+
+No range came back: the direct pass traces the sun to the horizon since r6, and
+terrain far off is a real caster.
 
 **Not done here:** particles, lens flares and the neural fog and fluid passes
 read the atlas the same way glass did. Coloured glass still tints the sun's

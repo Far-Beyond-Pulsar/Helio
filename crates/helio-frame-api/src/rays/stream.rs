@@ -104,6 +104,12 @@ pub fn groups(count: u32) -> [u32; 3] {
 pub const MASK_STATIC: u8 = 1;
 /// TLAS instance and ray mask bit: casters that may move.
 pub const MASK_MOVABLE: u8 = 2;
+/// Ray mask bit: coarse volumes that dim light for a crowd of casters
+/// (`RAY_MASK_VOLUMES`).
+pub const MASK_VOLUMES: u8 = 4;
+/// A ray that sees every surface and no coarse volume (`RAY_MASK_SURFACES`):
+/// what a shadow ray asks for.
+pub const MASK_SURFACES: u8 = MASK_STATIC | MASK_MOVABLE;
 /// A ray that sees every caster (a ray's mask holds four bits).
 pub const MASK_ALL: u8 = 0x0f;
 
@@ -195,7 +201,7 @@ impl SceneRay {
     }
 
     /// `scene_ray_cone`: a footprint `width` across at the origin that grows
-    /// by `spread` a metre, seeing the casters of `mask` (four bits), in
+    /// by `spread` a metre, seeing the casters of `mask` (`RAY_MASK_*`), in
     /// every coordinate space.
     pub fn cone(width: f32, spread: f32, mask: u8) -> u32 {
         let w = if width > 0.0 {
@@ -546,6 +552,9 @@ pub struct Stream {
     /// a tracer whose every surface is a sampled light (the lights' shapes
     /// and a sun's disc) answers only such streams.
     pub meets_lights: bool,
+    /// Whether the kinds that draw shadow maps are answered from them
+    /// ([`Self::from_shadow_maps`]).
+    pub shadow_maps: bool,
     /// [`StreamHeader`], one.
     pub header: &'static str,
     /// [`SceneRay`] rows.
@@ -571,6 +580,7 @@ impl Stream {
             run: 1,
             detail: SurfaceDetail::Full,
             meets_lights: false,
+            shadow_maps: false,
             header: resource("ray_header"),
             rays: resource("rays"),
             hits: resource("hits"),
@@ -607,6 +617,17 @@ impl Stream {
     /// ([`SurfaceDetail`]).
     pub fn with_detail(mut self, detail: SurfaceDetail) -> Self {
         self.detail = detail;
+        self
+    }
+
+    /// An occlusion stream answered from the frame's shadow maps for the kinds
+    /// that draw into them: such a kind's own tracer leaves the stream alone
+    /// (it may cost nothing: no pass), and the shadow maps' tracer
+    /// ([`RegisterRayTracer::occlusion_tracer`]) stands for it. A kind that
+    /// draws no shadow map still traces it. What a device without ray queries
+    /// gets, chosen for one stream.
+    pub fn from_shadow_maps(mut self, shadow_maps: bool) -> Self {
+        self.shadow_maps = shadow_maps && self.class == RayClass::Occlusion;
         self
     }
 
@@ -835,7 +856,8 @@ pub trait RegisterRayTracer {
     fn light_tracer(&mut self, tracer: Tracer);
 
     /// Registers an occlusion-only tracer (for example, a shadow-atlas
-    /// occlusion fallback active when hardware ray queries are unavailable).
+    /// occlusion fallback, active when hardware ray queries are unavailable or
+    /// a stream asks for the maps: [`Stream::from_shadow_maps`]).
     /// It answers [`RayClass::Occlusion`] streams only and does not count
     /// toward [`traced`] (which measures full nearest-hit geometry tracers);
     /// occlusion consumers check [`traced_occlusion`].
@@ -1268,5 +1290,15 @@ mod tests {
             assert!(tracer_names(env).is_empty());
             assert!(id_of(env, "atlas_occlusion").is_some());
         });
+    }
+
+    /// Only occlusion can be answered from shadow maps: a nearest-hit stream
+    /// that asks for them stays traced.
+    #[test]
+    fn only_an_occlusion_stream_is_answered_from_shadow_maps() {
+        let ask = |class| Stream::new("s", class, 1).from_shadow_maps(true);
+        assert!(ask(RayClass::Occlusion).shadow_maps);
+        assert!(!ask(RayClass::Nearest).shadow_maps);
+        assert!(!Stream::new("s", RayClass::Occlusion, 1).shadow_maps);
     }
 }
