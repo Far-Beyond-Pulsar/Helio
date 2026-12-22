@@ -1,4 +1,8 @@
 //! Source-only architecture gate. No renderer/GPU dependency.
+
+// Reads this repository's own sources (architecture/std-fs-allowed.txt).
+#![allow(clippy::disallowed_methods)]
+
 use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

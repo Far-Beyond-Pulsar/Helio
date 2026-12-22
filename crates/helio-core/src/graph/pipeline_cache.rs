@@ -31,6 +31,8 @@ pub(crate) struct DriverCacheRecord {
     persist_lock: Arc<Mutex<()>>,
 }
 
+// The driver's cache on this machine (std-fs-allowed.txt).
+#[allow(clippy::disallowed_methods)]
 fn shared_driver_cache(
     device: &wgpu::Device,
     requested_path: Option<std::path::PathBuf>,
@@ -367,6 +369,8 @@ impl PipelineFormatCache {
 
     /// Persists the opaque driver blob atomically. The blob is only useful on
     /// the same compatible adapter; wgpu performs that validation on load.
+    // The driver's cache on this machine (std-fs-allowed.txt).
+    #[allow(clippy::disallowed_methods)]
     pub fn persist(&self) -> std::io::Result<()> {
         let Some(path) = &self.persistent_path else {
             log::debug!(target: "helio::pipeline", "driver pipeline cache: not saved (no file configured)");

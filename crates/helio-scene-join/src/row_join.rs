@@ -453,10 +453,7 @@ impl Pipelines {
         layout: &wgpu::PipelineLayout,
         placement: Option<&Placement>,
     ) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(name),
-            source: wgpu::ShaderSource::Wgsl(placement_source(placement).into()),
-        });
+        let module = helio_core::shader::module(device, name, placement_source(placement).as_str());
         let pipeline = |entry_point| {
             helio_core::shader::create_compute_pipeline(
                 device,

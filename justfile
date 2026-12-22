@@ -7,16 +7,19 @@ default:
 
 ci: fmt-check arch check clippy nextest
 
-# Layer gate (architecture/layers.toml); --update records fixed violations.
+# Layer gate (architecture/layers.toml; --update records fixed violations) and
+# file access gate (architecture/std-fs-allowed.txt).
 # Needs Python 3.11+; on Windows `scripts/architecture/run.ps1` finds a working
 # interpreter (the Microsoft Store stub does not count) or says what to install.
 [windows]
 arch *args:
     ./scripts/architecture/run.ps1 scripts/architecture/check_layers.py {{args}}
+    ./scripts/architecture/run.ps1 scripts/architecture/check_fs.py
 
 [unix]
 arch *args:
     python3 scripts/architecture/check_layers.py {{args}}
+    python3 scripts/architecture/check_fs.py
 
 # How often a change to one unit also changed others (architecture/layers.toml units).
 [windows]

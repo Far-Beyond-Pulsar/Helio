@@ -1,0 +1,16 @@
+# Files allowed to touch the real disk (the methods clippy.toml bans): each
+# carries `#[allow(clippy::disallowed_methods)]` on what does it, with the
+# reason here. Everything else takes the bytes, or a reader, from its host:
+# in Pulsar a project's files come through `engine_fs`, which also serves
+# remote projects and packaged games, and Helio must not go around it. This
+# list may only shrink; checked by scripts/architecture/check_fs.py.
+#
+# path | reason
+
+crates/helio-core/src/graph/pipeline_cache.rs | the driver's pipeline cache blob: a per-machine cache file the host names, outside any project
+crates/helio-core/src/shader/hot.rs | shader hot reload (a developer feature, native only): finds, watches and reads the engine's own .wgsl sources on this machine
+crates/helio-xr/src/instance.rs | looks for the OpenXR loader installed on this machine, which the OS loader opens by its real path
+crates/helio-sampling-gen/src/main.rs | a developer's generator: writes the sampling masks into this repository
+crates/helio-bsdf-fit/src/main.rs | a developer's generator: rewrites the fitted region of surface_bsdf.wgsl in this repository
+crates/passes/3d/helio-pass-reference/src/stages.rs | the reference renderer's measurement dump, read by scripts/r2/reference_compare.py on the same machine
+scripts/core-boundary/src/main.rs | a source gate: reads this repository's own sources

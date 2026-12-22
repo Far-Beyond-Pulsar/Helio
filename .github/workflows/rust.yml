@@ -21,5 +21,9 @@ jobs:
     - uses: actions/checkout@v4
     - name: Build
       run: cargo build --verbose
+    # Helio opens no file and creates no shader module by itself (clippy.toml).
+    # Tests, benches and examples may.
+    - name: No direct file access
+      run: cargo clippy --workspace --lib --bins -- -A clippy::all -D clippy::disallowed_methods
     - name: Run tests
       run: cargo test --verbose

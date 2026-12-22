@@ -16,6 +16,8 @@ use helio_sampling_gen::{
     channel, scalar, spatial_low_band, temporal_low_band, vec2, Dims, SEED, VEC2_PASSES,
 };
 
+// A developer's generator: writes this repository's sources (std-fs-allowed.txt).
+#[allow(clippy::disallowed_methods)]
 fn main() {
     let mut out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../helio-spine/assets");
     let mut args = std::env::args().skip(1);
