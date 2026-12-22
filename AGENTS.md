@@ -30,11 +30,18 @@ only point to it, so change the skill rather than copying rules here.
 | `docs/architecture/layered-rewrite.md` | Layers, rules, buffer contracts, extension points, and why this shape |
 | `docs/architecture/plugin-migration.md` | Every object kind is a plugin; what Helio is; the plugin table; "As built" notes per phase |
 | `architecture/layers.toml` | The layer gate (`just arch`); `architecture/layer-violations.txt` only shrinks |
+| `architecture/std-fs-allowed.txt` | The files that may touch the real disk (`clippy.toml` bans it elsewhere; `just arch`); only shrinks |
 
 ## Key commands
 
 ```
 just ci          fmt-check, layer gate, check, clippy, nextest
-just arch        layer gate
+just arch        layer gate, file access gate
 just co-change   how often a change to one unit also changed others
 ```
+
+## Building on its own
+
+The workspace resolves without Pulsar-Native (the `[patch]` sections at the end of `Cargo.toml`). Tests
+that run SceneDB or the profiler need `scenedb_impl` and `profiling_impl`, which only Pulsar-Native
+builds: run those from a Pulsar-Native checkout (`just test-crate helio_tests`).

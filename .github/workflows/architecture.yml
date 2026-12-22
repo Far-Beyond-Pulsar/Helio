@@ -1,7 +1,8 @@
 name: Architecture
 
-# Layer gate and co-change report (docs/architecture/layered-rewrite.md §6).
-# No build: `cargo metadata --no-deps` and git history only.
+# Layer gate and co-change report (docs/architecture/layered-rewrite.md §6), and
+# the file access gate (clippy.toml, architecture/std-fs-allowed.txt).
+# No build: `cargo metadata --no-deps`, the sources and git history only.
 
 on:
   push:
@@ -20,6 +21,11 @@ jobs:
         python-version: "3.11"
     - name: Layer check
       run: python scripts/architecture/check_layers.py
+    - name: File access check
+      if: ${{ !cancelled() }}
+      run: |
+        python scripts/architecture/check_fs.py --self-test
+        python scripts/architecture/check_fs.py
     - name: Co-change report (this branch vs main)
       if: github.event_name == 'pull_request'
       run: python scripts/architecture/co_change.py "origin/${{ github.base_ref }}..HEAD"

@@ -21,7 +21,10 @@
 //! requests are refused until it is done. A view graph starts from the
 //! requester's resources (the host's inputs and what once-per-frame passes
 //! published) and allocates only what it writes itself, except what the
-//! request seeds (its colour target as the scene colour).
+//! request seeds (its colour target as the scene colour). What the
+//! requester's other passes write is of the requester's screen and history
+//! and is not inherited ([`crate::RenderGraph::set_frame_work`]): a view
+//! reads its own, or finds it absent.
 //!
 //! A capture keeps no history of the frame's (no temporal resolve runs in
 //! one, `helio_presets`), and the frame's exposure maps what it captured: a

@@ -177,12 +177,11 @@ fn buffer(
 
 impl HierarchyResolve {
     pub fn new(device: &wgpu::Device, keys: HierarchyResolveKeys) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Hierarchy Resolve"),
-            source: wgpu::ShaderSource::Wgsl(
-                join_source(include_str!("../shaders/hierarchy_resolve.wgsl")).into(),
-            ),
-        });
+        let module = helio_core::shader::module(
+            device,
+            "Hierarchy Resolve",
+            join_source(include_str!("../shaders/hierarchy_resolve.wgsl")).as_str(),
+        );
         let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
