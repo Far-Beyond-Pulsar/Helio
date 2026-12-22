@@ -11474,3 +11474,71 @@ the light itself, which no guide (depth, normal, hit distance) shows.
   after a cut 1k 1.127 to 0.131. Direct light at street level flickers 17%
   more in motion (0.0138 to 0.0161): the lobe blur also hid grain. Highlights
   on a smooth floor break up in motion before and after. 9.4 MB more memory.
+
+## As built: What the review of r1 to r6 found, first part
+
+A review of the lighting rewrite against the code before it found shadows and
+light that one step's removal had taken from a later step's readers. This is
+the part about direct light, its shadows and its denoiser.
+
+**Every reader of a light's shadow asks the same question.** With hardware ray
+queries the shadow atlas is not built unless a reader demands it, and glass and
+fog did not: they read a stand-in that is lit everywhere.
+
+- `helio_light_api::shadows_traced(env)` says whether a graph's lights are
+  shadowed by rays, `shadow_maps_built` whether the atlas is.
+- `helio_mesh_api::RayOccluders` (`ray_occlusion.wgsl`) is one ray's
+  transmittance through the frame's acceleration structure, cut-outs and tinted
+  glass included, for a shader that has a point and a light and no ray stream.
+  The meshes' tracer shares its alpha and tint code.
+- Transparent surfaces have three programs (`SurfaceShadows::{None, Maps,
+  Rays}`). With rays a fragment keeps `shadow_rays` of its cluster's lights by
+  weighted reservoirs and traces those, so its cost does not follow the number
+  of lamps; the estimate is unbiased (`traced_lights.rs`).
+- Volumetric and ray fog build their shaft shader over the maps' or the rays'
+  `shaft_caster_visibility`. Froxels take their taps in turn, a share a frame,
+  and take them all in the frame a shadow moves.
+
+**The sun has one size.** `GpuLight::shape.y` of a directional light is its
+angular radius in radians, written by `sun_angular_radius` (Emitter Disk's where
+it is shown, else Source Radius; 0 is the real sun's 0.2679 degrees), its
+tangent scaled by Shadow Softness. `light_shadow_size(light)` is the one reader
+for the maps' penumbra, the sun rays and the shaded disk. Before, the new sun
+pass read a field that stayed 0 unless Emitter Disk was on: razor sharp shadows.
+
+**Light through a leaf is in the sampled signal.** The signal was the light
+before the diffuse colour, front only. It is `bsdf_body_light` now, times
+`bsdf_body_reflectance` where it is shown: diffuse, subsurface and transmitted
+light as one reflectance times one light (`bsdf_gpu.rs`: equal to
+`bsdf_eval_prepared` less its specular lobe).
+
+**Shadow rays leave the face, not the shading normal.** `direct_face_normal`
+is the sun rays' rule, shared by the local lights' visibility rows. The first
+stage keeps the face's normal for the neighbours' rows.
+
+**The boiling filter limits what is stored.** It ran after the spatial stage
+on the shaded weight, so the reservoir that boiled went into history whole. It
+runs at the end of the temporal stage, on the reservoir itself, which then has
+one sample's confidence. Without reuse it does not run: nothing boils.
+
+**The denoiser**
+
+- *Radiance:* an unlit sample keeps the pixel's hit distance (it was stored as
+  0, so a highlight's reprojection followed the surface for the frames after
+  it). Hit distances average as nearness, `1/d`. The spatial radius falls with
+  the square root of the history's length, so a settled reflection is not
+  blurred again each frame.
+- *Irradiance:* a young record is filtered to `sqrt(16 / length)` blocks with a
+  twelve-tap disc, which fades out as it settles, in place of a fixed floor
+  under 4 frames.
+- *Outliers:* both filters limit a sample far over a settled history by one
+  rule, `denoise_outlier_share`, in place of leaving out neighbours 64 times
+  brighter: that loses their light, a limit on the fresh sample is forgotten.
+- *Visibility:* a history is held to what its neighbourhood shows give or take
+  `max(2 sigma, 3 / n)`. The mean of `n` rays that all agree can still be
+  `3 / n` off (the rule of three); without it, a penumbra near 0 or 1 was
+  pushed to the end.
+
+**Not done here:** particles, lens flares and the neural fog and fluid passes
+read the atlas the same way glass did. Coloured glass still tints the sun's
+shadow grey on opaque surfaces.

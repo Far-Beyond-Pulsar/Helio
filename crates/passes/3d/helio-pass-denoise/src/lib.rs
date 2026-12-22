@@ -30,12 +30,14 @@
 //! 2. **Records** (a block; blocks of 4 and 16): the temporal result at the
 //!    block's representative pixel (its centre). Traced at every pixel, the
 //!    pixels are the records.
-//! 3. **Spatial** (a block), twice: an a-trous filter of the linear
-//!    B-spline's 3x3 over the records, at steps of s and 2s blocks, `s =
-//!    sqrt(SETTLED_SAMPLES / length)` within 1 to 4 (the footprint adds
-//!    about s^2 records, so every estimate rests on a settled estimate's
-//!    worth, 16 frames, where the geometry lets it: wide where history is
-//!    short, which is the history fix, one block from 16 frames on), each
+//! 3. **Spatial** (a block), twice: the linear B-spline's 3x3 over the
+//!    records. A record of a short history first takes a disc of 12 taps,
+//!    `sqrt(SETTLED_SAMPLES / length)` blocks wide while that is past the
+//!    3x3 (4 at the first frame; it holds about its square of records, so
+//!    every estimate rests on a settled estimate's worth, 16 frames, where
+//!    the geometry lets it: the history fix). The disc is turned a quarter
+//!    from block to block, so the 3x3 after it joins 48 taps: a sparse 3x3
+//!    of that reach left a pattern of dots around each bright record. Each
 //!    tap weighted by geometry alone (below). Each record also
 //!    carries how many samples' worth it holds: a weighted mean of
 //!    estimates of `n_q` samples holds `(sum w)^2 / sum (w^2 / n_q)`.
@@ -59,7 +61,14 @@
 //!    `denoise::SETTLED_SAMPLES` (`helio_frame_api::denoise`); the prior
 //!    never enters the history.
 //!
-//! **The mean is kept.** No weight that decides how much a sample counts
+//! **Outliers.** One sample past `DENOISE_OUTLIER` (64) times what the
+//! pixel's settled history holds is held to that, once, before it is kept or
+//! spread. Light that comes in one sample in 64 or more is untouched; the
+//! rule is a ratio, so it is the same at any exposure. (Neighbours that
+//! differed by as much used to skip one another in the filters: a bright
+//! record stayed a dot, and left a hole in the ones around it.)
+//!
+//! **The mean is kept** but for that. No weight that decides how much a sample counts
 //! depends on the light it carries: tents, geometry, the hit distance's
 //! radius, history lengths and sample counts. Every stage is then a
 //! normalised linear filter with weights independent of the values, whose

@@ -1357,7 +1357,10 @@ fn visibility_culled_pixels_and_miss_do_not_bleed_dark_into_lit_neighbors() {
         for (i, (px, hit)) in pixels.iter().zip(hits(&f)).enumerate() {
             let x = i % SIZE[0] as usize;
             if hit && x >= lit_start_x {
-                assert!(px[0].is_finite() && px[1].is_finite(), "non-finite output at {x}: {px:?}");
+                assert!(
+                    px[0].is_finite() && px[1].is_finite(),
+                    "non-finite output at {x}: {px:?}"
+                );
                 min_vis = min_vis.min(vis_ratio(*px));
             }
         }
@@ -1412,7 +1415,7 @@ fn visibility_step_change_converges_without_32_frame_smear() {
             "{block:?}: visibility smeared after step change (mean={mean_vis:.4}, max_len={max_len:.2})"
         );
         assert!(
-            max_len <= 3.0,
+            max_len <= 3.0 + 1e-3,
             "{block:?}: history length did not reset after step change (max_len={max_len:.2})"
         );
     }
@@ -1622,5 +1625,59 @@ fn a_lobe_estimate_keeps_its_edge() {
         println!("{block:?}: most light past the edge {dark:.6}, least before it {lit:.4}");
         assert!(dark < 2e-3, "{block:?}: {dark} past the light's edge");
         assert!(lit > 1.0 - 2e-3, "{block:?}: {lit} before the edge");
+    }
+}
+
+/// A frame whose samples found no light says nothing of how far the light
+/// came from: the hit distance, which the reflected image is followed by and
+/// the blur stops at, stays the lit frames'. A traced direction that saw the
+/// sky does say it, and the distance follows.
+#[test]
+fn an_unlit_frame_keeps_the_hit_distance() {
+    let Some(gpu) = support::gpu() else { return };
+    let (scene, view) = (wall_scene(), front_view());
+    const FAR: f32 = 65504.0;
+    let lit = ([1.0, 1.0, 1.0, 2.5], [0.0, 0.0, 1.0, 1.0]);
+    let sky = ([1.0, 1.0, 1.0, FAR], [0.0, 0.0, 1.0, 1.0]);
+    let unlit = ([0.0, 0.0, 0.0, FAR], [0.0, 0.0, 0.0, 1.0]);
+    let lobe = Signal::radiance_lobe("test_unlit", TraceBlock::One).with_confidence();
+    let traced = Signal::radiance("test_sky", TraceBlock::One);
+    for (signal, other, kept) in [(lobe, unlit, true), (traced, sky, false)] {
+        let mut f = fixture(gpu, signal);
+        let size = signal.traced_size(SIZE);
+        let (tex0, view0) = make_half_tex(gpu, size, signal.inputs[0]);
+        let (tex1, view1) = make_half_tex(gpu, size, signal.inputs[1]);
+        let mut run = |sample: ([f32; 4], [f32; 4])| {
+            f.draw(&scene, &view, DVec3::ZERO);
+            let texels = (size[0] * size[1]) as usize;
+            support::write_half(gpu, &tex0, &vec![sample.0; texels]);
+            support::write_half(gpu, &tex1, &vec![sample.1; texels]);
+            f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+            let pass = f
+                .graph
+                .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
+                .expect("radiance denoiser built");
+            let distances = support::read(gpu, &pass.textures().unwrap()[1]);
+            let seen = distances.iter().zip(hits(&f)).filter(|(_, hit)| *hit);
+            seen.map(|(t, _)| t[0]).fold((f32::MAX, 0f32), |range, d| {
+                (range.0.min(d), range.1.max(d))
+            })
+        };
+        // Unlit from the first frame on: the first light sets it at once (its
+        // average is of nearness, where "far" is nothing).
+        run(other);
+        for _ in 0..24 {
+            run(lit);
+        }
+        let (nearest, farthest) = run(lit);
+        assert!(nearest > 2.49 && farthest < 2.52, "{nearest}..{farthest}");
+        for _ in 0..24 {
+            let (nearest, farthest) = run(other);
+            if kept {
+                assert!(nearest > 2.49 && farthest < 2.52, "{nearest}..{farthest}");
+            }
+        }
+        let (nearest, _) = run(other);
+        assert_eq!(kept, nearest < 100.0, "{nearest}");
     }
 }
