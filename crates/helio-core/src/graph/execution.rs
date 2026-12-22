@@ -1029,8 +1029,15 @@ impl RenderGraph {
 
     /// Every pass's diagnostics line ([`RenderPass::diagnostics`]).
     pub fn diagnostics(&self) -> Vec<String> {
+        let views = self.all_passes().flat_map(|(_, pass)| {
+            let owner = pass_owner(&self.pass_owners, &**pass);
+            pass.debug_views()
+                .iter()
+                .map(move |view| (owner, pass.name(), view))
+        });
         self.all_passes()
             .filter_map(|(_, pass)| pass.diagnostics())
+            .chain(debug_view_conflicts(views))
             .collect()
     }
 
@@ -3693,4 +3700,74 @@ fn pass_owner(owners: &HashMap<usize, &'static str>, pass: &dyn RenderPass) -> &
         .get(&pass_key(pass))
         .copied()
         .unwrap_or(crate::vram::HELIO)
+}
+
+/// A `WARNING:` line for each debug view id that names two different views:
+/// the id selects a view in every pass of a graph, so both switch on. `views`:
+/// each pass's (owner, pass name, view); the owner is the node or plugin it
+/// was built under ([`RenderGraph::add_pass`]). The same view (name and
+/// description) advertised by several passes is one view.
+fn debug_view_conflicts<'a>(
+    views: impl Iterator<Item = (&'a str, &'a str, &'a crate::DebugViewDescriptor)>,
+) -> Vec<String> {
+    let mut first = std::collections::BTreeMap::new();
+    let mut conflicts = Vec::new();
+    for (owner, pass, view) in views {
+        let (their_owner, their_pass, theirs) =
+            *first.entry(view.debug_mode).or_insert((owner, pass, view));
+        if (theirs.name, theirs.description) == (view.name, view.description) {
+            continue;
+        }
+        let line = format!(
+            "WARNING: debug views `{}` and `{}` share an id. Id {} is registered by pass {} \
+             ({}) and by pass {} ({}), so both switch on with it; give one another id.",
+            theirs.name, view.name, view.debug_mode, their_pass, their_owner, pass, owner,
+        );
+        if !conflicts.contains(&line) {
+            conflicts.push(line);
+        }
+    }
+    conflicts
+}
+
+#[cfg(test)]
+mod debug_view_conflict_tests {
+    use super::debug_view_conflicts;
+    use crate::DebugViewDescriptor;
+
+    const fn view(name: &'static str, debug_mode: u32) -> DebugViewDescriptor {
+        DebugViewDescriptor {
+            name,
+            debug_mode,
+            description: name,
+        }
+    }
+
+    #[test]
+    fn an_id_two_views_share_is_reported_with_both_owners() {
+        let levels = view("Levels", 35);
+        let links = view("Links", 35);
+        let other = view("Other", 36);
+        let found = debug_view_conflicts(
+            [
+                ("voxels", "VoxelPass", &levels),
+                ("voxels", "VoxelPass", &other),
+                ("portals", "PortalPass", &links),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        for part in ["WARNING:", "35", "Levels", "Links", "voxels", "portals"] {
+            assert!(found[0].contains(part), "{part}: {}", found[0]);
+        }
+        assert!(found[0].contains("VoxelPass") && found[0].contains("PortalPass"));
+    }
+
+    #[test]
+    fn one_view_advertised_by_several_passes_is_no_conflict() {
+        let shared = view("UV", 1);
+        let found =
+            debug_view_conflicts([("meshes", "A", &shared), ("meshes", "B", &shared)].into_iter());
+        assert!(found.is_empty(), "{found:?}");
+    }
 }
