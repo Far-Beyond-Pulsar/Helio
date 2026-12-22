@@ -221,13 +221,18 @@ fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal) -> Result<(), String> 
     Ok(())
 }
 
+/// The rounding every stored state goes through (`shaders/half_unbiased.wgsl`).
+const HALF_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use denoise_half", "../shaders/half_unbiased.wgsl");
+
 /// The snippets `irradiance.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
     history::SNIPPET,
     history::SURFACE_STOPS_SNIPPET,
     history::SURFACE_SEEN_SNIPPET,
     denoise::IRRADIANCE_SNIPPET,
     helio_frame_api::sampling::HASH_SNIPPET,
+    HALF_SNIPPET,
 ];
 
 /// `DenoiseParams` (irradiance.wgsl).

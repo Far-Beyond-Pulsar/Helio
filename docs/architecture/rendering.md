@@ -11433,6 +11433,10 @@ the light itself, which no guide (depth, normal, hit distance) shows.
 - *A lobe estimate is interpolated between traced pixels* by a tent of the
   block, as irradiance is, where it was the equal mean of 3x3 blocks. What a
   moved history is held to is still those 3x3 blocks' spread.
+- *The radiance history is stored without a rounding bias*, as irradiance's
+  is (`shaders/half_unbiased.wgsl`, now both shaders'). A half-float store
+  that truncates lost half a step a frame, which the running mean amplified:
+  a constant 1 read back 0.985 at 32 frames, traced reflections included.
 - *Not changed:* a radiance history still takes the short history's widened
   filter, which the running mean forgets; the radiance filter's hit-distance
   stop is relative to the pixel's own distance, so it is not symmetric.

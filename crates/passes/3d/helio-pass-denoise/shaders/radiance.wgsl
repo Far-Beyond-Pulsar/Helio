@@ -4,6 +4,8 @@
 //!use frame_surface
 //!use frame_bsdf
 //!use frame_denoise_irradiance
+//!use frame_hash
+//!use denoise_half
 // The denoiser's stages for a radiance signal (a specular lobe's sampled
 // directions; `helio_frame_api::denoise`, "Radiance"). Used for traced
 // reflections.
@@ -35,7 +37,8 @@
 // No weight depends on the radiance a sample carries.
 //
 // State: A Rgba16Float (radiance, history length; below 0: none), B
-// Rgba16Float (hit distance, 0, 0, 0).
+// Rgba16Float (hit distance, 0, 0, 0). A is stored without a rounding bias
+// (`half_unbiased`).
 
 struct DenoiseParams {
     inv_proj: mat4x4<f32>,
@@ -374,7 +377,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         radiance = mix(radiance, current, blend);
         hit_kept = select(current_hit, mix(previous.hit, current_hit, max(blend, 0.25)), had);
     }
-    textureStore(temp_a_out, p, vec4<f32>(radiance, select(-1.0, max(accumulated, 1.0), had || fresh)));
+    textureStore(temp_a_out, p, half4(vec4<f32>(radiance, select(-1.0, max(accumulated, 1.0), had || fresh)), p, 0u));
     textureStore(temp_b_out, p, vec4<f32>(min(hit_kept, MISS), 0.0, 0.0, 0.0));
 }
 
@@ -464,6 +467,6 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     // The pixel keeps its own length; one without light takes the mean.
     let samples = select(lengths / weights, a.w, a.w > 0.0);
-    textureStore(out_a, p, vec4<f32>(sum / weights, samples));
+    textureStore(out_a, p, half4(vec4<f32>(sum / weights, samples), p, 1u + iteration.x));
     textureStore(out_b, p, b);
 }

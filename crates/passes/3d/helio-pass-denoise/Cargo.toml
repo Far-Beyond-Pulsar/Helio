@@ -15,6 +15,7 @@ bytemuck = { workspace = true, features = ["derive"] }
 glam = { workspace = true }
 
 [dev-dependencies]
+wgpu = { workspace = true, features = ["noop"] }
 pollster = { workspace = true }
 # The frame's history, published in the tests as the spine does.
 helio-pass-history = { path = "../helio-pass-history" }
