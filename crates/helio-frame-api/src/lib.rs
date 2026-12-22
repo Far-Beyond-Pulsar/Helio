@@ -26,6 +26,8 @@
 //!   host as one view payload.
 //! - [`selection`]: the editor's selection rows and the mask the selected
 //!   geometry is drawn into, for the selection outline.
+//! - [`canvas`]: the canvas lit mask and light layers: what draws on a 2D
+//!   canvas tells its lighting what is unlit and on which layer.
 //! - [`view`]: the views a frame renders (its camera and the captures
 //!   features ask for) as a drawer sees them when it builds.
 //! - [`rays`]: the frame's TLAS and the buffers that follow it, published by
@@ -50,6 +52,7 @@
 //! Depends on `helio-core`, `helio-feature-api` and the scene join's
 //! building blocks (`helio-scene-join`, for [`collision`]'s placement).
 
+pub mod canvas;
 pub mod collision;
 pub mod color;
 pub mod denoise;
@@ -81,6 +84,9 @@ pub const FRAME_BUFFERS: &[&str] = &[
     lighting::ENVIRONMENT_PROBES,
     selection::OBJECT_SELECTED.name(),
     selection::OBJECT_REMOTE_SELECTED.name(),
+    canvas::MASK_USERS.name(),
+    canvas::LAYER_USERS[0].name(),
+    canvas::LAYER_USERS[1].name(),
 ];
 pub use phase::{
     phase_settings, Attachment, AttachmentFormat, FrameNode, Phase, PhaseList, PhaseViews, Slot,
