@@ -41,8 +41,8 @@
 //
 // - **Specular**: GGX (Walter et al. 2007) of widths `bsdf_alphas` (alpha =
 //   roughness^2, or `roughness_aniso_x/_y` along a tangent turned by
-//   `aniso_rotation` for `SURFACE_FLAG_ANISOTROPIC`), never below
-//   `BSDF_MIN_ALPHA`: `F D V cos_i` with `V = G2 / (4 n.wo n.wi)`, G2 Smith's
+//   `aniso_rotation` for `SURFACE_FLAG_ANISOTROPIC`), kept within
+//   `BSDF_MIN_ALPHA` and `BSDF_MAX_ALPHA`: `F D V cos_i` with `V = G2 / (4 n.wo n.wi)`, G2 Smith's
 //   height-correlated masking-shadowing (Heitz 2014), the same Smith Lambda
 //   the sampler's visible normals assume (`bsdf_smith_lambda`), so the
 //   evaluation, the density and a sample's weight describe one lobe.
@@ -96,6 +96,11 @@ const BSDF_PI: f32 = 3.14159265358979;
 // sampled (its visible normals one direction). A shaped light bounds a
 // highlight by its own size; this floor serves delta lights and the range.
 const BSDF_MIN_ALPHA: f32 = 0.002025;
+// The widest: a perceptual roughness of 1. The albedo fits hold up to it
+// (`helio-bsdf-fit`'s domain) and a packed surface stores no wider one
+// (`ray_surface.wgsl`), so an anisotropic width a material writes past it is
+// this: past it the compensation would add light (a quarter at 1.41).
+const BSDF_MAX_ALPHA: f32 = 1.0;
 
 // `bsdf_sample`'s lobes.
 const BSDF_LOBE_NONE: u32 = 0u;
@@ -164,12 +169,12 @@ fn bsdf_facing(s: SurfaceData, face: vec3<f32>, wo: vec3<f32>) -> SurfaceData {
 
 // The specular lobe's widths (along the tangent, along the bitangent): what
 // the evaluation, the density and `bsdf_sample` all use; also a ray cone's
-// spread for a specular bounce. At least `BSDF_MIN_ALPHA`.
+// spread for a specular bounce. From `BSDF_MIN_ALPHA` to `BSDF_MAX_ALPHA`.
 fn bsdf_alphas(s: SurfaceData) -> vec2<f32> {
     if (s.flags & SURFACE_FLAG_ANISOTROPIC) != 0u {
-        return max(vec2<f32>(s.roughness_aniso_x, s.roughness_aniso_y), vec2<f32>(BSDF_MIN_ALPHA));
+        return clamp(vec2<f32>(s.roughness_aniso_x, s.roughness_aniso_y), vec2<f32>(BSDF_MIN_ALPHA), vec2<f32>(BSDF_MAX_ALPHA));
     }
-    return vec2<f32>(max(s.roughness * s.roughness, BSDF_MIN_ALPHA));
+    return vec2<f32>(clamp(s.roughness * s.roughness, BSDF_MIN_ALPHA, BSDF_MAX_ALPHA));
 }
 
 fn bsdf_luminance(c: vec3<f32>) -> f32 {
