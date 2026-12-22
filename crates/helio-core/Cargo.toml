@@ -30,6 +30,8 @@ profiling = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The transient pool's tests run on wgpu's no-op device.
+wgpu = { workspace = true, features = ["noop"] }
 pollster = { workspace = true }
 helio-pass-hiz = { workspace = true }
 helio-frame-api = { path = "../helio-frame-api" }
