@@ -9,3 +9,8 @@
 <https://github.com/Far-Beyond-Pulsar/Nebula>. Its workspace `wgpu`
 dependency and source are maintained here for compatibility with the vendored
 wgpu release used by Helio.
+
+`pulsar-boundary/` is a copy of `crates/external/pulsar-boundary` of
+Pulsar-Native, which has no repository of its own. SceneDB and the profiler
+depend on it by path, so this workspace patches it in to resolve on its own.
+Change it in Pulsar-Native and copy it here (a test there compares them).
