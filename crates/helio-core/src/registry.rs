@@ -248,6 +248,14 @@ impl<'a> ResourceRegistry<'a> {
         }
     }
 
+    /// Drops `name`, its typed value and its binding: what a view graph must
+    /// not take from its requester ([`crate::view`]).
+    pub(crate) fn remove(&mut self, name: &str) {
+        self.slots.remove(name);
+        self.bindings.remove(name);
+        self.graph_bindings.remove(name);
+    }
+
     /// Publishes a GPU resource for the generic reflected-binding contract.
     pub fn write_binding(
         &mut self,

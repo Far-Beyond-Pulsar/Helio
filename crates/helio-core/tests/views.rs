@@ -16,12 +16,52 @@ use helio_core::{
 
 /// What the requester's graph published before its views ran.
 const PARENT_VALUE: ResourceKey<u32> = ResourceKey::new("views_test_parent_value");
+/// Published by a pass of the frame's work, and by a pass of the requester's
+/// own view.
+const FRAME_VALUE: ResourceKey<u32> = ResourceKey::new("views_test_frame_value");
+const VIEW_VALUE: ResourceKey<u32> = ResourceKey::new("views_test_view_value");
+
+/// Publishes `value` under `key`, declared in `writes`.
+struct Publishes {
+    key: ResourceKey<u32>,
+    writes: &'static [&'static str],
+    value: u32,
+}
+
+impl RenderPass for Publishes {
+    fn name(&self) -> &'static str {
+        "ViewPublisher"
+    }
+
+    fn writes(&self) -> &'static [&'static str] {
+        self.writes
+    }
+
+    fn render_pass_descriptor<'a>(
+        &'a self,
+        _target: &'a wgpu::TextureView,
+        _depth: &'a wgpu::TextureView,
+        _resources: &'a helio_core::ResourceRegistry<'a>,
+    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        None
+    }
+
+    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+        frame.write(self.key, self.value, "ViewPublisher");
+    }
+
+    fn execute(&mut self, _ctx: &mut PassContext) -> HelioResult<()> {
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Seen {
     built_for: ViewDescription,
     camera: GpuCameraUniforms,
     inherited: Option<u32>,
+    frame_value: Option<u32>,
+    view_value: Option<u32>,
 }
 
 type Log = Arc<Mutex<Vec<Seen>>>;
@@ -119,6 +159,8 @@ impl RenderPass for Probe {
             built_for: self.built_for,
             camera: *ctx.camera_data,
             inherited: ctx.registry.get(PARENT_VALUE),
+            frame_value: ctx.registry.get(FRAME_VALUE),
+            view_value: ctx.registry.get(VIEW_VALUE),
         });
         Ok(())
     }
@@ -207,6 +249,18 @@ fn captures_run_their_graphs_nest_and_stop_at_the_budget() {
             max_depth: 2,
             max_views: 8,
         });
+        graph.set_frame_work(true);
+        graph.add_pass(Box::new(Publishes {
+            key: FRAME_VALUE,
+            writes: &["views_test_frame_value"],
+            value: 7,
+        }));
+        graph.set_frame_work(false);
+        graph.add_pass(Box::new(Publishes {
+            key: VIEW_VALUE,
+            writes: &["views_test_view_value"],
+            value: 9,
+        }));
         graph.add_pass(Box::new(Requester {
             rendered: Arc::clone(&rendered),
             capture: target(&device),
@@ -239,6 +293,15 @@ fn captures_run_their_graphs_nest_and_stop_at_the_budget() {
                     view.inherited,
                     Some(42),
                     "a view reads its requester's resources"
+                );
+                assert_eq!(
+                    view.frame_value,
+                    Some(7),
+                    "the frame's work is every view's"
+                );
+                assert_eq!(
+                    view.view_value, None,
+                    "what the requester's own view wrote is not a capture's"
                 );
             }
             let at = |depth: u32| {

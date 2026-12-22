@@ -222,6 +222,14 @@ pub struct RenderGraph {
     pass_owners: HashMap<usize, &'static str>,
     /// The gate passes added now are put under.
     current_gate: Option<crate::graph::MemberGate>,
+    /// Whether the passes added now do the frame's work
+    /// ([`Self::set_frame_work`]).
+    frame_work: bool,
+    /// What the frame's passes write: every view reads it.
+    frame_written: std::collections::HashSet<&'static str>,
+    /// What only the passes of this graph's own view write, as scheduled: a
+    /// view graph it runs takes none of it.
+    view_local: Vec<String>,
     /// Per-frame membership answers, kept to avoid an allocation a frame.
     membership_scratch: Vec<bool>,
     /// The readers behind [`SceneContent`](crate::graph::SceneContent).
@@ -442,6 +450,9 @@ impl RenderGraph {
             member_gates: Vec::new(),
             pass_owners: HashMap::new(),
             current_gate: None,
+            frame_work: false,
+            frame_written: std::collections::HashSet::new(),
+            view_local: Vec::new(),
             membership_scratch: Vec::new(),
             scene_rows: Default::default(),
             pass_index_map: HashMap::new(),
@@ -728,6 +739,7 @@ impl RenderGraph {
         // Cached reflected groups may bind the textures just dropped.
         self.reflected_group_cache.clear();
         self.collect_declarations();
+        self.view_local = self.view_local_names();
         for rl in self.resources.values_mut() {
             rl.chain_local = self
                 .subpass_chains
@@ -751,6 +763,7 @@ impl RenderGraph {
         // Cached reflected groups may bind the textures just dropped.
         self.reflected_group_cache.clear();
         self.collect_declarations();
+        self.view_local = self.view_local_names();
         let (writes, reads, _) = self.chain_read_write_sets();
         self.parallel_layers = compute_parallel_layers(&writes, &reads);
         self.allocate_textures();
@@ -861,8 +874,37 @@ impl RenderGraph {
         Ok(())
     }
 
+    /// Marks the passes added from now on as doing the frame's work, once
+    /// whatever views it renders (the shadow maps, the object batches, the
+    /// atmosphere's tables), until turned off. What they write is the frame's,
+    /// and a view graph reads it from its requester. Everything any other
+    /// pass writes is of the requester's view (its screen, its history) and
+    /// is not inherited ([`crate::view`]).
+    pub fn set_frame_work(&mut self, frame_work: bool) {
+        self.frame_work = frame_work;
+    }
+
+    /// Declares `name` the frame's although a per-view pass publishes it (the
+    /// world's data a pass serves beside its view's work): view graphs read
+    /// it from their requester ([`Self::set_frame_work`]). Call before `lock`.
+    pub fn declare_frame_resource(&mut self, name: &'static str) {
+        self.frame_written.insert(name);
+    }
+
     pub fn add_pass(&mut self, pass: Box<dyn RenderPass>) {
         assert!(!self.locked, "RenderGraph: cannot add_pass() after lock()");
+        if self.frame_work {
+            let mut declared = crate::graph::ResourceBuilder::new();
+            pass.declare_resources(&mut declared);
+            self.frame_written.extend(pass.writes());
+            self.frame_written.extend(
+                declared
+                    .declarations()
+                    .iter()
+                    .filter(|d| d.access == crate::graph::ResourceAccess::Write)
+                    .map(|d| d.name),
+            );
+        }
         let type_id = pass.as_any().type_id();
         self.pass_index_map
             .entry(type_id)
@@ -2254,6 +2296,7 @@ impl RenderGraph {
                         builds: &mut self.view_builds,
                         blocking: self.blocking_view_builds,
                         source: self.view_source.as_ref(),
+                        view_local: &self.view_local,
                         frame: &self.view_frame,
                         stats: self.profiler.frame_stats().cloned(),
                         requester: pass.name(),
@@ -2881,6 +2924,25 @@ impl RenderGraph {
         self.last_bundle_chain_gen.clear();
     }
 
+    /// The names of this graph's own view: what its members write, graph
+    /// textures and their groups included, less what the frame's passes write
+    /// and what the graph's executor supplies.
+    fn view_local_names(&self) -> Vec<String> {
+        let written = self
+            .passes
+            .iter()
+            .flat_map(|pass| pass.writes().iter().copied());
+        let groups = self.resource_groups.iter().map(|(_, group, _)| *group);
+        written
+            .chain(groups)
+            .chain(self.resources.keys().map(String::as_str))
+            .filter(|name| {
+                !self.frame_written.contains(*name) && !self.external_inputs.contains(*name)
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Schedules the current members: their declared resources, chains,
     /// pipelines and textures. Sizes are the graph's current ones. `report`
     /// prints the schedule.
@@ -2890,6 +2952,7 @@ impl RenderGraph {
         // Cached reflected groups may bind the textures just dropped.
         self.reflected_group_cache.clear();
         self.collect_declarations();
+        self.view_local = self.view_local_names();
         let (writes, reads, _) = self.chain_read_write_sets();
         self.parallel_layers = compute_parallel_layers(&writes, &reads);
 
@@ -3460,6 +3523,8 @@ struct GraphViews<'g> {
     blocking: bool,
     recorded: RecordedStreams<'g>,
     source: Option<&'g Arc<dyn crate::ViewGraphSource>>,
+    /// What the requesting graph's view alone writes.
+    view_local: &'g [String],
     frame: &'g Arc<Mutex<crate::view::ViewFrame>>,
     stats: Option<crate::FrameStats>,
     requester: &'static str,
@@ -3661,6 +3726,9 @@ impl crate::view::ViewRunner for GraphViews<'_> {
             world_origin: parent.world_origin,
         };
         let mut registry = parent.registry.inherit();
+        for name in self.view_local {
+            registry.remove(name);
+        }
         for (name, view) in request.seeds {
             registry.route_named_texture(name, view, "View request");
         }
