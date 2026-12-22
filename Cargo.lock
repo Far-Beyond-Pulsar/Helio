@@ -287,20 +287,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
-name = "chrono"
-version = "0.4.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
-dependencies = [
- "iana-time-zone",
- "js-sys",
- "num-traits",
- "serde",
- "wasm-bindgen",
- "windows-link",
-]
-
-[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -412,15 +398,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8498c871161e1742aaa9d52551b2d6ebdd4c3d45a3be423e3728f33b955be550"
 dependencies = [
  "cfg-if",
-]
-
-[[package]]
-name = "crossbeam-channel"
-version = "0.5.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d85363c37faeca707aef026efa9f3b34d077bce547e48f770770625c6013679e"
-dependencies = [
- "crossbeam-utils",
 ]
 
 [[package]]
@@ -593,8 +570,8 @@ dependencies = [
  "helio-presets",
  "log",
  "pollster",
- "pulsar_scenedb",
  "scenedb-inspector-agent",
+ "scenedb_api",
  "wgpu",
  "winit",
 ]
@@ -764,7 +741,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c426daf70099baff33fac0ba85151c42424861c56828cef9ba02dacb78eb6b26"
 dependencies = [
  "bytemuck",
- "libm",
  "serde_core",
 ]
 
@@ -865,6 +841,7 @@ dependencies = [
  "helio-feature-api",
  "helio-frame-api",
  "helio-pass-debug-overlay",
+ "helio-pass-gtao",
  "helio-pass-postprocess",
  "helio-pass-status-screen",
  "helio-pass-tsr",
@@ -876,8 +853,8 @@ dependencies = [
  "openxr",
  "pollster",
  "pulsar_reflection",
- "pulsar_scenedb",
  "quark",
+ "scenedb_api",
  "thiserror 2.0.20",
  "web-time",
  "wgpu",
@@ -889,6 +866,17 @@ name = "helio-bsdf-fit"
 version = "0.1.0"
 
 [[package]]
+name = "helio-capture"
+version = "0.1.0"
+dependencies = [
+ "helio",
+ "helio-core",
+ "helio-pass-reference",
+ "image",
+ "wgpu",
+]
+
+[[package]]
 name = "helio-components"
 version = "0.1.0"
 dependencies = [
@@ -898,8 +886,8 @@ dependencies = [
  "helio-core",
  "log",
  "pulsar_reflection",
- "pulsar_scenedb",
  "pulsar_scenedb_derive",
+ "scenedb_api",
  "serde_json",
  "wgpu",
 ]
@@ -920,6 +908,7 @@ dependencies = [
  "glam",
  "helio-frame-api",
  "helio-pass-hiz",
+ "helio-pass-light-tree",
  "helio-pass-perf-overlay",
  "helio-pass-postprocess",
  "helio-scene-derivations",
@@ -929,8 +918,8 @@ dependencies = [
  "naga",
  "notify",
  "pollster",
- "profiling 0.1.0",
- "pulsar_scenedb",
+ "profiling_api",
+ "scenedb_api",
  "smallvec",
  "thiserror 2.0.20",
  "wgpu",
@@ -1009,6 +998,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "helio-pass-editor-markers"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "helio-core",
+ "helio-feature-api",
+ "helio-frame-api",
+ "helio-pass-debug-overlay",
+ "naga",
+ "wgpu",
+]
+
+[[package]]
 name = "helio-pass-fxaa"
 version = "0.1.0"
 dependencies = [
@@ -1017,6 +1019,21 @@ dependencies = [
  "helio-feature-api",
  "helio-frame-api",
  "pollster",
+ "wgpu",
+]
+
+[[package]]
+name = "helio-pass-gtao"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "helio-core",
+ "helio-feature-api",
+ "helio-frame-api",
+ "helio-settings",
+ "log",
+ "naga",
  "wgpu",
 ]
 
@@ -1041,6 +1058,19 @@ dependencies = [
  "helio-core",
  "helio-frame-api",
  "log",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
+name = "helio-pass-light-tree"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "helio-core",
+ "helio-feature-api",
+ "helio-frame-api",
  "pollster",
  "wgpu",
 ]
@@ -1077,7 +1107,7 @@ dependencies = [
  "helio-frame-api",
  "pollster",
  "pulsar_reflection",
- "pulsar_scenedb",
+ "scenedb_api",
  "wgpu",
 ]
 
@@ -1090,6 +1120,7 @@ dependencies = [
  "helio-core",
  "helio-feature-api",
  "helio-frame-api",
+ "helio-pass-light-tree",
  "helio-settings",
  "log",
  "pollster",
@@ -1168,8 +1199,11 @@ dependencies = [
  "helio-pass-buffer-view",
  "helio-pass-debug-overlay",
  "helio-pass-denoise",
+ "helio-pass-editor-markers",
  "helio-pass-fxaa",
+ "helio-pass-gtao",
  "helio-pass-hiz",
+ "helio-pass-light-tree",
  "helio-pass-perf-overlay",
  "helio-pass-planar-reflection",
  "helio-pass-postprocess",
@@ -1181,8 +1215,8 @@ dependencies = [
  "image",
  "log",
  "pollster",
- "profiling 0.1.0",
- "pulsar_scenedb",
+ "profiling_api",
+ "scenedb_api",
  "serde_json",
  "wgpu",
 ]
@@ -1252,7 +1286,7 @@ dependencies = [
  "js-sys",
  "log",
  "pollster",
- "pulsar_scenedb",
+ "scenedb_api",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -1279,30 +1313,6 @@ name = "hermit-abi"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
-
-[[package]]
-name = "iana-time-zone"
-version = "0.1.65"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e31bc9ad994ba00e440a8aa5c9ef0ec67d5cb5e5cb0cc7f8b744a35b389cc470"
-dependencies = [
- "android_system_properties",
- "core-foundation-sys",
- "iana-time-zone-haiku",
- "js-sys",
- "log",
- "wasm-bindgen",
- "windows-core",
-]
-
-[[package]]
-name = "iana-time-zone-haiku"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
-dependencies = [
- "cc",
-]
 
 [[package]]
 name = "image"
@@ -2311,30 +2321,33 @@ dependencies = [
 
 [[package]]
 name = "profiling"
-version = "0.1.0"
-source = "git+https://github.com//Far-Beyond-Pulsar/Pulsar-Profiling?rev=71f94766f0899ddbe2d5121c6de653fde432a692#71f94766f0899ddbe2d5121c6de653fde432a692"
-dependencies = [
- "chrono",
- "crossbeam-channel",
- "crossbeam-queue",
- "libc",
- "memmap2",
- "once_cell",
- "parking_lot",
- "rusqlite",
- "serde",
-]
-
-[[package]]
-name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
+name = "profiling_api"
+version = "0.1.1"
+source = "git+https://github.com//Far-Beyond-Pulsar/Pulsar-Profiling?rev=23634aa2fbb7db91f4e81e12ac4878c462144cea#23634aa2fbb7db91f4e81e12ac4878c462144cea"
+dependencies = [
+ "crossbeam-queue",
+ "memmap2",
+ "pulsar_boundary",
+ "rusqlite",
+ "serde",
+]
+
+[[package]]
+name = "pulsar_boundary"
+version = "0.1.0"
+dependencies = [
+ "libloading 0.8.9",
+]
+
+[[package]]
 name = "pulsar_reflection"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection?rev=25c37a3f54cda2bed8b4a15402b288305d5ba2ca#25c37a3f54cda2bed8b4a15402b288305d5ba2ca"
+source = "git+https://github.com//Far-Beyond-Pulsar/Pulsar-Reflection?rev=27637b1eef0b50703af81ad0da3228f9e477f57b#27637b1eef0b50703af81ad0da3228f9e477f57b"
 dependencies = [
  "dashmap",
  "glam",
@@ -2350,7 +2363,7 @@ dependencies = [
 [[package]]
 name = "pulsar_reflection_codegen"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection?rev=25c37a3f54cda2bed8b4a15402b288305d5ba2ca#25c37a3f54cda2bed8b4a15402b288305d5ba2ca"
+source = "git+https://github.com//Far-Beyond-Pulsar/Pulsar-Reflection?rev=27637b1eef0b50703af81ad0da3228f9e477f57b#27637b1eef0b50703af81ad0da3228f9e477f57b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2360,7 +2373,7 @@ dependencies = [
 [[package]]
 name = "pulsar_reflection_derive"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection?rev=25c37a3f54cda2bed8b4a15402b288305d5ba2ca#25c37a3f54cda2bed8b4a15402b288305d5ba2ca"
+source = "git+https://github.com//Far-Beyond-Pulsar/Pulsar-Reflection?rev=27637b1eef0b50703af81ad0da3228f9e477f57b#27637b1eef0b50703af81ad0da3228f9e477f57b"
 dependencies = [
  "owo-colors",
  "proc-macro2",
@@ -2370,25 +2383,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "pulsar_scenedb"
-version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=08182a0ec777077c6b97b89c0629fa3eccd7e263#08182a0ec777077c6b97b89c0629fa3eccd7e263"
-dependencies = [
- "ahash",
- "profiling 0.1.0",
- "pulsar_reflection",
- "pulsar_scenedb_derive",
- "serde",
- "serde_json",
- "socket2",
- "tracing",
- "wgpu",
-]
-
-[[package]]
 name = "pulsar_scenedb_derive"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=08182a0ec777077c6b97b89c0629fa3eccd7e263#08182a0ec777077c6b97b89c0629fa3eccd7e263"
+source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=e58f783b0498f5fea09a6b330079d7c58f599f2f#e58f783b0498f5fea09a6b330079d7c58f599f2f"
 dependencies = [
  "proc-macro2",
  "pulsar_reflection_codegen",
@@ -2533,6 +2530,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "reflection_dylib"
+version = "0.1.1"
+source = "git+https://github.com//Far-Beyond-Pulsar/Pulsar-Reflection?rev=27637b1eef0b50703af81ad0da3228f9e477f57b#27637b1eef0b50703af81ad0da3228f9e477f57b"
+dependencies = [
+ "profiling_api",
+ "pulsar_reflection",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2644,9 +2650,26 @@ dependencies = [
  "env_logger",
  "log",
  "pulsar_reflection",
- "pulsar_scenedb",
+ "scenedb_api",
  "serde_json",
  "shared_memory",
+ "wgpu",
+]
+
+[[package]]
+name = "scenedb_api"
+version = "0.1.0"
+source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=e58f783b0498f5fea09a6b330079d7c58f599f2f#e58f783b0498f5fea09a6b330079d7c58f599f2f"
+dependencies = [
+ "ahash",
+ "inventory",
+ "profiling_api",
+ "pulsar_boundary",
+ "pulsar_reflection",
+ "pulsar_scenedb_derive",
+ "reflection_dylib",
+ "serde",
+ "serde_json",
  "wgpu",
 ]
 
@@ -2805,16 +2828,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "socket2"
-version = "0.5.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
-dependencies = [
- "libc",
- "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3238,7 +3251,7 @@ dependencies = [
  "naga",
  "parking_lot",
  "portable-atomic",
- "profiling 1.0.18",
+ "profiling",
  "raw-window-handle",
  "smallvec",
  "static_assertions",
@@ -3270,7 +3283,7 @@ dependencies = [
  "once_cell",
  "parking_lot",
  "portable-atomic",
- "profiling 1.0.18",
+ "profiling",
  "raw-window-handle",
  "rustc-hash",
  "smallvec",
@@ -3345,7 +3358,7 @@ dependencies = [
  "parking_lot",
  "portable-atomic",
  "portable-atomic-util",
- "profiling 1.0.18",
+ "profiling",
  "range-alloc",
  "raw-window-handle",
  "raw-window-metal",
