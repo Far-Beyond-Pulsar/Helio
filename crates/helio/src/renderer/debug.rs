@@ -47,7 +47,10 @@ pub struct DebugDrawState {
     /// (e.g. `"splines"` from SceneDB spline components). Drawn with the
     /// volume bounds, so they sit in the scene and follow the camera.
     pub editor_line_layers: std::collections::BTreeMap<String, Vec<WorldVertex>>,
-    /// Bumped whenever any of `editor_line_layers` changes.
+    /// Named sets of world-space editor triangles, as the lines: surfaces an
+    /// editor shows on the scene, blended over it by their colour's alpha.
+    pub editor_triangle_layers: std::collections::BTreeMap<String, Vec<WorldVertex>>,
+    /// Bumped whenever any of the editor's layers changes.
     pub editor_layers_generation: u64,
     /// Color-blind mode for axis/gizmo colors:
     /// 0=None, 1=Protanopia, 2=Deuteranopia, 3=Tritanopia, 4=Achromatopsia
@@ -431,6 +434,7 @@ impl Default for DebugDrawState {
             editor_volume_lines: Vec::new(),
             editor_volume_generation: 0,
             editor_line_layers: std::collections::BTreeMap::new(),
+            editor_triangle_layers: std::collections::BTreeMap::new(),
             editor_layers_generation: 0,
             color_blind_mode: 0,
         }
@@ -1220,7 +1224,15 @@ impl RenderPass for DebugDrawPass {
                 }
                 self.editor_last_volume_gen = Some((volume_gen, layers_gen));
             }
+            let tris = (rebuilt || self.editor_origin != Some(origin)).then(|| -> Vec<DebugVertex> {
+                let layers = state.editor_triangle_layers.values();
+                layers.flatten().map(|v| v.in_frame(origin)).collect()
+            });
             drop(state);
+            if let Some(tris) = tris.filter(|tris| !tris.is_empty() || self.cached_tri_gen != 0) {
+                self.cached_tri_gen = u64::from(!tris.is_empty());
+                self.pass.update_tris(ctx.device, ctx.queue, &tris);
+            }
             if rebuilt || self.editor_origin != Some(origin) || self.cached_line_gen == u64::MAX {
                 let lines: Vec<DebugVertex> = self
                     .editor_volume_cache
@@ -1233,11 +1245,6 @@ impl RenderPass for DebugDrawPass {
                 if self.cached_line_gen == u64::MAX {
                     self.cached_line_gen = 1;
                 }
-            }
-
-            if self.cached_tri_gen != 0 {
-                self.pass.update_tris(ctx.device, ctx.queue, &[]);
-                self.cached_tri_gen = 0;
             }
             return Ok(());
         }
@@ -1296,6 +1303,35 @@ struct InfiniteGridUniform {
     origin: [f32; 4],
     /// x, z: frame-local position of the world x = 0 and z = 0 axes.
     axes: [f32; 4],
+}
+
+/// Put `vertices`, `corners` to a shape, in place of `layer`; an empty set
+/// removes it. What does not fit beside the other layers is left out.
+/// Returns whether anything changed.
+fn set_layer(
+    layers: &mut std::collections::BTreeMap<String, Vec<WorldVertex>>,
+    layer: &str,
+    mut vertices: Vec<WorldVertex>,
+    corners: usize,
+) -> bool {
+    if vertices.is_empty() {
+        return layers.remove(layer).is_some();
+    }
+    if !layers.contains_key(layer) && layers.len() >= MAX_EDITOR_LINE_LAYERS {
+        return false;
+    }
+    let others: usize = layers
+        .iter()
+        .filter(|(name, _)| name.as_str() != layer)
+        .map(|(_, vertices)| vertices.len())
+        .sum();
+    let available = MAX_EDITOR_LAYER_VERTS.saturating_sub(others);
+    vertices.truncate(available - available % corners);
+    if layers.get(layer) == Some(&vertices) {
+        return false;
+    }
+    layers.insert(layer.to_string(), vertices);
+    true
 }
 
 impl Renderer {
@@ -1357,35 +1393,20 @@ impl Renderer {
     /// pairs). An empty set removes the layer. Consumed by `DebugDrawPass`
     /// in editor mode only, and re-uploaded only when a layer changes.
     pub fn debug_set_editor_lines(&mut self, layer: &str, lines: Vec<WorldVertex>) {
-        let Ok(mut state) = self.debug_state.lock() else {
-            return;
-        };
-        let mut lines = lines;
-        if !lines.is_empty() {
-            if !state.editor_line_layers.contains_key(layer)
-                && state.editor_line_layers.len() >= MAX_EDITOR_LINE_LAYERS
-            {
-                return;
+        if let Ok(mut state) = self.debug_state.lock() {
+            if set_layer(&mut state.editor_line_layers, layer, lines, 2) {
+                state.editor_layers_generation = state.editor_layers_generation.wrapping_add(1);
             }
-            let other_vertices: usize = state
-                .editor_line_layers
-                .iter()
-                .filter(|(name, _)| name.as_str() != layer)
-                .map(|(_, vertices)| vertices.len())
-                .sum();
-            let available = MAX_EDITOR_LAYER_VERTS.saturating_sub(other_vertices);
-            lines.truncate(available - available % 2);
         }
-        let changed = if lines.is_empty() {
-            state.editor_line_layers.remove(layer).is_some()
-        } else if state.editor_line_layers.get(layer) != Some(&lines) {
-            state.editor_line_layers.insert(layer.to_string(), lines);
-            true
-        } else {
-            false
-        };
-        if changed {
-            state.editor_layers_generation = state.editor_layers_generation.wrapping_add(1);
+    }
+
+    /// The same for triangles (three vertices each), blended over the lines
+    /// and hidden by what stands in front of them.
+    pub fn debug_set_editor_triangles(&mut self, layer: &str, triangles: Vec<WorldVertex>) {
+        if let Ok(mut state) = self.debug_state.lock() {
+            if set_layer(&mut state.editor_triangle_layers, layer, triangles, 3) {
+                state.editor_layers_generation = state.editor_layers_generation.wrapping_add(1);
+            }
         }
     }
 
@@ -1539,5 +1560,22 @@ impl Renderer {
         color: [f32; 4],
     ) {
         self.debug_batch(|b| b.frustum(origin, forward, up, fov_y, aspect, near, far, color));
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+
+    #[test]
+    fn a_layer_keeps_whole_shapes_and_shares_the_room() {
+        let some = |n: usize| vec![WorldVertex::new(glam::DVec3::ZERO, [1.0; 4]); n];
+        let mut layers = std::collections::BTreeMap::new();
+        assert!(set_layer(&mut layers, "a", some(MAX_EDITOR_LAYER_VERTS - 5), 1));
+        assert!(set_layer(&mut layers, "b", some(9), 3));
+        assert_eq!(layers["b"].len(), 3, "one whole triangle fits in the five left");
+        assert!(!set_layer(&mut layers, "b", some(9), 3), "nothing changed");
+        assert!(set_layer(&mut layers, "a", Vec::new(), 1));
+        assert!(!layers.contains_key("a"));
     }
 }
