@@ -102,6 +102,12 @@ impl FrameDesc {
             [self.width, self.height],
         )
     }
+
+    /// The share of the display's resolution passes render at: what a size in
+    /// display pixels is multiplied by.
+    pub fn render_scale(&self) -> f32 {
+        self.internal_height as f32 / self.height.max(1) as f32
+    }
 }
 
 /// What a node build gets from whoever builds the graph, plus a place for
@@ -163,9 +169,11 @@ impl<'e> BuildEnv<'e> {
         self
     }
 
-    /// Supplies every feature's settings (a renderer config carries them).
+    /// Supplies every feature's settings (a renderer config carries them), the
+    /// ones with sizes on screen as this frame's resolution has them
+    /// ([`crate::FeatureSettings::insert_scaled`]).
     pub fn with_feature_settings(mut self, settings: &crate::FeatureSettings) -> Self {
-        self.settings.extend(settings.entries());
+        self.settings.extend(settings.at_scale(self.frame.render_scale()));
         self
     }
 

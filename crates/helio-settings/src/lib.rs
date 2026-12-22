@@ -13,6 +13,13 @@
 
 use std::borrow::Cow;
 
+mod host;
+mod upgrade;
+pub mod upscale;
+
+pub use host::{Fixed, Follows, HostValues, Place, CUSTOM};
+pub use upgrade::{pinned, upgrade, Stored, Upgrade, Was, WasUnit};
+
 /// A setting's value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -89,6 +96,31 @@ pub enum Applies {
     /// When the renderer's graph is rebuilt (its passes and their GPU
     /// allocations depend on it).
     Rebuild,
+    /// At once in part; the renderer rebuilds its graph itself for the rest
+    /// (the resolution frames render at: what the graph sized by it follows).
+    LiveThenRebuild,
+    /// When the application starts again.
+    Restart,
+}
+
+/// What a number counts, where its label alone would leave that open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    /// Pixels of the output, whatever resolution frames render at. The graph's
+    /// builder converts them (`helio_feature_api::FeatureSettings::insert_scaled`),
+    /// so no reader sees them.
+    DisplayPixels,
+    Metres,
+}
+
+impl Unit {
+    /// The unit in words, for a host's UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Unit::DisplayPixels => "display pixels",
+            Unit::Metres => "metres",
+        }
+    }
 }
 
 /// One setting.
@@ -102,6 +134,16 @@ pub struct Setting {
     pub kind: Kind,
     pub default: Value,
     pub applies: Applies,
+    /// Few people need it: a host shows it apart from the others.
+    pub advanced: bool,
+    pub unit: Option<Unit>,
+    /// It does something only while a setting of the same group has one of
+    /// these values (joined by `|`).
+    pub enabled_when: Option<(&'static str, &'static str)>,
+    /// The choice that gives it its value ([`HostValues`]).
+    pub follows: Option<Follows>,
+    /// The key it replaced ([`upgrade`]).
+    pub was: Option<Was>,
 }
 
 /// Settings one owner reads. Its [`Group::key`] is its identity: a group
@@ -222,6 +264,10 @@ impl PartialEq for Resolved {
 }
 
 impl Resolved {
+    pub(crate) fn new(group: &'static Group, values: Vec<Value>) -> Self {
+        Self { group, values }
+    }
+
     pub fn group(&self) -> &'static Group {
         self.group
     }
@@ -290,11 +336,14 @@ impl Resolved {
     }
 }
 
-pub const fn toggle(
+/// A setting of `kind` that rebuilds the renderer; the functions below give it
+/// the rest.
+const fn setting(
     key: &'static str,
     label: &'static str,
     page: &'static str,
-    default: bool,
+    kind: Kind,
+    default: Value,
     description: &'static str,
 ) -> Setting {
     Setting {
@@ -302,10 +351,36 @@ pub const fn toggle(
         label,
         description,
         page,
-        kind: Kind::Toggle,
-        default: Value::Bool(default),
+        kind,
+        default,
         applies: Applies::Rebuild,
+        advanced: false,
+        unit: None,
+        enabled_when: None,
+        follows: None,
+        was: None,
     }
+}
+
+pub const fn toggle(
+    key: &'static str,
+    label: &'static str,
+    page: &'static str,
+    default: bool,
+    description: &'static str,
+) -> Setting {
+    setting(key, label, page, Kind::Toggle, Value::Bool(default), description)
+}
+
+/// A linear RGBA colour.
+pub const fn color(
+    key: &'static str,
+    label: &'static str,
+    page: &'static str,
+    default: [f32; 4],
+    description: &'static str,
+) -> Setting {
+    setting(key, label, page, Kind::Color, Value::Color(default), description)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -317,15 +392,7 @@ pub const fn number(
     default: f64,
     description: &'static str,
 ) -> Setting {
-    Setting {
-        key,
-        label,
-        description,
-        page,
-        kind: Kind::Number { min, max, step },
-        default: Value::Number(default),
-        applies: Applies::Rebuild,
-    }
+    setting(key, label, page, Kind::Number { min, max, step }, Value::Number(default), description)
 }
 
 pub const fn integer(
@@ -336,15 +403,7 @@ pub const fn integer(
     default: i64,
     description: &'static str,
 ) -> Setting {
-    Setting {
-        key,
-        label,
-        description,
-        page,
-        kind: Kind::Integer { min, max },
-        default: Value::Number(default as f64),
-        applies: Applies::Rebuild,
-    }
+    setting(key, label, page, Kind::Integer { min, max }, Value::Number(default as f64), description)
 }
 
 pub const fn pick(
@@ -355,15 +414,7 @@ pub const fn pick(
     default: &'static str,
     description: &'static str,
 ) -> Setting {
-    Setting {
-        key,
-        label,
-        description,
-        page,
-        kind: Kind::Choice(options),
-        default: Value::Text(Cow::Borrowed(default)),
-        applies: Applies::Rebuild,
-    }
+    setting(key, label, page, Kind::Choice(options), Value::Text(Cow::Borrowed(default)), description)
 }
 
 pub const fn live(mut setting: Setting) -> Setting {
@@ -371,72 +422,126 @@ pub const fn live(mut setting: Setting) -> Setting {
     setting
 }
 
+pub const fn live_then_rebuild(mut setting: Setting) -> Setting {
+    setting.applies = Applies::LiveThenRebuild;
+    setting
+}
+
+pub const fn after_restart(mut setting: Setting) -> Setting {
+    setting.applies = Applies::Restart;
+    setting
+}
+
+/// Shown apart from the settings most people need.
+pub const fn advanced(mut setting: Setting) -> Setting {
+    setting.advanced = true;
+    setting
+}
+
+/// A size on the display ([`Unit::DisplayPixels`]).
+pub const fn display_pixels(mut setting: Setting) -> Setting {
+    setting.unit = Some(Unit::DisplayPixels);
+    setting
+}
+
+pub const fn metres(mut setting: Setting) -> Setting {
+    setting.unit = Some(Unit::Metres);
+    setting
+}
+
+/// Does something only while the group's `key` is one of `values` (joined by `|`).
+pub const fn only_when(key: &'static str, values: &'static str, mut setting: Setting) -> Setting {
+    setting.enabled_when = Some((key, values));
+    setting
+}
+
+/// Takes its value from the choice `follows` names.
+pub const fn following(follows: Follows, mut setting: Setting) -> Setting {
+    setting.follows = Some(follows);
+    setting
+}
+
+/// Replaces `key`, which older projects store in `unit`.
+pub const fn replaces(key: &'static str, unit: WasUnit, mut setting: Setting) -> Setting {
+    setting.was = Some(Was { key, unit });
+    setting
+}
+
+/// The choices of `tsr_quality` under which the upscaler runs (`auto`: it may).
+const UPSCALING: &str = "auto|performance|balanced|quality|native";
+
 /// The renderer: its graph (`helio::RendererConfig`) and its quality.
 pub static RENDERER: Group = Group {
     key: "rendering",
     title: "Rendering",
     description: "Renderer quality, effects and budgets",
     settings: &[
-        live(pick(
+        live_then_rebuild(pick(
             "tsr_quality",
-            "Temporal Super Resolution",
+            "Upscaling",
             "Quality",
             &[
                 choice("auto", "Automatic"),
                 choice("off", "Off"),
-                choice("performance", "Performance"),
-                choice("balanced", "Balanced"),
-                choice("quality", "Quality"),
-                choice("native", "Native"),
+                choice("performance", "Performance (50 %)"),
+                choice("balanced", "Balanced (67 %)"),
+                choice("quality", "Quality (75 %)"),
+                choice("native", "Native (100 %)"),
             ],
             "auto",
-            "Temporal upscaling preset; its preset sets the render scale. Automatic: the scene's \
-             (a voxel world's by resolution), off when it has none",
+            "Draw each frame smaller than the display and rebuild the full picture from the last \
+             frames. A lower percentage is much faster, and softer while things move. Native draws \
+             every pixel and only smooths edges. Off uses Render Scale instead; Automatic lets the \
+             level decide and is off where it does not. Sizes given in display pixels stay the same \
+             on screen at every choice",
         )),
-        live(number(
+        only_when("tsr_quality", "auto|off", live_then_rebuild(number(
             "render_scale",
             "Render Scale",
             "Quality",
             (0.25, 1.0, 0.05),
             0.75,
-            "Internal resolution while temporal super resolution is off",
-        )),
-        live(number(
+            "The share of the display's width and height drawn while Upscaling is off, stretched to \
+             fit. 0.75 draws about half the pixels; lower is faster and blurrier. Unused while \
+             Upscaling is on",
+        ))),
+        advanced(only_when("tsr_quality", UPSCALING, live(number(
             "upscale_texture_sharpening",
             "Texture Sharpening",
             "Upscaling",
             (0.0, 2.0, 0.05),
             1.0,
-            "Read material and impostor textures sharper to suit a lower render scale, for the \
-             temporal upscaler to resolve. 0 off, 1 the detail the output resolution would read",
-        )),
-        live(number(
+            "How much finer textures are read when frames are drawn small. 1 keeps the detail the \
+             display's resolution would show, 0 reads them as blurry as the small frame. Above 1 is \
+             sharper still and can shimmer while moving. Costs a little texture memory traffic",
+        )))),
+        advanced(only_when("tsr_quality", UPSCALING, live(number(
             "upscale_history_frames",
             "History Length (Still)",
             "Upscaling",
             (8.0, 128.0, 1.0),
             64.0,
-            "Frames the upscaler accumulates where nothing moves, at native resolution. Longer is \
-             smoother and more detailed; shorter reacts faster",
-        )),
-        live(number(
+            "How many frames build up the picture where nothing moves. More is smoother and more \
+             detailed; fewer reacts sooner to a changed light. No cost either way",
+        )))),
+        advanced(only_when("tsr_quality", UPSCALING, live(number(
             "upscale_moving_history_frames",
             "History Length (Moving)",
             "Upscaling",
             (1.0, 32.0, 1.0),
             4.0,
-            "Frames kept at a pixel of motion per frame and beyond. Longer keeps detail in motion \
-             at the risk of trails",
-        )),
-        live(number(
+            "How many frames build up the picture where things move. More keeps detail in motion and \
+             can leave trails behind it; fewer is cleaner and noisier. No cost either way",
+        )))),
+        advanced(only_when("tsr_quality", UPSCALING, live(number(
             "upscale_filter_width",
             "Reconstruction Filter Width",
             "Upscaling",
             (0.25, 0.8, 0.01),
             0.4,
-            "Width in output pixels of the filter samples accumulate through: narrower is sharper, \
-             wider is smoother with less aliasing",
-        )),
+            "How wide, in display pixels, each drawn sample is spread over the picture. Narrower is \
+             sharper and shows more jagged edges, wider is softer. No cost either way",
+        )))),
         live(number(
             "camera_fov_y_degrees",
             "Viewport Field of View",
@@ -510,15 +615,13 @@ pub static RENDERER: Group = Group {
             16,
             "The most captures a frame renders, all depths together; each renders the scene              again",
         ),
-        Setting {
-            key: "background_color",
-            label: "Background Color",
-            description: "Colour behind the scene where no sky is drawn",
-            page: "Output",
-            kind: Kind::Color,
-            default: Value::Color([0.0, 0.0, 0.0, 1.0]),
-            applies: Applies::Rebuild,
-        },
+        color(
+            "background_color",
+            "Background Color",
+            "Output",
+            [0.0, 0.0, 0.0, 1.0],
+            "Colour behind the scene where no sky is drawn",
+        ),
         pick(
             "perf_overlay",
             "Performance Overlay",
@@ -640,33 +743,9 @@ mod tests {
             title: "",
             description: "",
             settings: &[
-                Setting {
-                    key: "on",
-                    label: "",
-                    description: "",
-                    page: "",
-                    kind: Kind::Toggle,
-                    default: Value::Bool(true),
-                    applies: Applies::Live,
-                },
-                Setting {
-                    key: "count",
-                    label: "",
-                    description: "",
-                    page: "",
-                    kind: Kind::Integer { min: 0, max: 100 },
-                    default: Value::Number(4.0),
-                    applies: Applies::Live,
-                },
-                Setting {
-                    key: "mode",
-                    label: "",
-                    description: "",
-                    page: "",
-                    kind: Kind::Choice(&[choice("a", "A"), choice("b", "B")]),
-                    default: Value::Text(Cow::Borrowed("a")),
-                    applies: Applies::Live,
-                },
+                live(toggle("on", "", "", true, "")),
+                live(integer("count", "", "", (0, 100), 4, "")),
+                live(pick("mode", "", "", &[choice("a", "A"), choice("b", "B")], "a", "")),
             ],
         };
         let chosen = GROUP.choices(|key| match key {

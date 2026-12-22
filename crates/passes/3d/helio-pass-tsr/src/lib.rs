@@ -120,10 +120,10 @@ impl TsrQuality {
     /// Recommended `render_scale` (internal / display) for this preset.
     pub fn render_scale(self) -> f32 {
         match self {
-            Self::Performance => 0.50,
-            Self::Balanced => 0.67,
-            Self::Quality => 0.75,
-            Self::Native => 1.00,
+            Self::Performance => helio_settings::upscale::PERFORMANCE,
+            Self::Balanced => helio_settings::upscale::BALANCED,
+            Self::Quality => helio_settings::upscale::QUALITY,
+            Self::Native => helio_settings::upscale::NATIVE,
         }
     }
 }
