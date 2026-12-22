@@ -4,6 +4,7 @@
 //!use frame_surface_seen
 //!use frame_denoise_irradiance
 //!use frame_hash
+//!use denoise_half
 // The denoiser's stages for an irradiance signal (lib.rs documents them and
 // where each constant comes from). Light is spread where the information is,
 // per traced sample; only what needs a pixel's own geometry runs per pixel:
@@ -27,11 +28,14 @@
 // 4. `reconstruct` (a pixel): the filtered records of the pixel's nearest
 //    2x2 blocks (tent times geometry, at the pixel's own normal), combined
 //    with the pixel's own temporal result by the samples each rests on. Its
-//    result is the signal's output and the history the next frame reads:
-//    the spatial stage is recurrent (its work accumulates over frames, as
-//    ReBLUR's post-blur history does). It reports the samples' worth behind
-//    each estimate (`denoise_irradiance_samples`), what a reader leans its
-//    own prior on where that is short of DENOISE_SETTLED_SAMPLES.
+//    result is the signal's output. The history the next frame reads is the
+//    temporal result: geometry does not show an edge of the light (a lamp's
+//    range, a shadow's), and a filter fed back carries light past one by its
+//    footprint every frame. Where the light has none
+//    (`Signal::filtered_history`) it is the output, and the filter's work
+//    accumulates. The output reports the samples' worth behind each estimate
+//    (`denoise_irradiance_samples`), what a reader leans its own prior on
+//    where that is short of DENOISE_SETTLED_SAMPLES.
 //
 // The mean is kept: no weight that decides how much a sample counts depends
 // on the light it carries (only on geometry, a hit distance pooled over
@@ -41,8 +45,8 @@
 //
 // Values are the linear irradiance a + b . n (`denoise_irradiance_linear`),
 // its chroma as ratios to luminance, 1 / hit distance; a pixel's state also
-// its history's length (f32: a running count). Layouts (the history's two
-// first are the outputs):
+// its history's length (f32: a running count). Layouts (A and B: the
+// temporal result's, the records' and the outputs'):
 //   A Rgba16Float (a, Co / Y, Cg / Y, the samples' worth behind the
 //                 estimate; -1: no light yet)
 //   B Rgba16Float (b, 1 / hit distance)
@@ -122,8 +126,8 @@ override DENOISE_VISIBILITY: bool = false;
 @group(1) @binding(23) var own_m: texture_2d<f32>;
 @group(1) @binding(24) var rec_a: texture_2d<f32>;
 @group(1) @binding(25) var rec_b: texture_2d<f32>;
-@group(1) @binding(26) var hist_a_out: texture_storage_2d<rgba16float, write>;
-@group(1) @binding(27) var hist_b_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(26) var out_a_final: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(27) var out_b_final: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(28) var rec_n: texture_2d<f32>;
 
 // An irradiance record is valid over a radius of its harmonic mean hit
@@ -247,39 +251,6 @@ fn inverse_hit(hit: f32) -> f32 {
 fn finite4(v: vec4<f32>) -> vec4<f32> {
     let exponent = bitcast<vec4<u32>>(v) & vec4<u32>(0x7f800000u);
     return select(v, vec4<f32>(0.0), exponent == vec4<u32>(0x7f800000u));
-}
-
-// `v` as a half float, rounded up with probability `u` of its distance from
-// the half below: the stored value's mean is `v` whatever rounding the
-// hardware's conversion uses (it receives a value a half holds exactly).
-// What the next frame reads back is blended by 1 / length: a conversion that
-// truncates (several GPUs' storage writes) loses half a step a frame, which
-// the running mean amplifies by its length (1% at 32 frames).
-fn half_unbiased(v: f32, u: f32) -> f32 {
-    let a = min(abs(v), 65504.0);
-    var lo: f32;
-    var hi: f32;
-    if a < 6.103515625e-5 {
-        // Subnormal halves: steps of 2^-24.
-        lo = floor(a * 16777216.0) / 16777216.0;
-        hi = lo + 1.0 / 16777216.0;
-    } else {
-        let bits = bitcast<u32>(a) & 0xffffe000u;
-        lo = bitcast<f32>(bits);
-        hi = bitcast<f32>(bits + 0x2000u);
-    }
-    let r = select(lo, hi, u * (hi - lo) < a - lo);
-    return select(r, -r, v < 0.0);
-}
-
-// A texel's four channels rounded so, from one hash: a byte of it a channel
-// (a rounding probability resolved to 1/256 of a step: a bias under 2^-19
-// of the value).
-fn half4(v: vec4<f32>, p: vec2<i32>, stream: u32) -> vec4<f32> {
-    let h = frame_hash((u32(p.y) * params.size.x + u32(p.x)) ^ frame_hash(params.frame * 4u + stream));
-    let u = (vec4<f32>(vec4<u32>(h, h >> 8u, h >> 16u, h >> 24u) & vec4<u32>(255u)) + 0.5) / 256.0;
-    return vec4<f32>(half_unbiased(v.x, u.x), half_unbiased(v.y, u.y), half_unbiased(v.z, u.z),
-        half_unbiased(v.w, u.w));
 }
 
 // The luminance of linear irradiance (a, b) at normal `n`, as a weight
@@ -418,12 +389,14 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 let w = taps.weights[i];
                 if w > 0.0 {
                     let t = history_tap(taps, i);
-                    let hs = load_history(t, g.n);
-                    if DENOISE_VISIBILITY && hs.a.y <= 0.0 {
+                    // A tap that holds no sample yet holds no light either:
+                    // it says nothing, not black.
+                    let samples = textureLoad(hist_m_in, t, 0).x;
+                    if samples <= 0.0 {
                         continue;
                     }
-                    history = state_add(history, state_scaled(hs, w));
-                    held += textureLoad(hist_m_in, t, 0).x * w;
+                    history = state_add(history, state_scaled(load_history(t, g.n), w));
+                    held += samples * w;
                     h_weight += w;
                 }
             }
@@ -439,8 +412,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    // NRD SIGMA-style visibility clamping over pure temporal history (spatial
-    // post-blur no longer feeds back into `hist_a_in`). Use a 5x5 same-surface
+    // NRD SIGMA-style visibility clamping of the history. Use a 5x5 same-surface
     // block neighborhood with a minimum count guard (`v_count >= 4`) so 1-SPP
     // binary soft penumbrae and isolated distant ridge pixels keep accumulating
     // cleanly, and softly shorten history via `smoothstep` over `[v_pad, 2*v_pad]`
@@ -594,8 +566,8 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     );
     var radius = record_radius(g, pooled_inv);
     // Only boost minimum radius to 1.5 blocks for young/disoccluded pixels
-    // (UE5 MegaLights 4-frame rule). Expanding it unconditionally on a
-    // recurrent filter melts sharp local-light cutoffs outward over time.
+    // (UE5 MegaLights 4-frame rule): a settled one needs no reach past the
+    // light's own scale, and more would soften local lights' cutoffs.
     if !DENOISE_VISIBILITY && length < 4.0 {
         radius = max(radius, 1.5 * f32(params.side) * footprint(g));
     }
@@ -721,7 +693,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let inv = 1.0 / total;
-    // Rounded without bias: the records reach the history (`reconstruct`).
+    // Rounded without bias, as every stored state (`half_unbiased`).
     let stream = 4u + 2u * iteration.x;
     // A weighted mean of independent estimates of n_q samples each holds
     // (sum w)^2 / sum (w^2 / n_q) samples' worth.
@@ -748,9 +720,9 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
     let m = textureLoad(own_m, p, 0);
     let g = guide(p);
     if g.sky {
-        textureStore(hist_a_out, p, vec4<f32>(0.0, 0.0, 0.0, -1.0));
+        textureStore(out_a_final, p, vec4<f32>(0.0, 0.0, 0.0, -1.0));
         if !DENOISE_VISIBILITY {
-            textureStore(hist_b_out, p, vec4<f32>(0.0));
+            textureStore(out_b_final, p, vec4<f32>(0.0));
         }
         return;
     }
@@ -855,8 +827,8 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    textureStore(hist_a_out, p, half4(a, p, 2u));
+    textureStore(out_a_final, p, half4(a, p, 2u));
     if !DENOISE_VISIBILITY {
-        textureStore(hist_b_out, p, half4(b, p, 3u));
+        textureStore(out_b_final, p, half4(b, p, 3u));
     }
 }

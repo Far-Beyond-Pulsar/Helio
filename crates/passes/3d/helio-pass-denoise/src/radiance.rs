@@ -24,12 +24,14 @@ use crate::{
 };
 
 /// The snippets `radiance.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 5] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
     history::SNIPPET,
     history::SURFACE_STOPS_SNIPPET,
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
     denoise::IRRADIANCE_SNIPPET,
+    helio_frame_api::sampling::HASH_SNIPPET,
+    crate::HALF_SNIPPET,
 ];
 
 /// Views kept history for at once.
