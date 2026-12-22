@@ -1414,6 +1414,31 @@ impl RenderPass for LightSamplePass {
     }
 }
 
+/// The batch shader as a frame composes it, keyed by its file, for Helio's
+/// shader validation test: its light evaluation is made of the graph's
+/// samplers when the pass is built, here of one that returns no light.
+#[doc(hidden)]
+pub fn validation_sources() -> Vec<(String, String)> {
+    let sampler = light_samples::SamplerEvaluation {
+        prefix: "noop",
+        source: "fn noop_draw(q: LightQuery, light: u32) -> LightDraw { return light_draw_none(); }\n\
+                 fn noop_at(q: LightQuery, light: u32, point: u32) -> LightDraw { return light_draw_none(); }\n\
+                 fn noop_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.0; }\n",
+        snippets: &[],
+        bindings: &[],
+        make_binder: Arc::new(|_, _| panic!("unused in shader validation")),
+    };
+    vec![(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/light_batch.wgsl").to_string(),
+        light_samples::resolve_evaluation_for_test(
+            1,
+            &[(SamplerId(1), "noop", &sampler)],
+            include_str!("../shaders/light_batch.wgsl"),
+            &[stream::SNIPPET, light_samples::SNIPPET],
+        ),
+    )]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1435,21 +1460,7 @@ mod tests {
         .validate(&module)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&build_text)));
 
-        let noop_eval = light_samples::SamplerEvaluation {
-            prefix: "noop",
-            source: "fn noop_draw(q: LightQuery, light: u32) -> LightDraw { return light_draw_none(); }\n\
-                     fn noop_at(q: LightQuery, light: u32, point: u32) -> LightDraw { return light_draw_none(); }\n\
-                     fn noop_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.0; }\n",
-            snippets: &[],
-            bindings: &[],
-            make_binder: Arc::new(|_, _| panic!("unused in shader validation")),
-        };
-        let batch_text = light_samples::resolve_evaluation_for_test(
-            1,
-            &[(SamplerId(1), "noop", &noop_eval)],
-            include_str!("../shaders/light_batch.wgsl"),
-            &[stream::SNIPPET, light_samples::SNIPPET],
-        );
+        let (_, batch_text) = validation_sources().remove(0);
         let reflected = helio_core::shader::reflection::reflect_entry(&batch_text, "sample_batch")
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(reflected.iter().any(|b| b.group == 0));

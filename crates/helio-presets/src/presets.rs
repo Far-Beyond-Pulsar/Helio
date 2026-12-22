@@ -69,7 +69,7 @@ pub enum Preset {
     /// display slot (a 2D overlay), nothing lit and no tone map: the canvas
     /// draws in display colour straight into the image. Not in [`Preset::ALL`]
     /// (no lighting model of its own: it must never answer for the unlit model).
-    Sprites2D,
+    Canvas2D,
     /// A pipeline a registered lighting model brings
     /// ([`helio_frame_api::lighting::LightingModel::pipelines`]).
     Model(ModelPipeline),
@@ -106,7 +106,7 @@ impl Preset {
             Preset::Deferred => "Deferred",
             Preset::DeferredFxaa => "Deferred + FXAA",
             Preset::Forward => "Forward",
-            Preset::Sprites2D => "Sprites 2D",
+            Preset::Canvas2D => "2D Canvas",
             Preset::Model(pipeline) => pipeline.label,
         }
     }
@@ -116,7 +116,7 @@ impl Preset {
         match self {
             Preset::Deferred | Preset::DeferredFxaa => model::DEFERRED,
             Preset::Forward => model::FORWARD,
-            Preset::Sprites2D => model::UNLIT,
+            Preset::Canvas2D => model::UNLIT,
             Preset::Model(pipeline) => pipeline.model,
         }
     }
@@ -141,8 +141,8 @@ impl Preset {
         match self {
             Preset::Deferred => Antialiasing::TemporalOrFxaa,
             Preset::DeferredFxaa | Preset::Forward => Antialiasing::Fxaa,
-            // No resolve to anti-alias: sprites are drawn at the output's resolution.
-            Preset::Sprites2D => Antialiasing::TemporalOrNone,
+            // No resolve to anti-alias: the canvas is drawn at the output's resolution.
+            Preset::Canvas2D => Antialiasing::TemporalOrNone,
             Preset::Model(pipeline) => pipeline.aa,
         }
     }
@@ -164,13 +164,13 @@ impl Preset {
             list: Vec::new(),
             view: None,
         };
-        if self == Preset::Sprites2D {
+        if self == Preset::Canvas2D {
             nodes.frame(self, false);
             nodes.slot(Slot::Prepare);
             nodes.slot(Slot::Canvas);
             // The editor's selection outline: the kinds' selected geometry into
-            // the mask (the 2D sprites' drawer), before the display slot draws
-            // the outline over the finished image.
+            // the mask, before the display slot draws the outline over the
+            // finished image.
             nodes.phase(Phase::SelectionMask);
             nodes.slot(Slot::Display);
             nodes.slot(Slot::Output);
