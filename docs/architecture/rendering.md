@@ -11602,3 +11602,12 @@ level 2 now and reads the texels of the cells that touch the sky. It also
 measured depth along the view axis, where the readers pick a cascade by
 distance from the eye: in the corners of a wide view the shadows stopped short.
 Both ends are distances now.
+
+**The farthest pyramid follows the pipelines.** `HiZBuildPass` reuses the
+farthest pyramid while the camera, the scene and the draw segments are the ones
+its depth was drawn from. A draw whose pipeline is still compiling leaves no
+depth and changes none of these, so with the camera and the scene at rest the
+pyramid built from those empty frames was kept for good: nothing was culled by
+occlusion, and the cascades had no far end to measure. Compiles finished
+(`helio_core::compile::finished`) are now one of its inputs, and a bundle is
+ready before it is counted.

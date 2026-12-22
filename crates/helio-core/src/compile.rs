@@ -41,6 +41,15 @@ pub fn started() -> usize {
         .load(Ordering::Acquire)
 }
 
+/// Compile jobs finished in this process: what a frame draws can change with
+/// it while the scene and the camera do not, as a bundle that was not ready
+/// was drawn without. Never more than have finished.
+pub fn finished() -> usize {
+    // In this order: a job that starts in between only lowers the answer.
+    let started = started();
+    started.saturating_sub(in_flight())
+}
+
 /// A bundle of pipelines being built off the frame.
 pub struct Compiling<T> {
     label: String,
@@ -95,10 +104,12 @@ impl<T: Send + Sync + 'static> Compiling<T> {
                     (started - asked).as_secs_f64(),
                     started.elapsed().as_secs_f64()
                 );
+                // Ready before it is counted finished: a frame that sees the
+                // count draws with the bundle.
+                outcome.set(built);
                 crate::runtime::shared()
                     .compiles_in_flight
                     .fetch_sub(1, Ordering::AcqRel);
-                outcome.set(built);
             }
         };
         crate::runtime::shared()
