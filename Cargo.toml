@@ -5,7 +5,7 @@ members = [
 ]
 # The shared library crate builds inside Pulsar-Native's workspace (its dependencies on the other
 # shared libraries resolve there, through its `[patch]` entries): it is not a member of this one.
-exclude = ["crates/helio_dylib", "vendor/pulsar-boundary"]
+exclude = ["crates/helio_dylib"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -22,10 +22,10 @@ glam = { version = "0.33", features = ["bytemuck"] }
 winit = { version = "0.30.12", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 # The Pulsar profiler (`profile_scope!`, cross-thread scope contexts, the
 # remote channel): the collector the engine's flamegraph drains. Its one home
-# is the public Pulsar-Profiling repository; SceneDB pins it too, and the
-# patch below makes every pin one copy (one `PROFILER`). Pulsar-Native patches
-# the same source onto its submodule of the repository.
-profiling = { package = "profiling_api", git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling", rev = "23634aa2fbb7db91f4e81e12ac4878c462144cea" }
+# is the public Pulsar-Profiling repository. It is named without a `rev` here, in SceneDB and in
+# `reflection_dylib`, so there is one copy (one `PROFILER`). Pulsar-Native patches
+# that source onto its submodule of the repository.
+profiling = { package = "profiling_api", git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling" }
 egui = "0.36.1"
 egui-wgpu = { version = "0.36.1", default-features = false }
 egui-winit = { version = "0.36.1", default-features = false }
@@ -58,8 +58,8 @@ helio-core = { path = "crates/helio-core" }
 helio-scene-join = { path = "crates/helio-scene-join" }
 helio-settings = { path = "crates/helio-settings" }
 helio-tasks = { path = "crates/helio-tasks" }
-pulsar_scenedb = { package = "scenedb_api", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "e58f783b0498f5fea09a6b330079d7c58f599f2f", features = ["gpu"] }
-pulsar_scenedb_derive = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "e58f783b0498f5fea09a6b330079d7c58f599f2f" }
+pulsar_scenedb = { package = "scenedb_api", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "06b724ff1d4779fb7ce60f33c77eddbcc7003794", features = ["gpu"] }
+pulsar_scenedb_derive = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "06b724ff1d4779fb7ce60f33c77eddbcc7003794" }
 # Must stay pinned to the exact rev pulsar_scenedb's own Cargo.toml pins --
 # a different rev is a different SourceId and thus a second,
 # type-incompatible copy of this crate in the build (see helio-wasm's
@@ -105,12 +105,6 @@ wgpu-hal = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/
 wgpu-naga-bridge = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v30.0.1" }
 wgpu-types = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v30.0.1" }
 
-# SceneDB pins an older Pulsar-Profiling rev; without this its scopes would go
-# to a second copy with its own `PROFILER`. The `//` spelling is the same
-# repository as a distinct source, which is what lets a patch name it.
-[patch."https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling"]
-profiling_api = { git = "https://github.com//Far-Beyond-Pulsar/Pulsar-Profiling", rev = "23634aa2fbb7db91f4e81e12ac4878c462144cea" }
-
 # The vg_stress build script decompresses and converts ~570 MB of scans; build
 # scripts default to opt-level 0 even in release, which would be glacial.
 [profile.release.build-override]
@@ -121,16 +115,6 @@ opt-level = 3
 # one copy. This workspace does the same when it is built on its own
 # (Pulsar-Native ignores these sections and uses its own patches).
 #
-# `pulsar_boundary` has no repository: SceneDB and the profiler name it by a
-# path outside theirs. `vendor/pulsar-boundary` is a copy of Pulsar-Native's
-# (a test there keeps the two the same). The `//` spelling is the profiler's
-# patched source above.
-[patch."https://github.com/Far-Beyond-Pulsar/SceneDB"]
-pulsar_boundary = { path = "vendor/pulsar-boundary" }
-
-[patch."https://github.com//Far-Beyond-Pulsar/Pulsar-Profiling"]
-pulsar_boundary = { path = "vendor/pulsar-boundary" }
-
 # `reflection_dylib` is named by branch and the other crates by rev, which
 # would be two copies of the reflection types. One rev for all of them.
 [patch."https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection"]

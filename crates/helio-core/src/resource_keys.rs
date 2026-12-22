@@ -26,6 +26,44 @@ pub const COORDINATE_SPACES_PREV: &str = "coordinate_spaces_prev";
 pub const RENDER_ENVIRONMENT: &str = "render_environment";
 /// What this frame draws into depth; see [`depth_draw_signature`].
 pub const DEPTH_DRAW_SIGNATURE: &str = "depth_draw_signature";
+/// What a host's editor shows of its viewport guides; see [`EditorGuides`].
+pub const EDITOR_GUIDES: &str = "editor_guides";
+
+/// The viewport guides of the frame's view, as its host shows them: published
+/// by the renderer every frame for whatever draws guides of its own (a flat
+/// world's grid). Outside an editor the grid is shown and there is no step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditorGuides {
+    /// Whether guide grids are drawn.
+    pub grid: bool,
+    /// The editor's translation snap step in world units (0: none).
+    pub grid_step: f32,
+}
+
+impl EditorGuides {
+    /// The guides of a frame: a game shows its grids as authored and has no
+    /// snap step; an editor shows them unless the user (`shown`) or a capture
+    /// (`visible`) turned them off.
+    pub fn of(editor: bool, shown: bool, visible: bool, step: f32) -> Self {
+        if editor {
+            Self {
+                grid: shown && visible,
+                grid_step: step,
+            }
+        } else {
+            Self {
+                grid: true,
+                grid_step: 0.0,
+            }
+        }
+    }
+}
+
+/// Returns the frame's [`EditorGuides`] key.
+#[inline]
+pub const fn editor_guides() -> ResourceKey<EditorGuides> {
+    ResourceKey::new(EDITOR_GUIDES)
+}
 
 /// Returns the canonical coordinate-space contract key for `T`.
 #[inline]
@@ -92,6 +130,19 @@ mod tests {
         );
         assert_eq!(render_environment::<u32>().name(), "render_environment");
         assert_eq!(depth_draw_signature().name(), DEPTH_DRAW_SIGNATURE);
+    }
+
+    #[test]
+    fn a_game_shows_grids_without_a_snap_step_and_an_editor_follows_the_toggle() {
+        let game = EditorGuides::of(false, false, false, 2.0);
+        assert_eq!((game.grid, game.grid_step), (true, 0.0));
+        assert!(EditorGuides::of(true, true, true, 2.0).grid);
+        assert!(
+            !EditorGuides::of(true, false, true, 2.0).grid,
+            "toggled off"
+        );
+        assert!(!EditorGuides::of(true, true, false, 2.0).grid, "a capture");
+        assert_eq!(EditorGuides::of(true, true, true, 2.0).grid_step, 2.0);
     }
 
     #[test]

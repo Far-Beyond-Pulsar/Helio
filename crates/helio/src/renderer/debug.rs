@@ -25,6 +25,11 @@ pub struct DebugDrawState {
     /// Whether the editor draws its infinite ground grid. A host turns it off
     /// for a capture (the editor's screenshot tool) and back on afterwards.
     pub editor_grid_visible: bool,
+    /// The editor user's own grid toggle, kept apart from the capture switch
+    /// above (see `Renderer::set_editor_grid`).
+    pub editor_grid_shown: bool,
+    /// The editor's translation snap step in world units (0: none).
+    pub editor_grid_step: f32,
     /// Whether the editor draws its world-space line layers and volume bounds
     /// (a spline's curve, a light's range). Off for a capture, like the grid.
     pub editor_overlays_visible: bool,
@@ -420,11 +425,21 @@ impl<'a> DebugBatch<'a> {
     }
 }
 
+impl DebugDrawState {
+    /// Whether the editor's ground grid is drawn: the user shows it and no
+    /// capture hid it.
+    fn ground_grid(&self) -> bool {
+        self.editor_grid_visible && self.editor_grid_shown
+    }
+}
+
 impl Default for DebugDrawState {
     fn default() -> Self {
         Self {
             editor_enabled: false,
             editor_grid_visible: true,
+            editor_grid_shown: true,
+            editor_grid_step: 0.0,
             editor_overlays_visible: true,
             world_origin: glam::DVec3::ZERO,
             user_lines: Vec::new(),
@@ -1179,7 +1194,7 @@ impl RenderPass for DebugDrawPass {
             let volume_gen = state.editor_volume_generation;
             let overlays_visible = state.editor_overlays_visible;
 
-            if !editor_enabled || (!overlays_visible && !state.editor_grid_visible) {
+            if !editor_enabled || (!overlays_visible && !state.ground_grid()) {
                 if self.cached_line_gen != 0 {
                     self.pass.update_lines(ctx.device, ctx.queue, &[]);
                     self.cached_line_gen = 0;
@@ -1192,7 +1207,7 @@ impl RenderPass for DebugDrawPass {
 
             // The grid itself is procedural and is drawn as a single
             // fullscreen triangle.
-            if state.editor_grid_visible {
+            if state.ground_grid() {
                 self.update_infinite_grid(ctx, state.world_origin);
             }
             if !overlays_visible {
@@ -1281,7 +1296,7 @@ impl RenderPass for DebugDrawPass {
             let enabled = self
                 .state
                 .lock()
-                .map(|state| state.editor_enabled && state.editor_grid_visible)
+                .map(|state| state.editor_enabled && state.ground_grid())
                 .unwrap_or(false);
             if enabled && self.grid_depth_test {
                 self.draw_infinite_grid(ctx);
