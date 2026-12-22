@@ -18,12 +18,10 @@
 //!
 //! ## Producer masks
 //!
-//! Like FSR 2's reactive and composition masks, passes can tell the resolve
-//! about their shading: the frame's reactive mask
-//! (`helio_frame_api::color::REACTIVE_MASK`: coverage that must not
-//! accumulate, read in the frames a pass wrote it) and [`STOCHASTIC_MASK`]
-//! (shading sampled stochastically per frame that relies on accumulation,
-//! [`TsrPass::with_stochastic_mask`]). The G-buffer's motion vectors
+//! Like FSR 2's reactive mask, passes can tell the resolve about their
+//! shading: the frame's reactive mask (`helio_frame_api::color::REACTIVE_MASK`:
+//! coverage that must not accumulate) is read in the frames a pass wrote it.
+//! The G-buffer's motion vectors
 //! (`helio_frame_api::gbuffer::VELOCITY`) give each texel's motion, so moving objects reproject with themselves
 //! ([`TsrPass::with_motion_vectors`]); without them the camera's motion is
 //! used for every texel.
@@ -80,12 +78,6 @@ mod temporal_quality_tests;
 
 // ── Quality presets ───────────────────────────────────────────────────────────
 
-/// A setting a feature inserts (in a preparer) when it rotates samples over
-/// blocks of pixels for TSR to integrate (the voxel terrain's sun samples):
-/// a graph's TSR then reads the stochastic mask.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct StochasticSamples;
-
 /// Temporal Super-Resolution quality presets: the internal / display
 /// resolution ratio. The resolve is the same for all of them; fewer input
 /// samples per output pixel make it integrate proportionally more frames.
@@ -129,27 +121,6 @@ impl TsrQuality {
 }
 
 // ── Inputs ────────────────────────────────────────────────────────────────────
-
-/// Graph resource a lighting pass writes to say how much of a pixel's shading
-/// it sampled stochastically this frame and relies on temporal accumulation
-/// to integrate (FSR 2's reactive and transparency-and-composition masks are
-/// the same kind of producer-written hint, for the opposite need).
-///
-/// Contract: a filterable single-channel texture at the internal (pre-AA)
-/// resolution, read as `r` in `[0, 1]`: the fraction of the pixel's
-/// luminance that comes from per-frame stochastic samples, for example a sun
-/// shadow ray shared by a 2x2 block whose pixel rotates each frame, or sky
-/// visibility sampled at one rotating pixel of a 4x4 block. `0` is
-/// deterministic shading (the default when no pass writes it). The value
-/// must not itself change with the sampling pattern. It is read only when
-/// [`TsrPass::with_stochastic_mask`] is set.
-///
-/// Where it is set, history may lie anywhere within the range of this
-/// frame's neighbourhood, not only within its deviation: a frame whose
-/// samples all landed in shadow (or all in light) does not reject what the
-/// other frames saw. Change detection is unaffected, so a light switching
-/// still drops history.
-pub const STOCHASTIC_MASK: &str = "tsr_stochastic";
 
 /// The anti-aliased scene-linear colour TSR writes (the colour chain's next
 /// colour after it).
@@ -268,10 +239,9 @@ fn output_texture(
 // ── Pass ──────────────────────────────────────────────────────────────────────
 
 /// What the resolve and reconstruction bind groups were made for: colour,
-/// depth, coverage, stochastic mask, motion vectors and the frame's
+/// depth, coverage, motion vectors and the frame's
 /// reprojection.
 type ResolveKey = (
-    wgpu::TextureView,
     wgpu::TextureView,
     wgpu::TextureView,
     wgpu::TextureView,
@@ -314,10 +284,8 @@ pub struct TsrPass {
     bind_group_key: Option<ResolveKey>,
     _reactivity_fallback: wgpu::Texture,
     reactivity_fallback_view: wgpu::TextureView,
-    /// Read [`STOCHASTIC_MASK`] (zero when off).
     /// [`Self::set_tuning`]: history frames still and moving, filter sigma.
     tuning: [f32; 3],
-    stochastic_mask: bool,
     /// Read the G-buffer's motion vectors (`helio_frame_api::gbuffer::VELOCITY`) (none when off: the camera's motion).
     motion_vectors: bool,
     /// The uniform's flags as `prepare` set them; `execute` adds bit 2 when
@@ -510,7 +478,6 @@ impl TsrPass {
                 tex_entry(8, wgpu::TextureSampleType::Float { filterable: true }), // transparency_reactivity
                 tex_entry(9, wgpu::TextureSampleType::Float { filterable: true }), // history_state
                 tex_entry(11, wgpu::TextureSampleType::Float { filterable: true }), // history_noise
-                tex_entry(13, wgpu::TextureSampleType::Float { filterable: true }), // stochastic_mask
                 tex_entry(14, wgpu::TextureSampleType::Float { filterable: true }), // motion_vectors
                 buffer_entry(15, true), // previous_nearest
                 storage_entry(16),      // out_color
@@ -668,7 +635,6 @@ impl TsrPass {
             bind_group_key: None,
             _reactivity_fallback: reactivity_fallback,
             reactivity_fallback_view,
-            stochastic_mask: false,
             motion_vectors: false,
             flags: 0,
             _motion_fallback: motion_fallback,
@@ -736,28 +702,6 @@ impl TsrPass {
 
     pub fn timing_query(&self) -> Option<&wgpu::QuerySet> {
         self.timing_query.as_ref()
-    }
-
-    /// Read [`STOCHASTIC_MASK`], which a graph's lighting passes write. Off,
-    /// the resolve reads zero (all shading deterministic).
-    pub fn with_stochastic_mask(mut self) -> Self {
-        self.stochastic_mask = true;
-        if let Some(right) = &mut self.xr_right {
-            right.stochastic_mask = true;
-        }
-        self
-    }
-
-    /// Enable or disable reading [`STOCHASTIC_MASK`]. History keeps its meaning
-    /// either way, so it is not reset.
-    pub fn set_stochastic_mask(&mut self, enabled: bool) {
-        if self.stochastic_mask != enabled {
-            self.stochastic_mask = enabled;
-            self.bind_group_key = None;
-            if let Some(right) = &mut self.xr_right {
-                right.set_stochastic_mask(enabled);
-            }
-        }
     }
 
     /// Read the G-buffer's motion vectors (`helio_frame_api::gbuffer::VELOCITY`), which a graph's geometry passes write. Off,
@@ -933,7 +877,6 @@ fn make_resolve_bg(
     color: &wgpu::TextureView,
     depth: &wgpu::TextureView,
     reactive: &wgpu::TextureView,
-    stochastic: &wgpu::TextureView,
     motion: &wgpu::TextureView,
     nearest: &wgpu::Buffer,
     sampler: &wgpu::Sampler,
@@ -985,10 +928,6 @@ fn make_resolve_bg(
             wgpu::BindGroupEntry {
                 binding: 11,
                 resource: view(&previous.noise_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 13,
-                resource: view(stochastic),
             },
             wgpu::BindGroupEntry {
                 binding: 14,
@@ -1182,12 +1121,9 @@ impl RenderPass for TsrPass {
         if let Some(alias) = self.color_alias {
             builder.read(alias);
         }
-        // Both masks exist only in frames whose writers have content (water,
-        // transparency a lighting model leaves to TSR, stochastic shading).
+        // The mask exists only in frames whose writers have content (water,
+        // transparency a lighting model leaves to TSR).
         builder.read_optional(helio_frame_api::color::REACTIVE_MASK);
-        if self.stochastic_mask {
-            builder.read_optional(STOCHASTIC_MASK);
-        }
         if self.motion_vectors {
             builder.read(helio_frame_api::gbuffer::VELOCITY);
         }
@@ -1250,7 +1186,6 @@ impl RenderPass for TsrPass {
                 right.color_input = self.color_input;
                 right.color_alias = self.color_alias;
                 right.intermediate_output = self.intermediate_output;
-                right.stochastic_mask = self.stochastic_mask;
                 right.motion_vectors = self.motion_vectors;
                 right.reactivity = self.reactivity;
                 if self.timing_query.is_some() {
@@ -1328,15 +1263,6 @@ impl RenderPass for TsrPass {
                 helio_frame_api::color::REACTIVE_MASK,
             ))
             .unwrap_or(&self.reactivity_fallback_view);
-        // A frame no pass published the mask for (its writer has nothing
-        // drawn yet) reads zero: deterministic shading.
-        let stochastic_view = if self.stochastic_mask {
-            ctx.registry
-                .texture_view(helio_core::ResourceKey::new(STOCHASTIC_MASK))
-                .unwrap_or(&self.reactivity_fallback_view)
-        } else {
-            &self.reactivity_fallback_view
-        };
         let motion = self
             .motion_vectors
             .then(|| {
@@ -1373,7 +1299,6 @@ impl RenderPass for TsrPass {
             pre_aa_view.clone(),
             ctx.depth.clone(),
             reactive_view.clone(),
-            stochastic_view.clone(),
             motion_view.clone(),
             reprojection.clone(),
         );
@@ -1387,7 +1312,6 @@ impl RenderPass for TsrPass {
                     pre_aa_view,
                     ctx.depth,
                     reactive_view,
-                    stochastic_view,
                     motion_view,
                     &self.nearest,
                     &self.linear_sampler,

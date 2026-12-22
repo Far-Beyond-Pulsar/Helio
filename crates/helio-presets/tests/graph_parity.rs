@@ -500,7 +500,7 @@ fn a_model_brings_its_own_pipeline_and_reads() {
 }
 
 #[test]
-fn the_tsr_node_configures_motion_vectors_and_the_stochastic_mask() {
+fn the_tsr_node_reads_motion_vectors() {
     let _gpu = gpu_serial();
     let Some((device, queue)) = device() else {
         eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: TSR node configuration");
@@ -509,55 +509,43 @@ fn the_tsr_node_configures_motion_vectors_and_the_stochastic_mask() {
     let scene_db = mirror(&device, &queue);
     let camera = uniform_buffer(&device, "Scene Camera Buffer", 512);
 
-    for stochastic in [false, true] {
-        let debug_state = Arc::new(Mutex::new(DebugDrawState::default()));
-        let debug_camera = uniform_buffer(&device, "Debug Camera Buffer", 64);
-        let stats = helio::FrameStats::new(&device);
-        let mut env = helio_graph_asset::build_env(&helio::PassBuildContext {
-            device: &device,
-            queue: &queue,
-            config: RendererConfig::new(320, 180, wgpu::TextureFormat::Rgba8Unorm),
-            debug_state: Arc::clone(&debug_state),
-            camera_buffer: &camera,
-            debug_camera_buffer: &debug_camera,
-            stats: &stats,
-            owns_device: false,
-            scene_db: scene_db.clone(),
-        });
+    let debug_state = Arc::new(Mutex::new(DebugDrawState::default()));
+    let debug_camera = uniform_buffer(&device, "Debug Camera Buffer", 64);
+    let stats = helio::FrameStats::new(&device);
+    let mut env = helio_graph_asset::build_env(&helio::PassBuildContext {
+        device: &device,
+        queue: &queue,
+        config: RendererConfig::new(320, 180, wgpu::TextureFormat::Rgba8Unorm),
+        debug_state: Arc::clone(&debug_state),
+        camera_buffer: &camera,
+        debug_camera_buffer: &debug_camera,
+        stats: &stats,
+        owns_device: false,
+        scene_db: scene_db.clone(),
+    });
 
-        let registry = graphs::base_registry();
-        let mut asset = GraphAsset::default();
-        asset.nodes.push(chain("tsr"));
-        let tsr = asset.nodes.last_mut().unwrap();
-        tsr.kind = features::kind("tsr");
-        if stochastic {
-            tsr.params
-                .insert("stochastic_mask".into(), serde_json::json!(true));
-        }
-        start_and_output(&mut asset);
-        wire(&mut asset, "start", "tsr");
-        wire(&mut asset, "tsr", "out");
+    let registry = graphs::base_registry();
+    let mut asset = GraphAsset::default();
+    asset.nodes.push(chain("tsr"));
+    let tsr = asset.nodes.last_mut().unwrap();
+    tsr.kind = features::kind("tsr");
+    start_and_output(&mut asset);
+    wire(&mut asset, "start", "tsr");
+    wire(&mut asset, "tsr", "out");
 
-        let graph =
-            helio_graph_asset::compile(&asset, &registry, &mut env).expect("the graph compiles");
-        let declarations = passes(&graph);
-        let tsr = declarations
-            .iter()
-            .find(|pass| pass.type_name == "helio_pass_tsr::TsrPass")
-            .expect("the tsr node's graph holds a TsrPass");
-        let reads: HashSet<&str> = tsr.reads.iter().map(|read| read.name).collect();
-        assert!(
-            reads.contains(helio_frame_api::gbuffer::VELOCITY),
-            "TSR reads {}: {tsr:?}",
-            helio_frame_api::gbuffer::VELOCITY
-        );
-        assert_eq!(
-            reads.contains(helio_pass_tsr::STOCHASTIC_MASK),
-            stochastic,
-            "the stochastic-mask parameter decides {}",
-            helio_pass_tsr::STOCHASTIC_MASK
-        );
-    }
+    let graph =
+        helio_graph_asset::compile(&asset, &registry, &mut env).expect("the graph compiles");
+    let declarations = passes(&graph);
+    let tsr = declarations
+        .iter()
+        .find(|pass| pass.type_name == "helio_pass_tsr::TsrPass")
+        .expect("the tsr node's graph holds a TsrPass");
+    let reads: HashSet<&str> = tsr.reads.iter().map(|read| read.name).collect();
+    assert!(
+        reads.contains(helio_frame_api::gbuffer::VELOCITY),
+        "TSR reads {}: {tsr:?}",
+        helio_frame_api::gbuffer::VELOCITY
+    );
 }
 
 #[test]

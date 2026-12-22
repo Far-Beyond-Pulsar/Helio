@@ -13,8 +13,7 @@
 //! enables.
 //!
 //! The presets name no feature beyond the feature list: each feature declares
-//! what it needs of the others (GI's terrain tracer, TSR's stochastic mask)
-//! through settings in its own preparer.
+//! what it needs of the others (GI's terrain tracer) through settings in its own preparer.
 
 // The repository README's Rust blocks, compiled (and the runnable ones run)
 // as this crate's doctests, so the README's code stays real. This crate is
