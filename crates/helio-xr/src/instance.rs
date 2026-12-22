@@ -227,6 +227,8 @@ impl Drop for XrInstance {
 /// SteamVR installs. A descriptive error is produced when no loader can be
 /// found, with hints about `XR_RUNTIME_JSON` / installing a runtime.
 #[cfg(not(feature = "linked"))]
+// Looks for this machine's OpenXR loader (std-fs-allowed.txt).
+#[allow(clippy::disallowed_methods)]
 fn load_entry() -> Result<openxr::Entry> {
     use std::path::PathBuf;
 
