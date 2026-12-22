@@ -161,7 +161,9 @@ impl Renderer {
         self.render_scale
     }
 
-    /// The one place the effective scale is decided; resizes when it changed.
+    /// The one place the effective scale is decided; resizes when it changed, and rebuilds:
+    /// a graph is built with its sizes on screen in render pixels
+    /// (`FeatureSettings::insert_scaled`), all its passes with the same ones.
     fn apply_render_scale(&mut self) {
         let scale = self.tsr_quality.map_or(
             self.host_render_scale,
@@ -171,6 +173,7 @@ impl Renderer {
             return;
         }
         self.render_scale = scale;
+        self.pending_rebuild = true;
         self.pending_resize = Some((self.output_width, self.output_height));
     }
 }

@@ -16,6 +16,8 @@
 //!   through, whichever denoiser the frame has.
 //! - [`media`]: the participating medium integrated along view rays, for
 //!   what composites at its own depth.
+//! - [`collision`]: the scene's colliders as every effect reads them: one
+//!   producer's source rows, placed by each consumer's table for its effect.
 //! - [`lighting`]: the inputs a lighting model reads, as generic contracts
 //!   with stand-ins: indirect diffuse and specular, the sun's visibility and
 //!   transmittance, transmission, the sky, the light list, view remaps.
@@ -45,8 +47,10 @@
 //! - [`host_input`]: resources a host supplies every frame, declared by the
 //!   feature that reads them.
 //!
-//! Depends on `helio-core` and `helio-feature-api` only.
+//! Depends on `helio-core`, `helio-feature-api` and the scene join's
+//! building blocks (`helio-scene-join`, for [`collision`]'s placement).
 
+pub mod collision;
 pub mod color;
 pub mod denoise;
 pub mod depth;

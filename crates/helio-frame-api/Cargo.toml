@@ -12,6 +12,8 @@ bytemuck = { workspace = true }
 # The history's reprojection, composed in f64 (`history::HistoryReprojection`).
 glam = { workspace = true }
 helio-feature-api = { path = "../helio-feature-api" }
+# The collision sources' placement and consumer tables (`collision::table`).
+helio-scene-join = { workspace = true }
 wgpu = { workspace = true }
 
 [dev-dependencies]

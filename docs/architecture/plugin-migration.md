@@ -3639,3 +3639,29 @@ its existing rigid routes using the engine's space producer extension.
   one frame's `update_megatexels`: 2048 texels needs 12), and the shadow
   views now log it when that is below the configured maximum. The default
   budget of 4 admits 1024.
+
+## As built: collision sources
+
+- **One contract for colliders**, `helio_frame_api::collision`: the buffer
+  `collision_sources` (`COLLISION_SOURCES`), the 80-byte `CollisionSourceRow`
+  (effects mask, layer bits, shape kind, axis, centre offset, dimensions,
+  linear and angular velocity), the shape kinds (0 none; box, sphere,
+  capsule, cylinder, cone; later kinds are inert to older readers), the
+  effect bits (fluids, liquid surfaces, point simulations, sound, navigation,
+  `ALL`), the 128-byte `PlacedCollider` and the frame's placement. A consumer
+  adds `collision::table(label, key, effect, capacity)` to its own row join
+  and tests points with the snippet's `placed_collider_sdf` /
+  `placed_collider_velocity` (`//!use frame_collision`). Physics produces
+  the rows; no Helio crate names a producer or a consumer.
+- **The row join gates on mask bits** (`RowTable::gated_on_bits`): a word
+  several consumers share places a row for each consumer whose bit it has.
+  `gated_on` is the same gate with every bit.
+- **Deleted**: the fog plugin's `helio-neural-fog-api` crate (its obstacle
+  source rows), physics' `NeuralFogObstacleSourceRow`, and the two copies of
+  the obstacle placement and placed-row struct in the fog and fluids plugins;
+  fog's private obstacle SDF moved into the snippet.
+- A shape is placed as physics simulates it: the owner's position and
+  rotation, not its scale (the old fog placement scaled it, and divided by
+  the scale vector instead of the axis' scale). Hidden owners still collide.
+- Pulsar's `.agents/COLLISION_SOURCES.md` has the layout, the cost and how a
+  consumer plugs in.
