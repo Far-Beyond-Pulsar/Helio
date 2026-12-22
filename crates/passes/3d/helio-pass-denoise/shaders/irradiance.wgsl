@@ -28,12 +28,14 @@
 // 4. `reconstruct` (a pixel): the filtered records of the pixel's nearest
 //    2x2 blocks (tent times geometry, at the pixel's own normal), combined
 //    with the pixel's own temporal result by the samples each rests on. Its
-//    result is the signal's output alone: the history the next frame reads
-//    is the temporal result, so the filter never reaches it. (Geometry does
-//    not show an edge of the light, a lamp's range or a shadow's; a filter
-//    fed back carried light past one by its footprint every frame.) It reports the samples' worth behind
-//    each estimate (`denoise_irradiance_samples`), what a reader leans its
-//    own prior on where that is short of DENOISE_SETTLED_SAMPLES.
+//    result is the signal's output. The history the next frame reads is the
+//    temporal result: geometry does not show an edge of the light (a lamp's
+//    range, a shadow's), and a filter fed back carries light past one by its
+//    footprint every frame. Where the light has none
+//    (`Signal::filtered_history`) it is the output, and the filter's work
+//    accumulates. The output reports the samples' worth behind each estimate
+//    (`denoise_irradiance_samples`), what a reader leans its own prior on
+//    where that is short of DENOISE_SETTLED_SAMPLES.
 //
 // The mean is kept: no weight that decides how much a sample counts depends
 // on the light it carries (only on geometry, a hit distance pooled over

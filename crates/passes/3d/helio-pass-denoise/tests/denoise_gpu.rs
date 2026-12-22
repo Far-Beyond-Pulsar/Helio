@@ -332,6 +332,28 @@ fn converge(f: &mut Fixture, mut step: impl FnMut(&mut Fixture)) {
     });
 }
 
+/// The irradiance signals the filter's own tests run: every block, with the
+/// pixels' own samples as history and with the filter's result
+/// (`Signal::filtered_history`).
+fn both_histories(name: &'static str) -> impl Iterator<Item = Signal> {
+    [TraceBlock::One, TraceBlock::Four, TraceBlock::Sixteen]
+        .into_iter()
+        .flat_map(move |block| {
+            let own = Signal::irradiance(name, block);
+            [own, own.with_filtered_history()]
+        })
+}
+
+/// A signal's case in a test's output.
+fn case(signal: &Signal) -> String {
+    let history = if signal.filtered_history {
+        "filtered"
+    } else {
+        "own"
+    };
+    format!("{:?}, {history} history", signal.block)
+}
+
 fn wall_scene() -> Scene {
     Scene::new(vec![Quad::wall(
         DVec3::new(0.0, 0.0, -4.0),
@@ -363,8 +385,8 @@ fn a_noisy_signal_converges_to_its_field_within_the_bound() {
         b: DVec3::new(0.0, 0.0, 0.25),
     };
     let sigma = 0.5;
-    for block in [TraceBlock::One, TraceBlock::Four, TraceBlock::Sixteen] {
-        let signal = Signal::irradiance("test_irradiance", block);
+    for signal in both_histories("test_irradiance") {
+        let case = case(&signal);
         let mut f = fixture(gpu, signal);
         let p = Producer::new(gpu, signal, sigma);
         let scene = wall_scene();
@@ -391,10 +413,10 @@ fn a_noisy_signal_converges_to_its_field_within_the_bound() {
         let (mean, rms) = (sum / n, (sum_sq / n).sqrt());
         let bound = sigma / f64::from(MAX_HISTORY).sqrt() * 1.15;
         println!(
-            "{block:?}: relative rms error {rms:.4} (single sample {sigma}, bound {bound:.4}), mean {mean:+.4}"
+            "{case}: relative rms error {rms:.4} (single sample {sigma}, bound {bound:.4}), mean {mean:+.4}"
         );
-        assert!(rms < bound, "{block:?}: rms {rms} against {bound}");
-        assert!(mean.abs() < bound / 10.0, "{block:?}: mean {mean}");
+        assert!(rms < bound, "{case}: rms {rms} against {bound}");
+        assert!(mean.abs() < bound / 10.0, "{case}: mean {mean}");
     }
 }
 
@@ -870,14 +892,14 @@ fn light_is_not_carried_past_an_occluder_s_foot() {
     };
     let sigma = 0.5;
     let mut failures = Vec::new();
-    for block in [TraceBlock::One, TraceBlock::Four, TraceBlock::Sixteen] {
-        let signal = Signal::irradiance("test_foot", block);
+    for signal in both_histories("test_foot") {
+        let case = case(&signal);
         let mut f = fixture(gpu, signal);
         let mut p = Producer::new(gpu, signal, sigma);
         // A block's footprint at the hit: its side in pixels at the view's
         // pixel width a metre of depth.
         let traced_scene = scene.clone();
-        let side = f64::from(block.side());
+        let side = f64::from(signal.block.side());
         let pixel = 2.0 * (view.fov * 0.5).tan() / f64::from(SIZE[1]);
         let (eye, forward) = (view.eye, view.forward);
         p.hit_distance = Some(std::sync::Arc::new(
@@ -942,15 +964,13 @@ fn light_is_not_carried_past_an_occluder_s_foot() {
         let rms = (sum_sq / n).sqrt();
         let bound = sigma / f64::from(MAX_HISTORY).sqrt() * 1.15;
         println!(
-            "{block:?}: carried behind the wall {carried:+.4}, dark carried before it {darkened:+.4} (far floors {:.4} / {:.4}; pixel-frames {:?}), far floors' relative rms {rms:.4} (bound {bound:.4})",
+            "{case}: carried behind the wall {carried:+.4}, dark carried before it {darkened:+.4} (far floors {:.4} / {:.4}; pixel-frames {:?}), far floors' relative rms {rms:.4} (bound {bound:.4})",
             mean[1],
             mean[3],
             bands.map(|b| b.1)
         );
         if carried.abs() >= 0.02 || darkened.abs() >= 0.02 || rms >= bound {
-            failures.push(format!(
-                "{block:?}: {carried:+.4} {darkened:+.4} rms {rms:.4}"
-            ));
+            failures.push(format!("{case}: {carried:+.4} {darkened:+.4} rms {rms:.4}"));
         }
     }
     assert!(failures.is_empty(), "{failures:?}");

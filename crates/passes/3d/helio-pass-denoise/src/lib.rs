@@ -46,11 +46,14 @@
 //!    rests on (the pixel's own its length; the records' what the spatial
 //!    stage left them, times the share of the pixel's tent their geometry
 //!    lets them serve, so at a contact the pixel keeps its own). The result
-//!    is the output alone: the next frame's history is the temporal result,
-//!    a pixel's own samples. The geometry weight stops the spatial stage at
+//!    is the output. The next frame's history is the temporal result, a
+//!    pixel's own samples: the geometry weight stops the spatial stage at
 //!    edges of the surface, not at edges of the light (a lamp's range or
-//!    cone, a shadow's), so a filter fed back into the history carried light
-//!    another footprint past them every frame. The output reports the
+//!    cone, a shadow's), and a filter fed back into the history carries
+//!    light another footprint past them every frame. A signal whose light
+//!    has no such edges asks for the feedback (`Signal::filtered_history`,
+//!    the pixels' indirect light), and its history is the output, as
+//!    ReBLUR's post-blur history. The output reports the
 //!    samples' worth behind each estimate (the two mixed: their sum), which
 //!    a reader with a prior of its own leans on where it is short of
 //!    `denoise::SETTLED_SAMPLES` (`helio_frame_api::denoise`); the prior
@@ -91,8 +94,9 @@
 //! reading the depth of the pixels between (the occluder stop: under a
 //! block's side a tap in the temporal stage and the reconstruction, the
 //! step in the spatial stage). Memory: a pixel's outputs 16 bytes (A and
-//! B), its temporal result 2 x 16 and its length 2 x 4 (f32; last frame's
-//! and this one's, swapped, never copied): 56 bytes a pixel;
+//! B), its temporal result 2 x 16 (16 where the outputs are the history)
+//! and its length 2 x 4 (f32), last frame's and this one's, swapped, never
+//! copied: 56 bytes a pixel (40);
 //! records 24 bytes a block in two or three sets.
 //! Nothing scales with the scene.
 
@@ -307,13 +311,13 @@ struct Targets {
     /// The signal's outputs (internal size): A (a, Co / Y, Cg / Y, samples'
     /// worth), B (b, 1 / hit).
     outputs: [wgpu::TextureView; 2],
-    /// The temporal result, two of the same layout: the temporal stage reads
-    /// the last frame's and writes the other, which is the next frame's
-    /// history.
-    temporal: [[wgpu::TextureView; 2]; 2],
-    /// M (length), two, as `temporal`.
+    /// The temporal result, the same layout: two, of which the temporal
+    /// stage reads the last frame's and writes the other, or one where the
+    /// outputs are the history (`Signal::filtered_history`).
+    temporal: Vec<[wgpu::TextureView; 2]>,
+    /// M (length), two, one read and the other written.
     lengths: [wgpu::TextureView; 2],
-    /// The one of `temporal` and `lengths` the last frame wrote.
+    /// The one of `lengths` (and of two `temporal`s) the last frame wrote.
     latest: usize,
     /// Records (traced size): A, B and N (length, samples). The blocks' records first
     /// (none for a signal traced at every pixel: its pixels are its
@@ -326,13 +330,9 @@ struct Targets {
 }
 
 impl Targets {
-    fn new(
-        device: &wgpu::Device,
-        size: [u32; 2],
-        traced: [u32; 2],
-        side: u32,
-        visibility: bool,
-    ) -> Self {
+    fn new(device: &wgpu::Device, size: [u32; 2], signal: &Signal) -> Self {
+        let (traced, side) = (signal.traced_size(size), signal.block.side());
+        let visibility = matches!(signal.kind, SignalKind::Visibility { .. });
         let made = std::cell::RefCell::new(Vec::new());
         let texture = |label: &str, size: [u32; 2], format: wgpu::TextureFormat| {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -369,12 +369,14 @@ impl Targets {
             texture("Denoise lengths A", size, LENGTHS),
             texture("Denoise lengths B", size, LENGTHS),
         ];
-        let temporal = [(); 2].map(|()| {
-            [
-                texture("Denoise temporal A", size, HALF),
-                texture("Denoise temporal B", b_size, HALF),
-            ]
-        });
+        let temporal = (0..if signal.filtered_history { 1 } else { 2 })
+            .map(|_| {
+                [
+                    texture("Denoise temporal A", size, HALF),
+                    texture("Denoise temporal B", b_size, HALF),
+                ]
+            })
+            .collect();
         let sets = if side == 1 { 2 } else { 3 };
         let records = (0..sets)
             .map(|_| {
@@ -816,11 +818,9 @@ impl RenderPass for DenoisePass {
         };
         entry.used = ctx.frame_num;
         let size = entry.size;
-        let targets = entry.targets.get_or_insert_with(|| {
-            let side = self.signal.block.side();
-            let traced = self.signal.traced_size(size);
-            Targets::new(ctx.device, size, traced, side, self.visibility)
-        });
+        let targets = entry
+            .targets
+            .get_or_insert_with(|| Targets::new(ctx.device, size, &self.signal));
         self.cache.end_frame();
         let device = ctx.device;
         let group = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry<'_>]| {
@@ -843,11 +843,13 @@ impl RenderPass for DenoisePass {
                 texture_entry(4, visibility_scale),
             ],
         );
-        // The temporal result is the next frame's history; the outputs never
-        // are (module docs, stage 4).
+        // What the next frame reads: the temporal result, or the outputs
+        // (module docs, stage 4).
         let latest = targets.latest;
-        let [ha, hb] = &targets.temporal[latest];
-        let [ta, tb] = &targets.temporal[latest ^ 1];
+        let ([ha, hb], [ta, tb]) = match &targets.temporal[..] {
+            [one] => (&targets.outputs, one),
+            two => (&two[latest], &two[latest ^ 1]),
+        };
         let (hm, tm) = (&targets.lengths[latest], &targets.lengths[latest ^ 1]);
         let [oa, ob] = &targets.outputs;
         let temporal = group(
@@ -1081,13 +1083,7 @@ mod tests {
         let (device, _queue) = wgpu::Device::noop(&Default::default());
         let signal =
             Signal::visibility("test_vis", helio_frame_api::denoise::TraceBlock::Four, 0.01);
-        let targets = Targets::new(
-            &device,
-            [64, 64],
-            signal.traced_size([64, 64]),
-            signal.block.side(),
-            true,
-        );
+        let targets = Targets::new(&device, [64, 64], &signal);
         // Output A+B + 2 lengths + 2 * (temporal A+B) + 3 * (records A+B +
         // length) = 17 textures, where all 6 unused B textures are 1x1
         // dummies (~8 B each).
@@ -1098,5 +1094,10 @@ mod tests {
             .filter(|t| t.width() == 1 && t.height() == 1)
             .count();
         assert_eq!(small_b, 6);
+        // One temporal result where the outputs are the history.
+        let signal = Signal::irradiance("test_gi", helio_frame_api::denoise::TraceBlock::Four)
+            .with_filtered_history();
+        let targets = Targets::new(&device, [64, 64], &signal);
+        assert_eq!(targets.textures.len(), 15);
     }
 }
