@@ -767,6 +767,18 @@ pub trait RenderPass: AsAny + MaybeSend + MaybeSync {
     /// join again later.
     fn on_leave(&mut self, _device: &wgpu::Device) {}
 
+    /// Called for every member, in frame order, whenever the graph collects
+    /// its declarations (at lock, when members join or leave, and when its
+    /// textures are allocated again), before the pass's
+    /// [`reads`](Self::reads), [`writes`](Self::writes) and
+    /// [`declare_resources`](Self::declare_resources) are asked for.
+    /// `written_before(name)`: a member earlier in the frame
+    /// [`writes`](Self::writes) the resource. For a resource several passes
+    /// add to, each a member by its own content (the reactive mask): the first
+    /// one there allocates and clears it, and which that is changes with the
+    /// members.
+    fn on_schedule(&mut self, _written_before: &dyn Fn(&str) -> bool) {}
+
     /// Updates the renderer-wide debug visualisation mode.
     ///
     /// Passes that expose [`debug_views`](Self::debug_views) must override this

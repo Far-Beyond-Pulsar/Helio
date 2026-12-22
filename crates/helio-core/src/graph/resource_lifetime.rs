@@ -18,13 +18,19 @@ pub(crate) struct ResourceLifetime {
 }
 
 impl RenderGraph {
+    /// Asks every member, in frame order, what it reads, writes and allocates,
+    /// first telling it what the members before it write
+    /// ([`RenderPass::on_schedule`](crate::RenderPass::on_schedule)).
     pub(crate) fn collect_declarations(&mut self) {
         self.resources.clear();
         self.resource_groups.clear();
         let mut builders: Vec<ResourceBuilder> = (0..self.passes.len())
             .map(|_| ResourceBuilder::new())
             .collect();
-        for (i, pass) in self.passes.iter().enumerate() {
+        let mut written = std::collections::HashSet::<&'static str>::new();
+        for (i, pass) in self.passes.iter_mut().enumerate() {
+            pass.on_schedule(&|name| written.contains(name));
+            written.extend(pass.writes());
             pass.declare_resources(&mut builders[i]);
             for &name in pass.reads() {
                 builders[i].read(name);

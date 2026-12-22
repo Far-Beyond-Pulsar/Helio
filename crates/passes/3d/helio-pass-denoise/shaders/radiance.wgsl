@@ -4,6 +4,8 @@
 //!use frame_surface
 //!use frame_bsdf
 //!use frame_denoise_irradiance
+//!use frame_hash
+//!use denoise_half
 // The denoiser's stages for a radiance signal (a specular lobe's sampled
 // directions; `helio_frame_api::denoise`, "Radiance"). Used for traced
 // reflections.
@@ -11,7 +13,10 @@
 // 1. `temporal` (a pixel): this frame's estimate is the traced samples of the
 //    nearest 3x3 blocks, each taken into the pixel's own lobe: the weight is
 //    the pixel's lobe toward the sample's hit over the lobe it was drawn from
-//    (BRDF-weighted reuse), times the surface stops. It is folded into the
+//    (BRDF-weighted reuse), times the surface stops. A lobe estimate is not a
+//    draw from a lobe but the light through its own pixel's, so between
+//    traced pixels it is interpolated: a tent of the block over the distance
+//    to its pixel, times the same stops. The estimate is folded into the
 //    pixel's history, read where the reflected image was: the virtual point
 //    behind the surface (the hit distance along the view ray, a planar
 //    reflector's mirror image) for smooth surfaces, the surface's own motion
@@ -23,14 +28,17 @@
 //    then hit, so a history held to them follows them (it flickered by 16% of
 //    the image a frame in a lamp-lit room, and came out darker).
 // 2. `spatial`, twice (a pixel): an a-trous 3x3 whose steps follow the lobe's
-//    width on screen at the hit's distance (none for a mirror), wider while
+//    width on screen at the hit's distance (none for a mirror; none for a
+//    lobe estimate, which already is the light over the pixel's whole lobe:
+//    blurring it by that lobe again widens a lamp's highlight), wider while
 //    the history is short, stopped by the surface, the roughness and the hit
 //    distance. Its second result is the output and the next frame's history.
 //
 // No weight depends on the radiance a sample carries.
 //
 // State: A Rgba16Float (radiance, history length; below 0: none), B
-// Rgba16Float (hit distance, 0, 0, 0).
+// Rgba16Float (hit distance, 0, 0, 0). A is stored without a rounding bias
+// (`half_unbiased`).
 
 struct DenoiseParams {
     inv_proj: mat4x4<f32>,
@@ -229,12 +237,15 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(temp_b_out, p, vec4<f32>(0.0));
         return;
     }
-    // This frame's estimate.
+    // This frame's estimate, and the 3x3 blocks' samples' mean and square
+    // (their spread, what a moved history is held to).
     let side = params.side;
     let block = p / i32(side);
     var sum = vec3<f32>(0.0);
-    var square = vec3<f32>(0.0);
     var weights = 0.0;
+    var around = vec3<f32>(0.0);
+    var square = vec3<f32>(0.0);
+    var around_weights = 0.0;
     var confidence = 0.0;
     var count = 0u;
     var hit = 0.0;
@@ -252,6 +263,8 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             let s1 = finite4(textureLoad(signal1, b, 0));
             let direction = (params.view_rotation * vec4<f32>(s1.xyz, 0.0)).xyz;
             var w = 0.0;
+            // The share of the sample's weight the estimate takes.
+            var share = 1.0;
             if !lobe_estimate {
                 // What the sample met, seen from this pixel (a miss: the same
                 // direction from anywhere).
@@ -276,10 +289,16 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 w = surface_stops_weight(g.x, g.nv, theirs.x, theirs.nv, footprint(g))
                     * roughness_weight(g.roughness, theirs.roughness)
                     * lobe_likeness;
+                let tent = saturate(1.0 - abs(vec2<f32>(p - q)) / f32(side));
+                share = tent.x * tent.y;
             }
             if w <= 0.0 { continue; }
-            sum += sample.rgb * w;
+            around += sample.rgb * w;
             square += sample.rgb * sample.rgb * w;
+            around_weights += w;
+            count += 1u;
+            w *= share;
+            sum += sample.rgb * w;
             // Only accumulate finite hit distances so DIRECT_NO_HIT / MISS
             // never corrupts virtual-point reprojection with 65.5 km sky distance.
             if sample.w > 0.0 && sample.w < 0.99 * MISS {
@@ -288,7 +307,6 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             weights += w;
             confidence += w * select(1.0, saturate(s1.w), (params.flags & 1u) != 0u);
-            count += 1u;
         }
     }
     let fresh = weights > 1e-3;
@@ -339,12 +357,13 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     let moving = smoothstep(MOVING_FROM, MOVING_FULL, previous.travelled);
     if had && fresh && count >= 3u && moving > 0.0 {
         // Held to this frame's spread.
-        let variance = max(square / weights - current * current, vec3<f32>(0.0));
+        let mean = around / around_weights;
+        let variance = max(square / around_weights - mean * mean, vec3<f32>(0.0));
         let gamma = mix(1.0, 6.0, smoothstep(0.05, 0.4, g.roughness));
-        let reach = gamma * sqrt(variance) + 0.02 * current;
-        let held = clamp(radiance, current - reach, current + reach);
+        let reach = gamma * sqrt(variance) + 0.02 * mean;
+        let held = clamp(radiance, mean - reach, mean + reach);
         // A history that had to move keeps less of its length.
-        let pulled = moving * length(held - radiance) / (length(radiance) + length(current) + 1e-4);
+        let pulled = moving * length(held - radiance) / (length(radiance) + length(mean) + 1e-4);
         radiance = mix(radiance, held, moving);
         length_before *= 1.0 - saturate(pulled);
     }
@@ -358,7 +377,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         radiance = mix(radiance, current, blend);
         hit_kept = select(current_hit, mix(previous.hit, current_hit, max(blend, 0.25)), had);
     }
-    textureStore(temp_a_out, p, vec4<f32>(radiance, select(-1.0, max(accumulated, 1.0), had || fresh)));
+    textureStore(temp_a_out, p, half4(vec4<f32>(radiance, select(-1.0, max(accumulated, 1.0), had || fresh)), p, 0u));
     textureStore(temp_b_out, p, vec4<f32>(min(hit_kept, MISS), 0.0, 0.0, 0.0));
 }
 
@@ -375,10 +394,12 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     // The lobe's width on screen: its spread over the hit's distance, seen
-    // at the reflected image's.
+    // at the reflected image's. A lobe estimate holds the whole lobe's light
+    // already.
     let hit = select(0.0, b.x, b.x > 0.0 && b.x < 0.99 * MISS);
     let alpha = g.roughness * g.roughness;
-    var radius = hit * alpha / (params.pixel_scale * (g.depth + hit) + 1e-6);
+    let lobe_estimate = (params.flags & 4u) != 0u;
+    var radius = select(hit * alpha / (params.pixel_scale * (g.depth + hit) + 1e-6), 0.0, lobe_estimate);
     // Short histories reach further, in proportion to how rough the lobe is.
     let young = sqrt(DENOISE_SETTLED_SAMPLES / max(a.w, 1.0)) - 1.0;
     radius = max(radius, 2.0 * young * saturate(g.roughness * 5.0));
@@ -446,6 +467,6 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     // The pixel keeps its own length; one without light takes the mean.
     let samples = select(lengths / weights, a.w, a.w > 0.0);
-    textureStore(out_a, p, vec4<f32>(sum / weights, samples));
+    textureStore(out_a, p, half4(vec4<f32>(sum / weights, samples), p, 1u + iteration.x));
     textureStore(out_b, p, b);
 }
