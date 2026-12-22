@@ -638,10 +638,13 @@ pub static RENDERER: Group = Group {
         ),
         live(toggle(
             "gpu_pass_stepping",
-            "Enable Debug Logging for GPU Driver Failures",
+            "GPU Pass Stepping (Slow Diagnostic)",
             "Advanced",
             false,
-            "Diagnostic for GPU timeouts and driver resets: runs each render pass on its own and              names the slow ones in the log. Makes rendering much slower while on",
+            "For GPU timeouts and driver resets only: submits and waits for every render pass \
+             on its own and names the slow ones in the log. A frame then takes far longer than \
+             its passes add up to, so frame rate and GPU time are not the scene's. Turn it off \
+             when done",
         )),
         live(integer(
             "encode_workers",

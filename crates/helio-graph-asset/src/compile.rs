@@ -116,6 +116,9 @@ pub(crate) fn build_graph(
         {
             // What the node's passes allocate, now and in every frame, is the node's.
             let _vram_owner = helio_core::vram::node(&node.kind);
+            // The frame's work is what a secondary view reads from its
+            // requester (`helio_core::view`).
+            graph.set_frame_work(descriptor.once_per_frame);
             let mut build = NodeBuild {
                 graph: &mut graph,
                 env: &mut *env,
@@ -129,6 +132,7 @@ pub(crate) fn build_graph(
                     message,
                 }]
             })?;
+            build.graph.set_frame_work(false);
             // Performance markers belong to the compiler, not to the graph: a node
             // that ends a phase asks for one, the registry says what it is.
             if descriptor.marker_after {
