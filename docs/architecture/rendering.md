@@ -11447,3 +11447,11 @@ the light itself, which no guide (depth, normal, hit distance) shows.
   stop is relative to the pixel's own distance, so it is not symmetric.
 - *Tests:* `light_does_not_creep_past_its_own_edge`,
   `a_lobe_estimate_keeps_its_edge` (`denoise_gpu.rs`).
+- *Measured* (RTX 3060, 1280x720; error against the reference, before and
+  after): still camera 1k lamps 1.406 to 0.156, 10k 0.330 to 0.110, 50k 0.242
+  to 0.123, sun 0.072 to 0.037, noise between frames unchanged. Moving camera
+  against the closed-form lighting of the same frame: 1k 0.602 to 0.338, 10k
+  at street level 0.070 to 0.041, a floor of roughness 0.2 0.089 to 0.061;
+  after a cut 1k 1.127 to 0.131. Direct light at street level flickers 17%
+  more in motion (0.0138 to 0.0161): the lobe blur also hid grain. Highlights
+  on a smooth floor break up in motion before and after. 9.4 MB more memory.
