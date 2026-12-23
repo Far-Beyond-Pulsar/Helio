@@ -51,6 +51,28 @@ fn denoise_traced_pixel(block: vec2<u32>, frame: u32, side: u32, size: vec2<u32>
     return min(block * side + denoise_traced_offset(block, frame, side), size - 1u);
 }
 
+// One traced sample's noise, a share of its mean.
+const DENOISE_SAMPLE_NOISE: f32 = 0.5;
+
+// The frames of a history of `length` worth keeping once the producer's
+// `confidence` says how much of the light it holds is still there.
+//
+// Light that changes by the share r = 1 - confidence a frame, averaged over
+// N frames, is late by r (N - 1) and noisy by sigma^2 / (2N - 1). The sum of
+// the lag's square and the noise is least where
+// (N - 1) (2N - 1)^2 = (sigma / r)^2, whose N - 1, the frames kept beside the
+// new one, is cbrt((sigma / 2r)^2) - 1/3 to second order. A length scaled by
+// the confidence each frame settles at 1 / r frames instead, late by the
+// whole of what a frame changes N times over: light that moves stays half
+// behind however fast it moves. The scale is only what bounds one step: no
+// frame is kept of light that is gone.
+fn denoise_history_kept(length: f32, confidence: f32) -> f32 {
+    let change = 1.0 - confidence;
+    if change <= 0.0 { return length; }
+    let half = 0.5 * DENOISE_SAMPLE_NOISE / change;
+    return min(length * confidence, max(pow(half * half, 1.0 / 3.0) - 1.0 / 3.0, 0.0));
+}
+
 // A traced pixel's inputs, summed over its samples.
 struct DenoiseIrradianceInput {
     // Input 0: luminance, Co, Cg of the irradiance estimate at the traced

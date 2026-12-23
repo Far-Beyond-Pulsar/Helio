@@ -37,7 +37,15 @@
 //! texel `p` holds the surface at `p + 0.5` of this frame's jittered raster;
 //! the previous guides hold last frame's at its jittered raster). A reader
 //! whose own history is on another grid (TSR's unjittered output) removes
-//! the jitter itself. View depth is positive along the view axis, 0 for
+//! the jitter itself. [`PIXELS`] is where a pixel's own history is read, and
+//! that leaves the jitter's step between the frames out
+//! ([`HistoryReprojection::jitter`]): a still view's pixel reads itself. Read
+//! at the jittered position instead, a history is resampled between texels
+//! every frame, and those blurs add up: with this engine's jitter the
+//! variance grows by 0.19 and 0.25 pixels^2 a frame, a settled 32-frame mean
+//! 2.4 by 2.8 pixels wide (standard deviations) in a view that does not move.
+//! What a pixel keeps is then its mean over the jitter, a pixel wide. View
+//! depth is positive along the view axis, 0 for
 //! sky. Normals are frame space (the frame's axes are the world's: an origin
 //! change moves no normal).
 //!
@@ -85,7 +93,8 @@ pub const REPROJECTION: &str = "history_reprojection";
 /// once a frame by the publisher. Next frame they are [`PREVIOUS_DEPTH`]
 /// (the textures swap; nothing is copied).
 pub const DEPTH: &str = "history_depth";
-/// This frame's shading normal (xyz, frame space) and roughness (w)
+/// This frame's shading normal (xyz, frame space) and the roughness of the
+/// surface's sharpest lobe (w: a clear coat's own where one lies over it)
 /// (`Rgba16Float`); next frame's [`PREVIOUS_NORMAL`].
 pub const NORMAL: &str = "history_normal";
 /// Last frame's view depth (`R32Float`, positive, 0 for sky or nothing).
@@ -93,9 +102,11 @@ pub const PREVIOUS_DEPTH: &str = "history_previous_depth";
 /// Last frame's shading normal (xyz, frame space) and roughness (w)
 /// (`Rgba16Float`).
 pub const PREVIOUS_NORMAL: &str = "history_previous_normal";
-/// Where each pixel was (`Rgba16Float`): xy its surface's position in the
-/// previous frame minus its own centre, in pixels (the previous position is
-/// `p + 0.5 + xy`); z the [`TAP_BITS`] of the 2x2 texels around that
+/// Where each pixel's history is (`Rgba16Float`): xy its surface's position in
+/// the previous frame, less the jitter's step between the frames, minus its own
+/// centre, in pixels (the previous position is `p + 0.5 + xy`; the jitter's
+/// step stays in where the texels there held another surface and those around
+/// the position with it held this one: a silhouette's); z the [`TAP_BITS`] of the 2x2 texels around that
 /// position that held the same surface; w the [`pixel_flags`]. Integers are
 /// exact in a half float.
 pub const PIXELS: &str = "history_pixels";
@@ -140,8 +151,12 @@ pub mod pixel_flags {
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct HistoryReprojection {
     /// x: 1 when the view has a previous frame (0: the previous matrices are
-    /// this frame's), y: frames the view has rendered (saturating), z and w 0.
-    pub info: [u32; 4],
+    /// this frame's), y: frames the view has rendered (saturating).
+    pub info: [u32; 2],
+    /// The previous frame's camera jitter minus this frame's, in raster uv (y
+    /// down): how much of a point's motion between the rasters is the
+    /// jitter's.
+    pub jitter: [f32; 2],
     /// The previous frame's homogeneous clip position of the point is this
     /// times `c`.
     pub clip_to_previous_clip: [f32; 16],
@@ -180,14 +195,25 @@ impl HistoryReprojection {
             clip_to_world_w: f32s(clip_to_world.row(3)),
             eye_to_previous_clip: f32s(previous_view_proj * eye),
             clip_to_previous_view_z: f32s(clip_to_previous_view.row(2)),
-            info: [0; 4],
+            info: [0; 2],
+            jitter: [0.0; 2],
         }
+    }
+
+    /// This reprojection between frames of those camera jitters
+    /// (`GpuCameraUniforms::jitter_frame`'s xy, in clip units).
+    pub fn with_jitter(mut self, previous: [f32; 2], this: [f32; 2]) -> Self {
+        self.jitter = [
+            0.5 * (previous[0] - this[0]),
+            -0.5 * (previous[1] - this[1]),
+        ];
+        self
     }
 
     /// This reprojection, marked as having a previous frame (`frames` the
     /// view has rendered).
     pub fn with_previous(mut self, has_previous: bool, frames: u32) -> Self {
-        self.info = [u32::from(has_previous), frames, 0, 0];
+        self.info = [u32::from(has_previous), frames];
         self
     }
 

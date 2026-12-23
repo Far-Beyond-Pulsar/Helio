@@ -59,16 +59,14 @@
 //        the converged value far beyond the frame's neighbourhood; history
 //        may oscillate within what the pixel is known to do (Karis-style TSR's
 //        flicker amplitude and FSR 2's luma instability serve the same end).
-//        Real changes still reject: step 5 forgets the variance first;
-//      - with a stochastic-shading mask (lib.rs STOCHASTIC_MASK), the
-//        neighbourhood's whole range (FSR 2's box on still pixels).
+//        Real changes still reject: step 5 forgets the variance first.
 //      How far outside history was scales its weight down (1/k^2), keeping
 //      at least two samples' worth of the clipped value (Karis-style TSR).
 //   7. Thin features (FSR 2 locks): a ridge seen in the input locks the
 //      pixel for a short lifetime, during which the clip yields to history,
 //      so a sub-pixel wire the jitter missed this frame is not clipped away.
 //      A detected change releases it.
-//   The two widenings of step 6 and the locks are what a still view needs
+//   The widening of step 6 and the locks are what a still view needs
 //   (the jitter's misses, stochastic samples); they fade out over the first
 //   pixel a frame of motion, as the history cap does (step 8): moving,
 //   history holds a few frames anyway and the pixel's learnt variation says
@@ -197,9 +195,6 @@ struct TsrUniform {
 // w: the shading-change reference (log luminance). Deviations are stored,
 // not variances: half floats flush small variances to zero.
 @group(0) @binding(11) var history_noise: texture_2d<f32>;
-// Fraction of the pixel's shading sampled stochastically per frame (lib.rs
-// STOCHASTIC_MASK); zero when the graph does not provide it.
-@group(0) @binding(13) var stochastic_mask: texture_2d<f32>;
 // Motion vectors (helio_frame_api::gbuffer::VELOCITY): xy each texel's motion since last
 // frame in input pixels, from last frame's raster position to this one's
 // (both jittered), for geometry that moves by itself (bit 0 of w); other
@@ -363,8 +358,6 @@ struct Neighbourhood {
     weight: f32,            // summed kernel weight (1 = a sample on the centre)
     mean: vec3<f32>,        // of the 3x3 around the nearest texel
     deviation: vec3<f32>,
-    lo: vec3<f32>,
-    hi: vec3<f32>,
     nearest_depth: f32,     // dilated: the nearest raw depth of that 3x3
     nearest_texel: vec2<i32>, // ...and the input texel holding it
     centre_depth: f32,      // raw depth of the texel under the pixel
@@ -487,16 +480,12 @@ fn gather(in_pos: vec2<f32>, tile_origin: vec2<i32>) -> Neighbourhood {
     var m2 = vec3<f32>(0.0);
     var depth = 0.0;
     var nearest_offset = vec2<i32>(0);
-    n.lo = vec3<f32>(3.0e38);
-    n.hi = vec3<f32>(-3.0e38);
     for (var y = 0; y < 3; y++) {
         for (var x = 0; x < 3; x++) {
             let i = centre + (y - 1) * row + x - 1;
             let q = tile_colour[i].xyz;
             m1 += q;
             m2 += q * q;
-            n.lo = min(n.lo, q);
-            n.hi = max(n.hi, q);
             low += lx3[x] * ly3[y] * vec2<f32>(q.x, 1.0);
             let nearer = helio_depth_nearest(depth, tile_depth[i].x);
             if nearer != depth {
@@ -820,10 +809,7 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // FSR 2's lock protection.
     let relit = select(1.0 - change, 0.0, change > SHADING_CHANGE);
     let temporal = TEMPORAL_GAMMA * sqrt(variance) * still * relit;
-    let stochastic = saturate(textureSampleLevel(stochastic_mask, linear_sampler, cur_uv, 0.0).r) * still;
-    let range = max(n.hi - n.mean, n.mean - n.lo);
-    let extent = max(max(VARIANCE_CLIP_GAMMA * n.deviation, vec3<f32>(temporal)),
-        max(stochastic * range, vec3<f32>(MIN_BOX_EXTENT)));
+    let extent = max(max(VARIANCE_CLIP_GAMMA * n.deviation, vec3<f32>(temporal)), vec3<f32>(MIN_BOX_EXTENT));
     let clip = clip_toward_mean(history_colour, n.mean, extent);
     // History outside the box by k box sizes keeps 1/k^2 of its weight: a
     // small excursion is sampling noise, a large one is a change. What is

@@ -1,12 +1,13 @@
-//! Writes the frame's specular albedo fit into `surface_bsdf.wgsl`.
+//! Writes the frame's specular and sheen albedo fits into `surface_bsdf.wgsl`.
 //!
 //! ```text
 //! cargo run --release -p helio-bsdf-fit [-- --file <surface_bsdf.wgsl>]
 //! ```
 //!
 //! The file defaults to `helio-frame-api/src/shaders/surface_bsdf.wgsl`
-//! beside this crate; the region between `helio_bsdf_fit::BEGIN` and `END`
-//! is replaced (it must be there). Prints the fit's bound on the check grid.
+//! beside this crate; the regions between `helio_bsdf_fit::BEGIN` and `END`
+//! and `helio_bsdf_fit::sheen`'s are replaced (they must be there). Prints each
+//! fit's bound on its check grid.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -34,14 +35,23 @@ fn main() {
         helio_bsdf_fit::aniso_terms().len(),
         helio_bsdf_fit::AVERAGE_DEGREE
     );
+    let sheen = helio_bsdf_fit::sheen::fit();
+    println!("sheen bound {}", sheen.bound);
     let text = std::fs::read_to_string(&file).expect("reading surface_bsdf.wgsl");
-    let old = helio_bsdf_fit::region(&text).expect("the file has no generated region");
     // The file's own line endings (a Windows checkout's are CRLF).
-    let mut generated = helio_bsdf_fit::wgsl(&fit);
-    if text.contains("\r\n") {
-        generated = generated.replace('\n', "\r\n");
-    }
-    let new = text.replacen(old, &generated, 1);
+    let ended = |generated: String| {
+        if text.contains("\r\n") {
+            generated.replace('\n', "\r\n")
+        } else {
+            generated
+        }
+    };
+    let old = helio_bsdf_fit::region(&text).expect("the file has no generated region");
+    let old_sheen =
+        helio_bsdf_fit::sheen::region(&text).expect("the file has no generated sheen region");
+    let new = text
+        .replacen(old, &ended(helio_bsdf_fit::wgsl(&fit)), 1)
+        .replacen(old_sheen, &ended(helio_bsdf_fit::sheen::wgsl(&sheen)), 1);
     std::fs::write(&file, new).expect("writing surface_bsdf.wgsl");
     println!("wrote {}", file.display());
 }

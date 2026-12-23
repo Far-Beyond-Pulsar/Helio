@@ -193,16 +193,6 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
                 .with_color_alias(color::alias(build.env))
                 .with_intermediate_output()
                 .with_motion_vectors();
-                let stochastic = build.boolean("stochastic_mask")
-                    || build
-                        .env
-                        .setting::<helio_pass_tsr::StochasticSamples>()
-                        .is_some();
-                let tsr = if stochastic {
-                    tsr.with_stochastic_mask()
-                } else {
-                    tsr
-                };
                 build.graph.add_pass(Box::new(tsr));
                 color::advance(build.env, helio_pass_tsr::TSR_COLOR);
                 Ok(())
@@ -213,11 +203,6 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
             "Quality",
             &["performance", "balanced", "quality", "native"],
             "balanced",
-        ))
-        .with_param(ParamDesc::boolean(
-            "stochastic_mask",
-            "Stochastic mask",
-            false,
         )),
     );
 
