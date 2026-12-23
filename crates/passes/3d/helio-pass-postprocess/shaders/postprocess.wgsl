@@ -893,7 +893,7 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     let uv = in.uv;
 
     // hdr_input is scene-linear and already contains participating media:
-    // FogCompositePass applied transmittance and in-scattering at each
+    // the media composite applied transmittance and in-scattering at each
     // surface's depth before transparency and AA, so metering, bloom and glare
     // extraction below all see scattered light.
     let source = textureSampleLevel(hdr_input, linear_samp, uv, 0.0);
