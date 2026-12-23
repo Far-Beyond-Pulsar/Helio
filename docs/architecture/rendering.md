@@ -2020,8 +2020,9 @@ comparisons are the examples').
 6. Grass traced; emissive surfaces as light samples (r5 owns the lights'
    side); HLFS on `light_incidence` and the frame's BSDF; the reference
    restarting on state outside SceneDB; deforming static meshes in the
-   engine TLAS (Pulsar-Native#1744); two TLAS projections
-   (Pulsar-Native#1739).
+   engine TLAS (Pulsar-Native#1744). (The two TLAS projections stay: the
+   engine world's and the standalone hosts' read different scenes over the
+   same BLAS and TLAS managers, emitter table and rows; Pulsar-Native#1739.)
 
 ## 5. r3: one denoiser, a radiance cache, indirect diffuse a pixel
 
