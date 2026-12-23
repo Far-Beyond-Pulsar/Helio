@@ -47,6 +47,9 @@ const SURFACE_FLAG_BROAD_TRANSMISSION: u32 = 64u;
 // so its specular is a Fresnel sheen of the view and sun directions alone (`F * 1.05 / (8 pi)`, on both
 // sides), not a lobe on the crown's averaged normal (which vanishes or lights every texel at once).
 const SURFACE_FLAG_CROWN_SHEEN: u32 = 128u;
+// The object takes no decals: the pass that projects them into the G-buffer leaves the pixel as it is. It says
+// nothing about how the surface shades, so a stored ray hit (which keeps the flags' low byte) does not hold it.
+const SURFACE_FLAG_NO_DECALS: u32 = 256u;
 // Roughness below which a crown's leaves are glossy (the reference's per-species glossy flag, here the
 // texel's own roughness).
 const CROWN_GLOSSY_MAX_ROUGHNESS: f32 = 0.5;
