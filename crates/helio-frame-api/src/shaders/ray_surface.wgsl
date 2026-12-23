@@ -5,8 +5,8 @@
 
 // The surface at a nearest hit, written by the tracer that found it: a
 // `SurfaceData` (`//!use frame_surface`, the surface a G-buffer texel holds)
-// packed into 32 bytes, plus the face's normal (a hit needs it to leave the
-// surface; a G-buffer has none). `scene_surface_pack` and
+// packed into 32 bytes with the face's normal (a hit needs it to leave the
+// surface; a G-buffer has none), and the way the ray came. `scene_surface_pack` and
 // `scene_surface_unpack` are the one encode and the one decode:
 //   normal      the shading normal (`scene_pack_unit`, on the side the ray met)
 //   face        the face's normal (the same)
@@ -18,6 +18,8 @@
 //               behind (`SURFACE_FLAG_TWO_SIDED`)
 //   anisotropy  aniso x (8 bits unorm), aniso y (8), rotation (16: its
 //               fraction of a turn)
+//   way         what the ray passed before the hit stopped of the light that
+//               comes back along it (`scene_stopped`; 0: nothing, as packed)
 // The alpha a row unpacks to is 1 (a hit is where a surface is). A tracer
 // that has nothing for a field writes `surface_data`'s neutral value.
 struct SceneSurface {
@@ -29,6 +31,7 @@ struct SceneSurface {
     specular: u32,
     subsurface: u32,
     anisotropy: u32,
+    way: u32,
 }
 
 const SCENE_TURN: f32 = 6.28318530718;
@@ -46,6 +49,7 @@ fn scene_surface_pack(s: SurfaceData, face: vec3<f32>) -> SceneSurface {
         f0.x | (f0.y << 10u) | (f0.z << 20u),
         scene_pack_radiance(s.subsurface_color),
         (pack4x8unorm(vec4<f32>(s.roughness_aniso_x, s.roughness_aniso_y, 0.0, 0.0)) & 0xffffu) | (u32(clamp(turn, 0.0, 1.0) * 65535.0 + 0.5) << 16u),
+        0u,
     );
 }
 
@@ -76,4 +80,13 @@ fn scene_surface_unpack(row: SceneSurface) -> SurfaceData {
 // The face's normal of a hit's surface (on the side the ray met).
 fn scene_surface_face(row: SceneSurface) -> vec3<f32> {
     return scene_unpack_unit(row.face);
+}
+
+// What the way along a nearest-hit ray lets through, per channel, of the
+// light that comes back along it: the thin sheets (tinted glass) before its
+// hit, or along its whole length where it hit nothing. `hit` and `surface`:
+// the ray's rows (the surface's is read only at a hit). A consumer
+// multiplies what its ray found with it, the sky included.
+fn scene_way_through(hit: SceneHit, surface: SceneSurface) -> vec3<f32> {
+    return scene_stopped_through(select(hit.b, surface.way, hit.t > 0.0));
 }

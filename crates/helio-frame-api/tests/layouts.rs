@@ -125,6 +125,7 @@ fn the_ray_stream_rows_have_their_contract_sizes() {
              surfaces[i] = scene_surface_pack(s, n);
              let back = scene_surface_unpack(surfaces[i]);
              surfaces[i].face = scene_pack_unit(scene_surface_face(surfaces[i]) + surface_transmission(back));
+             surfaces[i].way = scene_stopped(surfaces[i].way, scene_way_through(hits[i], surfaces[i]));
          }
 ",
         &[SNIPPET, ROWS, SURFACE_SNIPPET],

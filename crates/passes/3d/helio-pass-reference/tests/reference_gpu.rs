@@ -90,7 +90,8 @@ struct Scene {
     /// rgb albedo, w the kind.
     albedo: [f32; 4],
     emission: [f32; 4],
-    /// A point light: position, intensity (w); its range.
+    /// A point light: position, intensity (w); its range, and (yzw) the share
+    /// of the light each ray's way stops, as glass in front of every hit.
     point: [f32; 4],
     range: [f32; 4],
     /// A directional light: toward it (xyz), illuminance (w).
@@ -138,6 +139,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     var s = surface_data(scene.albedo.rgb, n, 1.0, 0.0, scene.emission.rgb);
     s.specular_f0 = vec3<f32>(0.0);
     surfaces[row] = scene_surface_pack(s, n);
+    surfaces[row].way = scene_stopped(surfaces[row].way, 1.0 - scene.range.yzw);
 }
 "#;
 
@@ -456,6 +458,7 @@ fn tracer(scene: wgpu::Buffer) -> Tracer {
             Ok(())
         }),
         surface: Arc::new(|_, _, _| Ok(())),
+        way: helio_frame_api::rays::stream::no_way(),
     }
 }
 
@@ -840,6 +843,40 @@ fn the_furnace_converges_to_its_analytic_radiance_at_every_depth() {
 }
 
 /// Ground of albedo rho under a point light and a sun, direct light only.
+/// In the furnace with glass on every ray's way, which lets `T` through per
+/// channel: a path's k-th hit is seen through k + 1 panes, so its emission
+/// arrives as `T^(k + 1) a^k e`. Exact at depths without roulette, as the
+/// clear furnace is.
+#[test]
+fn every_segment_is_tinted_by_the_glass_on_its_way() {
+    let Some(gpu) = gpu() else { return };
+    let (a, e) = (0.5f32, 1.0f32);
+    let tint = [1.0f32, 0.6, 0.1];
+    let mut scene = furnace(a, e);
+    scene.range[1..].copy_from_slice(&tint.map(|t| 1.0 - t));
+    let a8 = (a * 255.0).round() / 255.0;
+    for depth in [1u32, 3] {
+        let (image, _) = render(gpu, scene, room_camera(), depth, 8);
+        let mean = image.iter().sum::<Vec3>() / image.len() as f32;
+        for (channel, t) in tint.iter().enumerate() {
+            let expected: f32 = (0..depth as i32)
+                .map(|k| t.powi(k + 1) * a8.powi(k) * e)
+                .sum();
+            // The way's share is held in 10 bits, up to `depth` times over.
+            let tolerance = depth as f32 * 0.5 / 1023.0 + 1e-3 * expected;
+            println!(
+                "depth {depth} channel {channel}: {} for {expected}",
+                mean[channel]
+            );
+            assert!(
+                (mean[channel] - expected).abs() <= tolerance,
+                "depth {depth} channel {channel}: {} against {expected}",
+                mean[channel]
+            );
+        }
+    }
+}
+
 #[test]
 fn direct_light_matches_the_analytic_irradiance() {
     let Some(gpu) = gpu() else { return };

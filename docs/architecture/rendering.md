@@ -111,7 +111,7 @@ A **ray stream** is a frame contract (`helio_frame_api::rays::stream`):
 - Each kind registers one `Tracer`. For a stream, the tracer's pass reads
   the rays and writes, into each ray's `SceneHit` (16 bytes), the nearer of
   what is there and its own hit. For a nearest-hit stream the tracer that
-  owns a hit then writes its `SceneSurface` (20 bytes): normals, base
+  owns a hit then writes its `SceneSurface` (36 bytes): normals, base
   colour, metalness, roughness, transmission, emission. For an occlusion
   stream the row accumulates what gets through.
 - `stream::trace(build, &stream)` adds every tracer's passes at that point
@@ -138,7 +138,7 @@ and then sees no other kind.
 
 - **Rows.** `StreamHeader` (16 bytes: indirect dispatch groups of
   `GROUP` = 64 rays, and the count), `SceneRay` (32), `SceneHit` (16),
-  `SceneSurface` (20; 32 since r2, the frame's `SurfaceData`, section 4).
+  `SceneSurface` (20; 32 since r2, the frame's `SurfaceData`, section 4; 36 with the way's glass).
   Layout tests cover Rust against WGSL.
 - **A ray's cone** (`SceneRay::cone`, `scene_ray_cone`): the spread a metre
   (half float; 11 bits since r2), the caster mask (`MASK_STATIC`,
@@ -162,7 +162,8 @@ and then sees no other kind.
   shading and face normals (octahedral), base colour, metalness, roughness,
   transmission, emission (RGB9E5).
 - **Registration.** A kind's feature calls
-  `RegisterRayTracer::ray_tracer(Tracer { name, supported, trace, surface })`.
+  `RegisterRayTracer::ray_tracer(Tracer { name, supported, trace, surface,
+  way })`.
   `supported(env)` says whether it traces on this device and graph (the
   meshes' tracer needs ray queries; the terrain's needs none), so
   `stream::traced(env)` is how many kinds a consumer's rays would see, and a
@@ -709,7 +710,7 @@ table (a plain-coloured voxel) writes one: the frame owns it.
 - **The G-buffer's encoding**: `gbuffer_surface_texels` (encode; drawers call
   `gbuffer_output(surface, tag, motion)` or `gbuffer_depth_output`) and
   `gbuffer_surface_at` (decode; the deferred lighting's `fs_main`).
-- **The ray's encoding**: `SceneSurface`, 32 bytes, `scene_surface_pack`
+- **The ray's encoding**: `SceneSurface`, 36 bytes, `scene_surface_pack`
   (a tracer) and `scene_surface_unpack` (a consumer), every G-buffer field
   plus the face's normal a hit needs to leave its surface.
 
@@ -838,7 +839,7 @@ reference on fixed poses.
 
 #### What scales with what
 
-- Rays: 32 bytes a ray, 16 a hit, 32 a surface (80 a nearest ray, written
+- Rays: 32 bytes a ray, 16 a hit, 36 a surface (84 a nearest ray, written
   and read once each); cost follows the rays a consumer asks for, never the
   scene.
 - Surfaces: the surface pass runs over the stream's rows once a tracer,
@@ -864,7 +865,7 @@ WGSL, and a GPU round trip of both surface encodings, `tests/surface_gpu.rs`):
 |---|---|---|
 | `SceneRay` | 32 | `origin: vec3<f32>`, `t_max: f32`, `dir: vec3<f32>`, `cone: u32`: bits 0..11 the spread (a half float's top 11 bits), 11..15 the caster mask (`RAY_MASK_STATIC` 1, `RAY_MASK_MOVABLE` 2, `RAY_MASK_SURFACES` both, `RAY_MASK_VOLUMES` 4, `RAY_MASK_ALL` 0xf), 15..24 the space (`SCENE_SPACE_ANY` 0, or slot + 1), 24..32 the width (0 none, else `2^((bits - 160) / 8)` m) |
 | `SceneHit` | 16 | unchanged |
-| `SceneSurface` | 32 | `normal` (shading, `scene_pack_unit`), `face` (same), `base_color` (RGBA8: albedo, metallic), `params` (RGBA8: roughness, ao, subsurface radius as r / (1 + r), flags), `emissive` (RGB9E5), `specular` (F0 10:10:10 unorm), `subsurface` (RGB9E5: subsurface colour, or the share let through from behind with `SURFACE_FLAG_TWO_SIDED`), `anisotropy` (aniso x 8 bits, y 8, rotation 16 as a fraction of a turn); unpacks with alpha 1 |
+| `SceneSurface` | 36 | `normal` (shading, `scene_pack_unit`), `face` (same), `base_color` (RGBA8: albedo, metallic), `params` (RGBA8: roughness, ao, subsurface radius as r / (1 + r), flags), `emissive` (RGB9E5), `specular` (F0 10:10:10 unorm), `subsurface` (RGB9E5: subsurface colour, or the share let through from behind with `SURFACE_FLAG_TWO_SIDED`), `anisotropy` (aniso x 8 bits, y 8, rotation 16 as a fraction of a turn), `way` (what the glass before the hit stopped of the light coming back, 10 bits a channel; section 4, "Glass on a ray's way"); unpacks with alpha 1 |
 | `LightQuery` | 32 | `position: vec3<f32>`, `width: f32` (footprint), `normal: u32` (packed), `random: u32` (two 16-bit uniforms: where on a light), `pick: u32` (uniform: the choices), `space: u32` (bits 0..16 the ray encoding, bit 31 `LIGHT_QUERY_ANY_SIDE`) |
 | `LightSample` | 32 | `radiance: vec3<f32>` (incident radiance over its probability within its sampler), `distance: f32` (`LIGHT_SAMPLE_FAR` for a directional light), `dir: u32` (packed, toward the light), `pdf: f32` (solid angle within its sampler, 0 delta), `weight: f32` (sum of offers' weights, 0 no sample), `light: u32` (sampler id 28..32, the sampler's light id below) |
 
@@ -876,7 +877,7 @@ lists the snippet):
 | `//!use frame_surface` | `gbuffer::SURFACE_SNIPPET` | `SurfaceData`, `SURFACE_FLAG_*` (1 subsurface, 2 anisotropic, 4 low specular, 8 two-sided), `surface_data`, `surface_with_transmission`, `surface_transmission`, `GBufferSurfaceTexels`, `gbuffer_surface_texels`, `gbuffer_surface_at` |
 | `//!use gbuffer_output` | `gbuffer::OUTPUT_SNIPPET` | adds `gbuffer_output(surface, tag, motion)` and `gbuffer_depth_output(.., depth)` (with `frame_surface`) |
 | `//!use frame_ray_stream` | `rays::stream::SNIPPET` | the rays, hits, packings; `scene_ray_cone(width, spread, mask)` (every space), `scene_cone_in_space(cone, space)`, `scene_ray_space(ray)`, `SCENE_SPACE_ANY`, `scene_space_of_slot`, `scene_ray_sees_space(ray, slot)`; needs nothing else |
-| `//!use frame_ray_surface` | `rays::stream::SURFACE_SNIPPET` | `SceneSurface`, `scene_surface_pack(surface, face)`, `scene_surface_unpack(row)`, `scene_surface_face(row)` (with `frame_ray_stream` and `frame_surface`) |
+| `//!use frame_ray_surface` | `rays::stream::SURFACE_SNIPPET` | `SceneSurface`, `scene_surface_pack(surface, face)`, `scene_surface_unpack(row)`, `scene_surface_face(row)`, `scene_way_through(hit, surface)` (with `frame_ray_stream` and `frame_surface`) |
 | `//!use frame_light_samples` | `rays::light_samples::SNIPPET` | the rows, `light_query_point`, `light_query_uniform(q, k)`, `light_query_position_uniforms`, `light_query_space`, `light_query_sees_space`, `light_query_faces`, `light_sample_of`, `light_sample_offer(row, offer, q, sampler)`, `light_sample_found`, `light_sample_dir`, `light_sample_distance`, `light_sample_radiance`, `light_sample_pdf` (with `frame_ray_stream`) |
 
 **Rust**: `SceneRay::new(origin, t_max, dir, cone)`, `SceneRay::cone(width,
@@ -1925,6 +1926,52 @@ into rows with no authored intent). A sampler says it in
 one (the direct and infinite-direct passes; the sun rays read
 `light_traces_shadows` themselves). Open: the GI paths that shade the
 `LightSample` batch still trace toward a light whose shadows are off.
+
+#### Glass on a ray's way
+
+A nearest-hit ray passes thin sheets (coloured glass) and, until this, said
+nothing about them: the sun through a red pane lit the floor red (its shadow
+ray is tinted), while the sky, a lit wall or a lamp met by a bounced ray, a
+probe's or a reflection's through the same pane came back white. The path
+tracer had the same fault, so no comparison against it showed it.
+
+**One question, asked last.** `Tracer::way` is a tracer's third step, after
+every tracer's hits and surfaces: what its sheets between a ray's origin and
+its hit let through, whichever kind the hit is, or along the whole ray where
+it hit nothing. It cannot be answered while tracing: candidates come in any
+order, and another kind's nearer hit ends the way sooner. A kind whose
+geometry stops every ray it meets adds nothing (`stream::no_way`).
+
+**Where it is held.** 10 bits a channel of what was stopped, the occlusion
+row's encoding (`scene_stopped`): in the surface row's `way` at a hit (4 bytes
+a nearest ray, the row 36), in the hit row's `b` at a miss, where it is free.
+A cleared or freshly packed row stopped nothing. `scene_way_through(hit,
+surface)` reads either; a consumer multiplies what its ray found by it, and
+binds nothing new.
+
+**Consumers.** The path tracer's throughput, a reflection path's, a probe's
+and a cache ray's light (emission taken from the light samplers included).
+The pixels' gather keeps its samples' light as it is before the glass, since a
+reservoir's sample is handed to receivers that see it through other glass or
+none: the ray that finds each receiver's visibility of a reused sample already
+brings that receiver's tint, and a sample found through glass (a bit of the
+reservoir) sends the same ray for its own receiver.
+
+**Cost.** The meshes' trace lists the rays that passed a sheet before their
+hit; the way pass is a dispatch over that list alone, one more query a listed
+ray (opaque triangles culled). A frame without glass pays an empty indirect
+dispatch and the 4 bytes a ray.
+
+Coarse canopy volumes are sheets too, and a nearest-hit ray still passes them
+untinted: they have no light of their own to return in place of what they
+stop, so tinting would only darken a forest. What GI should take from a far
+canopy is open.
+
+How others do it: a path tracer closes on each pane, multiplies its
+throughput and sends the ray on (Cycles' transparent bounces): exact, one more
+trace a pane and a round of the whole pipeline for each. An any-hit shader
+that multiplies as it goes is cheaper and wrong, since it also meets the panes
+past the final hit. The way is exact at one more query however many panes.
 
 #### An object that is mirrored while placed
 
@@ -6177,8 +6224,8 @@ reflections on):
 
 **Open.** Secondary and forward views and HLFS have no traced reflections; the
 screen-space trace still reads `pre_aa` unlit (above); a mirror hit's own direct light sample; a
-blue-noise sampling texture; reflections of glass (rays pass through thin
-sheets without their tint); GPU cost not measured on a reference scene.
+blue-noise sampling texture; reflections of glass itself (rays pass
+through thin sheets, tinted, and never meet them); GPU cost not measured on a reference scene.
 
 ## 7. r5: a regression suite
 
