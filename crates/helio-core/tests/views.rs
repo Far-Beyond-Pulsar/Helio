@@ -5,6 +5,7 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use glam::Vec4;
@@ -184,6 +185,8 @@ impl ViewGraphSource for Source {
 
 /// The frame's own pass: a mirrored, clipped capture.
 struct Requester {
+    /// Whether the capture it asks for is still in the scene.
+    placed: Arc<AtomicBool>,
     rendered: Arc<Mutex<Vec<bool>>>,
     capture: Targets,
 }
@@ -194,7 +197,11 @@ impl RenderPass for Requester {
     }
 
     fn renders_views(&self) -> bool {
-        true
+        self.placed.load(Ordering::Relaxed)
+    }
+
+    fn retains_view(&self, _key: u64) -> bool {
+        self.placed.load(Ordering::Relaxed)
     }
 
     fn render_views(&mut self, views: &mut ViewContext<'_>) -> HelioResult<()> {
@@ -240,6 +247,7 @@ fn captures_run_their_graphs_nest_and_stop_at_the_budget() {
         let (device, queue) = (Arc::new(device), Arc::new(queue));
         let log: Log = Arc::default();
         let rendered = Arc::new(Mutex::new(Vec::new()));
+        let placed = Arc::new(AtomicBool::new(true));
 
         let mut graph = RenderGraph::new_with_external_device(&device, &queue);
         graph.set_view_source(Arc::new(Source {
@@ -262,6 +270,7 @@ fn captures_run_their_graphs_nest_and_stop_at_the_budget() {
             value: 9,
         }));
         graph.add_pass(Box::new(Requester {
+            placed: Arc::clone(&placed),
             rendered: Arc::clone(&rendered),
             capture: target(&device),
         }));
@@ -318,5 +327,18 @@ fn captures_run_their_graphs_nest_and_stop_at_the_budget() {
             assert!(!inner.built_for.mirrored);
             assert_eq!(inner.camera.view_info[2], 2);
         }
+
+        // Each view graph's probe holds the log. A capture taken out of the
+        // scene takes its graph with it, and the one nested in that.
+        let holders = Arc::strong_count(&log);
+        placed.store(false, Ordering::Relaxed);
+        let mut scene = support::SceneInputAdapter::new(Arc::clone(&device), Arc::clone(&queue));
+        scene.frame_count = 2;
+        let mut registry = helio_core::ResourceRegistry::empty();
+        registry.write(PARENT_VALUE, 42, "test");
+        graph
+            .execute_with_registry(&scene, &frame_target, &frame_depth, &mut registry)
+            .expect("the frame renders");
+        assert_eq!(holders - Arc::strong_count(&log), 2);
     });
 }
