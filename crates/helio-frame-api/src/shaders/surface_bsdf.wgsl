@@ -22,6 +22,10 @@
 //                             the specular lobe's reflectance of light from
 //                             every direction above (a prefiltered
 //                             environment's factor: the split sum)
+//   bsdf_through_reflectance(s, cos_o)
+//                             what a thin surface sends toward the eye of
+//                             light from every direction behind it (the
+//                             factor of an irradiance on its far side)
 //   bsdf_prepare(s, wo), bsdf_eval_prepared(p, wi)
 //                             `bsdf_eval` with the surface's frame and what
 //                             depends on the view made once, for a model that
@@ -83,7 +87,19 @@
 //   horizon, where the specular lobe has no albedo to share, and is not
 //   reciprocal in any case.
 // - **Through a thin two-sided surface** (`SURFACE_FLAG_TWO_SIDED`): light
-//   from behind passes as `subsurface_color / pi` (Lambert on the far side).
+//   from behind passes as `subsurface_color / pi` (Lambert on the far side),
+//   or, for its directional share (`surface_transmission_directional`), as
+//   the two-sided foliage lobe: the light's cosine behind the leaf wrapped by
+//   a half, `sat((0.5 - cos_i) / 1.5^2)`, times GGX of alpha^2 0.36 about the
+//   direction the light was going, `D(sat(-wo.wi))`, so a leaf glows where one
+//   looks toward the sun through it. Not renormalised: from every direction
+//   it returns 0.54 (edge on) to 0.82 (head on) of `subsurface_color`
+//   (`bsdf_through_share`). With such a share the light through is also
+//   scaled by the view's `1 - E_c(n.wo)`, as the diffuse lobe is, so under a
+//   white sky the surface returns at most `E_c + (1 - E_c)(albedo + through)
+//   <= 1`. A crown (`SURFACE_FLAG_BROAD_TRANSMISSION`) takes the mean of its
+//   leaves' lobes, `(1 - cos_i) / 4` for the wrapped cosine (within 12% of
+//   it from beside to behind).
 // - **Layers over all that** (`bsdf_layers`), each reflecting its own share of
 //   what arrives and leaving the rest to the base (`bsdf_layers_keep`, by the
 //   view: Kulla and Conty's albedo scaling, Unreal's and Filament's cloth and
@@ -125,6 +141,16 @@ const BSDF_LOBE_DIFFUSE: u32 = 1u;
 const BSDF_LOBE_SPECULAR: u32 = 2u;
 const BSDF_LOBE_THROUGH: u32 = 3u;
 const BSDF_LOBE_COAT: u32 = 4u;
+
+// The directional light through a thin surface: how far its cosine wraps past
+// the edge, and the alpha^2 of its lobe about the light's way.
+const BSDF_THROUGH_WRAP: f32 = 0.5;
+const BSDF_THROUGH_ALPHA2: f32 = 0.36;
+// What that lobe returns of light from every direction, seen at `cos_o`:
+// `x + y cos_o`, a leaf's and a crown's (`tests/through_furnace.rs` holds them
+// to the integral within 0.003).
+const BSDF_THROUGH_LEAF_SHARE: vec2<f32> = vec2<f32>(0.5355, 0.28);
+const BSDF_THROUGH_CROWN_SHARE: vec2<f32> = vec2<f32>(0.5536, 0.16);
 
 const BSDF_LAYERS: u32 = SURFACE_FLAG_SHEEN | SURFACE_FLAG_CLEARCOAT;
 // A lacquer's reflectance head-on (index of refraction 1.5).
@@ -321,6 +347,58 @@ fn bsdf_diffuse_light_share(s: SurfaceData, cos_i: f32) -> vec3<f32> {
     return (1.0 - bsdf_reflected(e, s.specular_f0)) * bsdf_diffuse_normalisation(alpha, s.specular_f0);
 }
 
+// A crown, not a leaf.
+fn bsdf_is_crown(s: SurfaceData) -> bool {
+    return (s.flags & SURFACE_FLAG_BROAD_TRANSMISSION) != 0u;
+}
+
+// The light through a thin surface, times its cosine and pi, per unit of
+// `subsurface_color`: the one shape every light on it goes by. `cos_i` is
+// `n.wi`: negative behind the surface.
+fn bsdf_through_light(s: SurfaceData, wo: vec3<f32>, wi: vec3<f32>, cos_i: f32) -> f32 {
+    let crown = bsdf_is_crown(s);
+    let even = select(select(0.0, -cos_i, cos_i < -1e-4), 0.5 * (1.0 - cos_i), crown);
+    let share = surface_transmission_directional(s);
+    if share <= 0.0 { return even; }
+    return mix(even, bsdf_through_directional(crown, wo, wi, cos_i), share);
+}
+
+// Its directional part alone.
+fn bsdf_through_directional(crown: bool, wo: vec3<f32>, wi: vec3<f32>, cos_i: f32) -> f32 {
+    let along = clamp(-dot(wo, wi), 0.0, 1.0);
+    let q = 1.0 - (1.0 - BSDF_THROUGH_ALPHA2) * along * along;
+    let over = 1.0 + BSDF_THROUGH_WRAP;
+    let facing = select(clamp(BSDF_THROUGH_WRAP - cos_i, 0.0, over) / (over * over), 0.25 * (1.0 - cos_i), crown);
+    return facing * BSDF_THROUGH_ALPHA2 / (q * q);
+}
+
+// What `bsdf_through_light` comes to, over pi, for light from every direction:
+// 1 for an even glow (a crown's too, whose two sides an irradiance of its far
+// side counts once).
+fn bsdf_through_share(s: SurfaceData, cos_o: f32) -> f32 {
+    let share = surface_transmission_directional(s);
+    if share <= 0.0 { return 1.0; }
+    let fit = select(BSDF_THROUGH_LEAF_SHARE, BSDF_THROUGH_CROWN_SHARE, bsdf_is_crown(s));
+    return mix(1.0, fit.x + fit.y * clamp(cos_o, 0.0, 1.0), share);
+}
+
+// The colour of the light through where the specular lobe reflects `reflected`
+// (`bsdf_reflected`) toward the eye: a surface with a directional share leaves
+// the specular lobe its part, one without keeps its whole colour.
+fn bsdf_through_colour(s: SurfaceData, reflected: vec3<f32>) -> vec3<f32> {
+    if (s.flags & SURFACE_FLAG_TWO_SIDED) == 0u { return vec3<f32>(0.0); }
+    if surface_transmission_directional(s) <= 0.0 { return s.subsurface_color; }
+    return s.subsurface_color * (1.0 - reflected);
+}
+
+// What a thin surface sends toward the eye at `cos_o` of an irradiance on its
+// far side (the others: nothing).
+fn bsdf_through_reflectance(s: SurfaceData, cos_o: f32) -> vec3<f32> {
+    if surface_transmission_directional(s) <= 0.0 { return surface_transmission(s); }
+    let reflected = bsdf_reflected(bsdf_albedo(cos_o, bsdf_alphas(s)), s.specular_f0);
+    return bsdf_through_colour(s, reflected) * bsdf_through_share(s, cos_o);
+}
+
 // A surface seen from `wo` with its frame and what depends on the view,
 // made once where many lights light it (a lighting model's pixel):
 // `bsdf_eval_prepared` then builds no frame and fits no view albedo a
@@ -344,6 +422,8 @@ struct BsdfPrepared {
     // The share of the base its layers leave (`bsdf_layers_keep`; within
     // `compensation` and `diffuse`).
     keep: f32,
+    // What a thin surface lets through toward the view (`bsdf_through_colour`).
+    through: vec3<f32>,
 }
 
 // Azimuth-aware diffuse reflectance seen from world/frame direction `wo`:
@@ -372,7 +452,8 @@ fn bsdf_prepare_on(s: SurfaceData, wo: vec3<f32>, face: vec3<f32>) -> BsdfPrepar
     let lo = bsdf_local_view(frame, wo);
     let alpha = bsdf_alphas(s);
     let e = bsdf_albedo_dir(lo, alpha);
-    var diffuse = bsdf_diffuse_albedo(s) * (1.0 - bsdf_reflected(e, s.specular_f0)) / BSDF_PI;
+    let reflected = bsdf_reflected(e, s.specular_f0);
+    var diffuse = bsdf_diffuse_albedo(s) * (1.0 - reflected) / BSDF_PI;
     if (s.flags & SURFACE_FLAG_SUBSURFACE) == 0u {
         diffuse *= bsdf_diffuse_normalisation(alpha, s.specular_f0);
     }
@@ -381,7 +462,7 @@ fn bsdf_prepare_on(s: SurfaceData, wo: vec3<f32>, face: vec3<f32>) -> BsdfPrepar
     if (s.flags & BSDF_LAYERS) != 0u {
         keep = bsdf_layers_keep(s, dot(coat_n, wo));
     }
-    return BsdfPrepared(s, frame, wo, lo, alpha, bsdf_compensation(e, s.specular_f0) * keep, diffuse * keep, coat_n, keep);
+    return BsdfPrepared(s, frame, wo, lo, alpha, bsdf_compensation(e, s.specular_f0) * keep, diffuse * keep, coat_n, keep, bsdf_through_colour(s, reflected));
 }
 
 // ── Layers ───────────────────────────────────────────────────────────────────
@@ -504,32 +585,27 @@ fn bsdf_eval_base(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
     let s = p.s;
     let li = bsdf_to_local(p.frame, wi);
     let cos_i = li.z;
-    // A crown's light through its leaves: a broad lobe over the whole sphere of
-    // directions (`SURFACE_FLAG_BROAD_TRANSMISSION`), added to what the front
-    // takes.
-    let broad = (s.flags & (SURFACE_FLAG_TWO_SIDED | SURFACE_FLAG_BROAD_TRANSMISSION)) == (SURFACE_FLAG_TWO_SIDED | SURFACE_FLAG_BROAD_TRANSMISSION);
     let crown_sheen = bsdf_crown_sheen(s, p.wo, wi);
-    let through_broad = select(vec3<f32>(0.0), s.subsurface_color / BSDF_PI * (0.5 * (1.0 - cos_i)), broad);
+    // What a thin two-sided surface lets through: from behind, and for a crown
+    // or a directional share from the front as well, added to what the front
+    // takes.
+    var through = vec3<f32>(0.0);
+    if (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u {
+        through = p.through / BSDF_PI * bsdf_through_light(s, p.wo, wi, cos_i);
+    }
     if cos_i <= 0.0 {
-        // From behind: only what a thin two-sided surface lets through, plus crown sheen.
-        if broad {
-            return through_broad + crown_sheen;
-        }
-        if (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u && cos_i < -1e-4 {
-            return s.subsurface_color / BSDF_PI * -cos_i + crown_sheen;
-        }
-        return crown_sheen;
+        return through + crown_sheen;
     }
     let specular = select(bsdf_specular_lobe(p, li), crown_sheen, (s.flags & SURFACE_FLAG_CROWN_SHEEN) != 0u);
     if (s.flags & SURFACE_FLAG_SUBSURFACE) != 0u {
         // The wrapped lobe normalised over the hemisphere it lights.
         let w = bsdf_wrap(s);
-        return p.diffuse * ((cos_i + w) / (1.0 + 2.0 * w)) + specular + through_broad;
+        return p.diffuse * ((cos_i + w) / (1.0 + 2.0 * w)) + specular + through;
     }
     // The reciprocal lobe's light side: what the specular lobe leaves of
     // light arriving from `wi`, scaled on a crown's front by `surface_crown_spread`.
     let e = bsdf_albedo_dir(li, p.alpha);
-    return p.diffuse * (1.0 - bsdf_reflected(e, s.specular_f0)) * (cos_i * surface_crown_spread(s)) + specular + through_broad;
+    return p.diffuse * (1.0 - bsdf_reflected(e, s.specular_f0)) * (cos_i * surface_crown_spread(s)) + specular + through;
 }
 
 // `bsdf_eval_prepared` without its specular lobe and layers as a reflectance times a
@@ -539,12 +615,7 @@ fn bsdf_eval_base(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
 // through a leaf included.
 fn bsdf_body_reflectance(p: BsdfPrepared) -> vec3<f32> {
     let e = bsdf_albedo_dir(p.lo, p.alpha);
-    return bsdf_diffuse_albedo(p.s) * (1.0 - bsdf_reflected(e, p.s.specular_f0)) * p.keep + bsdf_through_colour(p.s);
-}
-
-// What a thin surface lets through (none for the others).
-fn bsdf_through_colour(s: SurfaceData) -> vec3<f32> {
-    return select(vec3<f32>(0.0), s.subsurface_color, (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u);
+    return bsdf_diffuse_albedo(p.s) * (1.0 - bsdf_reflected(e, p.s.specular_f0)) * p.keep + p.through;
 }
 
 // The share of light arriving from `wi` that `bsdf_body_reflectance` reflects
@@ -563,11 +634,10 @@ fn bsdf_body_light(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
                 * (cos_i * surface_crown_spread(p.s));
         }
     }
-    let colour = bsdf_through_colour(p.s);
+    let colour = p.through;
     let body = bsdf_body_reflectance(p);
     if all(colour <= vec3<f32>(0.0)) { return front; }
-    let broad = (p.s.flags & SURFACE_FLAG_BROAD_TRANSMISSION) != 0u;
-    let through = select(select(0.0, -cos_i, cos_i < -1e-4), 0.5 * (1.0 - cos_i), broad);
+    let through = bsdf_through_light(p.s, p.wo, wi, cos_i);
     return select(front, mix(front, vec3<f32>(through), colour / max(body, vec3<f32>(1e-20))), body > vec3<f32>(0.0));
 }
 
@@ -615,6 +685,25 @@ fn bsdf_cosine_direction(u: vec2<f32>) -> vec3<f32> {
     let r = sqrt(u.x);
     let phi = 2.0 * BSDF_PI * u.y;
     return vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u.x, 0.0)));
+}
+
+// The density of `bsdf_sample`'s directions through a thin surface at `cos_i`
+// (n.wi): the cosine behind it for an even glow, and the cosine wrapped by
+// `BSDF_THROUGH_WRAP` for the directional share.
+fn bsdf_through_pdf(directional: f32, cos_i: f32) -> f32 {
+    let even = max(-cos_i, 0.0) / BSDF_PI;
+    if directional <= 0.0 { return even; }
+    let over = 1.0 + BSDF_THROUGH_WRAP;
+    return mix(even, max(BSDF_THROUGH_WRAP - cos_i, 0.0) / (BSDF_PI * over * over), directional);
+}
+
+// A local direction drawn with it, `u.x` choosing the part.
+fn bsdf_through_direction(directional: f32, u: vec3<f32>) -> vec3<f32> {
+    if u.x >= directional { return -bsdf_cosine_direction(u.yz); }
+    let along = sqrt(u.y) * (1.0 + BSDF_THROUGH_WRAP) - BSDF_THROUGH_WRAP;
+    let r = sqrt(max(1.0 - along * along, 0.0));
+    let phi = 2.0 * BSDF_PI * u.z;
+    return vec3<f32>(r * cos(phi), r * sin(phi), -along);
 }
 
 // A visible normal of GGX seen from local `wo` (above the surface), from two
@@ -687,8 +776,11 @@ fn bsdf_pdf(s: SurfaceData, wo: vec3<f32>, wi: vec3<f32>) -> f32 {
     // the half vector is a microfacet's, so a direction the light through
     // a thin surface shares is weighed by both lobes' densities.
     let specular = bsdf_visible_normal_pdf(lo, bsdf_to_local(frame, wi), bsdf_alphas(s));
-    let diffuse = select(lobes.z * -cos_i, lobes.x * cos_i, cos_i > 0.0) / BSDF_PI;
-    var pdf = diffuse + lobes.y * specular;
+    let directional = surface_transmission_directional(s);
+    var pdf = select(lobes.z * -cos_i, lobes.x * cos_i, cos_i > 0.0) / BSDF_PI + lobes.y * specular;
+    if directional > 0.0 {
+        pdf = lobes.x * max(cos_i, 0.0) / BSDF_PI + lobes.z * bsdf_through_pdf(directional, cos_i) + lobes.y * specular;
+    }
     if lobes.w > 0.0 {
         let coat = bsdf_coat_frame(s, s.normal);
         pdf += lobes.w * bsdf_visible_normal_pdf(bsdf_local_view(coat, wo), bsdf_to_local(coat, wi), bsdf_coat_alpha(s));
@@ -728,8 +820,12 @@ fn bsdf_sample(s: SurfaceData, wo: vec3<f32>, u: vec3<f32>) -> BsdfSample {
         wi = bsdf_to_world(coat, reflect(-coat_lo, h));
         lobe = BSDF_LOBE_COAT;
     } else {
-        wi = -bsdf_to_world(frame, bsdf_cosine_direction(u.yz));
-        lobe = BSDF_LOBE_THROUGH;
+        // What is left of `u.x` chooses between the even glow and the lobe.
+        let part = clamp((u.x - (1.0 - lobes.z)) / max(lobes.z, 1e-6), 0.0, 0.999999);
+        let li = bsdf_through_direction(surface_transmission_directional(s), vec3<f32>(part, u.yz));
+        wi = bsdf_to_world(frame, li);
+        // The lobe wraps past the edge: such a sample stays on the view's side.
+        lobe = select(BSDF_LOBE_THROUGH, BSDF_LOBE_DIFFUSE, li.z > 0.0);
     }
     let pdf = bsdf_pdf(s, wo, wi);
     if !(pdf > 0.0) { return none; }

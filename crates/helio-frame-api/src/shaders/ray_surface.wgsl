@@ -16,8 +16,8 @@
 //   specular    F0, 10 bits a channel (unorm), 2 bits zero
 //   subsurface  RGB9E5: subsurface colour, or the share let through from
 //               behind (`SURFACE_FLAG_TWO_SIDED`)
-//   anisotropy  aniso x (8 bits unorm), aniso y (8), rotation (16: its
-//               fraction of a turn)
+//   anisotropy  aniso x (8 bits unorm; a thin surface's directional
+//               share), aniso y (8), rotation (16: its fraction of a turn)
 // The alpha a row unpacks to is 1 (a hit is where a surface is). A tracer
 // that has nothing for a field writes `surface_data`'s neutral value.
 struct SceneSurface {
