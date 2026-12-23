@@ -25,6 +25,16 @@ removed post-process chromatic aberration). The post plugin's post-process volum
 "Local Exposure" category of the camera and volume components. Their volume override group (`override_local_exposure`) defaults off,
 like lens flare's: a volume placed for grading or fog does not replace the camera's local exposure.
 
+## What auto exposure meters
+
+Auto exposure averages the log luminance of the picture between its 10th and 90th percentiles
+(`cs_exposure`). `exposure_sky_weight` (0 to 1, the exposure category of the camera and volume
+components) says how much a pixel of sky counts there. At 0 what stands before the sky is exposed for
+itself: a planet, or a room with a bright window, keeps its brightness whatever is behind it, and over
+dark ground the sky may burn out. At 1 the sky counts as any other pixel, as in a camera. Sky without
+any light (space) never counts: a planet on black was once metered as half void and blown out. A picture
+where nothing counts keeps its exposure.
+
 ## How it works
 
 1. **Pivot.** EVs are measured from the scene luminance that the frame's exposure brings to middle grey

@@ -131,8 +131,9 @@ fn luminance(c: vec3<f32>) -> f32 {
 // ── cs_exposure: metering histograms, then one windowed mean ─────────────────
 //
 // Every 4th pixel's log2 luminance into a 64-bin histogram (half an EV a bin,
-// -16 to +16) per workgroup; sky and space (nothing drawn: `helio_is_sky`)
-// are not metered: a planet on black is exposed for the planet. The
+// -16 to +16) per workgroup. A pixel where nothing was drawn (`helio_is_sky`)
+// counts as much as `exposure_sky_weight` says, and not at all where it is
+// empty space without light: a planet on black is exposed for the planet. The
 // reduction sums the histograms and averages the bins between the 10th and
 // 90th percentiles, so a few specular glints or deep shadows do not swing
 // the exposure (UE's histogram metering).
@@ -142,6 +143,10 @@ const EXPOSURE_LOG_MIN: f32 = -16.0;
 const EXPOSURE_BIN_EV: f32 = 0.5;
 const EXPOSURE_LOW: f32 = 0.1;
 const EXPOSURE_HIGH: f32 = 0.9;
+// What a drawn pixel adds to its bin; the sky adds its weight's share of it.
+const EXPOSURE_COUNT: f32 = 16.0;
+// Luminance under which a pixel of sky is empty space.
+const EXPOSURE_EMPTY: f32 = 0.00001;
 
 var<workgroup> wg_sum:   array<f32, 256>;
 var<workgroup> wg_count: array<u32, 256>;
@@ -164,10 +169,12 @@ fn cs_exposure(@builtin(global_invocation_id) gid: vec3<u32>,
     if all(pixel < dims) {
         let depth_dims = textureDimensions(depth_input);
         let at = min(pixel * depth_dims / dims, depth_dims - 1u);
-        if !helio_is_sky(textureLoad(depth_input, vec2<i32>(at), 0)) {
-            let col = textureLoad(hdr_input, vec2<i32>(pixel), 0).rgb;
-            atomicAdd(&wg_hist[exposure_bin(log2(max(luminance(col), 0.00001)))], 1u);
+        let light = luminance(textureLoad(hdr_input, vec2<i32>(pixel), 0).rgb);
+        var weight = 1.0;
+        if helio_is_sky(textureLoad(depth_input, vec2<i32>(at), 0)) {
+            weight = select(0.0, saturate(postprocess.exposure_sky_weight), light > EXPOSURE_EMPTY);
         }
+        atomicAdd(&wg_hist[exposure_bin(log2(max(light, 0.00001)))], u32(round(EXPOSURE_COUNT * weight)));
     }
     workgroupBarrier();
     if lidx < EXPOSURE_BINS {
@@ -198,7 +205,7 @@ fn cs_exposure_reduce(@builtin(local_invocation_index) lid: u32) {
     if lid != 0u { return; }
     var total = 0.0;
     for (var b = 0u; b < EXPOSURE_BINS; b++) { total += wg_sum[b]; }
-    // Nothing metered (all sky): the exposure stays where it is.
+    // Nothing metered (sky that does not count): the exposure stays where it is.
     if total < 1.0 { return; }
     let low = total * EXPOSURE_LOW;
     let high = total * EXPOSURE_HIGH;
