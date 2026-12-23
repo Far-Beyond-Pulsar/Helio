@@ -3,6 +3,7 @@
 //!use frame_surface_stops
 //!use frame_surface_seen
 //!use frame_denoise_irradiance
+//!use frame_denoise_visibility
 //!use frame_hash
 //!use denoise_half
 // The denoiser's stages for an irradiance signal (lib.rs documents them and
@@ -88,7 +89,8 @@ struct DenoiseParams {
 }
 
 // `true` when filtering a single-texture `SignalKind::Visibility` signal
-// `(S, U, 1 / blocker_dist, worth)` with penumbra-scaled spatial radius.
+// (rgb the share of the light that arrives, w 1 / blocker distance, -1 where
+// the pixel holds none) with penumbra-scaled spatial radius.
 override DENOISE_VISIBILITY: bool = false;
 
 // The frame's guides at a pixel (`helio_frame_api::history::DEPTH`, `NORMAL`).
@@ -291,7 +293,7 @@ fn state_add(x: State, y: State) -> State {
 fn load_history(t: vec2<i32>, n: vec3<f32>) -> State {
     let a = finite4(textureLoad(hist_a_in, t, 0));
     if DENOISE_VISIBILITY {
-        return State(vec4<f32>(a.xyz, 0.0), vec3<f32>(0.0));
+        return State(max(a, vec4<f32>(0.0)), vec3<f32>(0.0));
     }
     let b = finite4(textureLoad(hist_b_in, t, 0));
     let y = luma_at(a.x, b.xyz, n);
@@ -306,7 +308,7 @@ fn worth(length: f32) -> f32 {
 
 fn store_temp(p: vec2<i32>, s: State, length: f32, n: vec3<f32>) {
     if DENOISE_VISIBILITY {
-        textureStore(temp_a_out, p, half4(vec4<f32>(s.a.xyz, worth(length)), p, 0u));
+        textureStore(temp_a_out, p, half4(select(DENOISE_VISIBILITY_NONE, s.a, length > 0.0), p, 0u));
         textureStore(temp_m_out, p, vec4<f32>(length, 0.0, 0.0, 0.0));
         return;
     }
@@ -381,11 +383,11 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             continue;
         }
         if DENOISE_VISIBILITY {
-            if s0.y <= 0.0 {
+            if s0.w < 0.0 {
                 continue;
             }
-            fresh = state_add(fresh, State(vec4<f32>(s0.x, s0.y, inverse_hit(s0.z), 0.0) * w, vec3<f32>(0.0)));
-            confidence += w * select(1.0, saturate(s0.w), (params.flags & 1u) != 0u);
+            fresh = state_add(fresh, State(vec4<f32>(s0.rgb, inverse_hit(s0.w)) * w, vec3<f32>(0.0)));
+            confidence += w;
             weight += w;
         } else {
             let s1 = finite4(textureLoad(signal1, block, 0));
@@ -445,8 +447,8 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     if DENOISE_VISIBILITY && (params.flags & 2u) != 0u && length > 0.0 {
         let center_block = p / vec2<i32>(i32(side));
         let depth_tol = max(0.05 * g.depth, footprint(g) * 4.0);
-        var v_sum = 0.0;
-        var v_sq = 0.0;
+        var v_sum = vec3<f32>(0.0);
+        var v_sq = vec3<f32>(0.0);
         var v_count = 0.0;
         for (var j = 0; j < 25; j++) {
             let nb = center_block + vec2<i32>(j % 5 - 2, j / 5 - 2);
@@ -464,31 +466,34 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 continue;
             }
             let ns0 = finite4(textureLoad(signal0, nb, 0));
-            if ns0.y <= 0.0 {
+            if ns0.w < 0.0 {
                 continue;
             }
-            let vr = saturate(ns0.x / ns0.y);
+            let vr = saturate(ns0.rgb);
             v_sum += vr;
             v_sq += vr * vr;
             v_count += 1.0;
         }
         if v_count >= 4.0 {
             let v_mean = v_sum / v_count;
-            let v_var = max(v_sq / v_count - v_mean * v_mean, 0.0);
+            let v_var = max(v_sq / v_count - v_mean * v_mean, vec3<f32>(0.0));
             let v_sigma = sqrt(v_var);
             // Blocks that all agree still leave the share they were drawn
             // from uncertain: n of them seen lit are compatible with 1 - 3 / n
             // (95%, the rule of three).
-            let v_pad = max(2.0 * v_sigma, 3.0 / v_count);
-            let hist_r = saturate(history.a.x / max(history.a.y, 1e-6));
+            let v_pad = max(2.0 * v_sigma, vec3<f32>(3.0 / v_count));
+            let hist_r = saturate(history.a.rgb);
             let dist = abs(hist_r - v_mean);
-            if dist > v_pad {
+            if any(dist > v_pad) {
                 // A share that went from one end to the other is a change
-                // however few blocks tell it.
-                let decay = smoothstep(v_pad, min(2.0 * v_pad, 1.0), dist);
-                let clamped_r = clamp(hist_r, v_mean - v_pad, v_mean + v_pad);
-                history.a.x = clamped_r * history.a.y;
-                length *= (1.0 - decay);
+                // however few blocks tell it, and a change of one channel (a
+                // coloured glass that came or went) is one of the light.
+                let decay = smoothstep(v_pad, min(2.0 * v_pad, vec3<f32>(1.0)), dist);
+                // Pulled towards the mean until every channel is in its range:
+                // each clamped by itself would change the light's colour.
+                let kept = v_pad / max(dist, v_pad);
+                history.a = vec4<f32>(mix(v_mean, hist_r, min(kept.r, min(kept.g, kept.b))), history.a.w);
+                length *= 1.0 - max(decay.r, max(decay.g, decay.b));
             }
         }
     }
@@ -575,13 +580,10 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
             continue;
         }
         if DENOISE_VISIBILITY {
-            if tap_a.y <= 0.0 {
-                continue;
-            }
-            if tap_a.z > 0.0 {
+            if tap_a.w > 0.0 {
                 let gq_p = guide(representative(q));
                 if !gq_p.sky && surface_weight(g, gq_p) > 0.0 {
-                    pooled += tap_a.z;
+                    pooled += tap_a.w;
                     blocker_count += 1.0;
                 }
             }
@@ -635,7 +637,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
             continue;
         }
         let fa = textureLoad(in_a, q, 0);
-        if fa.w < 0.0 || (DENOISE_VISIBILITY && fa.y <= 0.0) {
+        if fa.w < 0.0 {
             continue;
         }
         if any(o != vec2<i32>(0)) {
@@ -655,7 +657,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         // before the first iteration, what that iteration left after.
         let nq = select(textureLoad(in_n, q, 0).x, textureLoad(in_n, q, 0).y, iteration.x > 0u);
         if DENOISE_VISIBILITY {
-            sum_a += w * vec4<f32>(fa.xyz, 0.0);
+            sum_a += w * fa;
         } else {
             let fb = textureLoad(in_b, q, 0);
             let y = luma_at(fa.x, fb.xyz, g.n);
@@ -681,7 +683,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     // (sum w)^2 / sum (w^2 / n_q) samples' worth.
     let samples = total * total / sum_spread;
     if DENOISE_VISIBILITY {
-        textureStore(out_a, b, half4(vec4<f32>(sum_a.xyz * inv, samples), b, stream));
+        textureStore(out_a, b, half4(sum_a * inv, b, stream));
         textureStore(out_n, b, vec4<f32>(length, samples, 0.0, 0.0));
         return;
     }
@@ -742,7 +744,7 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
                 continue;
             }
             let ra = textureLoad(rec_a, q, 0);
-            if ra.w < 0.0 || (DENOISE_VISIBILITY && ra.y <= 0.0) {
+            if ra.w < 0.0 {
                 continue;
             }
             var rb = vec4<f32>(0.0);
@@ -753,13 +755,13 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
             if gq.sky {
                 continue;
             }
-            let inv_hit = select(rb.w, ra.z, DENOISE_VISIBILITY);
+            let inv_hit = select(rb.w, ra.w, DENOISE_VISIBILITY);
             w *= geometry_weight(g, gq, record_radius(gq, inv_hit));
             if w <= 0.0 || !seen(p, r, g, gq) {
                 continue;
             }
             if DENOISE_VISIBILITY {
-                sa += w * vec4<f32>(ra.xyz, 0.0);
+                sa += w * ra;
             } else {
                 let y = luma_at(ra.x, rb.xyz, g.n);
                 sa += w * vec4<f32>(ra.x, ra.yz * y, 0.0);
@@ -776,12 +778,7 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
         let n_s = min(total, 1.0) * total * total / spread;
         if DENOISE_VISIBILITY {
             sa /= total;
-            if oa.w < 0.0 || oa.y <= 0.0 {
-                a = vec4<f32>(sa.xyz, n_s);
-            } else {
-                let t = n_s / (n_s + max(m.x, 1e-6));
-                a = vec4<f32>(mix(oa.xyz, sa.xyz, t), n_s + m.x);
-            }
+            a = select(mix(oa, sa, n_s / (n_s + max(m.x, 1e-6))), sa, oa.w < 0.0);
         } else {
             let chroma_s = chroma_ratio(sa.yz, luma);
             sa /= total;

@@ -450,11 +450,10 @@ fn the_history_and_denoise_contracts_have_their_sizes() {
              let l = denoise_irradiance_linear(input.signal0, input.signal1, vec3<f32>(0.0, 0.0, 1.0));
              let e = denoise_irradiance(vec4<f32>(l.x, 0.0, 0.0, 0.0), vec4<f32>(l.yzw, 0.0), vec3<f32>(0.0, 1.0, 0.0))
                  + denoise_irradiance_input(input.signal0, input.signal1, vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0));
-             let vis = denoise_visibility_ratio(vec4<f32>(0.5, 1.0, 0.25, 4.0))
-                 + denoise_visibility_samples(vec4<f32>(0.5, 1.0, 0.25, 4.0))
-                 + denoise_visibility_input(vec4<f32>(0.0, 0.0, DENOISE_VISIBILITY_MISS, 1.0));
+             let vis = denoise_visibility(vec4<f32>(0.5, 1.0, 0.25, DENOISE_VISIBILITY_MISS))
+                 + denoise_visibility(DENOISE_VISIBILITY_NONE);
              let px = denoise_traced_pixel(id.xy / 4u, 7u, 4u, vec2<u32>(64u));
-             out[id.x] = vec4<f32>(r.xy + vec2<f32>(at) + vec2<f32>(px), history_taps_weight(t), e.x + vis);
+             out[id.x] = vec4<f32>(r.xy + vec2<f32>(at) + vec2<f32>(px), history_taps_weight(t), e.x + vis.x);
          }
 ",
         &[SNIPPET, IRRADIANCE_SNIPPET, VISIBILITY_SNIPPET],

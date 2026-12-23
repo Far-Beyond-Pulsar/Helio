@@ -239,11 +239,12 @@ const HALF_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use denoise_half", "../shaders/half_unbiased.wgsl");
 
 /// The snippets `irradiance.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
     history::SNIPPET,
     history::SURFACE_STOPS_SNIPPET,
     history::SURFACE_SEEN_SNIPPET,
     denoise::IRRADIANCE_SNIPPET,
+    denoise::VISIBILITY_SNIPPET,
     helio_frame_api::sampling::HASH_SNIPPET,
     HALF_SNIPPET,
 ];
@@ -365,7 +366,7 @@ impl Targets {
             made.borrow_mut().push(texture);
             view
         };
-        // Visibility signals carry `(S, U, 1/blocker_dist, worth)` in A alone;
+        // Visibility signals carry their colour and `1 / blocker distance` in A alone;
         // allocate 1x1 dummy B textures (~8 B each) so unused B bindings never
         // alias `dummy_half` across read and write usages in the same pass.
         let b_size = if visibility { [1, 1] } else { size };

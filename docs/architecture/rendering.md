@@ -9953,6 +9953,9 @@ lights, the composite, the reference's additions (pieces 4, 5, 7).
 
 #### The design note, from the code
 
+(The encodings below, `S` and `U` and a direction in `yzw`, were replaced: "An
+infinite light's visibility is a colour", at the end of this document.)
+
 **The infinite lights' visibility is a third `SignalKind`, `Visibility`.**
 Read in `helio-pass-denoise` (`irradiance.wgsl`) and the contract
 (`denoise.rs`): an irradiance signal is a hemisphere's light as first-order
@@ -11251,7 +11254,7 @@ WGSL constant in the attribute).
   the sun went unflagged and was lit by both the resampled path and its
   channel.
 - **`DIRECTIONAL_VISIBILITY` composes.** `DirectInfinitePack` multiplies the
-  term an earlier producer published for the same direction (the impostor
+  term an earlier producer published for the same light (the impostor
   casters' traced shadows).
 - **Without the denoised direct path** (the closed-form setting, traced sun
   rays) the deferred pass adds the listed infinite lights, each times its
@@ -11652,3 +11655,25 @@ highlight between them. The reference path tracer drew neither.
 - *Not done*: a mirror's sharp reflection in a coat over a rough base. The
   traced specular rays are the base lobe's; the coat reflects the sky and the
   diffuse radiance about the surface.
+
+**An infinite light's visibility is a colour.** It was one number a pixel: the
+rays reported what glass and leaves let through per channel, and the direct
+pass kept its luminance, so the sun behind red glass lit the floor grey.
+
+- *The signal* (`SignalKind::Visibility`) is `rgb` the share that arrives and
+  `w` the blocker's distance, `< 0` where the pixel says nothing
+  (`DENOISE_VISIBILITY_NONE`). It takes the room of `S`, `U` and the samples'
+  worth: `U` was 1 at every pixel that counted, and the worth repeated what the
+  denoiser's count textures (`M`, `N`) hold. No texture was added. The channels
+  share one set of weights, and a history out of its neighbourhood's range is
+  pulled towards the mean by one factor for all three: clamped each by itself,
+  they would change the light's colour
+  (`visibility_keeps_the_colour_of_what_the_light_came_through`).
+- *`DIRECTIONAL_VISIBILITY` and `SUN_VISIBILITY`* are `rgb` that share and `a`
+  whether the pixel holds a term. The direction they carried in `yzw` said
+  which light a layer was for, which `DIRECTIONAL_VISIBILITY_LIGHTS` already
+  says; the last readers that compared directions (the deferred lighting
+  without a sky, `DirectInfinitePack` and the impostors' tracer with an earlier
+  occluder's term) go by the light's id.
+- A traced sun takes no tint from the shadow maps as well: its rays took the
+  glass's colour themselves.

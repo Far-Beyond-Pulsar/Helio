@@ -1212,73 +1212,99 @@ fn make_half_tex(
     (tex, view)
 }
 
-fn vis_ratio(out0: [f32; 4]) -> f32 {
-    if out0[1] <= 0.0 {
-        1.0
-    } else {
-        (out0[0] / out0[1]).clamp(0.0, 1.0)
+/// `denoise_visibility`'s decode (`shaders/denoise_visibility.wgsl`).
+fn visibility(out0: [f32; 4]) -> [f32; 3] {
+    if out0[3] < 0.0 {
+        return [1.0; 3];
     }
+    [out0[0], out0[1], out0[2]].map(|c| c.clamp(0.0, 1.0))
 }
 
-/// `SignalKind::Visibility`: `(S, U)` filtering preserves `S / U` across
-/// arbitrary `U` scale variations (brightness invariance), and falls back to
-/// `1.0` when `U == 0`.
+/// What a pixel that says nothing of the light writes (`DENOISE_VISIBILITY_NONE`).
+const NO_VISIBILITY: [f32; 4] = [0.0, 0.0, 0.0, -1.0];
+
+/// A visibility sample that lets the share `v` of every channel through.
+fn grey(v: f32, blocker: f32) -> [f32; 4] {
+    [v, v, v, blocker]
+}
+
+/// A light seen half through a coloured glass and half not at all arrives in
+/// the glass's colour: every channel's share is its samples' mean, and as the
+/// weights are one set for all three, a pixel's colour is the glass's however
+/// noisy its share is.
 #[test]
-fn visibility_keeps_ratio_invariant_to_u_scale_and_defaults_to_one_when_u_zero() {
+fn visibility_keeps_the_colour_of_what_the_light_came_through() {
+    const GLASS: [f32; 3] = [0.9, 0.3, 0.1];
     let Some(gpu) = support::gpu() else { return };
     let scene = wall_scene();
     let view = front_view();
     for block in [TraceBlock::One, TraceBlock::Four] {
-        let signal = Signal::visibility("test_vis_ratio", block, 0.05);
+        let signal = Signal::visibility("test_vis_colour", block, 0.05);
         let mut f = vis_fixture(gpu, signal);
         let traced = signal.traced_size(SIZE);
         let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
-        let run_vis = |f: &mut Fixture, ratio: f32, u_varying: bool| {
+        for _ in 0..(MAX_HISTORY as usize * 2) {
             f.draw(&scene, &view, DVec3::ZERO);
-            let mut data = Vec::with_capacity((traced[0] * traced[1]) as usize);
-            for by in 0..traced[1] {
-                for bx in 0..traced[0] {
-                    let u = if !u_varying {
-                        0.0
-                    } else {
-                        1.0 + 9.0 * random(by * traced[0] + bx, f.frame as u32) as f32
-                    };
-                    data.push([ratio * u, u, 5.0, 1.0]);
-                }
-            }
-            support::write_half(f.gpu, &tex0, &data);
+            let data: Vec<[f32; 4]> = (0..traced[0] * traced[1])
+                .map(|i| {
+                    let open = f32::from(random(i, f.frame as u32) < 0.5);
+                    [GLASS[0] * open, GLASS[1] * open, GLASS[2] * open, 12.0]
+                })
+                .collect();
+            support::write_half(gpu, &tex0, &data);
             f.run(&[(signal.inputs[0], &view0)]);
-        };
-        converge(&mut f, |f| run_vis(f, 0.35, true));
-        let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
-        let pixels = support::read(gpu, &out[0]);
-        let mut max_err = 0.0f32;
-        for (px, hit) in pixels.iter().zip(hits(&f)) {
-            if hit {
-                max_err = max_err.max((vis_ratio(*px) - 0.35).abs());
-            }
         }
-        assert!(
-            max_err < 0.02,
-            "{block:?}: visibility ratio drifted from 0.35 by {max_err}"
-        );
+        let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
+        let mut sum = [0.0f64; 3];
+        let mut n = 0.0f64;
+        for (px, _) in support::read(gpu, &out[0])
+            .iter()
+            .zip(hits(&f))
+            .filter(|(_, hit)| *hit)
+        {
+            let v = visibility(*px);
+            for c in 0..3 {
+                sum[c] += f64::from(v[c]);
+                let of_red = v[c] / v[0].max(1e-3);
+                let glass = GLASS[c] / GLASS[0];
+                assert!(
+                    (of_red - glass).abs() < 0.02,
+                    "{block:?}: channel {c} is {of_red:.3} of red, the glass's {glass:.3} ({v:?})"
+                );
+            }
+            n += 1.0;
+        }
+        for c in 0..3 {
+            let mean = sum[c] / n;
+            let truth = 0.5 * f64::from(GLASS[c]);
+            assert!(
+                (mean - truth).abs() < 0.03 * f64::from(GLASS[c]),
+                "{block:?}: channel {c} lets {mean:.4} through, not {truth:.4}"
+            );
+        }
     }
+}
 
-    // Separate fixture where `U == 0.0, S == 0.0`: `S / U -> 1.0` fallback.
-    let signal = Signal::visibility("test_vis_zero_u", TraceBlock::One, 0.05);
+/// `SignalKind::Visibility`: where no pixel says anything of the light, the
+/// output holds none either, and reads as all of it.
+#[test]
+fn visibility_no_pixel_holds_reads_as_unoccluded() {
+    let Some(gpu) = support::gpu() else { return };
+    let scene = wall_scene();
+    let view = front_view();
+    let signal = Signal::visibility("test_vis_none", TraceBlock::One, 0.05);
     let mut f = vis_fixture(gpu, signal);
     let traced = signal.traced_size(SIZE);
     let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
     f.draw(&scene, &view, DVec3::ZERO);
-    let zeros =
-        vec![[0.0f32, 0.0, denoise::VISIBILITY_MISS, 1.0]; (traced[0] * traced[1]) as usize];
-    support::write_half(gpu, &tex0, &zeros);
+    let none = vec![NO_VISIBILITY; (traced[0] * traced[1]) as usize];
+    support::write_half(gpu, &tex0, &none);
     f.run(&[(signal.inputs[0], &view0)]);
     let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
     for (px, hit) in support::read(gpu, &out[0]).iter().zip(hits(&f)) {
         if hit {
-            assert!(px[1] <= 0.0, "expected U <= 0, got {}", px[1]);
-            assert!((vis_ratio(*px) - 1.0).abs() < 1e-6);
+            assert!(px[3] < 0.0, "expected no visibility, got {px:?}");
+            assert_eq!(visibility(*px), [1.0; 3]);
         }
     }
 }
@@ -1309,9 +1335,9 @@ fn visibility_penumbra_stays_sharp_near_contact_and_widens_with_distance() {
             for _by in 0..traced[1] {
                 for bx in 0..traced[0] {
                     if bx < half_x {
-                        data.push([0.0f32, 1.0, blocker_dist, 1.0]);
+                        data.push(grey(0.0, blocker_dist));
                     } else {
-                        data.push([1.0f32, 1.0, denoise::VISIBILITY_MISS, 1.0]);
+                        data.push(grey(1.0, denoise::VISIBILITY_MISS));
                     }
                 }
             }
@@ -1328,7 +1354,7 @@ fn visibility_penumbra_stays_sharp_near_contact_and_widens_with_distance() {
         let y = SIZE[1] as usize / 2;
         let row = &pixels[y * SIZE[0] as usize..(y + 1) * SIZE[0] as usize];
         let band: Vec<f32> = (half_x as usize + 2..half_x as usize + 7)
-            .map(|x| 1.0 - vis_ratio(row[x]))
+            .map(|x| 1.0 - visibility(row[x])[0])
             .collect();
         band.iter().sum::<f32>() / band.len() as f32
     };
@@ -1354,7 +1380,7 @@ fn visibility_penumbra_stays_sharp_near_contact_and_widens_with_distance() {
     );
 }
 
-/// `SignalKind::Visibility`: backface-culled (`U == 0, S == 0`) taps and
+/// `SignalKind::Visibility`: backface-culled taps (`NO_VISIBILITY`) and
 /// unoccluded miss taps (`d == VISIBILITY_MISS`, `pooled_inv == 0`) must keep
 /// a finite minimum radius and never bleed dark shadow into neighbouring lit
 /// pixels.
@@ -1375,11 +1401,9 @@ fn visibility_culled_pixels_and_miss_do_not_bleed_dark_into_lit_neighbors() {
             for _by in 0..traced[1] {
                 for bx in 0..traced[0] {
                     if bx < half_x {
-                        // Backface-culled / invalid sentinel: S=0, U=0, MISS.
-                        data.push([0.0f32, 0.0, denoise::VISIBILITY_MISS, 1.0]);
+                        data.push(NO_VISIBILITY);
                     } else {
-                        // Unoccluded lit pixel: S=1, U=1, MISS.
-                        data.push([1.0f32, 1.0, denoise::VISIBILITY_MISS, 1.0]);
+                        data.push(grey(1.0, denoise::VISIBILITY_MISS));
                     }
                 }
             }
@@ -1394,10 +1418,10 @@ fn visibility_culled_pixels_and_miss_do_not_bleed_dark_into_lit_neighbors() {
             let x = i % SIZE[0] as usize;
             if hit && x >= lit_start_x {
                 assert!(
-                    px[0].is_finite() && px[1].is_finite(),
+                    px.iter().all(|c| c.is_finite()),
                     "non-finite output at {x}: {px:?}"
                 );
-                min_vis = min_vis.min(vis_ratio(*px));
+                min_vis = min_vis.min(visibility(*px)[0]);
             }
         }
         assert!(
@@ -1423,7 +1447,7 @@ fn visibility_step_change_converges_without_32_frame_smear() {
         let count = (traced[0] * traced[1]) as usize;
         let run_uniform = |f: &mut Fixture, vis: f32, dist: f32| {
             f.draw(&scene, &view, DVec3::ZERO);
-            let data = vec![[vis, 1.0f32, dist, 1.0]; count];
+            let data = vec![grey(vis, dist); count];
             support::write_half(gpu, &tex0, &data);
             f.run(&[(signal.inputs[0], &view0)]);
         };
@@ -1440,7 +1464,7 @@ fn visibility_step_change_converges_without_32_frame_smear() {
         let mut max_len = 0.0f32;
         for ((px, len), hit) in pixels.iter().zip(lens.iter()).zip(hits(&f)) {
             if hit {
-                sum_vis += f64::from(vis_ratio(*px));
+                sum_vis += f64::from(visibility(*px)[0]);
                 hit_count += 1;
                 max_len = max_len.max(*len);
             }
@@ -1478,7 +1502,7 @@ fn visibility_bernoulli_penumbra_accumulates_without_binary_collapse() {
                     for bx in 0..traced[0] {
                         let u = random(by * traced[0] + bx, f.frame as u32);
                         let vis = if u < p { 1.0f32 } else { 0.0 };
-                        data.push([vis, 1.0, 12.0, 1.0]);
+                        data.push(grey(vis, 12.0));
                     }
                 }
                 support::write_half(gpu, &tex0, &data);
@@ -1498,7 +1522,7 @@ fn visibility_bernoulli_penumbra_accumulates_without_binary_collapse() {
             let mut n = 0.0f64;
             for (px, hit) in pixels.iter().zip(hits(&f)) {
                 if hit {
-                    let v = f64::from(vis_ratio(*px));
+                    let v = f64::from(visibility(*px)[0]);
                     sum += v;
                     sum_sq += (v - p) * (v - p);
                     n += 1.0;
