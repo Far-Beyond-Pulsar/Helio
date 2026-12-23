@@ -752,6 +752,54 @@ mod tests {
 
     use super::*;
 
+    /// Past the profiler's capacity a scope is left out and counted; the
+    /// frame's own scope, opened first and ended last, still has its time.
+    #[test]
+    fn a_frame_with_more_scopes_than_the_profiler_holds_keeps_its_total() {
+        let instance = wgpu::Instance::new(crate::wgpu_instance_descriptor());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .expect("GPU required for timestamp regression test");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::TIMESTAMP_QUERY
+                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 1024 * 1024,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut profiler = Profiler::new(&device, &queue);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let scopes = wgpu::QUERY_SET_MAX_QUERIES / 2 + 10;
+        profiler.begin_gpu_pass(&mut encoder, "__graph_graphics");
+        for i in 0..scopes {
+            let name = if i + 11 < scopes { "early" } else { "late" };
+            profiler.begin_gpu_pass(&mut encoder, name);
+            if i % 256 == 0 {
+                encoder.clear_buffer(&buffer, 0, None);
+            }
+            profiler.end_gpu_pass(&mut encoder, name);
+        }
+        profiler.end_gpu_pass(&mut encoder, "__graph_graphics");
+        profiler.resolve_gpu_queries(&mut encoder, 1);
+        queue.submit([encoder.finish()]);
+        profiler.read_gpu_timestamps_blocking(&device);
+        profiler.update_snapshot(2, ["early", "late"].into_iter());
+        let snapshot = profiler.timing_snapshot();
+        assert_eq!(snapshot.query_overflows, 11);
+        let ms = |name: &str| {
+            let pass = snapshot.passes.iter().find(|p| p.name == name);
+            pass.and_then(|p| p.gpu_ms)
+        };
+        let (total, early) = (ms("__graph_graphics").unwrap(), ms("early").unwrap());
+        assert!(early > 0.0 && total >= early, "{total} ms, {early} ms");
+        assert_eq!(ms("late"), None, "a scope left out has no time");
+    }
+
     #[test]
     fn dual_encoder_scopes_and_repeated_labels_export_once() {
         pollster::block_on(async {
