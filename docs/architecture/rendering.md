@@ -3298,7 +3298,7 @@ turn's 21. GI starts when the cache has its light, not a probe cycle later
 (the first version waited that cycle: 20 frames).
 
 Settings (`GiSettings`, the `gi` host group): `radiance_cache_slots` (a
-power of two, 2^12 to 2^24; 2^18 by default, about 162 bytes a slot, 40.5
+power of two, 2^12 to 2^24; 2^18 by default, about 170 bytes a slot, 42.5
 MiB) and `radiance_cache_rays` (the most rays a frame, 1024 up; 32,768 by
 default). Statistics: `rays.radiance_cache`, `radiance_cache.cells` (in
 use), `.new`, `.evicted`, `.lit`, `.settled`. The debug view `Radiance
@@ -3345,9 +3345,9 @@ Cache` (39).
   change test so they neither lag behind the cells they read nor carry
   their noise.
 
-What it costs and scales with: memory about 162 bytes a slot (96 the entry,
+What it costs and scales with: memory about 170 bytes a slot (104 the entry,
 8 the slot and 2 the queue's share, 48 the publisher's life, 8 the two
-halves of the list in use), 40.5 MiB at 2^18 slots, with the slots (a
+halves of the list in use), 42.5 MiB at 2^18 slots, with the slots (a
 setting), never the world; a frame's update two walks over the cells in
 use and those queued (a slot's 8 bytes and a life's 48 each), never the
 slots; the rays, light queries and shadow rays of the cells lit (by need,
