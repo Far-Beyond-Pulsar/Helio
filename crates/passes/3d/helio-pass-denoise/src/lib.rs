@@ -132,7 +132,7 @@ use helio_frame_api::denoise::{
     self, Denoiser, RadianceSample, RegisterDenoiser, Signal, SignalKind,
 };
 use helio_frame_api::history::{self, Need};
-use helio_settings::{number, Group, Resolved};
+use helio_settings::{Resolved, DENOISE};
 
 /// The least history a setting may ask: a 2x2 block's traced pixel comes
 /// back every four frames, so a shorter history would never hold a sample
@@ -148,45 +148,43 @@ pub struct DenoiseSettings {
     /// by it (32 frames: half a second at 60 Hz). A producer with a
     /// confidence may take more.
     pub max_history: f32,
+    /// Iterations of a visibility's spatial stage (1 or 2). The second, a 3x3,
+    /// joins the four turns of the first one's disc: without it the grain a
+    /// disc of 12 taps leaves in a penumbra stays.
+    pub visibility_passes: u32,
+    /// The roughest surface whose drawn radiance (a traced reflection) is
+    /// filtered; a rougher one's output holds none, as the sky's. A producer
+    /// that draws no sample past a roughness loses, at that limit, what a
+    /// neighbour past it lent; a lobe estimate is filtered everywhere.
+    pub reflection_roughness: f32,
 }
 
 impl Default for DenoiseSettings {
     fn default() -> Self {
-        Self { max_history: 32.0 }
+        Self {
+            max_history: 32.0,
+            visibility_passes: SPATIAL_ITERATIONS as u32,
+            reflection_roughness: 1.0,
+        }
     }
 }
-
-/// The denoiser's host settings.
-pub static DENOISE: Group = Group {
-    key: "denoise",
-    title: "Denoiser",
-    description: "The frame's denoiser: temporal accumulation through the frame's history, a wide \
-                  reconstruction where history is short, a spatial stage stopped by geometry",
-    settings: &[number(
-        "max_history",
-        "Denoiser History",
-        "Denoiser",
-        (4.0, 128.0, 1.0),
-        32.0,
-        "The most frames of history a pixel keeps: more is less noise, and more lag where the \
-         light changes without its producer saying so",
-    )],
-};
 
 impl DenoiseSettings {
     /// The settings `settings` (of [`DENOISE`]) hold.
     pub fn from_settings(settings: &Resolved) -> Self {
-        let default = Self::default();
+        debug_assert_eq!(settings.group().key, DENOISE.key);
         Self {
-            max_history: settings
-                .optional("max_history")
-                .map_or(default.max_history, |v| v as f32),
+            max_history: settings.number("max_history") as f32,
+            visibility_passes: settings.number("visibility_passes") as u32,
+            reflection_roughness: settings.number("reflection_roughness") as f32,
         }
     }
 
     fn clamped(self) -> Self {
         Self {
             max_history: self.max_history.clamp(MIN_HISTORY, 1024.0),
+            visibility_passes: self.visibility_passes.clamp(1, SPATIAL_ITERATIONS as u32),
+            reflection_roughness: self.reflection_roughness.clamp(0.1, 1.0),
         }
     }
 }
@@ -285,7 +283,8 @@ struct Params {
     max_history: f32,
     pixel_scale: f32,
     penumbra_scale: f32,
-    _pad: [u32; 6],
+    roughest: f32,
+    _pad: [u32; 5],
 }
 
 const PARAMS_BYTES: u64 = std::mem::size_of::<Params>() as u64;
@@ -339,7 +338,12 @@ impl Params {
             // vertical scale: 2 / (P[1][1] h)).
             pixel_scale: 2.0 / (p[5].abs().max(1e-12) * size[1] as f32),
             penumbra_scale,
-            _pad: [0; 6],
+            roughest: if lobe_estimate {
+                1.0
+            } else {
+                settings.reflection_roughness
+            },
+            _pad: [0; 5],
         }
     }
 }
@@ -1008,7 +1012,13 @@ impl RenderPass for DenoisePass {
             iteration(0, first, &targets.records[ping]),
             iteration(1, [pa, pb, pn], &targets.records[pong]),
         ];
-        let [fa, fb, fn_] = &targets.records[pong];
+        // A visibility may be left as the first iteration has it.
+        let passes = if self.visibility {
+            self.settings.visibility_passes as usize
+        } else {
+            SPATIAL_ITERATIONS
+        };
+        let [fa, fb, fn_] = &targets.records[if passes == 1 { ping } else { pong }];
         let reconstruct = group(
             &k.reconstruct_layout,
             &[
@@ -1074,22 +1084,16 @@ impl RenderPass for DenoisePass {
                 traced_groups,
             );
         }
-        stage(
-            &mut cmds,
-            ctx,
-            "Denoise: spatial",
-            &k.spatial,
-            &spatial[0],
-            traced_groups,
-        );
-        stage(
-            &mut cmds,
-            ctx,
-            "Denoise: spatial",
-            &k.spatial,
-            &spatial[1],
-            traced_groups,
-        );
+        for group in &spatial[..passes] {
+            stage(
+                &mut cmds,
+                ctx,
+                "Denoise: spatial",
+                &k.spatial,
+                group,
+                traced_groups,
+            );
+        }
         stage(
             &mut cmds,
             ctx,

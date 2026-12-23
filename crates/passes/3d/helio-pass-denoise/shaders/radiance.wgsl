@@ -59,6 +59,8 @@ struct DenoiseParams {
     max_history: f32,
     pixel_scale: f32,
     penumbra_scale: f32,
+    // Rougher surfaces are not filtered, as the sky is not.
+    roughest: f32,
     _pad: vec3<u32>,
 }
 
@@ -113,6 +115,7 @@ struct Guide {
     n: vec3<f32>,
     depth: f32,
     roughness: f32,
+    // Nothing to filter: no surface, or one past `params.roughest`.
     sky: bool,
 }
 
@@ -134,6 +137,8 @@ fn guide(p: vec2<i32>) -> Guide {
     g.sky = vd <= 0.0;
     if g.sky { return g; }
     let guides = textureLoad(guide_normal, q, 0);
+    g.sky = guides.w > params.roughest;
+    if g.sky { return g; }
     g.x = view_point(q, vd);
     g.depth = vd;
     g.n = normalize(guides.xyz);

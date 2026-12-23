@@ -93,6 +93,8 @@ struct DenoiseParams {
     pixel_scale: f32,
     // Static penumbra factor `2.0 * tan(alpha)` for `DENOISE_VISIBILITY`.
     penumbra_scale: f32,
+    // Of a radiance signal alone (radiance.wgsl).
+    roughest: f32,
     _pad: vec3<u32>,
 }
 
