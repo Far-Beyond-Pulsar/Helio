@@ -54,6 +54,11 @@ impl XrInstance {
     /// are resolved at link time instead.
     pub fn create(application_name: &str) -> Result<Self> {
         let entry = load_entry()?;
+        // An Android loader has to be told the process's Java VM and activity
+        // before anything else is asked of it. Both come from `ndk_context`,
+        // which the application has pointed at its activity by now.
+        #[cfg(target_os = "android")]
+        entry.initialize_android_loader()?;
 
         let supported = entry.enumerate_extensions()?;
 
@@ -71,6 +76,12 @@ impl XrInstance {
         // Optional runtime query for the active HMD display cadence. Keep it
         // optional so SteamVR runtimes without the FB extension still work.
         extensions.fb_display_refresh_rate = supported.fb_display_refresh_rate;
+        // Android's runtimes take the VM and activity when the instance is
+        // created, and refuse one made without them.
+        #[cfg(target_os = "android")]
+        {
+            extensions.khr_android_create_instance = supported.khr_android_create_instance;
+        }
         // To put the runtime's times beside the host's (a profiler's).
         #[cfg(windows)]
         {
@@ -226,7 +237,20 @@ impl Drop for XrInstance {
 /// search path), then falls back to the `openxr_loader.dll` shipped by common
 /// SteamVR installs. A descriptive error is produced when no loader can be
 /// found, with hints about `XR_RUNTIME_JSON` / installing a runtime.
-#[cfg(not(feature = "linked"))]
+/// Load the OpenXR loader an Android application ships among its native
+/// libraries (`libopenxr_loader.so`, from Khronos's Android loader package).
+#[cfg(all(target_os = "android", not(feature = "linked")))]
+fn load_entry() -> Result<openxr::Entry> {
+    // SAFETY: the loader is a library of the application's own package.
+    unsafe { openxr::Entry::load() }.map_err(|error| {
+        XrError::Load(format!(
+            "libopenxr_loader.so could not be loaded from the application ({error}). The \
+             app's native libraries must include Khronos's Android OpenXR loader."
+        ))
+    })
+}
+
+#[cfg(all(not(target_os = "android"), not(feature = "linked")))]
 // Looks for this machine's OpenXR loader (std-fs-allowed.txt).
 #[allow(clippy::disallowed_methods)]
 fn load_entry() -> Result<openxr::Entry> {
