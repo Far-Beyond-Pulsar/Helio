@@ -49,6 +49,12 @@
 // filter whose expectation is its input's; chroma is averaged weighted by luminance (a ratio's mean
 // weighted by the luminance it scales is the ratio of the means).
 //
+// A visibility traced at every pixel is even over most of an image, all light or
+// all shadow. `temporal_tiles` marks what each 8x8 tile holds, `tiles` joins
+// that over a pixel's whole reach, and where it is one of the two the spatial
+// stage is skipped and `reconstruct` writes the pixel's own (the tile
+// classification of SIGMA's shadow filter).
+//
 // Values are the linear irradiance a + b . n (`denoise_irradiance_linear`),
 // its chroma as ratios to luminance, 1 / hit distance; a pixel's state also
 // its history's length (f32: a running count). Layouts (A and B: the
@@ -65,9 +71,11 @@
 //                                                the filtered record holds
 
 struct DenoiseParams {
-    // The view's inverse projection (view space from clip; no frame-space
-    // translation, so positions keep their precision far from the origin).
-    inv_proj: mat4x4<f32>,
+    // View-space x and y from ndc and view depth (`view_from_ndc` in lib.rs):
+    // ndc * (x * depth + y) + z * depth + w. No frame-space translation, so
+    // positions keep their precision far from the origin.
+    view_x: vec4<f32>,
+    view_y: vec4<f32>,
     // The view's rotation (frame space to view space; no translation): the
     // guides' normals are frame space, their positions view space.
     view_rotation: mat4x4<f32>,
@@ -92,6 +100,9 @@ struct DenoiseParams {
 // (rgb the share of the light that arrives, w 1 / blocker distance, -1 where
 // the pixel holds none) with penumbra-scaled spatial radius.
 override DENOISE_VISIBILITY: bool = false;
+// `true` where a visibility signal traced at every pixel skips the tiles whose
+// light the filter cannot change (`tiles`).
+override DENOISE_TILES: bool = false;
 
 // The frame's guides at a pixel (`helio_frame_api::history::DEPTH`, `NORMAL`).
 @group(0) @binding(0) var guide_depth: texture_2d<f32>;
@@ -136,6 +147,26 @@ override DENOISE_VISIBILITY: bool = false;
 @group(1) @binding(26) var out_a_final: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(27) var out_b_final: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(28) var rec_n: texture_2d<f32>;
+// temporal: what each tile holds (TILE_*); tiles: that of the tiles around it.
+@group(1) @binding(29) var tile_out: texture_storage_2d<r32uint, write>;
+// tiles: `temporal`'s; spatial and reconstruct: `tiles`'s.
+@group(1) @binding(30) var tile_in: texture_2d<u32>;
+
+// A tile is a workgroup's pixels. What its pixels hold, a pixel without a
+// sample nothing: some light, some shadow.
+const TILE_SIDE: i32 = 8;
+const TILE_LIT: u32 = 1u;
+const TILE_DARK: u32 = 2u;
+const TILE_MIXED: u32 = 3u;
+// The records of the tile are read by a tile the filter runs in.
+const TILE_READ: u32 = 4u;
+// A share this near to all or nothing is that: under a fifth of the step an
+// 8-bit image shows, and what a half float's rounding leaves of a 1.
+const TILE_SHARE: f32 = 1.0 / 1024.0;
+// The tiles around one its pixels' light can come from. A pixel's result
+// reaches 27 pixels: the disc's VIS_MAX_RADIUS_PX, one more in the second
+// iteration, two in `reconstruct`.
+const TILE_REACH: i32 = 4;
 
 // An irradiance record is valid over a radius of its harmonic mean hit
 // distance (Ward 1988: the error of using it at distance d is d / R), never
@@ -147,6 +178,9 @@ const DISC_TAU: f32 = 6.2831853;
 const DISC_GOLDEN_ANGLE: f32 = 2.39996323;
 const DISC_TAPS: i32 = 12;
 const VIS_MAX_RADIUS_PX: f32 = 24.0;
+// Under 3 / 25, the least distance from the samples' mean at which `accumulate`
+// pulls a visibility's history in.
+const VIS_EVEN: f32 = 0.119;
 
 // The blocks around a record of `length` frames whose records stand, with
 // it, on a settled estimate's samples: a disc of radius r holds about r^2 of
@@ -175,13 +209,14 @@ struct Guide {
 // The view-space point at pixel `q` (clamped into the image) of view depth
 // `vd` (positive).
 fn view_point(q: vec2<i32>, vd: f32) -> vec3<f32> {
-    // The raw depth of view depth vd (`helio_view_depth` inverted), then
-    // the view-space point through the inverse projection.
-    let z = params.proj_zw;
-    let d = (z.z - vd * z.x) / (z.w - vd * z.y);
-    let uv = (vec2<f32>(q) + 0.5) / vec2<f32>(params.size);
-    let v = params.inv_proj * vec4<f32>(helio_uv_to_ndc(uv), d, 1.0);
-    return v.xyz / v.w;
+    let ndc = helio_uv_to_ndc((vec2<f32>(q) + 0.5) / vec2<f32>(params.size));
+    let kx = params.view_x;
+    let ky = params.view_y;
+    return vec3<f32>(
+        ndc.x * (kx.x * vd + kx.y) + kx.z * vd + kx.w,
+        ndc.y * (ky.x * vd + ky.y) + ky.z * vd + ky.w,
+        -vd,
+    );
 }
 
 fn guide(p: vec2<i32>) -> Guide {
@@ -306,8 +341,14 @@ fn worth(length: f32) -> f32 {
     return select(-1.0, length, length > 0.0);
 }
 
+var<private> tile_holds: u32;
+
 fn store_temp(p: vec2<i32>, s: State, length: f32, n: vec3<f32>) {
     if DENOISE_VISIBILITY {
+        if length > 0.0 {
+            tile_holds = select(0u, TILE_LIT, any(s.a.rgb > vec3<f32>(TILE_SHARE)))
+                | select(0u, TILE_DARK, any(s.a.rgb < vec3<f32>(1.0 - TILE_SHARE)));
+        }
         textureStore(temp_a_out, p, half4(select(DENOISE_VISIBILITY_NONE, s.a, length > 0.0), p, 0u));
         textureStore(temp_m_out, p, vec4<f32>(length, 0.0, 0.0, 0.0));
         return;
@@ -336,10 +377,10 @@ fn held_around(p: vec2<u32>, n: vec3<f32>) -> f32 {
     return sum / max(count, 1.0);
 }
 
-@compute @workgroup_size(8, 8)
-fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
-    let p = vec2<i32>(id.xy);
-    if any(id.xy >= params.size) {
+// `temporal` at pixel `id`.
+fn accumulate(id: vec2<u32>) {
+    let p = vec2<i32>(id);
+    if any(id >= params.size) {
         return;
     }
     var empty: State;
@@ -368,7 +409,11 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         if w_space <= 0.0 {
             continue;
         }
-        let gt = guide(t);
+        // Traced at every pixel, the sample is the pixel's own.
+        var gt = g;
+        if any(t != p) {
+            gt = guide(t);
+        }
         if gt.sky {
             continue;
         }
@@ -406,7 +451,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     var history: State;
     var length = 0.0;
     if (params.flags & 2u) != 0u {
-        let hp = history_pixel(textureLoad(history_pixels, p, 0), id.xy);
+        let hp = history_pixel(textureLoad(history_pixels, p, 0), id);
         let taps = history_taps(hp);
         let footprint = history_taps_weight(taps);
         if footprint > 1e-3 {
@@ -446,11 +491,24 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     // while snapping genuine shadow step changes within 1-2 frames.
     if DENOISE_VISIBILITY && (params.flags & 2u) != 0u && length > 0.0 {
         let center_block = p / vec2<i32>(i32(side));
+        let hist_r = saturate(history.a.rgb);
+        // The range below is never narrower than 3 / 25 to either side of the
+        // samples' mean, so a history no sample is further from is in it: where
+        // the light is even, the samples alone say so, without their surfaces.
+        var apart = false;
+        for (var j = 0; j < 25 && !apart; j++) {
+            let nb = center_block + vec2<i32>(j % 5 - 2, j / 5 - 2);
+            if any(nb < vec2<i32>(0)) || any(nb >= vec2<i32>(params.traced)) {
+                continue;
+            }
+            let ns0 = finite4(textureLoad(signal0, nb, 0));
+            apart = ns0.w >= 0.0 && any(abs(saturate(ns0.rgb) - hist_r) > vec3<f32>(VIS_EVEN));
+        }
         let depth_tol = max(0.05 * g.depth, footprint(g) * 4.0);
         var v_sum = vec3<f32>(0.0);
         var v_sq = vec3<f32>(0.0);
         var v_count = 0.0;
-        for (var j = 0; j < 25; j++) {
+        for (var j = 0; j < 25 && apart; j++) {
             let nb = center_block + vec2<i32>(j % 5 - 2, j / 5 - 2);
             if any(nb < vec2<i32>(0)) || any(nb >= vec2<i32>(params.traced)) {
                 continue;
@@ -482,7 +540,6 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             // from uncertain: n of them seen lit are compatible with 1 - 3 / n
             // (95%, the rule of three).
             let v_pad = max(2.0 * v_sigma, vec3<f32>(3.0 / v_count));
-            let hist_r = saturate(history.a.rgb);
             let dist = abs(hist_r - v_mean);
             if any(dist > v_pad) {
                 // A share that went from one end to the other is a change
@@ -505,7 +562,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             let own = luma_at(history.a.x, history.b, g.n);
             var share = denoise_outlier_share(y, own);
             if share < 1.0 {
-                share = denoise_outlier_share(y, max(own, held_around(id.xy, g.n)));
+                share = denoise_outlier_share(y, max(own, held_around(id, g.n)));
             }
             fresh = State(vec4<f32>(fresh.a.xyz * share, fresh.a.w), fresh.b * share);
         }
@@ -517,6 +574,55 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let alpha = select(0.0, weight / total, weight > 0.0);
     store_temp(p, State(mix(history.a, fresh.a, alpha), mix(history.b, fresh.b, alpha)), total, g.n);
+}
+
+@compute @workgroup_size(8, 8)
+fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
+    accumulate(id.xy);
+}
+
+var<workgroup> tile_all: atomic<u32>;
+
+// `temporal`, and what its tile holds.
+@compute @workgroup_size(8, 8)
+fn temporal_tiles(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(workgroup_id) tile: vec3<u32>,
+    @builtin(local_invocation_index) index: u32,
+) {
+    accumulate(id.xy);
+    atomicOr(&tile_all, tile_holds);
+    workgroupBarrier();
+    if index == 0u {
+        textureStore(tile_out, tile.xy, vec4<u32>(atomicLoad(&tile_all), 0u, 0u, 0u));
+    }
+}
+
+// What the tiles a pixel of this one can take light from hold. Where that is
+// nothing but light or nothing but shadow, every weighted mean of it is it:
+// `reconstruct` writes the pixel's own and the spatial stage need not run,
+// unless a tile beside this one reads its records.
+@compute @workgroup_size(8, 8)
+fn tiles(@builtin(global_invocation_id) id: vec3<u32>) {
+    let count = vec2<i32>((params.size + 7u) / 8u);
+    let t = vec2<i32>(id.xy);
+    if any(t >= count) {
+        return;
+    }
+    var near = 0u;
+    var far = 0u;
+    for (var y = -TILE_REACH - 1; y <= TILE_REACH + 1; y++) {
+        for (var x = -TILE_REACH - 1; x <= TILE_REACH + 1; x++) {
+            let q = t + vec2<i32>(x, y);
+            if any(q < vec2<i32>(0)) || any(q >= count) {
+                continue;
+            }
+            let holds = textureLoad(tile_in, q, 0).x;
+            far |= holds;
+            near |= select(0u, holds, max(abs(x), abs(y)) <= TILE_REACH);
+        }
+    }
+    textureStore(tile_out, t, vec4<u32>(near | select(0u, TILE_READ, far == TILE_MIXED), 0u, 0u, 0u));
 }
 
 @compute @workgroup_size(8, 8)
@@ -545,6 +651,9 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let b = vec2<i32>(id.xy);
+    if DENOISE_TILES && (textureLoad(tile_in, b / TILE_SIDE, 0).x & TILE_READ) == 0u {
+        return;
+    }
     let rb = representative(b);
     let g = guide(rb);
     let length = textureLoad(in_n, b, 0).x;
@@ -699,6 +808,19 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.size) {
         return;
     }
+    if DENOISE_TILES {
+        let holds = textureLoad(tile_in, p / TILE_SIDE, 0).x & TILE_MIXED;
+        if holds != TILE_MIXED {
+            var own = textureLoad(own_a, p, 0);
+            // A pixel without a sample takes what is around it, if any is
+            // there; the sky holds none.
+            if own.w < 0.0 && holds != 0u && textureLoad(guide_depth, p, 0).r > 0.0 {
+                own = vec4<f32>(vec3<f32>(select(0.0, 1.0, holds == TILE_LIT)), 0.0);
+            }
+            textureStore(out_a_final, p, own);
+            return;
+        }
+    }
     // The length is the temporal result's: its M is the next frame's
     // history M (the two swap, nothing is copied).
     let m = textureLoad(own_m, p, 0);
@@ -751,7 +873,10 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
             if !DENOISE_VISIBILITY {
                 rb = textureLoad(rec_b, q, 0);
             }
-            let gq = guide(r);
+            var gq = g;
+            if any(r != p) {
+                gq = guide(r);
+            }
             if gq.sky {
                 continue;
             }

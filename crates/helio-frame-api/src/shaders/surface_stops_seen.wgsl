@@ -25,9 +25,13 @@ fn surface_stops_seen(a: vec2<i32>, b: vec2<i32>, xa: vec3<f32>, na: vec3<f32>, 
         let o = surface_stops_point(q);
         // The sky is behind everything.
         if o.w <= 0.0 { continue; }
-        let above_a = dot(na, o.xyz - xa) - SURFACE_STOPS_PLANE_SLOPE * distance(o.xyz, xa);
-        let above_b = dot(nb, o.xyz - xb) - SURFACE_STOPS_PLANE_SLOPE * distance(o.xyz, xb);
-        if min(above_a, above_b) > o.w { return false; }
+        // The slope's share only lowers a height, so a point that does not
+        // rise a footprint out of both planes hides nothing: most of a floor
+        // or a wall ends here, without the two distances.
+        let rise = vec2<f32>(dot(na, o.xyz - xa), dot(nb, o.xyz - xb));
+        if !all(rise > vec2<f32>(o.w)) { continue; }
+        let away = vec2<f32>(distance(o.xyz, xa), distance(o.xyz, xb));
+        if all(rise - SURFACE_STOPS_PLANE_SLOPE * away > vec2<f32>(o.w)) { return false; }
     }
     return true;
 }
