@@ -105,6 +105,9 @@ override DENOISE_VISIBILITY: bool = false;
 // `true` where a visibility signal traced at every pixel skips the tiles whose
 // light the filter cannot change (`tiles`).
 override DENOISE_TILES: bool = false;
+// `true` where a visibility's record whose taps all hold its own light is kept
+// as it is (`even_disc`, `even_ring`).
+override DENOISE_EVEN: bool = false;
 
 // The frame's guides at a pixel (`helio_frame_api::history::DEPTH`, `NORMAL`).
 @group(0) @binding(0) var guide_depth: texture_2d<f32>;
@@ -647,6 +650,68 @@ fn b1(k: i32) -> f32 {
     return select(0.25, 0.5, k == 0);
 }
 
+// Whether the visibility `own` and that of a tap `tap` are one value: all light
+// or all shadow alike, or a share nothing round it differs from.
+fn even_with(own: vec4<f32>, tap: vec4<f32>) -> bool {
+    return all(abs(tap.rgb - own.rgb) <= vec3<f32>(TILE_SHARE));
+}
+
+// The disc's offset `j` (from 1, in blocks), turned by `turn`: a Vogel spiral.
+fn disc_offset(j: i32, radius: f32, turn: f32) -> vec2<i32> {
+    let r = sqrt((f32(j) - 0.5) / f32(DISC_TAPS));
+    let angle = f32(j - 1) * DISC_GOLDEN_ANGLE + turn;
+    return vec2<i32>(round(vec2<f32>(cos(angle), sin(angle)) * (r * radius)));
+}
+
+// The first iteration's result at block `b` where every tap of its disc holds
+// the block's own light: a mean of them, whatever their weights, is it, so
+// neither the taps' surfaces nor the depth between them and the block need
+// reading. In x the nearness of what blocks it, in y the samples its record
+// then rests on, those of an open surface (`length` a tap); y 0 where a tap
+// differs, or the block holds no light to compare with.
+fn even_disc(b: vec2<i32>, own: vec4<f32>, length: f32, disc_radius: f32, reach: f32, turn: f32) -> vec2<f32> {
+    if own.w < 0.0 { return vec2<f32>(0.0); }
+    var nearness = own.w;
+    var total = 1.0;
+    var square = 1.0;
+    for (var j = 1; j <= DISC_TAPS; j++) {
+        let o = disc_offset(j, disc_radius, turn);
+        let q = b + o;
+        if all(o == vec2<i32>(0)) || any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.traced)) { continue; }
+        let tap = textureLoad(in_a, q, 0);
+        if tap.w < 0.0 { continue; }
+        if !even_with(own, tap) { return vec2<f32>(0.0); }
+        let w = exp(-2.0 * (f32(j) - 0.5) / f32(DISC_TAPS)) * saturate(1.0 - vector_length(o) / reach);
+        nearness += w * tap.w;
+        total += w;
+        square += w * w;
+    }
+    return vec2<f32>(nearness / total, max(length, 1e-6) * total * total / square);
+}
+
+// The same for the second iteration's 3x3, `reach` its radius in blocks.
+fn even_ring(b: vec2<i32>, own: vec4<f32>, samples: f32, reach: f32) -> f32 {
+    if own.w < 0.0 { return 0.0; }
+    var total = 0.0;
+    var square = 0.0;
+    for (var j = 0; j < 9; j++) {
+        let o = vec2<i32>(j % 3 - 1, j / 3 - 1);
+        let q = b + o;
+        if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.traced)) { continue; }
+        let tap = textureLoad(in_a, q, 0);
+        if tap.w < 0.0 { continue; }
+        if !even_with(own, tap) { return 0.0; }
+        let w = b1(abs(o.x)) * b1(abs(o.y)) * saturate(1.0 - vector_length(o) / reach);
+        total += w;
+        square += w * w;
+    }
+    return max(samples, 1e-6) * total * total / square;
+}
+
+fn vector_length(o: vec2<i32>) -> f32 {
+    return length(vec2<f32>(o));
+}
+
 @compute @workgroup_size(8, 8)
 fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.traced) {
@@ -666,6 +731,15 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         textureStore(out_n, b, vec4<f32>(length, 0.0, 0.0, 0.0));
         return;
+    }
+    if DENOISE_VISIBILITY && DENOISE_EVEN && iteration.x == 1u {
+        let own = textureLoad(in_a, b, 0);
+        let around = even_ring(b, own, textureLoad(in_n, b, 0).y, record_radius(g, own.w) / max(footprint(g) * f32(params.side), 1e-6));
+        if around > 0.0 {
+            textureStore(out_a, b, own);
+            textureStore(out_n, b, vec4<f32>(length, around, 0.0, 0.0));
+            return;
+        }
     }
     // Whether this record is young enough for the disc to reach past the 3x3.
     let reach = young_reach(length);
@@ -725,6 +799,15 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     // a still image does not shimmer, and the 3x3 after it joins all four.
     let bayer = (u32(b.y) & 1u) * 2u + ((u32(b.x) ^ u32(b.y)) & 1u);
     let turn = (f32(bayer) * 0.25) * DISC_TAU;
+    if DENOISE_VISIBILITY && DENOISE_EVEN && iteration.x == 0u {
+        let own = textureLoad(in_a, b, 0);
+        let around = even_disc(b, own, length, disc_radius, radius / block_fp, turn);
+        if around.y > 0.0 {
+            textureStore(out_a, b, vec4<f32>(own.rgb, around.x));
+            textureStore(out_n, b, vec4<f32>(length, around.y, 0.0, 0.0));
+            return;
+        }
+    }
     var sum_a = vec4<f32>(0.0);
     var sum_b = vec4<f32>(0.0);
     var sum_luma = 0.0;
@@ -735,10 +818,12 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         var w = b1(abs(o.x)) * b1(abs(o.y));
         if disc {
             // The centre, then the spiral.
-            let r = sqrt(max(f32(j) - 0.5, 0.0) / f32(DISC_TAPS));
-            let angle = f32(j - 1) * DISC_GOLDEN_ANGLE + turn;
-            o = select(vec2<i32>(round(vec2<f32>(cos(angle), sin(angle)) * (r * disc_radius))), vec2<i32>(0), j == 0);
-            w = select(exp(-2.0 * r * r), 1.0, j == 0);
+            o = vec2<i32>(0);
+            w = 1.0;
+            if j > 0 {
+                o = disc_offset(j, disc_radius, turn);
+                w = exp(-2.0 * (f32(j) - 0.5) / f32(DISC_TAPS));
+            }
             if j > 0 && all(o == vec2<i32>(0)) {
                 continue;
             }
