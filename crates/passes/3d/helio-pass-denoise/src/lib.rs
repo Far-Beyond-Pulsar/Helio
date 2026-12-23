@@ -30,12 +30,14 @@
 //! 2. **Records** (a block; blocks of 4 and 16): the temporal result at the
 //!    block's representative pixel (its centre). Traced at every pixel, the
 //!    pixels are the records.
-//! 3. **Spatial** (a block), twice: an a-trous filter of the linear
-//!    B-spline's 3x3 over the records, at steps of s and 2s blocks, `s =
-//!    sqrt(SETTLED_SAMPLES / length)` within 1 to 4 (the footprint adds
-//!    about s^2 records, so every estimate rests on a settled estimate's
-//!    worth, 16 frames, where the geometry lets it: wide where history is
-//!    short, which is the history fix, one block from 16 frames on), each
+//! 3. **Spatial** (a block), twice: the linear B-spline's 3x3 over the
+//!    records. A record of a short history first takes a disc of 12 taps,
+//!    `sqrt(SETTLED_SAMPLES / length)` blocks wide while that is past the
+//!    3x3 (4 at the first frame; it holds about its square of records, so
+//!    every estimate rests on a settled estimate's worth, 16 frames, where
+//!    the geometry lets it: the history fix). The disc is turned a quarter
+//!    from block to block, so the 3x3 after it joins 48 taps: a sparse 3x3
+//!    of that reach left a pattern of dots around each bright record. Each
 //!    tap weighted by geometry alone (below). Each record also
 //!    carries how many samples' worth it holds: a weighted mean of
 //!    estimates of `n_q` samples holds `(sum w)^2 / sum (w^2 / n_q)`.
@@ -59,7 +61,14 @@
 //!    `denoise::SETTLED_SAMPLES` (`helio_frame_api::denoise`); the prior
 //!    never enters the history.
 //!
-//! **The mean is kept.** No weight that decides how much a sample counts
+//! **Outliers.** One sample past `DENOISE_OUTLIER` (64) times what the
+//! pixel's settled history holds is held to that, once, before it is kept or
+//! spread. Light that comes in one sample in 64 or more is untouched; the
+//! rule is a ratio, so it is the same at any exposure. (Neighbours that
+//! differed by as much used to skip one another in the filters: a bright
+//! record stayed a dot, and left a hole in the ones around it.)
+//!
+//! **The mean is kept** but for that. No weight that decides how much a sample counts
 //! depends on the light it carries: tents, geometry, the hit distance's
 //! radius, history lengths and sample counts. Every stage is then a
 //! normalised linear filter with weights independent of the values, whose
@@ -323,8 +332,8 @@ struct Targets {
     /// (none for a signal traced at every pixel: its pixels are its
     /// records), then the spatial stage's ping-pong.
     records: Vec<[wgpu::TextureView; 3]>,
-    /// History was written for this view's previous frame.
-    primed: bool,
+    /// The frame the history was written in.
+    written: Option<u64>,
     /// The textures behind the views (tests read them back).
     textures: Vec<wgpu::Texture>,
 }
@@ -395,7 +404,7 @@ impl Targets {
             lengths,
             latest: 0,
             records,
-            primed: false,
+            written: None,
             textures,
         }
     }
@@ -404,6 +413,8 @@ impl Targets {
 struct View {
     id: u32,
     used: u64,
+    /// The view's latest frame, whether or not its signal came.
+    frame: Option<u64>,
     size: [u32; 2],
     targets: Option<Targets>,
 }
@@ -762,6 +773,7 @@ impl RenderPass for DenoisePass {
                 views.push(View {
                     id,
                     used: ctx.frame_num,
+                    frame: None,
                     size,
                     targets: None,
                 });
@@ -777,7 +789,12 @@ impl RenderPass for DenoisePass {
             views[index].targets = None;
         }
         self.active = Some(index);
-        let primed = views[index].targets.as_ref().is_some_and(|t| t.primed);
+        // `history::PIXELS` leads one frame of the view back. A history written
+        // before that (the signal's producer paused) is of other places and,
+        // after a longer pause, of light long gone.
+        let previous = views[index].frame.replace(ctx.frame_num);
+        let primed =
+            previous.is_some() && views[index].targets.as_ref().and_then(|t| t.written) == previous;
         let params = Params::of(ctx, &self.signal, &self.settings, primed);
         ctx.write_buffer(&self.kernels.params, 0, bytemuck::bytes_of(&params));
         Ok(())
@@ -793,8 +810,8 @@ impl RenderPass for DenoisePass {
             view(history::DEPTH),
             view(history::NORMAL),
         ) else {
-            // The producer or the history wrote nothing this frame: history
-            // is kept.
+            // The producer or the history wrote nothing this frame: the
+            // signal's own history starts over with its next frame.
             return Ok(());
         };
         let signal1_opt = view(self.signal.inputs[1]);
@@ -989,7 +1006,7 @@ impl RenderPass for DenoisePass {
             &reconstruct,
             pixel_groups,
         );
-        targets.primed = true;
+        targets.written = Some(ctx.frame_num);
         targets.latest = latest ^ 1;
         drop(views);
         self.ran = true;

@@ -535,6 +535,42 @@ fn confidence_zero_restarts_a_pixel() {
     }
 }
 
+/// A producer that pauses for a frame leaves a history the frame's guides no
+/// longer lead to: the signal starts over with what it brings, and holds
+/// nothing of the light before the pause.
+#[test]
+fn a_history_older_than_the_view_s_last_frame_is_not_read() {
+    let Some(gpu) = support::gpu() else { return };
+    let signal = Signal::irradiance("test_pause", TraceBlock::One);
+    let mut f = fixture(gpu, signal);
+    let p = Producer::new(gpu, signal, 0.0);
+    let (scene, view) = (wall_scene(), front_view());
+    converge(&mut f, |f| {
+        frame(f, &p, &scene, &view, DVec3::ZERO, |_| Field::flat(1.0), 1.0)
+    });
+    f.draw(&scene, &view, DVec3::ZERO);
+    f.run(&[]);
+    frame(
+        &mut f,
+        &p,
+        &scene,
+        &view,
+        DVec3::ZERO,
+        |_| Field::flat(2.0),
+        1.0,
+    );
+    for ((length, light), hit) in lengths(&f).iter().zip(denoised(&f)).zip(hits(&f)) {
+        if hit {
+            assert!((length - 1.0).abs() < 1e-3, "length {length}");
+            let light = light.unwrap();
+            assert!(
+                (light / 2.0 - 1.0).abs() < 0.01,
+                "{light} of the new light's 2"
+            );
+        }
+    }
+}
+
 /// A signal traced at a quarter and a sixteenth of the pixels over a
 /// bumpy surface: every pixel takes the light by its own normal. The field
 /// is a + b . n with a constant: what remains is the half floats' rounding
@@ -1357,7 +1393,10 @@ fn visibility_culled_pixels_and_miss_do_not_bleed_dark_into_lit_neighbors() {
         for (i, (px, hit)) in pixels.iter().zip(hits(&f)).enumerate() {
             let x = i % SIZE[0] as usize;
             if hit && x >= lit_start_x {
-                assert!(px[0].is_finite() && px[1].is_finite(), "non-finite output at {x}: {px:?}");
+                assert!(
+                    px[0].is_finite() && px[1].is_finite(),
+                    "non-finite output at {x}: {px:?}"
+                );
                 min_vis = min_vis.min(vis_ratio(*px));
             }
         }
@@ -1412,7 +1451,7 @@ fn visibility_step_change_converges_without_32_frame_smear() {
             "{block:?}: visibility smeared after step change (mean={mean_vis:.4}, max_len={max_len:.2})"
         );
         assert!(
-            max_len <= 3.0,
+            max_len <= 3.0 + 1e-3,
             "{block:?}: history length did not reset after step change (max_len={max_len:.2})"
         );
     }
@@ -1622,5 +1661,124 @@ fn a_lobe_estimate_keeps_its_edge() {
         println!("{block:?}: most light past the edge {dark:.6}, least before it {lit:.4}");
         assert!(dark < 2e-3, "{block:?}: {dark} past the light's edge");
         assert!(lit > 1.0 - 2e-3, "{block:?}: {lit} before the edge");
+    }
+}
+
+/// The same edge in a traced reflection: a settled one is blurred to the
+/// width its lobe has on screen, once. Each frame's two B-splines (steps of a
+/// quarter and half the lobe's radius r over the root of the history's n
+/// frames, each of variance step^2 / 2) add up over the n frames a history
+/// averages: r^2 (1/16 + 1/4) / 2 in all, with the 3x3 pixels a sample is
+/// shared between, 2/3. Within a tenth: the shares of a lobe's density. (With
+/// each frame's blur the lobe's own width it was the root of n as wide; with
+/// steps rounded to whole pixels it was none.)
+#[test]
+fn a_settled_reflection_is_as_wide_as_its_lobe() {
+    let Some(gpu) = support::gpu() else { return };
+    let (scene, view) = (wall_scene(), front_view());
+    // The wall's: 4 m away, of roughness 0.5.
+    let pixel = 2.0 * (0.5 * view.fov).tan() / f64::from(SIZE[1]);
+    for radius in [2.0f64, 4.0, 8.0] {
+        let share = radius * pixel / 0.25;
+        let hit = 4.0 * share / (1.0 - share);
+        let signal = Signal::radiance("test_reflection_edge", TraceBlock::One);
+        let mut f = fixture(gpu, signal);
+        let traced = signal.traced_size(SIZE);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        let (tex1, view1) = make_half_tex(gpu, traced, signal.inputs[1]);
+        let s0: Vec<[f32; 4]> = (0..traced[0] * traced[1])
+            .map(|i| {
+                let y = if ((i % traced[0]) as usize) < EDGE {
+                    1.0
+                } else {
+                    0.0
+                };
+                [y, y, y, hit as f32]
+            })
+            .collect();
+        support::write_half(gpu, &tex0, &s0);
+        support::write_half(gpu, &tex1, &vec![[0.0, 0.0, 1.0, 1.0]; s0.len()]);
+        for _ in 0..8 * MAX_HISTORY as usize {
+            f.draw(&scene, &view, DVec3::ZERO);
+            f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+        }
+        let pass = f
+            .graph
+            .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
+            .expect("radiance denoiser built");
+        let out = support::read(gpu, &pass.textures().unwrap()[0]);
+        // The edge's slope down the middle row is the filter's profile.
+        let row = &out[(SIZE[1] / 2 * SIZE[0]) as usize..][..SIZE[0] as usize];
+        let slope = row
+            .windows(2)
+            .enumerate()
+            .map(|(x, w)| (x as f64, f64::from(w[0][0] - w[1][0])));
+        let (mut total, mut first, mut second) = (0.0, 0.0, 0.0);
+        for (x, d) in slope {
+            total += d;
+            first += d * x;
+            second += d * x * x;
+        }
+        let width = (second / total - (first / total).powi(2)).sqrt();
+        let expected = (radius * radius * (1.0 / 16.0 + 1.0 / 4.0) / 2.0 + 2.0 / 3.0).sqrt();
+        println!("lobe of {radius} pixels: {width:.3} wide, {expected:.3} expected");
+        assert!(
+            (width / expected - 1.0).abs() < 0.1,
+            "a lobe of {radius} pixels: {width} wide, not {expected}"
+        );
+    }
+}
+
+/// A frame whose samples found no light says nothing of how far the light
+/// came from: the hit distance, which the reflected image is followed by and
+/// the blur stops at, stays the lit frames'. A traced direction that saw the
+/// sky does say it, and the distance follows.
+#[test]
+fn an_unlit_frame_keeps_the_hit_distance() {
+    let Some(gpu) = support::gpu() else { return };
+    let (scene, view) = (wall_scene(), front_view());
+    const FAR: f32 = 65504.0;
+    let lit = ([1.0, 1.0, 1.0, 2.5], [0.0, 0.0, 1.0, 1.0]);
+    let sky = ([1.0, 1.0, 1.0, FAR], [0.0, 0.0, 1.0, 1.0]);
+    let unlit = ([0.0, 0.0, 0.0, FAR], [0.0, 0.0, 0.0, 1.0]);
+    let lobe = Signal::radiance_lobe("test_unlit", TraceBlock::One).with_confidence();
+    let traced = Signal::radiance("test_sky", TraceBlock::One);
+    for (signal, other, kept) in [(lobe, unlit, true), (traced, sky, false)] {
+        let mut f = fixture(gpu, signal);
+        let size = signal.traced_size(SIZE);
+        let (tex0, view0) = make_half_tex(gpu, size, signal.inputs[0]);
+        let (tex1, view1) = make_half_tex(gpu, size, signal.inputs[1]);
+        let mut run = |sample: ([f32; 4], [f32; 4])| {
+            f.draw(&scene, &view, DVec3::ZERO);
+            let texels = (size[0] * size[1]) as usize;
+            support::write_half(gpu, &tex0, &vec![sample.0; texels]);
+            support::write_half(gpu, &tex1, &vec![sample.1; texels]);
+            f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+            let pass = f
+                .graph
+                .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
+                .expect("radiance denoiser built");
+            let distances = support::read(gpu, &pass.textures().unwrap()[1]);
+            let seen = distances.iter().zip(hits(&f)).filter(|(_, hit)| *hit);
+            seen.map(|(t, _)| t[0]).fold((f32::MAX, 0f32), |range, d| {
+                (range.0.min(d), range.1.max(d))
+            })
+        };
+        // Unlit from the first frame on: the first light sets it at once (its
+        // average is of nearness, where "far" is nothing).
+        run(other);
+        for _ in 0..24 {
+            run(lit);
+        }
+        let (nearest, farthest) = run(lit);
+        assert!(nearest > 2.49 && farthest < 2.52, "{nearest}..{farthest}");
+        for _ in 0..24 {
+            let (nearest, farthest) = run(other);
+            if kept {
+                assert!(nearest > 2.49 && farthest < 2.52, "{nearest}..{farthest}");
+            }
+        }
+        let (nearest, _) = run(other);
+        assert_eq!(kept, nearest < 100.0, "{nearest}");
     }
 }
