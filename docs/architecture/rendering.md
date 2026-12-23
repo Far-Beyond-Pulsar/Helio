@@ -866,7 +866,7 @@ WGSL, and a GPU round trip of both surface encodings, `tests/surface_gpu.rs`):
 
 | Row | Bytes | Fields |
 |---|---|---|
-| `SceneRay` | 32 | `origin: vec3<f32>`, `t_max: f32`, `dir: vec3<f32>`, `cone: u32`: bits 0..11 the spread (a half float's top 11 bits), 11..15 the caster mask (`RAY_MASK_STATIC` 1, `RAY_MASK_MOVABLE` 2, `RAY_MASK_SURFACES` both, `RAY_MASK_VOLUMES` 4, `RAY_MASK_ALL` 0xf), 15..24 the space (`SCENE_SPACE_ANY` 0, or slot + 1), 24..32 the width (0 none, else `2^((bits - 160) / 8)` m) |
+| `SceneRay` | 32 | `origin: vec3<f32>`, `t_max: f32`, `dir: vec3<f32>`, `cone: u32`: bits 0..11 the spread (a half float's top 11 bits), 11..15 the caster mask (`RAY_MASK_STATIC` 1, `RAY_MASK_MOVABLE` 2, `RAY_MASK_SURFACES` both, `RAY_MASK_PARTIAL` 4, `RAY_MASK_ALL` 0xf), 15..24 the space (`SCENE_SPACE_ANY` 0, or slot + 1), 24..32 the width (0 none, else `2^((bits - 160) / 8)` m) |
 | `SceneHit` | 16 | unchanged |
 | `SceneSurface` | 32 | `normal` (shading, `scene_pack_unit`), `face` (same), `base_color` (RGBA8: albedo, metallic), `params` (RGBA8: roughness, ao, subsurface radius as r / (1 + r), flags), `emissive` (RGB9E5), `specular` (F0 10:10:10 unorm), `subsurface` (RGB9E5: subsurface colour, or the share let through from behind with `SURFACE_FLAG_TWO_SIDED`), `anisotropy` (aniso x 8 bits, y 8, rotation 16 as a fraction of a turn); unpacks with alpha 1 |
 | `LightQuery` | 32 | `position: vec3<f32>`, `width: f32` (footprint), `normal: u32` (packed), `random: u32` (two 16-bit uniforms: where on a light), `pick: u32` (uniform: the choices), `space: u32` (bits 0..16 the ray encoding, bit 31 `LIGHT_QUERY_ANY_SIDE`) |
@@ -11639,8 +11639,13 @@ the settings are gone; what they did that the direct pass did not is in it now:
   boxes dim light for a crowd of crowns; each is a cell's bounds, so on a slope
   it holds air, and the direct pass had brought back the straight-edged dark
   bands the sun ray pass had been cured of. Only the light at a bounce's hit
-  asks for them (`RAY_MASK_VOLUMES`). The meshes test it on the candidate: the
-  acceleration structure's own mask is full.
+  asks for them. *Since then:* the boxes are gone from the ray scene. A stored
+  plant is three masked triangles over pictures from its impostor atlas
+  (`RayPlants`, helio-mesh-api), a *partial* caster: its instances carry a mask
+  bit of their own (`stream::INSTANCE_PARTIAL`), and a ray whose caster mask
+  has `RAY_MASK_PARTIAL` meets them. A shadow ray does not (the plants' sun
+  shadows are traced through their atlases), nor does SSR's ray fallback, which
+  takes a hit as it is.
 - *The canopy cover grid* (`shadows.sun_far_cover`, `sun_far_cover_from`) dims
   the sun past the traced crowns again, in the pack stage: exact at every pixel
   and nothing to denoise. `CANOPY_COVER_SNIPPET` (helio-mesh-api) reads it.
