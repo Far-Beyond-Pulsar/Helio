@@ -518,11 +518,12 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
             if other.w <= 0.0 { continue; }
             let there = guide(q);
             if there.sky { continue; }
-            let other_hit = textureLoad(in_b, q, 0).x;
             let ring = select(side.x, 1.0, x == 0) * select(side.y, 1.0, y == 0);
-            let w = ring * surface_stops_weight(g.x, g.nv, there.x, there.nv, footprint(g))
-                * roughness_weight(g.roughness, there.roughness)
-                * saturate(1.0 - abs(other_hit - b.x) / (0.5 * b.x + 4.0 * footprint(g) + select(0.0, 1.0e6, a.w <= 0.0)));
+            let alike = ring * surface_stops_weight(g.x, g.nv, there.x, there.nv, footprint(g))
+                * roughness_weight(g.roughness, there.roughness);
+            if alike <= 0.0 { continue; }
+            let other_hit = textureLoad(in_b, q, 0).x;
+            let w = alike * saturate(1.0 - abs(other_hit - b.x) / (0.5 * b.x + 4.0 * footprint(g) + select(0.0, 1.0e6, a.w <= 0.0)));
             sum += other.rgb * w;
             lengths += other.w * w;
             weights += w;
