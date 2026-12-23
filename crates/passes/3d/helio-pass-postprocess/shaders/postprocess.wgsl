@@ -562,17 +562,21 @@ fn tonemap_uncharted2(x: vec3<f32>) -> vec3<f32> {
     return saturate(uncharted2_curve(x) * white_scale);
 }
 
-fn lottes_curve(v: vec3<f32>, a: f32, b: f32, c: f32, d: f32) -> vec3<f32> {
-    return ((v * (a * v + b)) / (v * (a - 1.0) * v + (b + 1.0))) * c + d;
-}
-
+// Lottes, "Advanced Techniques and Optimization of HDR Color Pipelines"
+// (GDC 2016): x^a / (x^(a d) b + c), contrast `a` and shoulder `d`, with b and
+// c solved so that middle grey lands on `mid_out` and `hdr_max` on 1.
 fn tonemap_lottes(x: vec3<f32>) -> vec3<f32> {
     let a = 1.6; let d = 0.977;
+    let hdr_max = 16.0;
     let mid_in = 0.18;
     let mid_out = 0.267;
-    let b = (-d * mid_in + (a - 1.0) * mid_out) / ((a - 1.0) * d * mid_in + mid_out);
-    let c = (a * d * mid_in + (a - 1.0) * b * mid_out) / ((a - 1.0) * d * mid_in + mid_out);
-    return saturate(lottes_curve(x, a, b, c, d));
+    let max_a = pow(hdr_max, a); let max_ad = pow(hdr_max, a * d);
+    let mid_a = pow(mid_in, a); let mid_ad = pow(mid_in, a * d);
+    let scale = (max_ad - mid_ad) * mid_out;
+    let b = (max_a * mid_out - mid_a) / scale;
+    let c = (max_ad * mid_a - max_a * mid_ad * mid_out) / scale;
+    let v = clamp(x, vec3<f32>(0.0), vec3<f32>(hdr_max));
+    return saturate(pow(v, vec3<f32>(a)) / (pow(v, vec3<f32>(a * d)) * b + c));
 }
 
 // AgX: scene-linear Rec.709 into its inset working space, log2 encoded over
