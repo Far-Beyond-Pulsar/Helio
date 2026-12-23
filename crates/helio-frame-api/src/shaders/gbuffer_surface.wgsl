@@ -23,7 +23,9 @@ const SURFACE_FLAG_ANISOTROPIC: u32 = 2u;
 const SURFACE_FLAG_LOW_SPECULAR: u32 = 4u;
 // A thin two-sided surface (leaves): light from behind passes through it,
 // `subsurface_color` the share that does, by colour (what lies between the
-// light and the surface is the light's visibility).
+// light and the surface is the light's visibility). Without
+// `SURFACE_FLAG_ANISOTROPIC`, `roughness_aniso_x` holds how much of that light
+// keeps on toward where it was going (`surface_transmission_directional`).
 const SURFACE_FLAG_TWO_SIDED: u32 = 8u;
 // A sheen layer (cloth, velvet): `subsurface_color` is the sheen colour and
 // `subsurface_radius` its roughness; the lighting adds a Charlie-distribution
@@ -62,6 +64,14 @@ fn surface_as_crown(s: SurfaceData) -> SurfaceData {
         out.flags |= SURFACE_FLAG_BROAD_TRANSMISSION;
         if s.roughness < CROWN_GLOSSY_MAX_ROUGHNESS {
             out.flags |= SURFACE_FLAG_CROWN_SHEEN;
+        }
+        // The crown's even lobe takes light from both sides, twice what one leaf does; with a directional
+        // share the surface asks for the bounded model, so what it reflects and lets through stays within 1
+        // (the hundredth kept back is its sheen's).
+        let directional = surface_transmission_directional(s);
+        if directional > 0.0 {
+            let room = max(vec3<f32>(0.99) - 0.99 * s.albedo.rgb, vec3<f32>(0.0));
+            out.subsurface_color = min(s.subsurface_color, room / (2.0 - 1.28 * directional));
         }
     }
     return out;
@@ -139,6 +149,23 @@ fn surface_with_transmission(s: SurfaceData, through: vec3<f32>) -> SurfaceData 
     return out;
 }
 
+// `s` with the share (0 to 1) of its light through that is directional: a lobe about the way the light was
+// going, wrapped past the leaf's edge, in place of an even glow on the far side. On a surface that lets no light
+// through, or an anisotropic one (whose width the field holds), `s` as it is.
+fn surface_with_directional_transmission(s: SurfaceData, share: f32) -> SurfaceData {
+    var out = s;
+    if (s.flags & (SURFACE_FLAG_TWO_SIDED | SURFACE_FLAG_ANISOTROPIC)) == SURFACE_FLAG_TWO_SIDED {
+        out.roughness_aniso_x = clamp(share, 0.0, 1.0);
+    }
+    return out;
+}
+
+// The directional share of the light a surface lets through (0: an even glow).
+fn surface_transmission_directional(s: SurfaceData) -> f32 {
+    if (s.flags & (SURFACE_FLAG_TWO_SIDED | SURFACE_FLAG_ANISOTROPIC)) != SURFACE_FLAG_TWO_SIDED { return 0.0; }
+    return clamp(s.roughness_aniso_x, 0.0, 1.0);
+}
+
 // What a surface lets through from behind, by colour (none: zero).
 fn surface_transmission(s: SurfaceData) -> vec3<f32> {
     return select(vec3<f32>(0.0), s.subsurface_color, (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u);
@@ -152,7 +179,8 @@ fn surface_transmission(s: SurfaceData) -> vec3<f32> {
 //   orm      (Rgba8Unorm)  ao, roughness, metallic, F0.g
 //   emissive (Rgba16Float) rgb emissive, a F0.b
 //   sss      (Rgba16Float) rgb subsurface colour, a subsurface radius
-//   extra    (Rgba16Float) aniso x, aniso y, aniso rotation, flags
+//   extra    (Rgba16Float) aniso x (a thin surface's directional share),
+//            aniso y, aniso rotation, flags
 // (flags as a float: Rgba16Float holds small integers exactly).
 struct GBufferSurfaceTexels {
     albedo:   vec4<f32>,
