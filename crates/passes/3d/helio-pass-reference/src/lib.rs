@@ -41,8 +41,10 @@
 //! origin, the image or what
 //! the scene's buffers hold changes (`SceneBufferProjection::content_signature`).
 //! A frame a tracer answered short of (`stream::Answers`: a kind's
-//! geometry it could not trace yet, a terrain's kernels still compiling) is
-//! traced but not summed.
+//! geometry it could not trace yet, a terrain's kernels still compiling, a
+//! hit's material program not ready) is traced but not summed. Its streams
+//! and batches are exact (`rays::exact`): a kind shades no hit with a
+//! stand-in for its material.
 //!
 //! **Only while shown.** The node's passes, and the passes it brings in
 //! through its contracts (each kind's tracer passes for its streams, the
@@ -68,6 +70,7 @@ use helio_frame_api::lighting::sky::{
     sky_radiance_sampler, sky_radiance_stand_in, SKY_FRAME, SKY_FRAME_BYTES, SKY_RADIANCE,
     SKY_RADIANCE_SNIPPET, SKY_SNIPPET,
 };
+use helio_frame_api::rays::exact;
 use helio_frame_api::rays::light_samples::{
     self, LightBatch, LightBatchBuffers, LightPdfBatch, LightPdfBatchBuffers, LightPdfQuery,
 };
@@ -707,6 +710,15 @@ fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         .chain(&streams.shadows)
         .map(|s| stream::answers(build.env, s))
         .collect();
+    // The image is what other techniques are judged against: every hit and
+    // every light sample with its own material, or the frame is not summed
+    // (`rays::exact`). Before the tracers and samplers build their passes.
+    for stream in &streams.nearest {
+        exact::require(build.env, stream.header);
+    }
+    for batch in &streams.batches {
+        exact::require(build.env, batch.header);
+    }
     let shared = Arc::new(Shared {
         kernels: Kernels::new(&device, &settings, &stats),
         streams: streams.clone(),

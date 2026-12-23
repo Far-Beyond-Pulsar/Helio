@@ -26,6 +26,7 @@
 //! the builder is the kind's, the TLAS is the frame's, so a second kind of
 //! traced content joins the same TLAS without a renderer setter.
 
+pub mod exact;
 pub mod light_samples;
 pub mod radiance_cache;
 pub mod stream;
