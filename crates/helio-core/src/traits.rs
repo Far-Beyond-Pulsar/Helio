@@ -464,6 +464,16 @@ pub trait RenderPass: AsAny + MaybeSend + MaybeSync {
         Ok(())
     }
 
+    /// Whether the pass may still ask for the view it requested under `key`
+    /// ([`crate::ViewRequest::key`]). The graph keeps a view's graph, with its
+    /// targets and history, across the frames the pass skips it, and frees it
+    /// once this is `false` or the pass is not a member of the frame. A pass
+    /// whose keys come and go (one per capture placed in the scene) answers
+    /// for the ones it still has.
+    fn retains_view(&self, _key: u64) -> bool {
+        true
+    }
+
     /// Publishes outputs into the shared pass-resource view for later passes.
     ///
     /// Passes should expose only stable resource contracts here (e.g. GBuffer,

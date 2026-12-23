@@ -3292,7 +3292,9 @@ with its own program:
   submits the pass's own work so far and runs the view's graph in its own
   submission (its uploads go out with it; a graph run twice in a frame never
   sees the other run's writes). View graphs are retained per requesting pass
-  and request key (pipelines, history and Hi-Z survive frames), start from the
+  and request key (pipelines, history and Hi-Z survive frames) until the pass
+  is no member of the frame or no longer wants the key
+  (`RenderPass::retains_view`: a capture taken out of the scene), start from the
   requester's registry (`ResourceRegistry::inherit`: host inputs, frame
   inputs, what once-per-frame passes published), get the view's depth texture
   (`resource_keys::DEPTH_TEXTURE`, which Hi-Z copies) and allocate only what

@@ -307,7 +307,8 @@ pub struct RenderGraph {
     /// The scene frame this graph last executed: its views' current frame.
     scene_frame: Option<u64>,
     /// The views this graph's passes render ([`crate::view`]), retained per
-    /// requesting pass and request key.
+    /// requesting pass and request key while the pass wants them
+    /// ([`Self::free_unwanted_views`]).
     views: HashMap<(&'static str, u64), ViewSlot>,
     /// Builds the graphs of those views (the graph builder's).
     view_source: Option<Arc<dyn crate::ViewGraphSource>>,
@@ -1075,6 +1076,21 @@ impl RenderGraph {
         self.views
             .values()
             .any(|slot| slot.graph.awaits_view_graphs())
+    }
+
+    /// Frees the view graphs no pass of this frame wants any more
+    /// ([`RenderPass::retains_view`]): each is a whole graph with its own
+    /// targets, and declares its passes' demands every frame.
+    fn free_unwanted_views(&mut self) {
+        let passes = &self.passes;
+        let wanted = |(requester, key): &(&'static str, u64)| {
+            passes
+                .iter()
+                .any(|pass| pass.name() == *requester && pass.retains_view(*key))
+        };
+        self.views.retain(|key, _| wanted(key));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.view_builds.retain(|key, _| wanted(key));
     }
 
     /// Every pass's diagnostics line ([`RenderPass::diagnostics`]).
@@ -1885,6 +1901,7 @@ impl RenderGraph {
             "RenderGraph::execute() requires lock() to be called first"
         );
         self.scene_frame = Some(scene.frame_count());
+        self.free_unwanted_views();
         // The frame's captures ([`crate::view`]): the first graph of the
         // frame starts the budget.
         self.view_frame
