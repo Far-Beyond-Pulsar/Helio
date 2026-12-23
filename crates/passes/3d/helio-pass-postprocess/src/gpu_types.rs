@@ -56,6 +56,37 @@ pub enum HdrOutputMode {
     Passthrough = 3,
 }
 
+/// How bloom puts its light into the picture.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BloomMode {
+    /// Light above the threshold is blurred and added on top.
+    Add = 0,
+    /// All light takes part and `bloom_intensity` is the share that is moved
+    /// into the blur: light is scattered, none is added.
+    Scatter = 1,
+}
+
+/// The vignette's shape.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VignetteModel {
+    /// A ramp from the middle of the finished picture.
+    Radial = 0,
+    /// The cosine-fourth falloff of the lens angle, on scene light.
+    Natural = 1,
+}
+
+/// The brightness local exposure measures regions against.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalExposurePivot {
+    /// What the frame's whole exposure brings to middle grey.
+    Exposure = 0,
+    /// Auto exposure's metered average, without compensation.
+    MeteredAverage = 1,
+}
+
 // ── GpuPostProcessUniforms ─────────────────────────────────────────────────────
 //
 // The post-settings contract (`POST_SETTINGS`): the flat uniform struct the tone
@@ -123,7 +154,7 @@ pub struct GpuPostProcessUniforms {
     pub local_exposure_highlight_contrast: f32, // 192 — regions above middle grey, 0..1
     pub local_exposure_shadow_contrast: f32,    // 196 — regions below middle grey, 0..1
     pub local_exposure_detail_strength: f32,    // 200 — contrast within a region, 1 = kept
-    pub pad_local_exposure: f32,                // 204
+    pub local_exposure_pivot: u32,              // 204 — `LocalExposurePivot`
 
     // ── Film Grain (16 bytes) ──
     pub grain_intensity: f32,
@@ -135,7 +166,7 @@ pub struct GpuPostProcessUniforms {
     pub motion_blur_amount: f32,
     pub motion_blur_max: f32,
     pub motion_blur_enabled: u32,
-    pub pad_mb: f32,
+    pub grain_scales_with_height: u32,
 
     // ── Per-effect blend weights (8 x 4 = 32 bytes) ──
     pub blend_weight_bloom: f32,
@@ -168,9 +199,17 @@ pub struct GpuPostProcessUniforms {
     pub lut_intensity: f32,            // 356 — blend 0-1 between graded and ungraded
     pub lut_platform: u32,             // 360 — 0=none, 1=16x16x16, 2=32x32x32
     pub pad_grading_end: f32,          // 364
+
+    // ── Film settings (48 bytes) ──
+    pub shadows_gain: [f32; 3],         // 368
+    pub vignette_model: u32,            // 380 — `VignetteModel`
+    pub midtones_gain: [f32; 3],        // 384
+    pub vignette_natural_strength: f32, // 396
+    pub highlights_gain: [f32; 3],      // 400
+    pub bloom_mode: u32,                // 412 — `BloomMode`
 }
 
-// Total: 368 bytes (23 uniform slots). (The fog block that sat at 272 and the
+// Total: 416 bytes (26 uniform slots). (The fog block that sat at 272 and the
 // lens block that followed the grading words left: fog is the fog plugin's
 // media, the lens's settings are the lens plugin's, a post-process volume
 // reaches them through the lens's overrides contract.)
@@ -178,7 +217,7 @@ pub struct GpuPostProcessUniforms {
 // This struct is mirrored by hand in shaders/post_settings.wgsl (the snippet every
 // reader includes, a post plugin's volume rows embed it). A field added here without
 // updating that mirror misreads the buffer silently.
-const _: () = assert!(std::mem::size_of::<GpuPostProcessUniforms>() == 368);
+const _: () = assert!(std::mem::size_of::<GpuPostProcessUniforms>() == 416);
 const _: () = assert!(std::mem::size_of::<GpuPostProcessUniforms>() % 16 == 0);
 
 // ── Defaults ───────────────────────────────────────────────────────────────────
@@ -241,7 +280,7 @@ impl Default for GpuPostProcessUniforms {
             local_exposure_highlight_contrast: LOCAL_EXPOSURE_HIGHLIGHT_CONTRAST,
             local_exposure_shadow_contrast: LOCAL_EXPOSURE_SHADOW_CONTRAST,
             local_exposure_detail_strength: LOCAL_EXPOSURE_DETAIL_STRENGTH,
-            pad_local_exposure: 0.0,
+            local_exposure_pivot: LocalExposurePivot::Exposure as u32,
 
             grain_intensity: 0.0,
             grain_response: 1.0,
@@ -251,7 +290,7 @@ impl Default for GpuPostProcessUniforms {
             motion_blur_amount: 0.0,
             motion_blur_max: 64.0,
             motion_blur_enabled: 0,
-            pad_mb: 0.0,
+            grain_scales_with_height: 0,
 
             blend_weight_bloom: 1.0,
             blend_weight_motion_blur: 1.0,
@@ -281,6 +320,13 @@ impl Default for GpuPostProcessUniforms {
             lut_intensity: 1.0,
             lut_platform: 0,
             pad_grading_end: 0.0,
+
+            shadows_gain: [1.0; 3],
+            vignette_model: VignetteModel::Radial as u32,
+            midtones_gain: [1.0; 3],
+            vignette_natural_strength: 1.0,
+            highlights_gain: [1.0; 3],
+            bloom_mode: BloomMode::Add as u32,
         }
     }
 }
@@ -310,6 +356,7 @@ pub struct PostProcessSettings {
     pub bloom_radius: f32,
     pub bloom_tint: [f32; 3],
     pub bloom_enabled: bool,
+    pub bloom_mode: BloomMode,
 
     // Color Grading
     pub color_saturation: [f32; 3],
@@ -317,6 +364,11 @@ pub struct PostProcessSettings {
     pub color_gamma: [f32; 3],
     pub color_gain: [f32; 3],
     pub color_offset: [f32; 3],
+    /// Gains on scene light by tonal range, on top of `color_gain`. The ranges
+    /// are split by `shadows_max` and `highlights_min`, in exposed light.
+    pub shadows_gain: [f32; 3],
+    pub midtones_gain: [f32; 3],
+    pub highlights_gain: [f32; 3],
 
     // White Balance
     pub white_temp: f32,
@@ -342,6 +394,10 @@ pub struct PostProcessSettings {
     pub vignette_roundness: f32,
     pub vignette_color: [f32; 3],
     pub vignette_enabled: bool,
+    pub vignette_model: VignetteModel,
+    /// `VignetteModel::Natural` only: 1 is the cosine-fourth law, 0 none; it
+    /// multiplies the squared tangent of the lens angle.
+    pub vignette_natural_strength: f32,
 
     // Local exposure: shade and bright regions moved toward middle grey,
     // each by its own contrast scale (1 = unchanged, 0 = flattened to grey),
@@ -350,12 +406,16 @@ pub struct PostProcessSettings {
     pub local_exposure_highlight_contrast: f32,
     pub local_exposure_shadow_contrast: f32,
     pub local_exposure_detail_strength: f32,
+    pub local_exposure_pivot: LocalExposurePivot,
 
     // Film Grain
     pub grain_intensity: f32,
     pub grain_response: f32,
     pub grain_size: f32,
     pub grain_enabled: bool,
+    /// `grain_size` counts pixels of a picture 1080 high and grows with the
+    /// output height; off, it counts output pixels.
+    pub grain_scales_with_height: bool,
 
     // Motion Blur
     pub motion_blur_amount: f32,
@@ -434,7 +494,7 @@ impl PostProcessSettings {
             local_exposure_highlight_contrast: self.local_exposure_highlight_contrast,
             local_exposure_shadow_contrast: self.local_exposure_shadow_contrast,
             local_exposure_detail_strength: self.local_exposure_detail_strength,
-            pad_local_exposure: 0.0,
+            local_exposure_pivot: self.local_exposure_pivot as u32,
 
             grain_intensity: self.grain_intensity,
             grain_response: self.grain_response,
@@ -444,7 +504,7 @@ impl PostProcessSettings {
             motion_blur_amount: self.motion_blur_amount,
             motion_blur_max: self.motion_blur_max,
             motion_blur_enabled: self.motion_blur_enabled as u32,
-            pad_mb: 0.0,
+            grain_scales_with_height: self.grain_scales_with_height as u32,
 
             blend_weight_bloom: self.blend_weight_bloom,
             blend_weight_motion_blur: self.blend_weight_motion_blur,
@@ -474,6 +534,13 @@ impl PostProcessSettings {
             lut_intensity: self.lut_intensity,
             lut_platform: self.lut_platform,
             pad_grading_end: 0.0,
+
+            shadows_gain: self.shadows_gain,
+            vignette_model: self.vignette_model as u32,
+            midtones_gain: self.midtones_gain,
+            vignette_natural_strength: self.vignette_natural_strength,
+            highlights_gain: self.highlights_gain,
+            bloom_mode: self.bloom_mode as u32,
         }
     }
 }
@@ -495,12 +562,16 @@ impl Default for PostProcessSettings {
             bloom_radius: 1.0,
             bloom_tint: [1.0, 1.0, 1.0],
             bloom_enabled: false,
+            bloom_mode: BloomMode::Add,
 
             color_saturation: [1.0, 1.0, 1.0],
             color_contrast: [1.0, 1.0, 1.0],
             color_gamma: [1.0, 1.0, 1.0],
             color_gain: [1.0, 1.0, 1.0],
             color_offset: [0.0, 0.0, 0.0],
+            shadows_gain: [1.0; 3],
+            midtones_gain: [1.0; 3],
+            highlights_gain: [1.0; 3],
 
             white_temp: 6500.0,
             white_tint: 0.0,
@@ -521,15 +592,19 @@ impl Default for PostProcessSettings {
             vignette_roundness: 0.5,
             vignette_color: [0.0, 0.0, 0.0],
             vignette_enabled: false,
+            vignette_model: VignetteModel::Radial,
+            vignette_natural_strength: 1.0,
 
             local_exposure_highlight_contrast: LOCAL_EXPOSURE_HIGHLIGHT_CONTRAST,
             local_exposure_shadow_contrast: LOCAL_EXPOSURE_SHADOW_CONTRAST,
             local_exposure_detail_strength: LOCAL_EXPOSURE_DETAIL_STRENGTH,
+            local_exposure_pivot: LocalExposurePivot::Exposure,
 
             grain_intensity: 0.0,
             grain_response: 1.0,
             grain_size: 1.0,
             grain_enabled: false,
+            grain_scales_with_height: false,
 
             motion_blur_amount: 0.0,
             motion_blur_max: 64.0,
@@ -634,8 +709,16 @@ impl PostProcessProperty {
     pub const FILM_TOE: usize = 89;
     pub const FILM_SHOULDER: usize = 90;
     pub const FILM_WHITE_CLIP: usize = 91;
+    pub const VIGNETTE_MODEL: usize = 92;
+    pub const VIGNETTE_NATURAL_STRENGTH: usize = 93;
+    pub const BLOOM_MODE: usize = 94;
+    pub const SHADOWS_GAIN: usize = 95;
+    pub const MIDTONES_GAIN: usize = 96;
+    pub const HIGHLIGHTS_GAIN: usize = 97;
+    pub const LOCAL_EXPOSURE_PIVOT: usize = 98;
+    pub const GRAIN_SCALES_WITH_HEIGHT: usize = 99;
     /// One past the last property index.
-    pub const COUNT: usize = 92;
+    pub const COUNT: usize = 100;
     pub fn set(mask: &mut [u32; 4], property: usize, enabled: bool) {
         assert!(property < Self::COUNT);
         let bit = 1 << (property % 32);

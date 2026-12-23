@@ -306,6 +306,10 @@ fn local_exposure_active() -> bool {
 // log2 of the scene luminance the tone curve receives as middle grey.
 fn local_exposure_pivot() -> f32 {
     var scale = exposure_scale();
+    // The metered average exists only under automatic exposure.
+    if postprocess.local_exposure_pivot == 1u && postprocess.exposure_mode == 1u {
+        return avg_luminance[1];
+    }
     if postprocess.tonemap_operator != 5u {
         scale *= postprocess.tonemap_exposure / postprocess.tonemap_white_point;
     }
@@ -438,6 +442,12 @@ fn local_exposure_scale(color: vec3<f32>, uv: vec2<f32>) -> f32 {
     return exp2(textureSampleLevel(le_grid, linear_samp, vec3<f32>(uv, z), 0.0).x);
 }
 
+// The share `fraction` of the light leaves the picture for its blur: between
+// the two, so none is added.
+fn bloom_scatter(image: vec3<f32>, blurred: vec3<f32>, fraction: f32) -> vec3<f32> {
+    return mix(image, blurred, clamp(fraction, 0.0, 1.0));
+}
+
 // ── cs_bloom_down_extract: extract brights from HDR → mip 0 ───────────────────
 
 @compute @workgroup_size(8, 8)
@@ -469,20 +479,24 @@ fn cs_bloom_down_extract(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     color *= 0.25;
 
-    let l = luminance(color);
-    let knee = postprocess.bloom_knee;
-    let thresh = postprocess.bloom_threshold;
-    var excess: f32;
-    if l <= thresh - knee {
-        excess = 0.0;
-    } else if l >= thresh {
-        excess = l - thresh;
-    } else {
-        let t = (l - (thresh - knee)) / knee;
-        excess = t * t * knee * 0.25;
+    var brights = color;
+    // Scatter mode keeps all the light in the pyramid; fs_uber takes its share.
+    if postprocess.bloom_mode == 0u {
+        let l = luminance(color);
+        let knee = postprocess.bloom_knee;
+        let thresh = postprocess.bloom_threshold;
+        var excess: f32;
+        if l <= thresh - knee {
+            excess = 0.0;
+        } else if l >= thresh {
+            excess = l - thresh;
+        } else {
+            let t = (l - (thresh - knee)) / knee;
+            excess = t * t * knee * 0.25;
+        }
+        brights = color * (excess / max(l, 0.0001));
+        brights *= postprocess.bloom_intensity * postprocess.blend_weight_bloom;
     }
-    var brights = color * (excess / max(l, 0.0001));
-    brights *= postprocess.bloom_intensity * postprocess.blend_weight_bloom;
     textureStore(bloom_dst, vec2<i32>(ix, iy), vec4<f32>(brights * postprocess.bloom_tint, 0.0));
 }
 
@@ -758,13 +772,28 @@ fn apply_wheel_grade(color: vec3<f32>) -> vec3<f32> {
     return mix(color, graded, postprocess.lut_intensity);
 }
 
+// The gain of light of luminance `l` from the gains of the three tonal ranges:
+// shadows fade out from black to `shadows_max`, highlights fade in from
+// `highlights_min` to 1, midtones take the rest.
+fn tonal_gain(l: f32, shadows: vec3<f32>, midtones: vec3<f32>, highlights: vec3<f32>,
+              shadows_max: f32, highlights_min: f32) -> vec3<f32> {
+    let one = vec3<f32>(1.0);
+    if all(shadows == one) && all(midtones == one) && all(highlights == one) { return one; }
+    let ws = 1.0 - smoothstep(0.0, max(shadows_max, 1e-4), l);
+    let wh = smoothstep(min(highlights_min, 0.999), 1.0, l);
+    let wm = max(1.0 - ws - wh, 0.0);
+    return (shadows * ws + midtones * wm + highlights * wh) / (ws + wm + wh);
+}
+
 // Scene-linear grading (without a LUT): gain, offset and gamma, contrast in
 // log2 around middle grey (it keeps 0.18 and spreads stops), saturation
 // around luminance (it keeps brightness).
 fn color_grade(color: vec3<f32>) -> vec3<f32> {
     if postprocess.lut_platform > 0u { return color; }
     var c = color;
-    c = c * postprocess.color_gain + postprocess.color_offset;
+    let range_gain = tonal_gain(luminance(c), postprocess.shadows_gain, postprocess.midtones_gain,
+        postprocess.highlights_gain, postprocess.shadows_max, postprocess.highlights_min);
+    c = c * postprocess.color_gain * range_gain + postprocess.color_offset;
     c = pow(max(c, vec3<f32>(0.0)), postprocess.color_gamma);
     c = 0.18 * pow(c / 0.18, postprocess.color_contrast);
     c = mix(vec3<f32>(luminance(c)), c, postprocess.color_saturation);
@@ -834,11 +863,23 @@ fn xy_to_xyz(xy: vec2<f32>) -> vec3<f32> {
 // ── Vignette ───────────────────────────────────────────────────────────────────
 
 fn apply_vignette(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
-    if postprocess.vignette_enabled == 0u { return color; }
+    if postprocess.vignette_enabled == 0u || postprocess.vignette_model != 0u { return color; }
     let center = uv - 0.5;
     let dist = length(center * vec2<f32>(1.0 / max(postprocess.vignette_roundness, 0.001), 1.0));
     let vignette = 1.0 - saturate(dist * postprocess.vignette_smoothness) * postprocess.vignette_intensity;
     return mix(postprocess.vignette_color, color, vignette);
+}
+
+// The share of light a lens passes at `uv`, by the cosine-fourth law of the
+// angle between the pixel's ray and the lens axis, read off the projection.
+// `strength` scales the squared tangent: 1 is the law, 0 nothing. A parallel
+// projection has no lens angle.
+fn vignette_natural(proj: mat4x4<f32>, uv: vec2<f32>, strength: f32) -> f32 {
+    if abs(proj[2][3]) < 0.5 { return 1.0; }
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let tangent = (ndc + vec2<f32>(proj[2][0], proj[2][1])) / vec2<f32>(proj[0][0], proj[1][1]);
+    let d = 1.0 + max(strength, 0.0) * dot(tangent, tangent);
+    return 1.0 / (d * d);
 }
 
 // ── Film grain ─────────────────────────────────────────────────────────────────
@@ -868,11 +909,18 @@ fn grain_noise(position: vec2<f32>, size: f32, frame: u32) -> f32 {
     return dot(values, weights) / length(weights);
 }
 
-// `position` is the output pixel (`@builtin(position)`), `frame` the frame
-// index.
-fn apply_grain(color: vec3<f32>, position: vec2<f32>, frame: u32) -> vec3<f32> {
+// The grain's width in output pixels for a picture `height` pixels high.
+fn grain_pixels(size: f32, scales_with_height: bool, height: f32) -> f32 {
+    let scaled = select(size, size * height / 1080.0, scales_with_height);
+    return max(scaled, 0.01);
+}
+
+// `position` is the output pixel (`@builtin(position)`), `height` the output's
+// height in pixels, `frame` the frame index.
+fn apply_grain(color: vec3<f32>, position: vec2<f32>, height: f32, frame: u32) -> vec3<f32> {
     if postprocess.grain_enabled == 0u { return color; }
-    let grain = grain_noise(position, max(postprocess.grain_size, 0.01), frame);
+    let size = grain_pixels(postprocess.grain_size, postprocess.grain_scales_with_height != 0u, height);
+    let grain = grain_noise(position, size, frame);
     // HDR output keeps values above 1, where `1 - l` is negative.
     let amount = postprocess.grain_intensity * pow(max(1.0 - luminance(color), 0.0), postprocess.grain_response);
     return color + grain * amount;
@@ -953,7 +1001,8 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     // 1. Exposure — one scene-linear multiplier for image, bloom and glare;
     // the image also takes its local exposure.
     let exposure = exposure_scale();
-    color *= exposure * local_exposure_scale(color, uv);
+    let local_gain = local_exposure_scale(color, uv);
+    color *= exposure * local_gain;
 
     // 2. Bloom composite. Bloom was extracted from pre-exposure radiance, so it
     // takes the same exposure as the image it came from.
@@ -962,7 +1011,14 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
         bloom += sample_bspline(bloom_sum, uv);
         // Mean over the chain: every mip carries the same extracted energy, so
         // bloom_intensity is the fraction of it scattered, not five times that.
-        color += bloom * (exposure / 5.0);
+        if postprocess.bloom_mode == 0u {
+            color += bloom * (exposure / 5.0);
+        } else {
+            // The blurred light takes the pixel's own exposure, so a flat
+            // picture comes out as it went in.
+            color = bloom_scatter(color, bloom * (exposure * local_gain / 5.0),
+                postprocess.bloom_intensity * postprocess.blend_weight_bloom);
+        }
     }
 
     // 2b. Glare: optical light the frame's glare publisher scattered, in the
@@ -971,6 +1027,12 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     // around small sources stays round. Without a publisher the texture is the
     // 1x1 black stand-in and adds nothing.
     color += max(sample_bspline(glare_input, uv), vec3<f32>(0.0)) * exposure;
+
+    // 2c. Natural vignette: the lens's falloff is scene light, so the tone
+    // curve takes it with the rest.
+    if postprocess.vignette_enabled != 0u && postprocess.vignette_model == 1u {
+        color *= vignette_natural(cameras[0].proj, uv, postprocess.vignette_natural_strength);
+    }
 
     // 3. Color grading
     color = color_grade(color);
@@ -995,7 +1057,7 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     color = apply_vignette(color, uv);
 
     // 7. Film grain
-    color = apply_grain(color, in.pos.xy, u32(cameras[0].jitter_frame.z));
+    color = apply_grain(color, in.pos.xy, in.pos.y / in.uv.y, u32(cameras[0].jitter_frame.z));
 
     //%P2
 

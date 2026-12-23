@@ -41,7 +41,7 @@ struct GpuPostProcessUniforms {
     local_exposure_highlight_contrast: f32,
     local_exposure_shadow_contrast:    f32,
     local_exposure_detail_strength:    f32,
-    _pad_local_exposure:               f32,
+    local_exposure_pivot:              u32,
     grain_intensity:        f32,
     grain_response:         f32,
     grain_size:             f32,
@@ -49,7 +49,7 @@ struct GpuPostProcessUniforms {
     motion_blur_amount:     f32,
     motion_blur_max:        f32,
     motion_blur_enabled:    u32,
-    _pad13:                 f32,
+    grain_scales_with_height: u32,
     blend_weight_bloom:        f32,
     blend_weight_motion_blur:  f32,
     blend_weight_vignette:     f32,
@@ -78,5 +78,12 @@ struct GpuPostProcessUniforms {
     lut_intensity:             f32,   // 356
     lut_platform:              u32,   // 360
     _pad_grading_end:          f32,   // 364
+    // ── Film settings (48 bytes) ──
+    shadows_gain:              vec3<f32>, // 368
+    vignette_model:            u32,   // 380
+    midtones_gain:             vec3<f32>, // 384
+    vignette_natural_strength: f32,   // 396
+    highlights_gain:           vec3<f32>, // 400
+    bloom_mode:                u32,   // 412
 }
 

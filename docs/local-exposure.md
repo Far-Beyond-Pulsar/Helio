@@ -25,6 +25,23 @@ removed post-process chromatic aberration). The post plugin's post-process volum
 "Local Exposure" category of the camera and volume components. Their volume override group (`override_local_exposure`) defaults off,
 like lens flare's: a volume placed for grading or fog does not replace the camera's local exposure.
 
+`local_exposure_pivot` picks what regions are measured against. `Exposure` (the default) is the
+luminance the frame's whole exposure brings to middle grey, compensation included. `MeteredAverage` is
+auto exposure's metered average without compensation, so a compensated picture still has its contrast
+pulled toward the scene's own average; with manual exposure it is the same as `Exposure`.
+
+## Film settings
+
+All are off or at today's look by default; volumes and cameras set them.
+
+| Setting | Default | Range | Meaning |
+|---|---|---|---|
+| `vignette_model` | `Radial` | `Radial`, `Natural` | `Natural` darkens scene light by 1 / (1 + s tan²θ)², θ the lens angle, before the tone curve. |
+| `vignette_natural_strength` | 1.0 | 0 to 4 | s above; 1 is the cosine-fourth law. |
+| `bloom_mode` | `Add` | `Add`, `Scatter` | `Scatter` uses no threshold: the picture is mixed with its blur by `bloom_intensity`. |
+| `shadows_gain`, `midtones_gain`, `highlights_gain` | 1 | any | Gains on exposed scene light by tonal range, split at `shadows_max` and `highlights_min`. |
+| `grain_scales_with_height` | off | on, off | `grain_size` counts pixels of a picture 1080 high. |
+
 ## What auto exposure meters
 
 Auto exposure averages the log luminance of the picture between its 10th and 90th percentiles

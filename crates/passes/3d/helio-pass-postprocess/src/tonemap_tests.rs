@@ -358,3 +358,79 @@ fn the_film_curve_follows_its_formula_and_rises_everywhere() {
         );
     }
 }
+
+/// The natural vignette passes all light at the centre, falls with the lens
+/// angle by the cosine-fourth law, and does nothing at strength 0.
+#[test]
+#[ignore = "requires a GPU"]
+fn the_natural_vignette_follows_the_cosine_fourth_law() {
+    // A 90 degree vertical and 90 degree horizontal view: at the right edge's
+    // middle the ray is 45 degrees off the axis, at a corner tan^2 is 2.
+    let proj = "mat4x4<f32>(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.1, 0.0)";
+    let at = [
+        [0.5f32, 0.5, 1.0],
+        [1.0, 0.5, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0],
+    ];
+    let out = curve(
+        &at,
+        &format!("vec3<f32>(vignette_natural({proj}, x.xy, x.z))"),
+    );
+    for (got, want) in out.iter().zip([1.0f32, 0.25, 1.0 / 9.0, 1.0]) {
+        assert!((got[0] - want).abs() < 1e-5, "{out:?}");
+    }
+}
+
+/// Scattering keeps black black, leaves a flat picture as it is, and moves
+/// light without adding any: what a bright pixel loses its blur holds.
+#[test]
+#[ignore = "requires a GPU"]
+fn scattered_bloom_adds_no_light() {
+    let out = curve(&[[0.0; 3], [3.0; 3]], "bloom_scatter(x, x, 0.3)");
+    assert_eq!(out[0], [0.0; 3]);
+    assert!((out[1][0] - 3.0).abs() < 1e-6, "{out:?}");
+    // One pixel of 8 among seven black ones, and its blur: the mean, 1.
+    let image: Vec<[f32; 3]> = (0..8)
+        .map(|i| [if i == 0 { 8.0 } else { 0.0 }; 3])
+        .collect();
+    for fraction in [0.0f32, 0.09, 0.675, 1.0, 4.0] {
+        let out = curve(
+            &image,
+            &format!("bloom_scatter(x, vec3<f32>(1.0), {fraction:?})"),
+        );
+        let total: f32 = out.iter().map(|c| c[0]).sum();
+        assert!((total - 8.0).abs() < 1e-5, "{fraction}: {out:?}");
+    }
+}
+
+/// Tonal gains: black stays black, unit gains change nothing, each range takes
+/// its own gain, and no luminance gives a NaN.
+#[test]
+#[ignore = "requires a GPU"]
+fn tonal_gains_act_on_their_own_ranges() {
+    let call = "x * tonal_gain(x.g, vec3<f32>(2.0), vec3<f32>(3.0), vec3<f32>(4.0), 0.09, 0.5)";
+    let greys = [0.0f32, 1e-6, 0.3, 1.0, 100.0].map(|v| [v; 3]);
+    let out: Vec<f32> = curve(&greys, call).iter().map(|c| c[1]).collect();
+    assert_eq!(out[0], 0.0);
+    for (got, want) in out[1..].iter().zip([2e-6f32, 0.9, 4.0, 400.0]) {
+        assert!((got - want).abs() <= want * 1e-4, "{out:?}");
+    }
+    let unit = "x * tonal_gain(x.g, vec3<f32>(1.0), vec3<f32>(1.0), vec3<f32>(1.0), 0.0, 1.0)";
+    assert_eq!(curve(&greys, unit), greys.to_vec());
+}
+
+/// Grain counts output pixels, unless it follows the picture's height.
+#[test]
+#[ignore = "requires a GPU"]
+fn grain_can_follow_the_output_height() {
+    let heights = [[1080.0f32; 3], [1440.0; 3], [2160.0; 3]];
+    let sizes = |follows: bool| -> Vec<f32> {
+        let call = format!("vec3<f32>(grain_pixels(1.5, {follows}, x.x))");
+        curve(&heights, &call).iter().map(|c| c[0]).collect()
+    };
+    assert_eq!(sizes(false), [1.5; 3]);
+    for (got, want) in sizes(true).iter().zip([1.5f32, 2.0, 3.0]) {
+        assert!((got - want).abs() < 1e-5);
+    }
+}
