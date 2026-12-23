@@ -2343,7 +2343,7 @@ dependencies = [
 [[package]]
 name = "pulsar_scenedb_derive"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=3d04ace41271957a58964c3726c8254acfe582b1#3d04ace41271957a58964c3726c8254acfe582b1"
+source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=3654ba1fb68ff0ff1ccfe7ce8966b90bcd65c5a5#3654ba1fb68ff0ff1ccfe7ce8966b90bcd65c5a5"
 dependencies = [
  "proc-macro2",
  "pulsar_reflection_codegen",
@@ -2588,7 +2588,7 @@ dependencies = [
 [[package]]
 name = "scenedb_api"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=3d04ace41271957a58964c3726c8254acfe582b1#3d04ace41271957a58964c3726c8254acfe582b1"
+source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=3654ba1fb68ff0ff1ccfe7ce8966b90bcd65c5a5#3654ba1fb68ff0ff1ccfe7ce8966b90bcd65c5a5"
 dependencies = [
  "ahash",
  "inventory",
