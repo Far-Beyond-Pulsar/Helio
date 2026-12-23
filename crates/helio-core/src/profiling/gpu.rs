@@ -83,7 +83,9 @@ use std::{
     },
 };
 
-const QUERY_CAPACITY: u32 = 512;
+/// Timestamps a frame can take, two per scope. A full graph with its passes'
+/// inner scopes takes several hundred.
+const QUERY_CAPACITY: u32 = wgpu::QUERY_SET_MAX_QUERIES;
 const READBACK_SLOT_COUNT: usize = 3;
 /// Completed frames whose scopes are kept for a host to publish. Several can
 /// complete between two of its looks (one poll delivers every finished map).
@@ -188,7 +190,7 @@ impl GpuProfiler {
             Some(device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("GPU Profiler QuerySet"),
                 ty: wgpu::QueryType::Timestamp,
-                count: QUERY_CAPACITY, // 128 passes * 2 timestamps per pass
+                count: QUERY_CAPACITY,
             }))
         } else {
             None
@@ -273,7 +275,10 @@ impl GpuProfiler {
         name: &'static str,
     ) {
         if let Some(ref query_set) = self.query_set {
-            if self.next_index + 1 >= QUERY_CAPACITY {
+            // Every scope that is open keeps a timestamp to end with, so past
+            // the capacity a scope is left out whole, never cut.
+            let open = self.pending_queries.iter().filter(|s| s.2 == 0).count() as u32;
+            if self.next_index + open + 2 > QUERY_CAPACITY {
                 self.query_overflows = self.query_overflows.saturating_add(1);
                 return;
             }
@@ -311,9 +316,6 @@ impl GpuProfiler {
     /// ```
     pub fn end_pass(&mut self, encoder: &mut crate::cmd::CommandRecorder<'_>, name: &'static str) {
         if let Some(ref query_set) = self.query_set {
-            if self.next_index >= QUERY_CAPACITY {
-                return;
-            }
             // Match an unfinished scope by name so a whole-frame scope can
             // surround individual passes across both command encoders.
             let Some(scope) = self
@@ -524,7 +526,9 @@ impl GpuProfiler {
                 .push_back(CompletedGpuFrame { frame_index, spans });
             let samples = self.readback_slots[index].queries.iter().filter_map(
                 |&(name, start_index, end_index)| {
-                    if (end_index as usize) < timestamps.len()
+                    // A scope that never ended has no time.
+                    if end_index != 0
+                        && (end_index as usize) < timestamps.len()
                         && (start_index as usize) < timestamps.len()
                     {
                         let duration_ticks = timestamps[end_index as usize]
