@@ -209,8 +209,15 @@ impl Renderer {
         // (overwhelming) majority that don't override it.
         self.graph.set_editor_mode(self.editor_mode);
 
+        let mut editor_guides = helio_core::resource_keys::EditorGuides::of(false, true, true, 0.0);
         if let Ok(mut state) = self.debug_state.lock() {
             state.world_origin = self.world_origin;
+            editor_guides = helio_core::resource_keys::EditorGuides::of(
+                self.editor_mode,
+                state.editor_grid_shown,
+                state.editor_grid_visible,
+                state.editor_grid_step,
+            );
         }
         // Frame inputs features supply (the materials' texture table):
         // refreshed before anything is published.
@@ -245,6 +252,11 @@ impl Renderer {
                 ambient_intensity: ambient.intensity,
                 tlas: rays.as_deref().map(|rays| &rays.tlas),
             },
+            "Renderer",
+        );
+        resource_registry.write(
+            helio_core::resource_keys::editor_guides(),
+            editor_guides,
             "Renderer",
         );
         for (key, buffer) in rays.iter().flat_map(|rays| rays.buffers.iter()) {

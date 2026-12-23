@@ -3030,7 +3030,9 @@ Helio#393's frame owners.
   its own validation error scope (scopes are per thread in our wgpu fork) and
   `catch_unwind`, so a shader the backend rejects is the bundle's `failed()`
   reason; the frame asks `ready()`, never waits; `compile::in_flight()` counts
-  jobs process-wide; `wait()` is for tests and offline tools. The voxel world
+  jobs process-wide; `compile::started()` counts
+  every job ever started, so a test that judges one frame also sees a variant
+  asked for and built inside it; `wait()` is for tests and offline tools. The voxel world
   starts its compiles when content arrives (a volume's form and terrain
   program; the cross-volume passes once a second volume is held: engine PSO
   precaching at proxy creation) and neither generates nor draws until they are
@@ -3520,10 +3522,10 @@ PulsarConfig, WGPUI and the plugin repos): housekeeping before the README
 - **`profiling` has one home**, the public Pulsar-Profiling repository.
   Helio pinned it from Pulsar-Native by git rev, so building Helio (a
   generated game) fetched the whole engine with its submodules, one of them
-  private. Helio and SceneDB pin Pulsar-Profiling by rev; Helio's `//` patch
-  and Pulsar-Native's `[patch.Pulsar-Profiling]` (onto its submodule
-  `crates/external/pulsar-profiling`) make every pin one copy, one
-  `PROFILER`. The crate's remote publisher takes its thread spawner from the
+  private. Helio, SceneDB and `reflection_dylib` name Pulsar-Profiling by git
+  without a `rev`, and Pulsar-Native's `[patch.Pulsar-Profiling]` (onto its
+  submodule `crates/external/pulsar-profiling`) does the same for its build: one
+  copy, one `PROFILER`. `pulsar_boundary` lives in that repository too. The crate's remote publisher takes its thread spawner from the
   caller (`remote::SpawnThread`): Pulsar passes
   `editor_task_queue::service_spawner`, Helio's own tools `remote::std_thread`.
   No manifest names Pulsar-Native as a git source
