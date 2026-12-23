@@ -253,7 +253,7 @@ fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal, tiles: bool) -> Result
 }
 
 /// The rounding every stored state goes through (`shaders/half_unbiased.wgsl`).
-const HALF_SNIPPET: helio_core::shader::ShaderSnippet =
+pub const HALF_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use denoise_half", "../shaders/half_unbiased.wgsl");
 
 /// The snippets `irradiance.wgsl` is built with.
