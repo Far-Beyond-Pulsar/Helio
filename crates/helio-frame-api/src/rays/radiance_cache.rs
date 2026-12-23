@@ -28,6 +28,15 @@
 //!   version keyed cubes and sent a reader off the cell's plane by more than
 //!   an eighth of the cell to finer cells: stepped ground's every tread
 //!   descended three levels, up to 64 cells where one did.)
+//! - **Leaves share a volume.** The hits on thin surfaces that let light
+//!   through (a leaf, a blade of grass) key a cube [`LEAF_LEVELS`] wider,
+//!   without layers or clear distances, on one of the six directions of the
+//!   axes ([`LEAF_SIDE`]), drawn by the square of the normal's component: its
+//!   mean over a leaf's hits is the light on the side the leaf turns there. As
+//!   surfaces, a crown's leaves blocked each other's cells and claimed finer
+//!   ones for each.
+//! - **Claims are bounded** by the publisher: the queue's count's `used` word
+//!   is the share of claims a mark gives up (of 2^32).
 //! - **The level** of a read: the coarser of the surface's (the publisher's
 //!   eye angle at its distance from the eye, as SHaRC and GI-1.0 key their
 //!   hash grids) and the reader's footprint at the hit (a wide ray takes the
@@ -112,6 +121,12 @@ pub const DESCENT: u32 = 3;
 /// (`RADIANCE_CACHE_LAYERS`): as thin as the finest cell a read descends
 /// to.
 pub const LAYERS: u32 = 1 << DESCENT;
+/// Levels wider than a surface's a leaves' cell is
+/// (`RADIANCE_CACHE_LEAF_LEVELS`).
+pub const LEAF_LEVELS: u32 = 1;
+/// Added to a side for a leaves' cell of that direction
+/// (`RADIANCE_CACHE_LEAF_SIDE`).
+pub const LEAF_SIDE: u32 = 8;
 /// Where a layer starts within its thickness (`RADIANCE_CACHE_PHASE`):
 /// layers start at `k - PHASE` thicknesses, so surfaces on the levels'
 /// dyadic grid or a decimal one sit inside a layer, not on its boundary.
@@ -233,7 +248,12 @@ impl RadianceCacheFrame {
     /// `radiance_cache_key`: the cell of frame point `p` at `level`, on the
     /// side of unit `n`, in coordinate space `space`.
     pub fn key(&self, p: [f32; 3], n: [f32; 3], level: u32, space: u32) -> RadianceCacheKey {
-        let side = side(n);
+        self.key_on(p, side(n), level, space)
+    }
+
+    /// `radiance_cache_key_on`: ... on side `side` (0..6, or [`LEAF_SIDE`]
+    /// more).
+    pub fn key_on(&self, p: [f32; 3], side: u32, level: u32, space: u32) -> RadianceCacheKey {
         let o = self.origin_cell(level, side);
         let q = self.place(p, level, side);
         let c: [i64; 3] = std::array::from_fn(|k| o[k].wrapping_add(q[k].floor() as i32 as i64));
@@ -259,7 +279,8 @@ pub fn side(n: [f32; 3]) -> u32 {
 pub struct RadianceCacheSlot {
     /// The key's checksum; 0 empty.
     pub state: u32,
-    /// The frame a reader last marked it.
+    /// The frame a reader last marked it (the queue's count's: the share of
+    /// claims turned away, of 2^32).
     pub used: u32,
 }
 
@@ -271,7 +292,7 @@ impl RadianceCacheSlot {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Pod, Zeroable)]
 pub struct RadianceCacheKey {
-    /// Level (bits 0..5), side (5..8), space (8..17).
+    /// Level (bits 0..5), side (5..8), space (8..17), leaves' (17).
     pub tag: u32,
     pub x_lo: u32,
     pub x_hi: u32,
@@ -296,7 +317,7 @@ impl RadianceCacheKey {
     pub fn new(cell: [i64; 3], level: u32, side: u32, space: u32) -> Self {
         let (lo, hi) = (|v: i64| v as u64 as u32, |v: i64| ((v as u64) >> 32) as u32);
         Self {
-            tag: level | (side << 5) | ((space & 0x1ff) << 8),
+            tag: level | ((side & 7) << 5) | ((space & 0x1ff) << 8) | ((side >> 3) << 17),
             x_lo: lo(cell[0]),
             x_hi: hi(cell[0]),
             y_lo: lo(cell[1]),
@@ -311,7 +332,7 @@ impl RadianceCacheKey {
     }
 
     pub fn side(&self) -> u32 {
-        (self.tag >> 5) & 7
+        ((self.tag >> 5) & 7) | ((self.tag >> 14) & LEAF_SIDE)
     }
 
     pub fn space(&self) -> u32 {
@@ -454,6 +475,8 @@ mod tests {
             ("RADIANCE_CACHE_QUEUE_SHARE", QUEUE_SHARE),
             ("RADIANCE_CACHE_WAYS", WAYS),
             ("RADIANCE_CACHE_LAYERS", LAYERS),
+            ("RADIANCE_CACHE_LEAF_LEVELS", LEAF_LEVELS),
+            ("RADIANCE_CACHE_LEAF_SIDE", LEAF_SIDE),
         ] {
             let line = format!("const {name}: u32 = {value}u;");
             assert!(SNIPPET.source.contains(&line), "{line}");

@@ -18,7 +18,7 @@ struct GpuPostProcessUniforms {
     color_contrast:         vec3<f32>,
     exposure_speed_down:                  f32,
     color_gamma:            vec3<f32>,
-    _pad6:                  f32,
+    exposure_sky_weight:    f32,
     color_gain:             vec3<f32>,
     _pad7:                  f32,
     color_offset:           vec3<f32>,

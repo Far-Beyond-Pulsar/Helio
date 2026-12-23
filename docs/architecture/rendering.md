@@ -3583,6 +3583,31 @@ layer gate, `one_owner`, clippy and `cargo fmt -p` on the touched packages.
 - **The VG wall's leak** (0.50%, the classic wall 0.09% with the bound to the
   face's plane), before the plane bound can land.
 
+#### The radiance cache among leaves
+
+In a gorge of 2,000 plants the cache did no work: 131,072 cells in use (its
+load), 45,774 new and 44,130 evicted a frame, 8,183 lit, 3 settled; 57% of
+the pixels' hits found light. A cell needs 16 updates and lived about three
+frames, and most went before their first light. Two causes, two rules, both
+the contract's (`radiance_cache.wgsl`), no more memory and no more rays:
+
+- *Leaves were surfaces.* Each blocked the others' cell (the surface stops)
+  and claimed up to three finer ones. A hit light passes through now keys a
+  volume: a cube one level wider, on one of the six axis directions, drawn by
+  the square of the normal's component. Six directions at the surface's own
+  level lit 76% of a modelled gorge's hits, one key for all directions 97%,
+  but that mixes a curtain's two faces; six a level wider light 93%.
+- *Claims had no bound.* The publisher turns a share of them away, so that
+  what comes in can be lit and, at the load, stays long enough to settle
+  (512 a frame by default). Alone it lights 77% there and settles 64% of the
+  cells in the long run; the leaves' cells alone (modelled with one key for all directions) 96%,
+  but settles 14%.
+
+The shares are a CPU model's (keys, stops, eviction and need as the shaders
+have them; leaves and rock with their hits' concentration fitted until the
+model gave the gorge's own statistics), over 200 to 400 frames, not a
+measurement of the renderer.
+
 #### Indirect diffuse at a pixel
 
 Step 4. GI plugin `render/r3-gather` (`gather.rs`, `gi_gather.wgsl`, the

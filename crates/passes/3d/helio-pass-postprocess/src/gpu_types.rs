@@ -76,7 +76,7 @@ pub struct GpuPostProcessUniforms {
     pub color_contrast: [f32; 3],
     pub exposure_speed_down: f32,
     pub color_gamma: [f32; 3],
-    pub pad_col_gam: f32,
+    pub exposure_sky_weight: f32,
     pub color_gain: [f32; 3],
     pub pad_col_gai: f32,
     pub color_offset: [f32; 3],
@@ -181,6 +181,11 @@ pub const LOCAL_EXPOSURE_HIGHLIGHT_CONTRAST: f32 = 1.0;
 pub const LOCAL_EXPOSURE_SHADOW_CONTRAST: f32 = 0.7;
 pub const LOCAL_EXPOSURE_DETAIL_STRENGTH: f32 = 1.0;
 
+/// How much auto exposure counts the sky by default (0..1, 1 as much as any
+/// other pixel). 0: a planet before black space, and a room with a bright
+/// window, are exposed for themselves.
+pub const EXPOSURE_SKY_WEIGHT: f32 = 0.0;
+
 impl Default for GpuPostProcessUniforms {
     fn default() -> Self {
         Self {
@@ -201,7 +206,7 @@ impl Default for GpuPostProcessUniforms {
             color_contrast: [1.0, 1.0, 1.0],
             exposure_speed_down: 1.0,
             color_gamma: [1.0, 1.0, 1.0],
-            pad_col_gam: 0.0,
+            exposure_sky_weight: EXPOSURE_SKY_WEIGHT,
             color_gain: [1.0, 1.0, 1.0],
             pad_col_gai: 0.0,
             color_offset: [0.0, 0.0, 0.0],
@@ -285,6 +290,9 @@ pub struct PostProcessSettings {
     pub exposure_max: f32,
     pub exposure_speed_up: f32,   // seconds to bright-adapt
     pub exposure_speed_down: f32, // seconds to dark-adapt
+    /// How much auto exposure counts a pixel of sky, 0..1 (1: as any other).
+    /// Empty space (no light at all) never counts.
+    pub exposure_sky_weight: f32,
 
     // Bloom
     pub bloom_intensity: f32,
@@ -383,7 +391,7 @@ impl PostProcessSettings {
             color_contrast: self.color_contrast,
             exposure_speed_down: self.exposure_speed_down,
             color_gamma: self.color_gamma,
-            pad_col_gam: 0.0,
+            exposure_sky_weight: self.exposure_sky_weight,
             color_gain: self.color_gain,
             pad_col_gai: 0.0,
             color_offset: self.color_offset,
@@ -462,6 +470,7 @@ impl Default for PostProcessSettings {
             exposure_max: 4.0,
             exposure_speed_up: 0.5,
             exposure_speed_down: 1.0,
+            exposure_sky_weight: EXPOSURE_SKY_WEIGHT,
 
             bloom_intensity: 0.3,
             bloom_threshold: 1.0,
@@ -599,8 +608,9 @@ impl PostProcessProperty {
     pub const LOCAL_EXPOSURE_HIGHLIGHT_CONTRAST: usize = 84;
     pub const LOCAL_EXPOSURE_SHADOW_CONTRAST: usize = 85;
     pub const LOCAL_EXPOSURE_DETAIL_STRENGTH: usize = 86;
+    pub const EXPOSURE_SKY_WEIGHT: usize = 87;
     /// One past the last property index.
-    pub const COUNT: usize = 87;
+    pub const COUNT: usize = 88;
     pub fn set(mask: &mut [u32; 4], property: usize, enabled: bool) {
         assert!(property < Self::COUNT);
         let bit = 1 << (property % 32);
