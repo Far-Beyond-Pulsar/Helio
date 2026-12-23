@@ -1,5 +1,7 @@
-//! "Where a pixel was" against positions computed in f64 on the CPU: a still
-//! camera (its jitter moving), a moving camera, an object that moves by
+//! "Where a pixel's history is" against positions computed in f64 on the CPU
+//! (the surface's previous position less the jitter's step between the
+//! frames; with it where only the texels around that held the surface): a
+//! still camera (its jitter moving), a moving camera, an object that moves by
 //! itself, and a frame-origin change. Skipped without a GPU.
 //!
 //! The bound: a previous position is stored as an offset in a half float,
@@ -84,14 +86,24 @@ fn check(
                 && previous.y < f64::from(SIZE[1]) - 1.0;
             if inside {
                 worst = worst.max(got.distance(previous));
+                // The taps the position leans on: one it weighs by its
+                // rounding alone may say either.
+                let f = got - 0.5 - (got - 0.5).floor();
+                let leans = (0..4u32)
+                    .filter(|i| {
+                        let corner = DVec2::new(f64::from(i & 1), f64::from(i >> 1));
+                        let w = DVec2::ONE - (corner - f).abs();
+                        w.x * w.y > 1e-3
+                    })
+                    .fold(0, |bits, i| bits | 1 << i);
                 let want = match all_taps {
-                    Some(true) => Some(0xf),
+                    Some(true) => Some(leans),
                     Some(false) => Some(0),
                     None => None,
                 };
                 if let Some(want) = want {
                     assert_eq!(
-                        t[2] as u32,
+                        t[2] as u32 & leans,
                         want,
                         "pixel {x},{y} (quad {}, previous {previous}, gpu {got}): taps {}; {}",
                         hit.quad,
@@ -134,6 +146,54 @@ fn interior(previous: &View, p: DVec2, hit: &support::Hit, scene: &Scene) -> Opt
     Some(true)
 }
 
+/// The previous frame's jitter minus this frame's, on the raster (pixels, y
+/// down).
+fn jitter_step(previous: &View, now: &View) -> DVec2 {
+    (previous.jitter - now.jitter) * DVec2::new(1.0, -1.0)
+}
+
+/// Where a pixel whose surface was at `seen` reads its history: without the
+/// jitter's `step`. A pixel the GPU read at `seen` itself has a tap there that
+/// held the surface and none at its own place that did as much.
+fn history_place(
+    seen: DVec2,
+    step: DVec2,
+    got: DVec2,
+    hit: &support::Hit,
+    previous: &View,
+    scene: &Scene,
+) -> DVec2 {
+    let own = seen - step;
+    if got.distance(seen) > BOUND || got.distance(own) < BOUND {
+        return own;
+    }
+    let share = |at: DVec2| -> f64 {
+        let base = (at - 0.5).floor();
+        let f = at - 0.5 - base;
+        (0..4u32)
+            .filter_map(|i| {
+                let corner = DVec2::new(f64::from(i & 1), f64::from(i >> 1));
+                let t = base + corner;
+                let size = DVec2::new(f64::from(SIZE[0]), f64::from(SIZE[1]));
+                if t.min_element() < 0.0 || t.cmpge(size).any() {
+                    return None;
+                }
+                let dir = support::ray(previous, SIZE, [t.x as u32, t.y as u32]);
+                (scene.cast(previous.eye, dir)?.quad == hit.quad).then(|| {
+                    let w = DVec2::ONE - (corner - f).abs();
+                    w.x * w.y
+                })
+            })
+            .sum()
+    };
+    let (at_own, at_seen) = (share(own), share(seen));
+    assert!(
+        at_seen > at_own,
+        "read at {seen} (share {at_seen}) and not at its own {own} ({at_own})"
+    );
+    seen
+}
+
 /// What the previous frame held around `got` and at the pixel's
 /// neighbours: each tap's quad and view depth along the previous camera,
 /// the pixel's own previous depth and its neighbours' quads (a failure's
@@ -169,8 +229,9 @@ fn explain(f: &Fixture, previous: &View, scene: &Scene, px: [u32; 2], got: DVec2
     out
 }
 
+/// A still camera's pixel reads itself, whatever its jitter did.
 #[test]
-fn a_still_camera_finds_each_pixel_where_its_jitter_left_it() {
+fn a_still_camera_s_pixels_read_themselves() {
     let Some(gpu) = support::gpu() else { return };
     let mut f = fixture(gpu);
     let scene = scene();
@@ -184,8 +245,18 @@ fn a_still_camera_finds_each_pixel_where_its_jitter_left_it() {
     f.run(&[]);
     let worst = check(
         &f,
-        |_, hit, got| {
-            let (p, _) = support::project(&previous, SIZE, hit.point);
+        |px, hit, got| {
+            let (seen, _) = support::project(&previous, SIZE, hit.point);
+            let p = history_place(
+                seen,
+                jitter_step(&previous, &now),
+                got,
+                hit,
+                &previous,
+                &scene,
+            );
+            let own = DVec2::new(f64::from(px[0]), f64::from(px[1])) + 0.5;
+            assert!(p == seen || p.distance(own) < 1e-6, "{px:?}: {p}");
             (p, interior(&previous, got, hit, &scene), false)
         },
         |px, got| explain(&f, &previous, &scene, px, got),
@@ -209,7 +280,15 @@ fn a_moving_camera_finds_each_pixel_by_its_depth() {
     let worst = check(
         &f,
         |_, hit, got| {
-            let (p, _) = support::project(&before, SIZE, hit.point);
+            let (seen, _) = support::project(&before, SIZE, hit.point);
+            let p = history_place(
+                seen,
+                jitter_step(&before, &after),
+                got,
+                hit,
+                &before,
+                &scene,
+            );
             (p, interior(&before, got, hit, &scene), false)
         },
         |px, got| explain(&f, &before, &scene, px, got),
@@ -307,16 +386,21 @@ fn a_frame_origin_change_moves_no_pixel() {
     f.draw(&scene, &camera(eye, jitters[0]), origin);
     f.run(&[]);
     let previous = camera(eye, jitters[0]);
-    f.draw(
-        &scene,
-        &camera(eye, jitters[1]),
-        origin + DVec3::new(1024.0, 0.0, -2048.0),
-    );
+    let now = camera(eye, jitters[1]);
+    f.draw(&scene, &now, origin + DVec3::new(1024.0, 0.0, -2048.0));
     f.run(&[]);
     let worst = check(
         &f,
         |_, hit, got| {
-            let (p, _) = support::project(&previous, SIZE, hit.point);
+            let (seen, _) = support::project(&previous, SIZE, hit.point);
+            let p = history_place(
+                seen,
+                jitter_step(&previous, &now),
+                got,
+                hit,
+                &previous,
+                &scene,
+            );
             (p, interior(&previous, got, hit, &scene), false)
         },
         |px, got| explain(&f, &previous, &scene, px, got),

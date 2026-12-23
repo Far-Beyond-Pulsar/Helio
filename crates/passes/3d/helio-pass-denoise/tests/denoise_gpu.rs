@@ -1688,6 +1688,118 @@ fn a_lobe_estimate_keeps_its_edge() {
     }
 }
 
+/// The same edge on a wall seen through the jittered camera of a view that
+/// anti-aliases over time, standing still: what a pixel keeps is its mean over
+/// the jitter, so the edge is at most a pixel's box wide (a standard deviation
+/// of 1/sqrt(12) pixels). A history read where the jitter left the surface is
+/// resampled every frame: its variance grew by 0.19 pixels^2 a frame here, to
+/// 2.4 pixels wide over 32 frames.
+#[test]
+fn a_still_view_s_jitter_does_not_blur_its_history() {
+    let Some(gpu) = support::gpu() else { return };
+    let scene = wall_scene();
+    let signal = Signal::radiance_lobe("test_jitter_edge", TraceBlock::One).with_confidence();
+    let mut f = fixture(gpu, signal);
+    let traced = signal.traced_size(SIZE);
+    let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+    let (tex1, view1) = make_half_tex(gpu, traced, signal.inputs[1]);
+    support::write_half(
+        gpu,
+        &tex1,
+        &vec![[0.0, 0.0, 1.0, 1.0]; (traced[0] * traced[1]) as usize],
+    );
+    for frame in 0..8 * MAX_HISTORY as u64 {
+        let [x, y] = helio_core::temporal::r1_r2_jitter(frame).map(f64::from);
+        let view = front_view().with_jitter(glam::DVec2::new(x, y));
+        f.draw(&scene, &view, DVec3::ZERO);
+        let s0: Vec<[f32; 4]> = f
+            .texels
+            .iter()
+            .map(|t| {
+                let lit = t.hit.is_some_and(|h| h.point.x < 0.0);
+                let y = f32::from(u8::from(lit));
+                [y, y, y, 2.5]
+            })
+            .collect();
+        support::write_half(gpu, &tex0, &s0);
+        f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+    }
+    let pass = f
+        .graph
+        .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
+        .expect("radiance denoiser built");
+    let out = support::read(gpu, &pass.textures().unwrap()[0]);
+    let width = edge_width(&out);
+    println!("an edge under the jitter: {width:.3} pixels wide");
+    // Twice the box's.
+    assert!(width < 2.0 / 12.0f64.sqrt(), "{width} pixels wide");
+}
+
+/// An edge seen in a mirror through the jittered camera, at the angle a pixel
+/// of a 1080p view spans: a pixel takes the samples whose point it sees within
+/// about a pixel, so the edge is at most half as wide as the box of the 3x3
+/// blocks its samples come from (a standard deviation of 3 / sqrt(12) blocks),
+/// and half a pixel for its own reach (measured: 0.62, 0.99 and 1.65 pixels
+/// for blocks of 1, 2 and 4). The narrowest lobe neighbours were weighed with
+/// was a constant, 20 times a pixel's angle here, and with the jitter's
+/// resampling an edge was 2.5 pixels wide where every pixel is traced.
+#[test]
+fn a_mirror_keeps_an_edge_within_its_pixels() {
+    let Some(gpu) = support::gpu() else { return };
+    let scene = wall_scene();
+    for block in [TraceBlock::One, TraceBlock::Four, TraceBlock::Sixteen] {
+        let signal = Signal::radiance("test_mirror_edge", block);
+        let mut f = fixture(gpu, signal);
+        f.roughness = 0.0;
+        let traced = signal.traced_size(SIZE);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        let (tex1, view1) = make_half_tex(gpu, traced, signal.inputs[1]);
+        for frame in 0..8 * MAX_HISTORY as u64 {
+            let [x, y] = helio_core::temporal::r1_r2_jitter(frame).map(f64::from);
+            let mut view = front_view().with_jitter(glam::DVec2::new(x, y));
+            view.fov = 0.001 * f64::from(SIZE[1]);
+            f.draw(&scene, &view, DVec3::ZERO);
+            let (mut s0, mut s1) = (Vec::new(), Vec::new());
+            for i in 0..traced[0] * traced[1] {
+                let b = [i % traced[0], i / traced[0]];
+                let t = denoise::traced_pixel(b, f.frame as u32, block.side(), SIZE);
+                let dir = support::ray(&view, SIZE, t);
+                // Three metres on, the light ends in the middle.
+                let y = f32::from(u8::from(dir.x < 0.0));
+                s0.push([y, y, y, (3.0 / -dir.z) as f32]);
+                s1.push([dir.x as f32, dir.y as f32, -dir.z as f32, 1.0]);
+            }
+            support::write_half(gpu, &tex0, &s0);
+            support::write_half(gpu, &tex1, &s1);
+            f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+        }
+        let pass = f
+            .graph
+            .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
+            .expect("radiance denoiser built");
+        let out = support::read(gpu, &pass.textures().unwrap()[0]);
+        let width = edge_width(&out);
+        let side = f64::from(block.side());
+        let bound = 0.5 + 0.5 * 3.0 * side / 12.0f64.sqrt();
+        println!("{block:?}: {width:.3} pixels wide");
+        assert!(width < bound, "{block:?}: {width} pixels wide");
+    }
+}
+
+/// The standard deviation, in pixels, of the slope of the edge `out` shows
+/// down its middle row: the profile of the filter that blurred it.
+fn edge_width(out: &[[f32; 4]]) -> f64 {
+    let row = &out[(SIZE[1] / 2 * SIZE[0]) as usize..][..SIZE[0] as usize];
+    let (mut total, mut first, mut second) = (0.0, 0.0, 0.0);
+    for (x, w) in row.windows(2).enumerate() {
+        let d = f64::from(w[0][0] - w[1][0]);
+        total += d;
+        first += d * x as f64;
+        second += d * (x as f64).powi(2);
+    }
+    (second / total - (first / total).powi(2)).max(0.0).sqrt()
+}
+
 /// The same edge in a traced reflection: a settled one is blurred to the
 /// width its lobe has on screen, once. Each frame's two B-splines (steps of a
 /// quarter and half the lobe's radius r over the root of the history's n
@@ -1731,19 +1843,7 @@ fn a_settled_reflection_is_as_wide_as_its_lobe() {
             .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
             .expect("radiance denoiser built");
         let out = support::read(gpu, &pass.textures().unwrap()[0]);
-        // The edge's slope down the middle row is the filter's profile.
-        let row = &out[(SIZE[1] / 2 * SIZE[0]) as usize..][..SIZE[0] as usize];
-        let slope = row
-            .windows(2)
-            .enumerate()
-            .map(|(x, w)| (x as f64, f64::from(w[0][0] - w[1][0])));
-        let (mut total, mut first, mut second) = (0.0, 0.0, 0.0);
-        for (x, d) in slope {
-            total += d;
-            first += d * x;
-            second += d * x * x;
-        }
-        let width = (second / total - (first / total).powi(2)).sqrt();
+        let width = edge_width(&out);
         let expected = (radius * radius * (1.0 / 16.0 + 1.0 / 4.0) / 2.0 + 2.0 / 3.0).sqrt();
         println!("lobe of {radius} pixels: {width:.3} wide, {expected:.3} expected");
         assert!(

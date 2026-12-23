@@ -2523,14 +2523,18 @@ crate the spine registers through `RegisterHistory`).
   former `Reprojection` moved here unchanged (UE's ClipToPrevClip composed
   in f64 from `view_proj`, `prev_view_proj` and the previous view rebased
   across an origin change by `history::rebase_previous_view`) plus `info.x`,
-  whether the view has a previous frame, and `info.y`, the frames it
-  rendered. `history_reproject(h, raster_uv, depth)` returns the previous
+  whether the view has a previous frame, `info.y`, the frames it
+  rendered, and `jitter`, the previous frame's jitter minus this one's.
+  `history_reproject(h, raster_uv, depth)` returns the previous
   raster uv (jittered), in-front, and the previous view depth (0 sky; sky
   reprojects as a direction). Rasters are as drawn, each frame with its own
   jitter: a reader on another grid (TSR's unjittered output) removes the
-  previous jitter itself.
+  previous jitter itself, and a history kept a pixel is read without the
+  jitter's step (`history_unjittered`; "A pixel's history leaves the jitter
+  out").
 - **`PIXELS`** (`Rgba16Float`, internal resolution): xy the surface's
-  previous position minus the pixel's centre in pixels; z a 4-bit mask of
+  previous position, less the jitter's step, minus the pixel's centre in
+  pixels; z a 4-bit mask of
   the 2x2 previous texels around it that held the same surface; w the flags
   (`MOVES`: from the G-buffer's velocity; `HAS_PREVIOUS`). `history_pixel`
   decodes it, `history_taps` gives the bilinear footprint's weights with the
@@ -2801,7 +2805,8 @@ one signal's); ours is under **Verified**.
 - **Where a pixel was** (`helio-pass-history` `tests/pixels_gpu.rs`: an
   analytic scene ray-cast on the CPU in f64 into the G-buffer, cameras
   uploaded as the renderer does, 96x64): every pixel's previous position
-  against the f64 projection through the previous camera, and every 2x2
+  against the f64 projection through the previous camera (less the jitter's
+  step since), and every 2x2
   that lies on one quad found whole (all four taps) or, where it was hidden,
   found empty. Worst position error: still camera (jitter moving) 0.0005
   px, moving camera (translated and turned) 0.017 px, an object moving by
@@ -6099,7 +6104,10 @@ radiance cache.
   light is still there as soft variation.
 - **Denoiser** (`helio-pass-denoise`, `radiance.wgsl`): a pixel's estimate is
   the 3x3 blocks' samples, each weighed by the pixel's lobe toward the
-  sample's hit over the lobe it was drawn from; history at the reflected
+  sample's hit over the lobe it was drawn from, both widened by what a pixel
+  spans of the reflected image, which is what keeps a mirror from waiting for
+  its own traced pixel (a constant 0.02 before, 20 times that at 1080p: every
+  reflection sharper than it came out as the blocks' box); history at the reflected
   image's previous position for smooth surfaces, the surface's for rough
   ones; two a-trous steps that give a settled reflection its lobe's width on
   screen at the hit's distance once, each frame its share over the history's
@@ -6114,8 +6122,11 @@ radiance cache.
   history by the whole lobe again, about the root of 32 times too wide: that
   image was 0.88 of its mean from the rays' own light and today's is 0.26 (the
   same test), and a simulation of the room finds nothing gained by a width
-  other than the lobe's. At 0.1 both are 1.5 from it: the lamp's image is
-  sharper than the 3x3 blocks' reuse (open). What the gate costs: what
+  other than the lobe's. At 0.1 both were 1.5 from it and 1.34 with the
+  pixel's reach in place of the constant, at 128 by 128 pixels, where the lamp
+  is six pixels wide and its edge pixels are most of the distance; an edge in a
+  mirror at a 1080p pixel's angle went from 2.5 pixels wide to 0.6
+  (`a_mirror_keeps_an_edge_within_its_pixels`). What the gate costs: what
   moves in a reflection seen by a still eye lags by up to `max_history`
   frames (not measured). A fast history to clamp against, as NRD's anti-lag,
   would see that and is not built.
@@ -11769,3 +11780,34 @@ bright. The display is now a node of its own at `Slot::Resolved`
 (`helio.pass.reference_display`), before the lens, and takes the image
 bilinearly where the frame is upscaled; the same picture is within 1% of the
 sums. The path-traced references have to be taken again.
+
+**A pixel's history leaves the jitter out.** `PIXELS` gave the place on the
+previous frame's raster where a pixel's surface was drawn, each raster with
+its own camera jitter. Under TSR that is another place every frame, up to
+three quarters of a pixel away, in a view that stands still. Every reader keeps
+its history a pixel (the denoisers, the reservoirs, the ambient occlusion, the
+impostors' shadows), so each frame resampled it between texels, and those
+blurs add up: a bilinear read at fraction f spreads by f (1 - f) pixels^2, on
+average 0.19 and 0.25 with the R2 sequence, so a settled 32-frame mean was 2.4
+by 2.8 pixels wide (standard deviations; twice that on an output at twice the
+resolution). Shadow edges, contact light and reflections were soft by that
+much with TSR on and not without it, which is how the regression pictures
+(FXAA) missed it.
+
+- *The place is the surface's previous position less the jitter's step*: a
+  still pixel reads itself, and what it keeps is its mean over the jitter, a
+  pixel wide. A moving view's fraction is its motion's alone. NRD takes
+  unjittered matrices for the same reason.
+- *At a silhouette* the pixel's own texel may have held the other surface last
+  frame. Where more of the texels around the jittered position held this one,
+  the history is read there, as before.
+- *The taps' depth test* reaches further than a step now (a tap lies up to
+  1.75 pixels from the surface's position): past one it bounds the plane's own
+  hyperbola instead of the line through it.
+- *What it takes away with the blur* is the averaging the blur did: the
+  signals' own filters are what is left to remove noise in a TSR view, as in
+  one without jitter.
+
+`a_still_view_s_jitter_does_not_blur_its_history`: an edge on a wall under the
+engine's jitter, 2.41 pixels wide with the history read at the jittered
+position (the sum above says 2.40), within its own pixel now.

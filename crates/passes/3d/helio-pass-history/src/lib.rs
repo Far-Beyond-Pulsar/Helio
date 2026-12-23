@@ -49,6 +49,7 @@ struct View {
     /// What it rendered last: its view matrix and the frame origin then.
     previous_view: [f32; 16],
     previous_origin: glam::DVec3,
+    previous_jitter: [f32; 2],
     /// Frames it has rendered (saturating).
     frames: u32,
     guides: Option<Guides>,
@@ -148,6 +149,7 @@ impl Views {
             }),
             previous_view: [0.0; 16],
             previous_origin: glam::DVec3::ZERO,
+            previous_jitter: [0.0; 2],
             frames: 0,
             guides: None,
             lit: None,
@@ -262,11 +264,18 @@ impl RenderPass for HistoryReprojectionPass {
             previous_view,
         )
         .with_previous(has_previous, view.frames);
+        let jitter = [camera.jitter_frame[0], camera.jitter_frame[1]];
+        let reprojection = if has_previous {
+            reprojection.with_jitter(view.previous_jitter, jitter)
+        } else {
+            reprojection
+        };
         ctx.write_buffer(&view.reprojection, 0, bytemuck::bytes_of(&reprojection));
         // The raw matrix and its origin, not this frame's rebased one, so
         // successive shifts are never applied twice.
         view.previous_view = camera.view;
         view.previous_origin = origin;
+        view.previous_jitter = jitter;
         view.frames = view.frames.saturating_add(1);
         Ok(())
     }

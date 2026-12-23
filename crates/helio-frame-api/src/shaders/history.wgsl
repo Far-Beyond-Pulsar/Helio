@@ -1,7 +1,8 @@
 // A pixel's history (`helio_frame_api::history::SNIPPET`, `//!use
 // frame_history`; needs the prelude): the view's reprojection and the decode
 // of "where a pixel was" (`helio_frame_api::history::PIXELS`). Positions are
-// on the rasters as drawn, each frame with its own jitter.
+// on the rasters as drawn, each frame with its own jitter, but where a pixel's
+// own history is read (`PIXELS`, `history_unjittered`).
 
 // `helio_frame_api::history::HistoryReprojection`: applied to this frame's
 // clip position c = (ndc, raw depth, 1), the previous frame's homogeneous
@@ -11,7 +12,9 @@
 // dot(clip_to_previous_view_z, c). Composed on the CPU in f64.
 struct HistoryReprojection {
     // x: 1 when the view has a previous frame, y: frames it has rendered.
-    info: vec4<u32>,
+    info: vec2<u32>,
+    // The previous frame's jitter minus this one's, in raster uv.
+    jitter: vec2<f32>,
     clip_to_previous_clip: mat4x4<f32>,
     clip_to_world_w: vec4<f32>,
     eye_to_previous_clip: vec4<f32>,
@@ -35,13 +38,22 @@ fn history_reproject(h: HistoryReprojection, raster_uv: vec2<f32>, depth: f32) -
     return vec4<f32>(uv, front, select(-dot(h.clip_to_previous_view_z, c) / w, 0.0, sky));
 }
 
+// Where history kept a pixel of this frame's grid is read for a point that was
+// at `previous_uv` of the previous raster (`history_reproject`): without the
+// jitter's step between the frames, so a still view's pixel reads itself and
+// is not resampled every frame.
+fn history_unjittered(h: HistoryReprojection, previous_uv: vec2<f32>) -> vec2<f32> {
+    return previous_uv - h.jitter;
+}
+
 // `helio_frame_api::history::pixel_flags`.
 const HISTORY_PIXEL_MOVES: u32 = 1u;
 const HISTORY_PIXEL_HAS_PREVIOUS: u32 = 2u;
 
 struct HistoryPixel {
-    // The surface's position on the previous frame's raster, in pixels
-    // (texel centres at + 0.5).
+    // The surface's position on the previous frame's raster without the
+    // jitter's step, in pixels (texel centres at + 0.5): a still pixel's own
+    // centre.
     previous: vec2<f32>,
     // Bit i: the texel floor(previous - 0.5) + (i & 1, i >> 1) held the
     // same surface.

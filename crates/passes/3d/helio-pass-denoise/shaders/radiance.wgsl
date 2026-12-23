@@ -86,10 +86,10 @@ struct DenoiseParams {
 
 // A hit distance a half float cannot hold is a miss.
 const MISS: f32 = 65504.0;
-// The narrowest lobe neighbours' samples are weighed with: about a pixel's
-// own spread at half resolution, so a mirror takes its neighbours' rays too
-// instead of waiting for its own traced pixel.
-const REUSE_MIN_ALPHA: f32 = 0.02;
+// The narrowest lobe the normals of two lobe estimates are compared with, so a
+// curved mirror takes its neighbours' instead of waiting for its own traced
+// pixel.
+const ESTIMATE_MIN_ALPHA: f32 = 0.02;
 // A neighbour's sample counts at most this many times one drawn from the
 // pixel's own lobe.
 const RATIO_LIMIT: f32 = 4.0;
@@ -97,8 +97,8 @@ const RATIO_LIMIT: f32 = 4.0;
 // reflects changes with every step of the eye, so it is kept short.
 const SMOOTH_MOVING_HISTORY: f32 = 8.0;
 // How far (pixels) history comes from before it counts as moving: under
-// MOVING_FROM it stands still (a camera's sub-pixel jitter), from MOVING_FULL
-// on it moves.
+// MOVING_FROM it stands still (a silhouette's camera jitter, a drift below a
+// pixel), from MOVING_FULL on it moves.
 const MOVING_FROM: f32 = 1.0;
 const MOVING_FULL: f32 = 3.0;
 // The spatial stage's widest step, in pixels.
@@ -147,20 +147,28 @@ fn finite4(v: vec4<f32>) -> vec4<f32> {
     return select(v, vec4<f32>(0.0), exponent == vec4<u32>(0x7f800000u));
 }
 
-fn lobe_alpha(roughness: f32) -> f32 {
-    return max(roughness * roughness, REUSE_MIN_ALPHA);
+// The lobe a sample that saw `hit` metres is weighed with: the surface's,
+// widened by what a pixel spans of the reflected image, so a mirror takes the
+// samples a pixel around its own. A pixel's step moves the point `hit` behind
+// the surface by `pixel_scale * (depth + hit)`, an angle of that over `hit` at
+// the surface, and the half vector by half of it.
+fn reuse_alpha(g: Guide, hit: f32) -> f32 {
+    let pixel = 0.5 * params.pixel_scale * (1.0 + g.depth / max(hit, 1e-3));
+    return min(length(vec2<f32>(g.roughness * g.roughness, pixel)), 1.0);
 }
 
-// The density `bsdf_sample`'s specular lobe at `g` gives view-space
-// direction `wi` (the visible normals' reflected directions).
-fn lobe_density(g: Guide, wi: vec3<f32>) -> f32 {
+// The density `bsdf_sample`'s specular lobe of width `a` at `g` gives
+// view-space direction `wi` (the visible normals' reflected directions).
+fn lobe_density(g: Guide, wi: vec3<f32>, a: f32) -> f32 {
     let v = -normalize(g.x);
     let cos_v = clamp(dot(g.nv, v), 1e-4, 1.0);
     let h = normalize(v + wi);
     let cos_h = clamp(dot(g.nv, h), 0.0, 1.0);
     if dot(g.nv, wi) <= 0.0 { return 0.0; }
-    let alpha = vec2<f32>(lobe_alpha(g.roughness));
-    let d = bsdf_ggx_d(vec3<f32>(sqrt(1.0 - cos_h * cos_h), 0.0, cos_h), alpha);
+    let alpha = vec2<f32>(a);
+    // The sine from the cross product: `1 - cos_h * cos_h` has no digits left
+    // at a pixel's angle.
+    let d = bsdf_ggx_d(vec3<f32>(length(cross(g.nv, h)), 0.0, cos_h), alpha);
     let g1 = 1.0 / (1.0 + bsdf_smith_lambda(vec3<f32>(sqrt(1.0 - cos_v * cos_v), 0.0, cos_v), alpha));
     return g1 * d / (4.0 * cos_v);
 }
@@ -291,9 +299,9 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 // direction from anywhere).
                 var toward = direction;
                 if sample.w < MISS { toward = normalize(theirs.x + direction * sample.w - g.x); }
-                let drawn = lobe_density(theirs, direction);
+                let drawn = lobe_density(theirs, direction, reuse_alpha(theirs, sample.w));
                 if drawn <= 0.0 { continue; }
-                let ratio = min(lobe_density(g, toward) / drawn, RATIO_LIMIT);
+                let ratio = min(lobe_density(g, toward, reuse_alpha(g, sample.w)) / drawn, RATIO_LIMIT);
                 w = ratio * surface_stops_weight(g.x, g.nv, theirs.x, theirs.nv, footprint(g))
                     * roughness_weight(g.roughness, theirs.roughness);
             } else {
@@ -304,7 +312,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                     if sample.w < MISS { toward = normalize(theirs.x + normalize(direction) * sample.w - g.x); }
                     if dot(g.nv, toward) <= 0.0 { continue; }
                 }
-                let lobe_half_angle = max(atan(lobe_alpha(min(g.roughness, theirs.roughness))), 1e-3);
+                let lobe_half_angle = atan(max(pow(min(g.roughness, theirs.roughness), 2.0), ESTIMATE_MIN_ALPHA));
                 let normal_angle = acos(clamp(dot(g.nv, theirs.nv), -1.0, 1.0));
                 let lobe_likeness = saturate(1.0 - normal_angle / (2.0 * lobe_half_angle));
                 w = surface_stops_weight(g.x, g.nv, theirs.x, theirs.nv, footprint(g))
@@ -358,8 +366,16 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             let uv = (vec2<f32>(p) + 0.5) / vec2<f32>(params.size);
             let was = history_reproject(reprojection, uv, depth);
             if was.z > 0.0 {
-                image = history_at(was.xy * vec2<f32>(params.size), g);
-                image.travelled = length((was.xy - uv) * vec2<f32>(params.size));
+                // Without the jitter's step, as the surface's own
+                // (`helio_frame_api::history::PIXELS`); with it where the
+                // texels there held something else.
+                let own = history_unjittered(reprojection, was.xy);
+                image = history_at(own * vec2<f32>(params.size), g);
+                if image.weight < 0.5 {
+                    let seen = history_at(was.xy * vec2<f32>(params.size), g);
+                    if seen.weight > image.weight { image = seen; }
+                }
+                image.travelled = length((own - uv) * vec2<f32>(params.size));
             }
         }
         let image_share = smooth_share * saturate(image.weight * 4.0);
