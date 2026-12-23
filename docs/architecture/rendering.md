@@ -1420,10 +1420,11 @@ Open:
   radiance cache take probe rays off the walk.
 - Scene materials at `Full` hits: `voxel_surface` reads them, but the ray
   kernels are compiled from the draw source without the scene-material
-  splice (no host maps voxel materials to scene materials today:
-  `ChunkPass::set_scene_materials` has no caller); a host that does gets
-  the appearance table's colours at hits until the ray kernels take the
-  scene variant and its groups 2 and 3.
+  splice, so a hit on textured ground (the terrain's material list, since
+  2026-12-23) shows the texture's mean colour: `VolumeFrame::textures`
+  carries it, and the camera's texels vary around the same mean. Sharp
+  mirrors miss the texture's detail until the ray kernels take the scene
+  variant and its groups 2 and 3.
 - A volume of another space still dispatches over a stream (above).
 - **Startup** (closed, not this change's): the time to a settled test view
   (`publish_shows_hits_only_in_front_of_meshes`, wall time, holding the
