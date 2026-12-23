@@ -596,6 +596,56 @@ fn light_that_keeps_changing_is_followed() {
     }
 }
 
+/// Light whose producer says by how much it changed (`Signal::with_change`) is
+/// shown as it is, whatever it does: the history is moved to this frame's
+/// light before the frame joins it, so a mean over any length has no lag. The
+/// length is still the law's for the change's share (what the producer's word
+/// misses is unknown), and light that stays keeps its whole history.
+#[test]
+fn light_whose_change_is_said_is_shown_at_once() {
+    let Some(gpu) = support::gpu() else { return };
+    let signal = Signal::irradiance("test_change", TraceBlock::One).with_change();
+    let mut f = fixture(gpu, signal);
+    let p = Producer::new(gpu, signal, 0.0);
+    let (scene, view) = (wall_scene(), front_view());
+    let mut light = 1.0f64;
+    converge(&mut f, |f| {
+        frame(f, &p, &scene, &view, DVec3::ZERO, |_| Field::flat(1.0), 0.0)
+    });
+    let settled = lengths(&f);
+    assert!(settled.iter().any(|&l| l == MAX_HISTORY));
+    // Growing, fading, a jump up, a jump down, then light coming out of none.
+    let steps = [1.02, 1.08, 0.97, 0.9, 1.0, 5.0, 0.2, 1.0, 0.0];
+    for (i, factor) in steps.into_iter().enumerate() {
+        let was = light;
+        light *= factor;
+        if light == 0.0 {
+            // A half float has no smaller step to divide by: compared below.
+            light = 1e-3;
+        }
+        let field = Field::flat(light);
+        let change = (light - was) as f32;
+        frame(&mut f, &p, &scene, &view, DVec3::ZERO, |_| field, change);
+        let worst = denoised(&f)
+            .iter()
+            .flatten()
+            .map(|y| (y / light - 1.0).abs())
+            .fold(0.0, f64::max);
+        println!("step {i}: {was:.4} to {light:.4}, off by {worst:.4} at worst");
+        // Two half floats' rounding, against the change's size.
+        assert!(worst < 0.005 * (was / light).max(1.0), "step {i}: {worst}");
+        let share = (1.0 - was.min(light) / was.max(light)) as f32;
+        let longest = lengths(&f).into_iter().fold(0.0, f32::max);
+        if share > 0.0 {
+            let kept = (0.25 / share).powi(2).cbrt() - 1.0 / 3.0;
+            assert!(
+                longest <= kept.max(0.0) + 1.05,
+                "step {i}: length {longest}, {kept} kept"
+            );
+        }
+    }
+}
+
 /// A producer that pauses for a frame leaves a history the frame's guides no
 /// longer lead to: the signal starts over with what it brings, and holds
 /// nothing of the light before the pause.

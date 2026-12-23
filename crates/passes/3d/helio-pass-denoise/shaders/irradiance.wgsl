@@ -15,8 +15,10 @@
 //    distance times the surface and occluder stops) folded into the pixel's history,
 //    read where the frame's history says the pixel was (the bilinear taps
 //    that held the same surface, renormalised, with the samples they hold).
-//    The history's length falls to what the producer's confidence leaves
-//    worth keeping (`denoise_history_kept`), and is capped.
+//    A history whose producer says by how much the light changed
+//    (`Signal::change`) is moved by it first. Its length falls to what that
+//    change's share, or the producer's confidence, leaves worth keeping
+//    (`denoise_history_kept`), and is capped.
 // 2. `records` (a block, for blocks of 4 and 16): the block's record, the
 //    temporal result at its representative pixel (its centre). A signal
 //    traced at every pixel has its pixels as records.
@@ -78,7 +80,8 @@ struct DenoiseParams {
     traced: vec2<u32>,
     side: u32,
     frame: u32,
-    // Bit 0: the signal has a confidence; bit 1: the frame's history is bound.
+    // Bit 0: the signal has a confidence; bit 1: the frame's history is
+    // bound; bit 3: input 1's w is the light's change (`Signal::change`).
     flags: u32,
     max_history: f32,
     // A pixel's width a metre of view depth.
@@ -268,6 +271,15 @@ fn luma_at(a: f32, b: vec3<f32>, n: vec3<f32>) -> f32 {
     return max(a + dot(b, n), 0.0);
 }
 
+// A history whose luminance at the pixel was `was`, at `now`. Light that left
+// takes its share of everything; light that came has no direction the history
+// knows, so it adds the same to every normal, in the history's own colour.
+fn moved(s: State, was: f32, now: f32) -> State {
+    let ratio = select(0.0, now / was, was > 0.0);
+    let left = min(ratio, 1.0);
+    return State(vec4<f32>(s.a.x * left + max(now - was, 0.0), s.a.yz * ratio, s.a.w), s.b * left);
+}
+
 // Chroma ratios from chroma summed times luminance and that luminance's sum
 // (none where no light: its colour does not matter).
 fn chroma_ratio(chroma: vec2<f32>, luma: f32) -> vec2<f32> {
@@ -355,6 +367,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     var fresh: State;
     var weight = 0.0;
     var confidence = 0.0;
+    var change = 0.0;
     for (var i = 0u; i < 4u; i++) {
         // Blocks past the image's edge hold no sample (their share of the
         // tent is lost: an edge pixel's sample counts a little less).
@@ -399,6 +412,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             let chroma = clamp(s0.yz / max(s0.x, 1e-12), vec2<f32>(-CHROMA_LIMIT), vec2<f32>(CHROMA_LIMIT));
             fresh = state_add(fresh, State(vec4<f32>(l.x, chroma * max(y, 0.0), inverse_hit(s0.w)) * w, l.yzw * w));
             confidence += w * select(1.0, saturate(s1.w), (params.flags & 1u) != 0u);
+            change += w * select(0.0, s1.w, (params.flags & 8u) != 0u);
             weight += w;
         }
     }
@@ -499,7 +513,14 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if weight > 0.0 {
         fresh = state_scaled(fresh, 1.0 / weight);
-        length = denoise_history_kept(length, confidence / weight);
+        var still = confidence / weight;
+        if change != 0.0 && length > 0.0 {
+            let was = luma_at(history.a.x, history.b, g.n);
+            let now = max(was + change / weight, 0.0);
+            history = moved(history, was, now);
+            still = min(was, now) / max(max(was, now), 1e-20);
+        }
+        length = denoise_history_kept(length, still);
         if !DENOISE_VISIBILITY && length >= DENOISE_SETTLED_SAMPLES {
             let y = luma_at(fresh.a.x, fresh.b, g.n);
             let own = luma_at(history.a.x, history.b, g.n);

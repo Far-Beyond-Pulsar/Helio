@@ -4,7 +4,7 @@
 //! rendering.md`, section 5).
 //!
 //! A **producer** describes its [`Signal`] (its kind, the block of pixels
-//! one traced sample stands for, whether it writes a confidence), writes its
+//! one traced sample stands for, what it says of light that changes), writes its
 //! inputs each frame under the signal's resource names, and calls
 //! [`filter`] right after the passes that write them. A **denoiser** (a
 //! feature: `helio-pass-denoise`, a vendor's reconstruction later) registers
@@ -24,7 +24,7 @@
 //! | input | format | x | y | z | w |
 //! |---|---|---|---|---|---|
 //! | 0 | `Rgba16Float` | luminance `Y(c)` | chroma `Co(c)` | chroma `Cg(c)` | hit distance (m; past `f16::MAX` or infinite: none) |
-//! | 1 | `Rgba16Float` | `Y(c) w.x` | `Y(c) w.y` | `Y(c) w.z` | confidence in [0, 1] ([`Signal::confidence`]) |
+//! | 1 | `Rgba16Float` | `Y(c) w.x` | `Y(c) w.y` | `Y(c) w.z` | confidence in [0, 1] ([`Signal::confidence`]), or the light's change ([`Signal::change`]) |
 //!
 //! (YCoCg: `Y = (r + 2g + b) / 4`, `Co = (r - b) / 2`, `Cg = (-r + 2g - b)
 //! / 4`.) The denoiser turns a sample into the linear irradiance
@@ -288,6 +288,14 @@ pub struct Signal {
     /// (`denoise_history_kept`). Without one the denoiser keeps history by
     /// geometry alone.
     pub confidence: bool,
+    /// An irradiance signal's producer writes, in the confidence's place, by
+    /// how much the luminance `Y(c)` arriving at the pixel changed since the
+    /// last frame (signed, an average over the lights around it). The
+    /// denoiser moves its history by that, so what it keeps is this frame's
+    /// light, and keeps the length `denoise_history_kept` gives the change's
+    /// share: what the producer's average misses is of its own size. Exactly 0
+    /// where no light changed: a still scene keeps its whole history.
+    pub change: bool,
     /// An irradiance signal's next history is the filter's result, not the
     /// pixel's own samples: the filter's work accumulates over frames, so
     /// fewer samples settle, and so does its reach. For light without edges
@@ -311,6 +319,7 @@ impl Signal {
             kind: SignalKind::Irradiance,
             block,
             confidence: false,
+            change: false,
             filtered_history: false,
             inputs: [resource("signal0"), resource("signal1")],
             outputs: [resource("denoised0"), resource("denoised1")],
@@ -363,7 +372,20 @@ impl Signal {
 
     /// The signal with a producer's confidence ([`Self::confidence`]).
     pub fn with_confidence(mut self) -> Self {
+        assert!(!self.change, "{}: writes its light's change", self.name);
         self.confidence = true;
+        self
+    }
+
+    /// The irradiance signal with its producer's word on how much its light
+    /// changed ([`Self::change`]).
+    pub fn with_change(mut self) -> Self {
+        assert!(
+            self.kind == SignalKind::Irradiance && !self.confidence,
+            "{}: input 1's w is an irradiance's change or a confidence, not both",
+            self.name
+        );
+        self.change = true;
         self
     }
 
@@ -571,6 +593,7 @@ mod tests {
         );
         assert_eq!(s.traced_size([1920, 1081]), [480, 271]);
         assert!(!s.confidence && s.with_confidence().confidence);
+        assert!(!s.change && s.with_change().change);
         assert!(!s.filtered_history && s.with_filtered_history().filtered_history);
         assert_eq!(TraceBlock::of_pixels(4), Some(TraceBlock::Four));
         assert_eq!(TraceBlock::of_pixels(3), None);

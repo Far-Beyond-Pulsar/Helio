@@ -2131,7 +2131,8 @@ the work twice); r5 moves them.
 radiance; a visibility), the resolution it was traced at against the
 internal one, its hit distance, and optionally a **confidence** in [0, 1]
 that its history still describes the light (the producer knows: a
-reservoir's revalidated sample, a cache entry that changed). It gets back
+reservoir's revalidated sample, a cache entry that changed), or by how much
+its light **changed** ("The history moves with the light"). It gets back
 the filtered signal at the internal resolution. `denoise::filter(build,
 &signal)` adds the registered denoiser's passes after the producer's, as
 `stream::trace` adds the tracers'. With none registered the signal passes
@@ -2592,7 +2593,7 @@ design says.
 
 - A producer declares `Signal::irradiance(name, TraceBlock)` (`One`,
   `Four`, `Sixteen`: one traced pixel each 1, 2x2 or 4x4 internal pixels),
-  optionally `.with_confidence()`; writes `<name>_signal0` and
+  optionally `.with_confidence()` or `.with_change()`; writes `<name>_signal0` and
   `<name>_signal1` (`Rgba16Float`, `Signal::traced_size`, one texel a block)
   every frame; then calls `denoise::filter(build, &signal)` after the passes
   that write them, and reads what `Filtered` names: the denoiser's
@@ -2605,7 +2606,7 @@ design says.
   frames, the blocks of a side x side group out of phase.
 - Inputs: 0 = (luminance, Co, Cg of the irradiance estimate at the traced
   normal, hit distance in metres; past the half float's range: none); 1 =
-  (the luminance-weighted arrival direction, confidence). A producer sums
+  (the luminance-weighted arrival direction, confidence or change). A producer sums
   its samples with `denoise_irradiance_add(input, L cos / pdf, dir)`. The
   denoiser reads a sample as the linear irradiance `a + b . n` exact at the
   traced normal, `b` = 3/4 of the luminance-weighted direction (over a
@@ -10636,7 +10637,7 @@ Helio and the lights, meshes and GI plugins on `render/r6-s6`.
   spatial combine and the signals. It names no kind and reads only frame
   contracts. Reservoir: 36 bytes as decided (light, point, `W` in the
   light's measure, the target it was taken against, M in 16ths with the
-  luminance at its receiver as a half, the receiver from the eye, normal
+  luminance arriving at its receiver (its incidence included) as a half, the receiver from the eye, normal
   8:8 and a surface flag).
 - **Settings**: the lights' api `DIRECT` group (`helio_settings`), host
   group registered by the plugin, mapped by `configure_renderer`:
@@ -10653,7 +10654,8 @@ Helio and the lights, meshes and GI plugins on `render/r6-s6`.
   `bsdf_eval_specular` (the BSDF's specular lobe alone; `bsdf_eval_prepared`
   calls the same `bsdf_specular_lobe`).
 - **The signals**: diffuse as `Signal::irradiance("direct_diffuse")` with a
-  confidence (`a W cos_i bsdf_diffuse_light_share` along the light's
+  confidence, since then its change ("The history moves with the light")
+  (`a W cos_i bsdf_diffuse_light_share` along the light's
   direction: demodulated by `bsdf_diffuse_reflectance / pi`); specular in
   `Signal::radiance("direct_specular")`'s textures in the decided form (b):
   input 0 the estimate over the pixel's own lobe (`bsdf_eval_specular a W`)
@@ -11857,6 +11859,50 @@ shown at 0.909, 0.876 and 0.858 of itself (the derivation says 0.909, 0.876,
 10,000 lamps, a quarter of them driving, TSR on); on a software rasteriser at
 480x270 its distance from the path tracer went from 0.187 of the light to 0.090
 (TSR: 0.198 to 0.098), 0.039 with everything held still, before and after.
+
+**The history moves with the light.** The law above trades lag for noise: in
+the moving city it still showed the lamps' light 4 frames behind them, all of it
+the denoiser's (the reservoirs alone, no history after them: 0). A producer
+that knows its lights knows more than how much of the history is still true: it
+knows by how much it is wrong.
+
+- *`Signal::change`*, in the confidence's place in an irradiance signal: by how
+  much the luminance arriving at the pixel changed since the last frame. The
+  denoiser moves its history by that before the frame joins it, so a mean over
+  any length is a mean of this frame's light. Light that left takes its share of
+  the history; light that came is added alike to every normal, since the history
+  knows no direction for it. The length is still the law's, for the change's
+  share: what the producer's word misses is of its size.
+- *The lights' direct pass* has it for one light evaluation it already made. The
+  reservoir kept from the last frame is an estimate of all the light at its
+  place, `W` times its sample's; the same sample now, less then, is the same
+  estimate of the change. The reservoir keeps its sample's luminance by its
+  incidence now, so a lamp that only moves around a place is a change too. A
+  lamp gone answers nothing: what it gave is told from what was reflected of it.
+- *A mean over an 8x8 tile*, joined bilinearly between tiles: one reservoir
+  names one lamp of many, and says its change for all of them.
+- *What it does not know*: light that reaches a place it did not reach last
+  frame is in no reservoir there, and a shadow that moves is not a lamp's change.
+  Both come in at the history's pace, as before.
+- *Why not RTXDI's gradients*, which this resembles (the change of each kept
+  sample, filtered over neighbours): they become a confidence, which can only
+  shorten the history. Tried here so, 4.0 frames of lag against 4.25.
+
+`the_change_of_the_light_is_told` (a room's light grown, dimmed, moved and put
+out: told +365 of +358, -824 of -804, +33 of +42, -1397 of -1380, exactly 0
+while it stays); `light_whose_change_is_said_is_shown_at_once`. The city at
+480x270 without TSR, against the path tracer: 0.5 frames of lag (4.25 before);
+mean relative error 0.162 with camera and lamps moving (0.202), 0.126 with the
+lamps alone (0.164), the camera alone and nothing moving as before (0.131,
+0.068).
+
+**A surface's layers are evaluated apart in the reuse stages.** The sheen and
+clear coat, written into every evaluation, took "Direct: temporal" from 0.35 to
+0.90 ms and "Direct: combine" from 0.29 to 0.32 (`lights_many_1k`, 1440p, a
+laptop's RTX card) in scenes where no surface has either: a shader holds the
+registers of all its branches. `bsdf_prepare_base`, `bsdf_eval_base` and
+`bsdf_layers_lobe` let a stage of many lights evaluate the base first, and the
+layers after it where a surface has any.
 
 **TSR follows light that drifts.** With the camera still and the lamps moving,
 a lamp's light stayed on the walls it had left, in patches. TSR's fine change
