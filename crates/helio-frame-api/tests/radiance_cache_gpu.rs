@@ -660,7 +660,7 @@ fn a_crown_s_leaves_share_six_cells() {
     let cache = gpu.cache(&frame);
     let leaves = queries(1001.0);
     gpu.run(&cache, 1, &leaves, 63);
-    let (slots, mut entries) = occupied(gpu, &cache, frame.slots());
+    let (slots, mut entries) = occupied(&gpu, &cache, frame.slots());
     let mut sides: Vec<u32> = slots.iter().map(|&s| entries[s].key.side()).collect();
     sides.sort_unstable();
     assert_eq!(sides, (8..14).collect::<Vec<_>>());
@@ -683,12 +683,12 @@ fn a_crown_s_leaves_share_six_cells() {
     }
     // Sides 1 to 6 alike: 3.5, within 4 standard errors (1.708 / sqrt(4000)).
     assert!((mean - 3.5).abs() < 0.11, "{mean}");
-    let (now, _) = occupied(gpu, &cache, frame.slots());
+    let (now, _) = occupied(&gpu, &cache, frame.slots());
     assert_eq!(now.len(), 6, "reads that mark claim no more");
 
     let cache = gpu.cache(&frame);
     gpu.run(&cache, 1, &queries(1.0), 63);
-    let (surfaces, _) = occupied(gpu, &cache, frame.slots());
+    let (surfaces, _) = occupied(&gpu, &cache, frame.slots());
     println!("as surfaces: {} cells before any descent", surfaces.len());
     assert!(surfaces.len() > 6);
 }
@@ -720,12 +720,12 @@ fn a_share_of_the_claims_is_turned_away() {
     gpu.queue
         .write_buffer(&cache.slots, header + 4, bytemuck::bytes_of(&share));
     gpu.run(&cache, 1, &hits, 32);
-    let first = occupied(gpu, &cache, slots).0.len();
+    let first = occupied(&gpu, &cache, slots).0.len();
     // 2048 / 10, 4 standard deviations of 13.6.
     assert!(first.abs_diff(205) < 55, "{first} let in");
     gpu.run(&cache, 1, &hits, 32);
     assert_eq!(
-        occupied(gpu, &cache, slots).0.len(),
+        occupied(&gpu, &cache, slots).0.len(),
         first,
         "one draw a frame"
     );
@@ -733,7 +733,7 @@ fn a_share_of_the_claims_is_turned_away() {
     gpu.queue
         .write_buffer(&cache.frame, 0, bytemuck::bytes_of(&next));
     gpu.run(&cache, 1, &hits, 32);
-    let both = occupied(gpu, &cache, slots).0;
+    let both = occupied(&gpu, &cache, slots).0;
     assert!(
         both.len() > first + 100,
         "{} after the next frame",
