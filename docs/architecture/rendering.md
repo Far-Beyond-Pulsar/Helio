@@ -7056,7 +7056,7 @@ rays.
   gathers every sampler's records into one leaf array and builds the top
   level on the GPU (Morton codes of the records' centroids with an
   orientation term, a radix sort, Karras's LBVH emission, a bottom-up pass
-  for bounds, cones and power) **only when the record set changes**, refits
+  for bounds, cones and power) **only when a record has no place in it**, refits
   the ancestors of changed records otherwise, and shifts every node on a
   frame-origin move (O(nodes), on the move only). It is a member while any
   batch can be (the light grid's rule today).
@@ -7586,7 +7586,7 @@ dimension.
 | | scales with | not with |
 |---|---|---|
 | Records | lights and emitting instances that changed | lights that did not |
-| Tree build | records, on a set change; refit with changed records; one pass on an origin move | frames, world size |
+| Tree build | records, when a light has no place in it; refit with changed records; one pass on an origin move | frames, world size |
 | Bottom trees (emitters) | emissive triangles of a (mesh, material), when baked | instances, frames |
 | A choice | O(log N) nodes | the light count past that, distance, the world |
 | Direct pass, local lights and emitters | traced pixels times candidates, plus 2-3 occlusion rays a traced pixel | lights, emitters, the scene |
@@ -8994,11 +8994,17 @@ the tree under the batches' joined member gate):
   level by level from the deepest (a node's depth is at most 95: the common
   prefix of 64 key bits and 31 position bits grows each level). No
   workgroup reads a bound another is writing. Null slots stay in the tree
-  (sorted after the live ones), so a light appearing in one is a refit.
+  (sorted after the placed ones), so a light appearing in one is a refit. A
+  light that goes out stays where it was, dark: its record keeps its last
+  box at power 0 and sorts by it in later builds.
 - *When*: a change of slots or of a sampler's buffer builds that frame; a
-  light appearing, leaving or turning between local and directional is
-  refitted at once and counted (`set_changes`), and the CPU reads the
-  counters back without waiting and builds a few frames later. A moved
+  light appearing in a slot that holds no place for it, or turning between
+  local and directional, is refitted at once and counted (`set_changes`),
+  and the CPU reads the counters back without waiting and builds a few
+  frames later. A light going out, or coming back within its own range of
+  where it went out, is a refit only, so blinking lamps never build (before,
+  each blink did: the samplers reported every light that appeared or left as
+  a change of the set, and the tree has the place, so the tree judges). A moved
   light refits its ancestors (marked on the way up, each once, then one
   dispatch a level, the level count read back from the last build). An
   origin move shifts every node and record; the lights compare their new

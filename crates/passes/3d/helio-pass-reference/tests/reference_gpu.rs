@@ -183,7 +183,6 @@ fn publish() {
     records[0] = LightRecord(p, max(scene.point.w, 0.0), p, scene.range.x, scene_pack_unit(vec3<f32>(0.0, -1.0, 0.0)), light_record_cones(-1.0, 0.0), light_id(info.x, 0u), light_record_info(LIGHT_RECORD_DELTA, 0u));
     records[1] = LightRecord(vec3<f32>(0.0), max(scene.sun.w, 0.0), vec3<f32>(0.0), LIGHT_RECORD_FAR, scene_pack_unit(scene.sun.xyz), light_record_cones(1.0, 0.0), light_id(info.x, 1u), light_record_info(LIGHT_RECORD_DELTA | LIGHT_RECORD_INFINITE, 0u));
     changes[0] = 2u;
-    changes[1] = 1u;
     changes[4] = 0u;
     changes[5] = 1u;
 }
