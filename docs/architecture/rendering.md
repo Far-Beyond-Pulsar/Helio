@@ -2659,10 +2659,10 @@ depth and normal) runs once a pixel.
    stops (no hit-distance radius here: below); their sum is how much this
    frame says about the pixel. Its history is the bilinear read where
    `PIXELS` says it was, from the taps that held the surface, renormalised.
-   The history's length times the producer's confidence times the
-   footprint's valid share, plus this frame's weight, capped at
-   `max_history`, sets the blend (weight over length). *(The footprint's
-   share no longer scales the length since "A young pixel leans on a
+   The frames of the history the producer's confidence leaves worth keeping
+   (`denoise_history_kept`, "Light that moves is followed"), plus this
+   frame's weight, capped at `max_history`, set the blend (weight over
+   length). *(The footprint's share no longer scales the length since "A young pixel leans on a
    prior": under the camera's jitter it cut a canopy's histories to a
    frame or two.)*
 2. **Records** (`Denoise: records`, a block, for blocks of 4 and 16): the
@@ -11809,6 +11809,34 @@ much with TSR on and not without it, which is how the regression pictures
   mean from the rays' own light to 0.24 and move as much as before (0.075 of
   the mean a frame), and the indirect diffuse moves less, 0.0115 against
   0.0170: a resampled history is stirred as well as blurred.
+
+**Light that moves is followed.** A confidence c multiplied a history's
+length, as NRD's input scales its accumulated frames. Light that changes by a
+share r = 1 - c every frame then settles at a history of 1 / r frames, and a
+running mean that long over light changing that fast is behind by about half of
+it, whatever r is: a passing lamp's pool of light trailed it, and since a pixel
+of a 4x4 block meets a sample of its own at its own turn, the trail had the
+blocks' stripes. Every regression picture stood still, so none showed it.
+
+- *What to keep is a trade*, and it has a least sum. Over N frames the lag is
+  r (N - 1) and the noise sigma^2 / (2N - 1); lag squared plus noise is least
+  at N - 1 = cbrt((sigma / 2r)^2) - 1/3 (`denoise_history_kept`, both
+  denoisers). Slow changes keep long histories, fast ones a frame or two, and
+  c = 1 keeps all: a still scene is the same picture as before.
+- *sigma is half the mean* (`DENOISE_SAMPLE_NOISE`), what the denoiser's tests
+  feed it. A smaller one shortens more; at a quarter the moving city below
+  reads 0.074 against 0.082, and the noise shows as speckle.
+- *A-SVGF and NRD* blend by the change alone (alpha = change), the form
+  replaced here; NRD adds history clamping for fast lights, which moves the
+  mean toward whatever the neighbourhood's spread allows.
+
+`light_that_keeps_changing_is_followed`: light growing 2, 8 and 25% a frame is
+shown at 0.909, 0.876 and 0.858 of itself (the derivation says 0.909, 0.876,
+0.858), against 0.62, 0.52 and 0.56 with the length scaled alone. The lights'
+`lights_moving` case is the picture of it (a camera flying up a street of
+10,000 lamps, a quarter of them driving, TSR on); on a software rasteriser at
+480x270 its distance from the path tracer went from 0.187 of the light to 0.090
+(TSR: 0.198 to 0.098), 0.039 with everything held still, before and after.
 
 `a_still_view_s_jitter_does_not_blur_its_history`: an edge on a wall under the
 engine's jitter, 2.41 pixels wide with the history read at the jittered

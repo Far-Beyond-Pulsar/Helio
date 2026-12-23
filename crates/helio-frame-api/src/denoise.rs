@@ -283,8 +283,10 @@ pub struct Signal {
     /// The producer writes a confidence (input 1's w) that the signal's
     /// history still describes the light: 1 where nothing it knows of
     /// changed, toward 0 where a revalidated sample or a cache entry it
-    /// read changed. Without one the denoiser keeps history by geometry
-    /// alone.
+    /// read changed. One less it is the share of the light that changed
+    /// this frame, which says how much history is worth keeping
+    /// (`denoise_history_kept`). Without one the denoiser keeps history by
+    /// geometry alone.
     pub confidence: bool,
     /// An irradiance signal's next history is the filter's result, not the
     /// pixel's own samples: the filter's work accumulates over frames, so

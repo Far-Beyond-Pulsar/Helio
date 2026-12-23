@@ -535,6 +535,67 @@ fn confidence_zero_restarts_a_pixel() {
     }
 }
 
+/// Light that grows by a constant share a frame, said by a confidence of
+/// exactly that share: the history keeps the L frames where the lag and the
+/// noise of a sample of half its mean are least together
+/// (`denoise_history_kept`: `L = cbrt((sigma / 2r)^2) - 1/3`), so what the
+/// pixel shows stays the running mean's fixed share of the light,
+/// `q = alpha / (1 - (1 - alpha) / g)` for a growth `g` a frame and
+/// `alpha = 1 / (L + 1)`. A length that only scales with the confidence
+/// settles at `1 / r` frames and shows about half of it at every rate, which
+/// the test shows is far off.
+#[test]
+fn light_that_keeps_changing_is_followed() {
+    let Some(gpu) = support::gpu() else { return };
+    let signal = Signal::irradiance("test_follow", TraceBlock::One).with_confidence();
+    // Dim enough that the fastest growth stays in a half float to the end.
+    const START: f64 = 0.005;
+    for growth in [1.02f64, 1.08, 1.25] {
+        let mut f = fixture(gpu, signal);
+        let p = Producer::new(gpu, signal, 0.0);
+        let (scene, view) = (wall_scene(), front_view());
+        converge(&mut f, |f| {
+            frame(
+                f,
+                &p,
+                &scene,
+                &view,
+                DVec3::ZERO,
+                |_| Field::flat(START),
+                1.0,
+            )
+        });
+        let change = 1.0 - 1.0 / growth;
+        // Past the longest history twice over: the length has settled.
+        let mut light = START;
+        for _ in 0..2 * MAX_HISTORY as u32 {
+            light *= growth;
+            let field = Field::flat(light);
+            let confidence = 1.0 - change;
+            frame(
+                &mut f,
+                &p,
+                &scene,
+                &view,
+                DVec3::ZERO,
+                |_| field,
+                confidence as f32,
+            );
+        }
+        let shown: Vec<f64> = denoised(&f).iter().flatten().map(|y| y / light).collect();
+        let shown = shown.iter().sum::<f64>() / shown.len() as f64;
+        let of = |kept: f64| {
+            let alpha = 1.0 / (kept + 1.0);
+            alpha / (1.0 - (1.0 - alpha) / growth)
+        };
+        let expected = of((0.25 / change).powi(2).cbrt() - 1.0 / 3.0);
+        let scaled = of((1.0 / change - 1.0).min(f64::from(MAX_HISTORY) - 1.0));
+        println!("{growth} a frame: {shown:.4} of the light shown, {expected:.4} expected; {scaled:.4} by scaling alone");
+        assert!((shown - expected).abs() < 0.01);
+        assert!(expected - scaled > 0.1);
+    }
+}
+
 /// A producer that pauses for a frame leaves a history the frame's guides no
 /// longer lead to: the signal starts over with what it brings, and holds
 /// nothing of the light before the pause.

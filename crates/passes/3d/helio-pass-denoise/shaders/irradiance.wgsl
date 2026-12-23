@@ -15,8 +15,8 @@
 //    distance times the surface and occluder stops) folded into the pixel's history,
 //    read where the frame's history says the pixel was (the bilinear taps
 //    that held the same surface, renormalised, with the samples they hold).
-//    The history's length falls by the producer's confidence, and is
-//    capped.
+//    The history's length falls to what the producer's confidence leaves
+//    worth keeping (`denoise_history_kept`), and is capped.
 // 2. `records` (a block, for blocks of 4 and 16): the block's record, the
 //    temporal result at its representative pixel (its centre). A signal
 //    traced at every pixel has its pixels as records.
@@ -499,7 +499,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if weight > 0.0 {
         fresh = state_scaled(fresh, 1.0 / weight);
-        length *= confidence / weight;
+        length = denoise_history_kept(length, confidence / weight);
         if !DENOISE_VISIBILITY && length >= DENOISE_SETTLED_SAMPLES {
             let y = luma_at(fresh.a.x, fresh.b, g.n);
             let own = luma_at(history.a.x, history.b, g.n);

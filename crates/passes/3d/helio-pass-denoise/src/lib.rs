@@ -23,10 +23,12 @@
 //!    says where the history is read, not how many samples it rests on: a
 //!    pixel under sub-pixel detail the camera's jitter moves, a canopy's
 //!    leaves, keeps part of its taps every frame, and a length scaled by
-//!    that part each frame never grew past one or two). The length is
-//!    multiplied by the producer's confidence, then grows by this frame's
-//!    weight up to [`DenoiseSettings::max_history`]; the running mean
-//!    blends by weight over length.
+//!    that part each frame never grew past one or two). The length
+//!    falls to the frames the producer's confidence leaves worth keeping
+//!    (`denoise_history_kept`: the least sum of what changing light lags and
+//!    what a shorter history leaves of the noise), then grows by this
+//!    frame's weight up to [`DenoiseSettings::max_history`]; the running
+//!    mean blends by weight over length.
 //! 2. **Records** (a block; blocks of 4 and 16): the temporal result at the
 //!    block's representative pixel (its centre). Traced at every pixel, the
 //!    pixels are the records.

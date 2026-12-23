@@ -393,7 +393,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     let had = previous.weight > 0.0;
     var length_before = select(0.0, previous.value.w, had);
     if fresh && weights > 0.0 {
-        length_before *= confidence / weights;
+        length_before = denoise_history_kept(length_before, confidence / weights);
     }
     let moving = smoothstep(MOVING_FROM, MOVING_FULL, previous.travelled);
     if had && fresh && count >= 3u && moving > 0.0 {
