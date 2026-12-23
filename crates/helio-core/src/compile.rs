@@ -474,7 +474,10 @@ mod variants_tests {
         // 11 variants a frame, each asked for twice: 22000 asks from one edit
         // to the next, so an edit is unused five edits later.
         let kept = edit(&device, 10, 200, 1000);
-        assert!(kept <= KEPT_VARIANTS, "{kept} variants kept after 200 edits");
+        assert!(
+            kept <= KEPT_VARIANTS,
+            "{kept} variants kept after 200 edits"
+        );
     }
 
     #[test]
