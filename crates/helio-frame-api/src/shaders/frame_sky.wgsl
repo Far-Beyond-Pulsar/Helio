@@ -52,7 +52,8 @@ struct SkyFrame {
     // metadata (radius, brightness, texture kind, enabled).
     directional_lights: array<vec4<f32>, 96>,
     // x: directional count, y: resolved sky sun's light-list row + 1 (0 = none),
-    // z..w: unused.
+    // z: non-zero, a ray that misses towards the planet's ground returns black
+    // (`sky_radiance_eval`), w: unused.
     directional_light_count: vec4<u32>,
 }
 
