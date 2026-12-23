@@ -1231,12 +1231,21 @@ fn the_stages_cost_at_1080p() {
 }
 
 fn vis_fixture(gpu: &'static support::Gpu, signal: Signal) -> Fixture {
+    vis_fixture_of(gpu, signal, SIZE, helio_pass_denoise::denoiser())
+}
+
+fn vis_fixture_of(
+    gpu: &'static support::Gpu,
+    signal: Signal,
+    size: [u32; 2],
+    denoiser: denoise::Denoiser,
+) -> Fixture {
     Fixture::new(
         gpu,
-        SIZE,
+        size,
         |env| {
             history::offer(env, helio_pass_history::publisher());
-            denoise::offer(env, helio_pass_denoise::denoiser());
+            denoise::offer(env, denoiser);
             env.insert_setting(DenoiseSettings {
                 max_history: MAX_HISTORY,
             });
@@ -1368,6 +1377,71 @@ fn visibility_no_pixel_holds_reads_as_unoccluded() {
             assert_eq!(visibility(*px), [1.0; 3]);
         }
     }
+}
+
+/// The tiles the filter does not run in show what it would have made of them
+/// (`denoiser_without_tiles`): one noisy band between a shadow and full light,
+/// pixels without a sample strewn over all three, the image's size no whole
+/// number of tiles.
+#[test]
+fn visibility_tiles_change_nothing_the_filter_shows() {
+    const SIZE: [u32; 2] = [444, 204];
+    // The band is wide enough that its two sides' tiles are far from one
+    // another, and leaves tiles on both sides out of its reach.
+    const BAND: std::ops::Range<u32> = 180..240;
+    let Some(gpu) = support::gpu() else { return };
+    let (scene, view) = (wall_scene(), front_view());
+    let signal = Signal::visibility("test_vis_tiles", TraceBlock::One, 0.05);
+    // Two shadow casters a pixel apart: the filter averages their nearness, a
+    // pixel it leaves alone keeps its own.
+    let blocker = |x: u32, y: u32| if (x + y) % 2 == 0 { 4.0 } else { 16.0 };
+    let run = |denoiser| {
+        let mut f = vis_fixture_of(gpu, signal, SIZE, denoiser);
+        let (tex0, view0) = make_half_tex(gpu, SIZE, signal.inputs[0]);
+        for _ in 0..12 {
+            f.draw(&scene, &view, DVec3::ZERO);
+            let data: Vec<[f32; 4]> = (0..SIZE[0] * SIZE[1])
+                .map(|i| {
+                    let (x, y) = (i % SIZE[0], i / SIZE[0]);
+                    let lit = if BAND.contains(&x) {
+                        random(i, f.frame as u32) < 0.5
+                    } else {
+                        x >= BAND.end
+                    };
+                    if random(i, 77) < 0.1 {
+                        NO_VISIBILITY
+                    } else if lit {
+                        grey(1.0, denoise::VISIBILITY_MISS)
+                    } else {
+                        grey(0.0, blocker(x, y))
+                    }
+                })
+                .collect();
+            support::write_half(gpu, &tex0, &data);
+            f.run(&[(signal.inputs[0], &view0)]);
+        }
+        let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
+        (support::read(gpu, &out[0]), lengths(&f), hits(&f))
+    };
+    let (with, with_lengths, hit) = run(helio_pass_denoise::denoiser());
+    let (without, without_lengths, _) = run(helio_pass_denoise::denoiser_without_tiles());
+    assert_eq!(with_lengths, without_lengths, "the history changed");
+    let mut left_alone = 0;
+    for (i, (a, b)) in with.iter().zip(&without).enumerate() {
+        let (x, y) = (i as u32 % SIZE[0], i as u32 / SIZE[0]);
+        assert_eq!(a[3] < 0.0, b[3] < 0.0, "a sample at {x}, {y}: {a:?}, {b:?}");
+        for (a, b) in visibility(*a).into_iter().zip(visibility(*b)) {
+            assert!((a - b).abs() <= 2.0 / 1024.0, "at {x}, {y}: {a} for {b}");
+        }
+        let own = 1.0 / blocker(x, y);
+        if hit[i] && x < BAND.start && (a[3] - own).abs() < 1e-3 && (b[3] - own).abs() > 1e-2 {
+            left_alone += 1;
+        }
+    }
+    // Most of the shadow is out of the band's reach (five tiles and a part).
+    let shadow = ((BAND.start - 48) * SIZE[1]) as usize;
+    println!("{left_alone} of {shadow} pixels in the dark tiles kept their own");
+    assert!(left_alone > shadow / 2, "{left_alone} of {shadow}");
 }
 
 /// `SignalKind::Visibility` widens its spatial blur with blocker distance
