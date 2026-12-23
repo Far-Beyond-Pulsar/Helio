@@ -754,3 +754,98 @@ fn directional_albedo_includes_specular_fresnel_on_black_dielectrics() {
         assert!(err.abs() < 1e-6, "channel {c} mismatch: {err}");
     }
 }
+
+const BODY_KERNEL: &str = r#"//!use frame_hash
+//!use frame_surface
+//!use frame_bsdf
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+
+fn h(x: u32) -> f32 {
+    return frame_unit(frame_hash(x));
+}
+
+// A direction of the whole sphere.
+fn anywhere(r: u32) -> vec3<f32> {
+    let z = 2.0 * h(r) - 1.0;
+    let phi = h(r + 1u) * 6.2831853;
+    return vec3<f32>(sqrt(max(1.0 - z * z, 0.0)) * vec2<f32>(cos(phi), sin(phi)), z);
+}
+
+// A plain surface, a leaf, a subsurface one, a crown, a leaf black to light
+// from the front, an anisotropic one, a black one.
+fn surface(config: u32) -> SurfaceData {
+    var s = surface_data(vec3<f32>(0.6, 0.3, 0.1), vec3<f32>(0.0, 0.0, 1.0), 0.45, 0.0, vec3<f32>(0.0));
+    s.subsurface_color = vec3<f32>(0.2, 0.5, 0.0);
+    switch config {
+        case 0u: { s.flags = 0u; }
+        case 1u: { s.flags = SURFACE_FLAG_TWO_SIDED; }
+        case 2u: { s.flags = SURFACE_FLAG_SUBSURFACE; }
+        case 3u: {
+            s.flags = SURFACE_FLAG_TWO_SIDED | SURFACE_FLAG_BROAD_TRANSMISSION | SURFACE_FLAG_CROWN_SHEEN;
+            s.subsurface_radius = 0.6;
+        }
+        case 4u: { s.flags = SURFACE_FLAG_TWO_SIDED; s.albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+        case 5u: {
+            s.flags = SURFACE_FLAG_ANISOTROPIC;
+            s.roughness_aniso_x = 0.09;
+            s.roughness_aniso_y = 0.4;
+        }
+        default: { s.flags = 0u; s.albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    }
+    return s;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    for (var config = 0u; config < 7u; config++) {
+        var worst = 0.0;
+        var least = 1e9;
+        for (var k = 0u; k < 16u; k++) {
+            let r = ((id.x * 16u + k) * 8u + config) * 4u;
+            var wo = anywhere(r);
+            wo.z = max(abs(wo.z), 0.02);
+            let wi = anywhere(r + 2u);
+            let p = bsdf_prepare(surface(config), normalize(wo));
+            let whole = bsdf_eval_prepared(p, wi);
+            let lobe = bsdf_eval_specular(p, wi);
+            let light = bsdf_body_light(p, wi);
+            let off = abs(bsdf_body_reflectance(p) * light / BSDF_PI + lobe - whole);
+            let error = off / max(whole, vec3<f32>(1e-3));
+            worst = max(worst, max(error.r, max(error.g, error.b)));
+            if wi.z > 0.1 { least = min(least, min(light.r, min(light.g, light.b))); }
+        }
+        out[(id.x * 7u + config) * 2u] = worst;
+        out[(id.x * 7u + config) * 2u + 1u] = least;
+    }
+}
+"#;
+
+/// The rest of the BSDF past its specular lobe is a reflectance times a light
+/// (`bsdf_body_reflectance`, `bsdf_body_light`), from the front and from
+/// behind; a black surface still says what light reaches it, so a filter does
+/// not read it as shade.
+#[test]
+fn the_body_and_its_light_are_the_bsdf_less_its_specular_lobe() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU: skipped");
+        return;
+    };
+    let values = dispatch(&device, &queue, BODY_KERNEL, u64::from(THREADS) * 14);
+    for config in 0..7 {
+        let at = || {
+            values
+                .chunks(14)
+                .map(move |t| (t[2 * config], t[2 * config + 1]))
+        };
+        let worst = at().map(|t| t.0).fold(0.0, f32::max);
+        // Rounding of the sum and of the division.
+        assert!(worst < 2e-5, "configuration {config}: off by {worst}");
+        if config != 4 {
+            let least = at().map(|t| t.1).fold(f32::MAX, f32::min);
+            assert!(
+                least > 0.0,
+                "configuration {config}: lit from the front by {least}"
+            );
+        }
+    }
+}

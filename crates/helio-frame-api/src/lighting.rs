@@ -377,55 +377,47 @@ pub mod indirect_occlusion {
     }
 }
 
-/// Traced indirect specular roughness threshold offered by a reflection
-/// publisher (e.g. GI traced reflections) when enabled in the graph being
-/// built. Surfaces smoother than this roughness have their met-emitter
-/// specular traced by the specular layer (`share = 1 - smoothstep(limit *
-/// BLEND_FROM, limit, roughness)`), so direct lighting scales met-emitter
-/// specular by `1 - share` to avoid double-counting emitted light.
+/// The indirect-specular layer that traces what the smoothest surfaces
+/// reflect (e.g. GI's traced reflections), as the graph's other passes need to
+/// know it: surfaces smoother than its roughness have the lights their
+/// specular rays meet in that layer (`share = 1 - smoothstep(limit *
+/// BLEND_FROM, limit, roughness)`), so direct light scales the specular light
+/// of such a light by `1 - share`.
 pub mod traced_specular {
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
 
-    use helio_feature_api::{BuildEnv, FeatureRegistrar};
+    use helio_feature_api::BuildEnv;
 
     /// Share of the traced roughness limit where probes/direct lighting start
     /// taking over (mirrors `REFLECT_BLEND_FROM` in `gi_reflect.wgsl`).
     pub const BLEND_FROM: f32 = 0.75;
 
-    /// What a traced-specular publisher offers to the graph being built: the
-    /// maximum roughness whose specular lobe it traces, or `None` when off.
-    pub type TracedSpecularOffer = Arc<dyn Fn(&mut BuildEnv<'_>) -> Option<f32> + Send + Sync>;
+    /// The widest roughness this graph's traced layer traces. Its publisher
+    /// states it once the layer is built, never before (another publisher may
+    /// have taken the last layer), so a reader keeps this and reads it while
+    /// the frame runs.
+    #[derive(Clone, Debug, Default)]
+    pub struct TracedSpecular(Arc<OnceLock<f32>>);
 
-    #[derive(Default)]
-    struct Offers(Vec<TracedSpecularOffer>);
+    impl TracedSpecular {
+        /// The graph has a layer tracing up to `roughness`.
+        pub fn set(&self, roughness: f32) {
+            let _ = self.0.set(roughness);
+        }
 
-    /// A feature that publishes a traced indirect-specular layer registers its
-    /// roughness cutoff through this trait.
-    pub trait OfferTracedSpecular {
-        /// Offers `offer` to every graph built with this feature.
-        fn traced_specular(&mut self, offer: TracedSpecularOffer);
-    }
-
-    impl OfferTracedSpecular for FeatureRegistrar<'_> {
-        fn traced_specular(&mut self, offer: TracedSpecularOffer) {
-            self.prepare(Arc::new(move |env| self::offer(env, offer.clone())));
+        /// The roughness, or 0 where no layer is traced.
+        pub fn roughness(&self) -> f32 {
+            self.0
+                .get()
+                .copied()
+                .filter(|r| r.is_finite())
+                .map_or(0.0, |r| r.max(0.0))
         }
     }
 
-    /// Offers `offer` to the graph being built.
-    pub fn offer(env: &mut BuildEnv<'_>, offer: TracedSpecularOffer) {
-        env.shared(Offers::default).0.push(offer);
-    }
-
-    /// The widest traced-specular roughness offered in this graph, or `0.0`
-    /// when no traced-specular layer is active.
-    pub fn roughness(env: &mut BuildEnv<'_>) -> f32 {
-        let offers = env.shared(Offers::default).0.clone();
-        offers
-            .iter()
-            .filter_map(|offer| offer(env))
-            .filter(|r| r.is_finite() && *r > 0.0)
-            .fold(0.0f32, f32::max)
+    /// This graph's [`TracedSpecular`].
+    pub fn of(env: &mut BuildEnv<'_>) -> TracedSpecular {
+        env.shared(TracedSpecular::default).clone()
     }
 }
 
@@ -455,9 +447,9 @@ struct ClaimedLayers(usize);
 /// `None` when every layer is taken.
 pub fn claim_specular_layer(env: &mut BuildEnv<'_>) -> Option<&'static str> {
     let claimed = env.shared(|| ClaimedLayers(0));
-    let layer = INDIRECT_SPECULAR_LAYERS.get(claimed.0).copied();
+    let layer = INDIRECT_SPECULAR_LAYERS.get(claimed.0).copied()?;
     claimed.0 += 1;
-    layer
+    Some(layer)
 }
 
 /// The latest indirect-specular layer claimed so far (what a composite built

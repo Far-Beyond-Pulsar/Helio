@@ -19,12 +19,14 @@
 // 2. `records` (a block, for blocks of 4 and 16): the block's record, the
 //    temporal result at its representative pixel (its centre). A signal
 //    traced at every pixel has its pixels as records.
-// 3. `spatial`, twice (a block): an a-trous filter of the linear B-spline's
-//    3x3 over the records, at steps of s and 2s blocks, s set by the record's
-//    history length (4 / sqrt(length): wide where history is short, one
-//    block once it holds 16 frames), stopped by geometry alone (distance
-//    against the irradiance's own scale, the footprint's pooled hit
-//    distance; normal; plane; the frame's depth between the two).
+// 3. `spatial`, twice (a block): the linear B-spline's 3x3 over the records.
+//    A record of a short history first takes a disc instead, as wide as it
+//    takes to stand on a settled estimate's samples (4 / sqrt(length)
+//    blocks), its taps turned from block to block so that the 3x3 after it
+//    joins four of them: a disoccluded surface is filled in at once, without
+//    the gaps a sparse 3x3 leaves. Both are stopped by geometry alone
+//    (distance against the irradiance's own scale, the footprint's pooled
+//    hit distance; normal; plane; the frame's depth between the two).
 // 4. `reconstruct` (a pixel): the filtered records of the pixel's nearest
 //    2x2 blocks (tent times geometry, at the pixel's own normal), combined
 //    with the pixel's own temporal result by the samples each rests on. Its
@@ -37,7 +39,10 @@
 //    (`denoise_irradiance_samples`), what a reader leans its own prior on
 //    where that is short of DENOISE_SETTLED_SAMPLES.
 //
-// The mean is kept: no weight that decides how much a sample counts depends
+// One sample past every scale of the light its settled history holds is held
+// to `DENOISE_OUTLIER` times it, in `temporal`, before it is spread or kept:
+// the only place the light a sample carries decides anything. Else the mean
+// is kept: no weight that decides how much a sample counts depends
 // on the light it carries (only on geometry, a hit distance pooled over
 // the footprint, and sample counts), so every stage is a normalised linear
 // filter whose expectation is its input's; chroma is averaged weighted by luminance (a ratio's mean
@@ -54,7 +59,7 @@
 //                                                result's is the next
 //                                                frame's history's
 //   N Rg32Float (length, samples)                 records only: the history
-//                                                length that sets the step,
+//                                                length that sets the disc,
 //                                                and how many samples' worth
 //                                                the filtered record holds
 
@@ -134,18 +139,20 @@ override DENOISE_VISIBILITY: bool = false;
 // distance (Ward 1988: the error of using it at distance d is d / R), never
 // below the diagonal of the pixel that holds it.
 const RADIUS_MIN_PIXELS: f32 = 1.41421356;
-// Visibility spatial filter constants: rotated Vogel spiral disc on iteration 0
-// avoids sparse `±6 px` gaps while keeping contact shadows sharp and distant
-// penumbrae smooth.
-const VIS_TAU: f32 = 6.2831853;
-const VIS_GOLDEN_ANGLE: f32 = 2.39996323;
-const VIS_VOGEL_TAPS: u32 = 12u;
+// The spatial stage's disc on iteration 0 (a penumbra's, or a short history's
+// fill): a Vogel spiral, its centre besides.
+const DISC_TAU: f32 = 6.2831853;
+const DISC_GOLDEN_ANGLE: f32 = 2.39996323;
+const DISC_TAPS: i32 = 12;
 const VIS_MAX_RADIUS_PX: f32 = 24.0;
-// The spatial stage's step: a record's estimate rests on `length` frames;
-// the filter's footprint of (2 step + 1)^2 records adds about step^2 of
-// them, so a step of sqrt(DENOISE_SETTLED_SAMPLES / length) keeps a settled
-// estimate's worth behind every estimate where the geometry lets it (one
-// block from 16 frames on, four at one).
+
+// The blocks around a record of `length` frames whose records stand, with
+// it, on a settled estimate's samples: a disc of radius r holds about r^2 of
+// them behind its weights and the geometry's.
+fn young_reach(length: f32) -> f32 {
+    return sqrt(DENOISE_SETTLED_SAMPLES / max(length, 1.0));
+}
+
 // Chroma ratios of real colours: Co / Y and Cg / Y stay within +-2 (pure
 // red: Co / Y = 2).
 const CHROMA_LIMIT: f32 = 2.0;
@@ -309,6 +316,24 @@ fn store_temp(p: vec2<i32>, s: State, length: f32, n: vec3<f32>) {
     textureStore(temp_m_out, p, vec4<f32>(length, 0.0, 0.0, 0.0));
 }
 
+// The mean luminance the histories of the 5x5 blocks around pixel `p` hold (a
+// block apart: the pixels of one share its samples).
+fn held_around(p: vec2<u32>, n: vec3<f32>) -> f32 {
+    let was = vec2<i32>(floor(history_pixel(textureLoad(history_pixels, vec2<i32>(p), 0), p).previous));
+    var sum = 0.0;
+    var count = 0.0;
+    for (var j = 0; j < 25; j++) {
+        let q = was + vec2<i32>(j % 5 - 2, j / 5 - 2) * i32(params.side);
+        if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.size)) || textureLoad(hist_m_in, q, 0).x <= 0.0 {
+            continue;
+        }
+        let h = load_history(q, n);
+        sum += luma_at(h.a.x, h.b, n);
+        count += 1.0;
+    }
+    return sum / max(count, 1.0);
+}
+
 @compute @workgroup_size(8, 8)
 fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = vec2<i32>(id.xy);
@@ -451,11 +476,16 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             let v_mean = v_sum / v_count;
             let v_var = max(v_sq / v_count - v_mean * v_mean, 0.0);
             let v_sigma = sqrt(v_var);
-            let v_pad = max(2.0 * v_sigma, 0.05);
+            // Blocks that all agree still leave the share they were drawn
+            // from uncertain: n of them seen lit are compatible with 1 - 3 / n
+            // (95%, the rule of three).
+            let v_pad = max(2.0 * v_sigma, 3.0 / v_count);
             let hist_r = saturate(history.a.x / max(history.a.y, 1e-6));
             let dist = abs(hist_r - v_mean);
             if dist > v_pad {
-                let decay = smoothstep(v_pad, 2.0 * v_pad, dist);
+                // A share that went from one end to the other is a change
+                // however few blocks tell it.
+                let decay = smoothstep(v_pad, min(2.0 * v_pad, 1.0), dist);
                 let clamped_r = clamp(hist_r, v_mean - v_pad, v_mean + v_pad);
                 history.a.x = clamped_r * history.a.y;
                 length *= (1.0 - decay);
@@ -465,6 +495,15 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     if weight > 0.0 {
         fresh = state_scaled(fresh, 1.0 / weight);
         length *= confidence / weight;
+        if !DENOISE_VISIBILITY && length >= DENOISE_SETTLED_SAMPLES {
+            let y = luma_at(fresh.a.x, fresh.b, g.n);
+            let own = luma_at(history.a.x, history.b, g.n);
+            var share = denoise_outlier_share(y, own);
+            if share < 1.0 {
+                share = denoise_outlier_share(y, max(own, held_around(id.xy, g.n)));
+            }
+            fresh = State(vec4<f32>(fresh.a.xyz * share, fresh.a.w), fresh.b * share);
+        }
     }
     let total = min(length + weight, params.max_history);
     if total <= 0.0 {
@@ -512,25 +551,19 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(out_n, b, vec4<f32>(length, 0.0, 0.0, 0.0));
         return;
     }
-    // Dense-first a-trous with UE5 MegaLights 4-frame disocclusion boost:
-    // young pixels (length < 4) step by 1 then 2 blocks (contiguous footprint,
-    // no sparse ±16..32 px dotted rosette holes); settled pixels (>= 4) step by 1.
-    let s = select(1.0, 2.0, length < 4.0 && iteration.x > 0u);
-    let step = select(i32(s), 1, DENOISE_VISIBILITY);
-    // Visibility iteration 0 pools blocker `1/d` wider so pixels just outside a
-    // far blocker edge still pick up its penumbra radius (without `step = 6`
-    // ringing); iteration 1 runs a dense 3x3 step-1 polish pass.
-    let pool_step = select(step, max(1, 8 / i32(params.side)), DENOISE_VISIBILITY && iteration.x == 0u);
+    // Whether this record is young enough for the disc to reach past the 3x3.
+    let reach = young_reach(length);
+    let young = !DENOISE_VISIBILITY && reach > 2.0;
+    let disc = iteration.x == 0u && (DENOISE_VISIBILITY || young);
+    // Visibility pools blocker `1/d` wider so pixels just outside a far
+    // blocker's edge still pick up its penumbra radius.
+    let pool_step = select(1, max(1, 8 / i32(params.side)), DENOISE_VISIBILITY && iteration.x == 0u);
     // One radius for every tap: the harmonic mean hit distance of the
     // footprint's records, each counted alike (a record's own ray lengths
     // go with its light, so a radius of its own would weigh it by its
     // light; pooled over the footprint, one record moves it by a ninth).
-    // Also collect footprint luminance statistics for symmetric extreme-outlier
-    // (firefly) rejection so single-pixel 80,000 lm spikes never stamp rosettes
-    // or bleed warm discs across shadowed walls while preserving mean energy.
     var pooled = 0.0;
     var blocker_count = 0.0;
-    var sum_y = 0.0;
     var counted = 0.0;
     for (var j = 0; j < 9; j++) {
         let q = b + vec2<i32>(j % 3 - 1, j / 3 - 1) * pool_step;
@@ -553,9 +586,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
         } else {
-            let tap_b = textureLoad(in_b, q, 0);
-            pooled += tap_b.w;
-            sum_y += luma_at(tap_a.x, tap_b.xyz, g.n);
+            pooled += textureLoad(in_b, q, 0).w;
         }
         counted += 1.0;
     }
@@ -565,124 +596,75 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         DENOISE_VISIBILITY,
     );
     var radius = record_radius(g, pooled_inv);
-    // Only boost minimum radius to 1.5 blocks for young/disoccluded pixels
-    // (UE5 MegaLights 4-frame rule): a settled one needs no reach past the
-    // light's own scale, and more would soften local lights' cutoffs.
-    if !DENOISE_VISIBILITY && length < 4.0 {
-        radius = max(radius, 1.5 * f32(params.side) * footprint(g));
+    // A young record is filled in from as far as its disc reaches; a settled
+    // one needs no reach past the light's own scale, and more would soften
+    // local lights' cutoffs.
+    let block_fp = max(footprint(g) * f32(params.side), 1e-6);
+    if young {
+        radius = max(radius, reach * block_fp);
     }
-    let mean_y = sum_y / max(counted, 1.0);
-    var center_y = 0.0;
-    if !DENOISE_VISIBILITY {
-        let ca = textureLoad(in_a, b, 0);
-        if ca.w >= 0.0 {
-            center_y = luma_at(ca.x, textureLoad(in_b, b, 0).xyz, g.n);
-        }
-    }
+    // The disc's radius in blocks: a penumbra's own (sharp at a contact), a
+    // young record's reach.
+    let min_blocks = RADIUS_MIN_PIXELS / f32(params.side);
+    let max_blocks = max(2.0, VIS_MAX_RADIUS_PX / f32(params.side));
+    let disc_radius = select(reach, clamp(radius / block_fp, min_blocks, max_blocks), DENOISE_VISIBILITY);
+    // Turned a quarter from block to block in each 2x2, the same every frame:
+    // a still image does not shimmer, and the 3x3 after it joins all four.
+    let bayer = (u32(b.y) & 1u) * 2u + ((u32(b.x) ^ u32(b.y)) & 1u);
+    let turn = (f32(bayer) * 0.25) * DISC_TAU;
     var sum_a = vec4<f32>(0.0);
     var sum_b = vec4<f32>(0.0);
     var sum_luma = 0.0;
     var sum_spread = 0.0;
     var total = 0.0;
-    if DENOISE_VISIBILITY && iteration.x == 0u {
-        // Radius-scaled rotated Vogel spiral disc: continuous gap-free penumbra
-        // in one frame, sharp contact shadows at `min_r`, active at 500-5000 m.
-        let ca = textureLoad(in_a, b, 0);
-        if ca.w >= 0.0 && ca.y > 0.0 {
-            let nq0 = textureLoad(in_n, b, 0).x;
-            sum_a += vec4<f32>(ca.xyz, 0.0);
-            sum_spread += 1.0 / max(nq0, 1e-6);
-            total += 1.0;
+    for (var j = 0; j < select(9, DISC_TAPS + 1, disc); j++) {
+        var o = vec2<i32>(j % 3 - 1, j / 3 - 1);
+        var w = b1(abs(o.x)) * b1(abs(o.y));
+        if disc {
+            // The centre, then the spiral.
+            let r = sqrt(max(f32(j) - 0.5, 0.0) / f32(DISC_TAPS));
+            let angle = f32(j - 1) * DISC_GOLDEN_ANGLE + turn;
+            o = select(vec2<i32>(round(vec2<f32>(cos(angle), sin(angle)) * (r * disc_radius))), vec2<i32>(0), j == 0);
+            w = select(exp(-2.0 * r * r), 1.0, j == 0);
+            if j > 0 && all(o == vec2<i32>(0)) {
+                continue;
+            }
         }
-        let block_fp = max(footprint(g) * f32(params.side), 1e-6);
-        let min_blocks = RADIUS_MIN_PIXELS / f32(params.side);
-        let max_blocks = max(2.0, VIS_MAX_RADIUS_PX / f32(params.side));
-        let radius_blocks = clamp(radius / block_fp, min_blocks, max_blocks);
-        // Time-static 2x2 Bayer 4-phase rotation (0, 90, 180, 270 deg): the
-        // decoupled spatial output never oscillates across frames on stationary
-        // bush/speck shadows, and iteration 1's 3x3 `b1` filter combines all
-        // four phases with exact 0.25 weight each (48 effective isotropic taps).
-        let bayer = (u32(b.y) & 1u) * 2u + ((u32(b.x) ^ u32(b.y)) & 1u);
-        let rot = (f32(bayer) * 0.25) * VIS_TAU;
-        for (var k = 0u; k < VIS_VOGEL_TAPS; k++) {
-            let r_frac = sqrt((f32(k) + 0.5) / f32(VIS_VOGEL_TAPS));
-            let angle = f32(k) * VIS_GOLDEN_ANGLE + rot;
-            let offset = vec2<i32>(round(vec2<f32>(cos(angle), sin(angle)) * (r_frac * radius_blocks)));
-            if all(offset == vec2<i32>(0)) {
-                continue;
-            }
-            let q = b + offset;
-            if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.traced)) {
-                continue;
-            }
-            let fa = textureLoad(in_a, q, 0);
-            if fa.w < 0.0 || fa.y <= 0.0 {
-                continue;
-            }
+        let q = b + o;
+        if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.traced)) {
+            continue;
+        }
+        let fa = textureLoad(in_a, q, 0);
+        if fa.w < 0.0 || (DENOISE_VISIBILITY && fa.y <= 0.0) {
+            continue;
+        }
+        if any(o != vec2<i32>(0)) {
             let rq = representative(q);
             let gq = guide(rq);
             if gq.sky {
                 continue;
             }
-            let w = exp(-2.0 * r_frac * r_frac) * geometry_weight(g, gq, radius);
+            // The neighbour's record held over the footprint's radius, and
+            // seen from ours.
+            w *= geometry_weight(g, gq, radius);
             if w <= 0.0 || !seen(rb, rq, g, gq) {
                 continue;
             }
-            let nq = textureLoad(in_n, q, 0).x;
+        }
+        // The samples behind the neighbour's estimate: its history's length
+        // before the first iteration, what that iteration left after.
+        let nq = select(textureLoad(in_n, q, 0).x, textureLoad(in_n, q, 0).y, iteration.x > 0u);
+        if DENOISE_VISIBILITY {
             sum_a += w * vec4<f32>(fa.xyz, 0.0);
-            sum_spread += w * w / max(nq, 1e-6);
-            total += w;
+        } else {
+            let fb = textureLoad(in_b, q, 0);
+            let y = luma_at(fa.x, fb.xyz, g.n);
+            sum_a += w * vec4<f32>(fa.x, fa.yz * y, 0.0);
+            sum_luma += w * y;
+            sum_b += w * fb;
         }
-    } else {
-        for (var j = 0; j < 9; j++) {
-            let o = vec2<i32>(j % 3 - 1, j / 3 - 1);
-            let q = b + o * step;
-            if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.traced)) {
-                continue;
-            }
-            let fa = textureLoad(in_a, q, 0);
-            if fa.w < 0.0 || (DENOISE_VISIBILITY && fa.y <= 0.0) {
-                continue;
-            }
-            var w = b1(abs(o.x)) * b1(abs(o.y));
-            if any(o != vec2<i32>(0)) {
-                let rq = representative(q);
-                let gq = guide(rq);
-                if gq.sky {
-                    continue;
-                }
-                // The neighbour's record held over the footprint's radius, and
-                // seen from ours.
-                w *= geometry_weight(g, gq, radius);
-                if w <= 0.0 || !seen(rb, rq, g, gq) {
-                    continue;
-                }
-            }
-            // The samples behind the neighbour's estimate: its history's length
-            // before the first iteration, what that iteration left after.
-            let nq = select(textureLoad(in_n, q, 0).x, textureLoad(in_n, q, 0).y, iteration.x > 0u);
-            if DENOISE_VISIBILITY {
-                sum_a += w * vec4<f32>(fa.xyz, 0.0);
-            } else {
-                let fb = textureLoad(in_b, q, 0);
-                let y = luma_at(fa.x, fb.xyz, g.n);
-                // Symmetric binary firefly stop: isolate extreme single-pixel spikes
-                // (ratio > 64x and > 4x footprint mean) without biasing normal
-                // heavy-tailed means (0/1 symmetric weights keep energy exact).
-                if any(o != vec2<i32>(0)) {
-                    let hi = max(y, center_y);
-                    let lo = min(y, center_y);
-                    if hi > 64.0 * max(lo, 1e-3) && hi > 4.0 * max(mean_y, 1e-3) {
-                        continue;
-                    }
-                }
-                sum_a += w * vec4<f32>(fa.x, fa.yz * y, 0.0);
-                sum_luma += w * y;
-                sum_b += w * fb;
-            }
-            sum_spread += w * w / max(nq, 1e-6);
-            total += w;
-        }
+        sum_spread += w * w / max(nq, 1e-6);
+        total += w;
     }
     if total <= 0.0 {
         textureStore(out_a, b, vec4<f32>(0.0, 0.0, 0.0, -1.0));

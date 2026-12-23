@@ -30,11 +30,14 @@
 // 2. `spatial`, twice (a pixel): an a-trous 3x3 whose steps follow the lobe's
 //    width on screen at the hit's distance (none for a mirror; none for a
 //    lobe estimate, which already is the light over the pixel's whole lobe:
-//    blurring it by that lobe again widens a lamp's highlight), wider while
-//    the history is short, stopped by the surface, the roughness and the hit
-//    distance. Its second result is the output and the next frame's history.
+//    blurring it by that lobe again widens a lamp's highlight), shared out
+//    over the frames of the history it feeds (a share under a pixel is
+//    lighter taps, not none), wider while that is short, stopped by the
+//    surface, the roughness and the hit distance. Its second result is the output and the next frame's history.
 //
-// No weight depends on the radiance a sample carries.
+// No weight depends on the radiance a sample carries, but that one sample past
+// every scale of what a settled history holds is held to `DENOISE_OUTLIER`
+// times it before it is kept (`denoise_outlier_share`).
 //
 // State: A Rgba16Float (radiance, history length; below 0: none), B
 // Rgba16Float (hit distance, 0, 0, 0). A is stored without a rounding bias
@@ -227,6 +230,23 @@ fn surface_history(p: vec2<i32>) -> Previous {
     return out;
 }
 
+// The mean luminance the histories of the 5x5 blocks around pixel `p` hold (a
+// block apart: the pixels of one share its samples).
+fn held_around(p: vec2<i32>) -> f32 {
+    let was = vec2<i32>(floor(history_pixel(textureLoad(history_pixels, p, 0), vec2<u32>(p)).previous));
+    var sum = 0.0;
+    var count = 0.0;
+    for (var j = 0; j < 25; j++) {
+        let q = was + vec2<i32>(j % 5 - 2, j / 5 - 2) * i32(params.side);
+        if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.size)) { continue; }
+        let a = finite4(textureLoad(hist_a_in, q, 0));
+        if a.w <= 0.0 { continue; }
+        sum += denoise_ycocg(a.rgb).x;
+        count += 1.0;
+    }
+    return sum / max(count, 1.0);
+}
+
 @compute @workgroup_size(8, 8)
 fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = vec2<i32>(id.xy);
@@ -250,6 +270,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     var count = 0u;
     var hit = 0.0;
     var hit_weights = 0.0;
+    var told = false;
     let lobe_estimate = (params.flags & 4u) != 0u;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
@@ -305,6 +326,10 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 hit += sample.w * w;
                 hit_weights += w;
             }
+            // Every traced direction says how far it saw, the sky included; a
+            // lobe estimate without a direction found no light and says
+            // nothing.
+            told = told || !lobe_estimate || dot(direction, direction) > 1e-6;
             weights += w;
             confidence += w * select(1.0, saturate(s1.w), (params.flags & 1u) != 0u);
         }
@@ -369,13 +394,31 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let smooth_longest = mix(params.max_history, min(SMOOTH_MOVING_HISTORY, params.max_history), moving);
     let longest = mix(smooth_longest, params.max_history, smoothstep(0.05, 0.35, g.roughness));
+    // One sample past every scale of what a settled history holds.
+    var taken = current;
+    if fresh && length_before >= DENOISE_SETTLED_SAMPLES {
+        let y = denoise_ycocg(current).x;
+        let own = denoise_ycocg(radiance).x;
+        var share = denoise_outlier_share(y, own);
+        if share < 1.0 {
+            share = denoise_outlier_share(y, max(own, held_around(p)));
+        }
+        taken *= share;
+    }
     var accumulated = min(length_before, longest);
     var hit_kept = previous.hit;
     if fresh {
         accumulated = min(length_before + 1.0, longest);
         let blend = 1.0 / max(accumulated, 1.0);
-        radiance = mix(radiance, current, blend);
-        hit_kept = select(current_hit, mix(previous.hit, current_hit, max(blend, 0.25)), had);
+        radiance = mix(radiance, taken, blend);
+        if !had {
+            hit_kept = current_hit;
+        } else if told {
+            // Averaged as nearness, which is what the image's parallax goes
+            // by: the sky is 0, not 65 km among metres.
+            let nearness = mix(1.0 / max(previous.hit, 1e-3), 1.0 / max(current_hit, 1e-3), max(blend, 0.25));
+            hit_kept = 1.0 / nearness;
+        }
     }
     textureStore(temp_a_out, p, half4(vec4<f32>(radiance, select(-1.0, max(accumulated, 1.0), had || fresh)), p, 0u));
     textureStore(temp_b_out, p, vec4<f32>(min(hit_kept, MISS), 0.0, 0.0, 0.0));
@@ -399,7 +442,11 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let hit = select(0.0, b.x, b.x > 0.0 && b.x < 0.99 * MISS);
     let alpha = g.roughness * g.roughness;
     let lobe_estimate = (params.flags & 4u) != 0u;
-    var radius = select(hit * alpha / (params.pixel_scale * (g.depth + hit) + 1e-6), 0.0, lobe_estimate);
+    let lobe = select(hit * alpha / (params.pixel_scale * (g.depth + hit) + 1e-6), 0.0, lobe_estimate);
+    // Its result is the next frame's history, blurred again: over a history of
+    // n frames n such blurs add up (their squares), so each is the nth part
+    // of the lobe's. A lobe within its own pixel needs none.
+    var radius = select(lobe / sqrt(max(a.w, 1.0)), 0.0, lobe < 0.5);
     // Short histories reach further, in proportion to how rough the lobe is.
     let young = sqrt(DENOISE_SETTLED_SAMPLES / max(a.w, 1.0)) - 1.0;
     radius = max(radius, 2.0 * young * saturate(g.roughness * 5.0));
@@ -418,40 +465,36 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     // horizontally when the surface is nearly edge-on vertically.
     let aniso_x = mix(max(abs(g.nv.x), 0.35), 1.0, cos_v);
     let aniso_y = mix(max(abs(g.nv.y), 0.35), 1.0, cos_v);
-    let step_xy = vec2<i32>(
-        i32(round(base_step * min(aniso_y / max(aniso_x, 0.35), 1.0))),
-        i32(round(base_step * min(aniso_x / max(aniso_y, 0.35), 1.0))),
+    let reach = base_step * vec2<f32>(
+        min(aniso_y / max(aniso_x, 0.35), 1.0),
+        min(aniso_x / max(aniso_y, 0.35), 1.0),
     );
-    if max(step_xy.x, step_xy.y) < 1 {
+    if max(reach.x, reach.y) <= 0.0 {
         textureStore(out_a, p, a);
         textureStore(out_b, p, b);
         return;
     }
+    // The B-spline of a reach that is no whole number of pixels: taps at the
+    // next whole step, weighted to its variance (`reach^2 / 2`). A settled
+    // history's reach is under a pixel, and rounding it would drop the blur.
+    let step_xy = max(ceil(reach), vec2<f32>(1.0));
+    let spread = 0.5 * reach * reach / (step_xy * step_xy);
+    let side = 0.5 * spread / (1.0 - spread);
     let own = select(0.0, 1.0, a.w > 0.0);
-    let center_luma = dot(a.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     var sum = a.rgb * own;
     var lengths = max(a.w, 0.0) * own;
     var weights = own;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             if x == 0 && y == 0 { continue; }
-            let q = p + vec2<i32>(x * max(step_xy.x, 1), y * max(step_xy.y, 1));
+            let q = p + vec2<i32>(x, y) * vec2<i32>(step_xy);
             if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.size)) { continue; }
             let other = textureLoad(in_a, q, 0);
             if other.w <= 0.0 { continue; }
             let there = guide(q);
             if there.sky { continue; }
             let other_hit = textureLoad(in_b, q, 0).x;
-            let other_luma = dot(other.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-            // Suppress extreme isolated specular micro-speckles from smearing
-            // across dark grazing floors (symmetric gate).
-            let hi_l = max(other_luma, center_luma);
-            let lo_l = min(other_luma, center_luma);
-            if a.w > 0.0 && hi_l > 64.0 * max(lo_l, 1e-3) && hi_l > 0.5 {
-                continue;
-            }
-            // 1/2 a step of the B-spline a ring.
-            let ring = (2.0 - f32(abs(x))) * (2.0 - f32(abs(y))) / 4.0;
+            let ring = select(side.x, 1.0, x == 0) * select(side.y, 1.0, y == 0);
             let w = ring * surface_stops_weight(g.x, g.nv, there.x, there.nv, footprint(g))
                 * roughness_weight(g.roughness, there.roughness)
                 * saturate(1.0 - abs(other_hit - b.x) / (0.5 * b.x + 4.0 * footprint(g) + select(0.0, 1.0e6, a.w <= 0.0)));

@@ -98,10 +98,14 @@ fn scene_ray_sees_space(ray: SceneRay, slot: u32) -> bool {
     return space == SCENE_SPACE_ANY || space == slot + 1u;
 }
 
-// Casters that never move, casters that may, and every caster (the mask
-// holds four bits).
+// Casters that never move and casters that may; coarse volumes that dim light
+// for a crowd of casters (a far canopy's boxes: right on average at a ray's
+// hit, but no silhouette a pixel's or a froxel's shadow could take); every
+// surface; and everything (the mask holds four bits).
 const RAY_MASK_STATIC: u32 = 1u;
 const RAY_MASK_MOVABLE: u32 = 2u;
+const RAY_MASK_VOLUMES: u32 = 4u;
+const RAY_MASK_SURFACES: u32 = 3u;
 const RAY_MASK_ALL: u32 = 0xfu;
 
 // The cone of a footprint `width` across at the origin, growing by
