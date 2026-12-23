@@ -6098,15 +6098,20 @@ radiance cache.
   the 3x3 blocks' samples, each weighed by the pixel's lobe toward the
   sample's hit over the lobe it was drawn from; history at the reflected
   image's previous position for smooth surfaces, the surface's for rough
-  ones; two a-trous steps sized by the lobe on screen at the hit's
-  distance; `max_history` frames. Only where history moved on screen (more
+  ones; two a-trous steps that give a settled reflection its lobe's width on
+  screen at the hit's distance once, each frame its share over the history's
+  length (under a pixel: lighter taps); `max_history` frames. Only where history moved on screen (more
   than a pixel, full from three) is it held to the samples' spread (tighter
   the narrower the lobe) and a smooth surface's kept to 8 frames. The clamp
   is the one step that depends on radiance. Applied to still pixels too, as
   first built, a lamp-lit room's reflections moved by 16.4% of their mean a
   frame at roughness 0.1 and came out about 6% darker, a frame's few samples
-  mostly missing the lamp; with the gate, 4.1% (5.2% at 0.3, indirect
-  diffuse 3.3% in the same frames; `reflection_flicker`). What it costs: what
+  mostly missing the lamp; with the gate, 4.3% (8.3% at 0.3;
+  `reflection_flicker`). At 0.3 it was 5.2% while every frame blurred the
+  history by the whole lobe again, about the root of 32 times too wide: a
+  simulation of that room against the exact lobe integral puts that image
+  0.81 of its mean from the right one and today's 0.24, with nothing gained
+  by a width other than the lobe's. What the gate costs: what
   moves in a reflection seen by a still eye lags by up to `max_history`
   frames (not measured). A fast history to clamp against, as NRD's anti-lag,
   would see that and is not built.
