@@ -11705,3 +11705,14 @@ round, the setting sun was white, and glass stayed sunlit under a cloud.
   share exact to its map's half floats.
 - *Not done*: the traced transparent layers draw their `shadow_rays` toward a
   lamp's centre, so a large lamp's shadow on glass has a hard edge.
+
+**The direct pass keeps white noise.** The review asked for the frame's blue
+noise in `direct.wgsl`'s `choice`. Measured first, in `direct_gpu`'s lit room
+(48x48, reuse on, 384 frames, four seeds) with interleaved gradient noise over
+a golden-ratio step a frame, as evenly spread as a mask over a filter's
+footprint: after a 5x5 filter and 8 frames the error falls from 0.0284 to
+0.0269 of the mean (5%), and the mean itself moves between seeds by up to
+0.5%, against 0.1% with white noise. Without reuse nothing changes. A light is
+drawn from a tile's presampled set and then resampled, so neighbouring numbers
+do not name neighbouring choices, and the reuse assumes a neighbour's sample
+was drawn independently of its own.
