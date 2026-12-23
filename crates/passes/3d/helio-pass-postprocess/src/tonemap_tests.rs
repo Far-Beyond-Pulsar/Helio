@@ -308,3 +308,53 @@ fn lottes_keeps_black_black_and_rises() {
         "white: {out:?}"
     );
 }
+
+/// The film curve at its defaults, against values worked out from its formula
+/// apart from the shader; and at the corners of the settings' ranges it keeps
+/// black black, never falls, ends near white and holds middle grey.
+#[test]
+#[ignore = "requires a GPU"]
+fn the_film_curve_follows_its_formula_and_rises_everywhere() {
+    let grey = |v: &[f32]| v.iter().map(|&v| [v; 3]).collect::<Vec<_>>();
+    let film = |inputs: &[f32], [slope, toe, shoulder, clip]: [f32; 4]| -> Vec<f32> {
+        let call = format!("tonemap_film(x, {slope:?}, {toe:?}, {shoulder:?}, {clip:?})");
+        curve(&grey(inputs), &call).iter().map(|c| c[1]).collect()
+    };
+    let defaults = crate::PostProcessSettings::default();
+    let parts = [
+        defaults.film_slope,
+        defaults.film_toe,
+        defaults.film_shoulder,
+        defaults.film_white_clip,
+    ];
+    let out = film(&[0.0, 0.01, 0.05, 0.18, 0.5, 1.0, 4.0, 16.0], parts);
+    for (got, want) in out
+        .iter()
+        .zip([0.0, 0.0017, 0.0248, 0.18, 0.5184, 0.7234, 0.9442, 1.0])
+    {
+        assert!((got - want).abs() < 1e-3, "{out:?}");
+    }
+    let ramp: Vec<f32> = std::iter::once(0.0)
+        .chain((0..80).map(|i| 1e-3 * 2f32.powf(i as f32 * 0.2)))
+        .chain([0.18])
+        .collect();
+    for parts in [
+        [0.4f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.4, 0.8, 0.9, 0.2],
+        [1.5, 0.0, 0.9, 0.0],
+        [1.5, 0.8, 0.0, 0.2],
+        [1.5, 0.8, 0.9, 0.0],
+    ] {
+        let out = film(&ramp, parts);
+        assert!(out[0] < 1e-3, "{parts:?}: black {}", out[0]);
+        assert!(
+            out[..81].windows(2).all(|w| w[1] >= w[0] - 1e-4),
+            "{parts:?} falls: {out:?}"
+        );
+        assert!(
+            (0.165..=0.181).contains(&out[81]),
+            "{parts:?}: middle grey {}",
+            out[81]
+        );
+    }
+}

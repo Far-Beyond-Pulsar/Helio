@@ -21,7 +21,16 @@ pub enum TonemapOperator {
     /// middle grey keep the hue and saturation they have there (darker, not
     /// purer), so shade does not clip to a pure primary.
     AgxPunchy = 7,
+    /// A film curve per channel whose slope, toe, shoulder and white clip are
+    /// settings (`film_*`). Middle grey stays middle grey.
+    FilmAdjustable = 8,
 }
+
+/// The adjustable film curve's defaults.
+pub const FILM_SLOPE: f32 = 0.88;
+pub const FILM_TOE: f32 = 0.55;
+pub const FILM_SHOULDER: f32 = 0.26;
+pub const FILM_WHITE_CLIP: f32 = 0.04;
 
 // ── Exposure mode ──────────────────────────────────────────────────────────────
 
@@ -78,21 +87,21 @@ pub struct GpuPostProcessUniforms {
     pub color_gamma: [f32; 3],
     pub exposure_sky_weight: f32,
     pub color_gain: [f32; 3],
-    pub pad_col_gai: f32,
+    pub film_toe: f32, // the film curve's parts sit in the words beside the tone map's
     pub color_offset: [f32; 3],
-    pub pad_col_off: f32,
+    pub film_shoulder: f32,
 
     // ── White balance (16 bytes) ──
     pub white_temp: f32, // correlated colour temperature (K)
     pub white_tint: f32, // green/magenta offset
     pub white_balance_enabled: u32,
-    pub pad_wb: f32,
+    pub film_slope: f32,
 
     // ── Tonemap (16 bytes) ──
     pub tonemap_operator: u32, // TonemapOperator discriminant
     pub tonemap_exposure: f32, // scene-linear exposure multiplier
     pub tonemap_white_point: f32,
-    pub pad_tm: f32,
+    pub film_white_clip: f32,
 
     // ── Vignette (32 bytes) ──
     // _pad_vignette aligns vignette_color to a 16-byte boundary, matching
@@ -208,19 +217,19 @@ impl Default for GpuPostProcessUniforms {
             color_gamma: [1.0, 1.0, 1.0],
             exposure_sky_weight: EXPOSURE_SKY_WEIGHT,
             color_gain: [1.0, 1.0, 1.0],
-            pad_col_gai: 0.0,
+            film_toe: FILM_TOE,
             color_offset: [0.0, 0.0, 0.0],
-            pad_col_off: 0.0,
+            film_shoulder: FILM_SHOULDER,
 
             white_temp: 6500.0,
             white_tint: 0.0,
             white_balance_enabled: 0,
-            pad_wb: 0.0,
+            film_slope: FILM_SLOPE,
 
             tonemap_operator: TonemapOperator::AgxPunchy as u32,
             tonemap_exposure: 1.0,
             tonemap_white_point: 1.0,
-            pad_tm: 0.0,
+            film_white_clip: FILM_WHITE_CLIP,
 
             vignette_intensity: 0.0,
             vignette_smoothness: 0.5,
@@ -318,6 +327,14 @@ pub struct PostProcessSettings {
     pub tonemap_operator: TonemapOperator,
     pub tonemap_exposure: f32,
     pub tonemap_white_point: f32,
+    /// The parts of `TonemapOperator::FilmAdjustable`: the steepness of its
+    /// straight part (0.4..1.5), the shares of the display's range its toe
+    /// (0..0.8) and shoulder (0..0.9) take, and how far above white the
+    /// shoulder aims (0..0.2).
+    pub film_slope: f32,
+    pub film_toe: f32,
+    pub film_shoulder: f32,
+    pub film_white_clip: f32,
 
     // Vignette
     pub vignette_intensity: f32,
@@ -393,19 +410,19 @@ impl PostProcessSettings {
             color_gamma: self.color_gamma,
             exposure_sky_weight: self.exposure_sky_weight,
             color_gain: self.color_gain,
-            pad_col_gai: 0.0,
+            film_toe: self.film_toe,
             color_offset: self.color_offset,
-            pad_col_off: 0.0,
+            film_shoulder: self.film_shoulder,
 
             white_temp: self.white_temp,
             white_tint: self.white_tint,
             white_balance_enabled: self.white_balance_enabled as u32,
-            pad_wb: 0.0,
+            film_slope: self.film_slope,
 
             tonemap_operator: self.tonemap_operator as u32,
             tonemap_exposure: self.tonemap_exposure,
             tonemap_white_point: self.tonemap_white_point,
-            pad_tm: 0.0,
+            film_white_clip: self.film_white_clip,
 
             vignette_intensity: self.vignette_intensity,
             vignette_smoothness: self.vignette_smoothness,
@@ -494,6 +511,10 @@ impl Default for PostProcessSettings {
             tonemap_operator: TonemapOperator::AgxPunchy,
             tonemap_exposure: 1.0,
             tonemap_white_point: 1.0,
+            film_slope: FILM_SLOPE,
+            film_toe: FILM_TOE,
+            film_shoulder: FILM_SHOULDER,
+            film_white_clip: FILM_WHITE_CLIP,
 
             vignette_intensity: 0.0,
             vignette_smoothness: 0.5,
@@ -609,8 +630,12 @@ impl PostProcessProperty {
     pub const LOCAL_EXPOSURE_SHADOW_CONTRAST: usize = 85;
     pub const LOCAL_EXPOSURE_DETAIL_STRENGTH: usize = 86;
     pub const EXPOSURE_SKY_WEIGHT: usize = 87;
+    pub const FILM_SLOPE: usize = 88;
+    pub const FILM_TOE: usize = 89;
+    pub const FILM_SHOULDER: usize = 90;
+    pub const FILM_WHITE_CLIP: usize = 91;
     /// One past the last property index.
-    pub const COUNT: usize = 88;
+    pub const COUNT: usize = 92;
     pub fn set(mask: &mut [u32; 4], property: usize, enabled: bool) {
         assert!(property < Self::COUNT);
         let bit = 1 << (property % 32);

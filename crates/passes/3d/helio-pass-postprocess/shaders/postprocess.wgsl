@@ -647,6 +647,36 @@ fn tonemap_agx(x: vec3<f32>, punchy: bool) -> vec3<f32> {
     return saturate(reference * (dot(mapped, luma) / reference_luma));
 }
 
+// A film curve per channel with adjustable parts, on the log10 of the light: a
+// straight line of slope `slope`, a sigmoid toe under it and a sigmoid shoulder
+// over it, joined smoothly. `toe` and `shoulder` are the shares of the display's
+// range each takes, `white_clip` how far above white the shoulder aims (the
+// larger, the sooner it reaches white). Middle grey stays at 0.18 while the toe
+// reaches it. Kept rising over the ranges clamped to here.
+fn tonemap_film(x: vec3<f32>, slope: f32, toe: f32, shoulder: f32, white_clip: f32) -> vec3<f32> {
+    let grey = 0.18;
+    let k = clamp(slope, 0.4, 1.5);
+    let toe_height = 1.0 - clamp(toe, 0.0, 0.8);
+    let white = 1.0 + clamp(white_clip, 0.0, 0.2);
+    let shoulder_height = white - clamp(shoulder, 0.0, 0.9);
+    let bend = grey / toe_height - 1.0;
+    let log_grey = log2(grey) / log2(10.0);
+    let toe_at = log_grey - 0.5 * log((1.0 + bend) / (1.0 - bend)) * toe_height / k;
+    let line = toe_height / k - toe_at;
+    let shoulder_at = (white - shoulder_height) / k - line;
+    let v = log2(max(x, vec3<f32>(1e-10))) / log2(10.0);
+    let straight = k * (v + line);
+    let low = 2.0 * toe_height / (1.0 + exp(-2.0 * k / toe_height * (v - toe_at)));
+    let high = white - 2.0 * shoulder_height / (1.0 + exp(2.0 * k / shoulder_height * (v - shoulder_at)));
+    let toe_part = select(straight, low, v < vec3<f32>(toe_at));
+    let shoulder_part = select(straight, high, v > vec3<f32>(shoulder_at));
+    let span = shoulder_at - toe_at;
+    var t = saturate((v - toe_at) / select(min(span, -1e-4), max(span, 1e-4), span >= 0.0));
+    if span < 0.0 { t = 1.0 - t; }
+    t = t * t * (3.0 - 2.0 * t);
+    return saturate(mix(toe_part, shoulder_part, t));
+}
+
 fn apply_tonemap(color: vec3<f32>) -> vec3<f32> {
     let op = postprocess.tonemap_operator;
     if op == 5u { return color; } // None — skip
@@ -659,6 +689,9 @@ fn apply_tonemap(color: vec3<f32>) -> vec3<f32> {
     if op == 4u { return tonemap_lottes(c); }
     if op == 6u { return tonemap_agx(c, false); }
     if op == 7u { return tonemap_agx(c, true); }
+    if op == 8u {
+        return tonemap_film(c, postprocess.film_slope, postprocess.film_toe, postprocess.film_shoulder, postprocess.film_white_clip);
+    }
     return c; // fallback: pass through
 }
 
