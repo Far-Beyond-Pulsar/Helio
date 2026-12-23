@@ -2735,6 +2735,9 @@ bytes a record in two sets (three for blocks of 4 and 16; 20 before the
 records carried their samples' worth): 232 MB at
 1920x1080 traced at every pixel, 170 MB at a quarter, 142 MB at a
 sixteenth (216, 164 and 140 at 20 bytes) (the first version: 166 MB at any block).
+`denoise.visibility_passes` (2) at 1 leaves a visibility as its first spatial
+iteration has it, with the disc's grain; `denoise.reflection_roughness` (1)
+is the roughest surface whose drawn radiance is filtered.
 
 **What the per-block design replaced, and what it loses.** The first version
 ran a 5x5 fix and four 3x3 a-trous iterations at steps of 1, 2, 4 and 8

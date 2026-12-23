@@ -161,7 +161,7 @@ pub struct Group {
 /// Helio's own groups, in the order a UI lists them. Features of object
 /// kinds Helio does not know describe their own (a voxel world's
 /// residency), and the engines that load them list them too.
-pub static GROUPS: &[&Group] = &[&RENDERER, &AMBIENT_OCCLUSION];
+pub static GROUPS: &[&Group] = &[&RENDERER, &AMBIENT_OCCLUSION, &DENOISE];
 
 impl Group {
     pub fn setting(&self, key: &str) -> Option<&'static Setting> {
@@ -731,6 +731,46 @@ pub static AMBIENT_OCCLUSION: Group = Group {
             (0.0, 2.0, 0.05),
             1.0,
             "The exponent of the visibility: 1 is the horizon integral as it is, 0 none, more darker",
+        ),
+    ],
+};
+
+/// The frame's denoiser (`helio-pass-denoise`): the sun's visibility, the
+/// indirect diffuse and the traced reflections go through it.
+pub static DENOISE: Group = Group {
+    key: "denoise",
+    title: "Denoiser",
+    description: "The frame's denoiser: temporal accumulation through the frame's history, a wide \
+                  reconstruction where history is short, a spatial stage stopped by geometry",
+    settings: &[
+        number(
+            "max_history",
+            "Denoiser History",
+            "Denoiser",
+            (4.0, 128.0, 1.0),
+            32.0,
+            "The most frames of history a pixel keeps: more is less noise, and more lag where the \
+             light changes without its producer saying so",
+        ),
+        integer(
+            "visibility_passes",
+            "Shadow Filter Passes",
+            "Denoiser",
+            (1, 2),
+            2,
+            "How often a traced shadow's penumbra is filtered across the screen a frame: 1 saves \
+             the second pass and leaves more grain in soft shadows (GPU time: the scope `Denoise: \
+             spatial`)",
+        ),
+        number(
+            "reflection_roughness",
+            "Reflection Filter Roughness Limit",
+            "Denoiser",
+            (0.1, 1.0, 0.05),
+            1.0,
+            "The roughest surface whose traced reflection is filtered; rougher ones show the GI \
+             probes' light. At the Reflection Roughness Limit or above it nothing that shows is \
+             lost but the light a neighbour past the limit lent (GPU time: `DenoiseRadiance`)",
         ),
     ],
 };
