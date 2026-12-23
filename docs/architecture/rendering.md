@@ -11677,3 +11677,31 @@ pass kept its luminance, so the sun behind red glass lit the floor grey.
   occluder's term) go by the light's id.
 - A traced sun takes no tint from the shadow maps as well: its rays took the
   glass's colour themselves.
+
+**A forward drawn surface is lit as the G-buffer's.** Glass and the forward
+drawers (`light_forward`) took every light by its falloff alone: a rect lamp
+was a point at its centre with a point's highlight, a profiled lamp shone all
+round, the setting sun was white, and glass stayed sunlit under a cloud.
+
+- *One lamp, one evaluation.* `light_forward_lamp` (`//!use
+  light_forward_lamp`, `helio-light-api`) is what the deferred lighting does
+  with a light in closed form: `light_ltc_lobes` for a shaped lamp (`light_ltc`
+  is its sum), `light_incidence` for any other, `sun_transmittance_at` for the
+  sun. The surface's share is worked out once a fragment
+  (`light_forward_surface`); the body and the highlights come from the BSDF's
+  own split (`bsdf_body_*`, `bsdf_eval_specular`), not from a second evaluation
+  with the colour taken out. `light_forward` returns the two and the opaque
+  drawer adds them: its own loop is gone.
+- *What it reads* (`helio_light_api::ForwardLamps`: the IES profiles, the closed
+  form's table, the clouds' map) is three sampled textures, a sampler and a
+  uniform beside the sky's frame. The forward drawer always has room. The
+  transparent one, on a device without texture binding arrays, already fills
+  the 16 sampled textures: there `ForwardLampModel::Point` keeps the falloff
+  alone, chosen by the device's limits when the pass is built, after the
+  shadows.
+- *Checked against the sampler* (`lights/api/tests/forward_lamp_gpu.rs`): a
+  rect, a tube and a sphere on plastic, black gloss and metal within 4% of
+  their sampled light, a profiled spot and a low sun within 1e-4, a cloud's
+  share exact to its map's half floats.
+- *Not done*: the traced transparent layers draw their `shadow_rays` toward a
+  lamp's centre, so a large lamp's shadow on glass has a hard edge.
