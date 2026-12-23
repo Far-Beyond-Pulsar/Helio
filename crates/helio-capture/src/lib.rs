@@ -123,9 +123,15 @@ impl SurfaceCapture {
     /// (`Renderer::set_frame_delta_override`): its temporal filters and
     /// its frame clock advance by the frame, not by wall time, so two runs
     /// render the same frames (the render regression suite's captures).
+    ///
+    /// The editor's ground grid and line layers stay out of it: a capture
+    /// measures the scene's light, and the grid lies on world y = 0, so over a
+    /// floor at that height the depth test between two equal surfaces draws it
+    /// on one GPU and not on another.
     pub fn configure(&self, renderer: &mut helio::Renderer) {
         if self.path.is_some() {
             renderer.set_frame_delta_override(Some(1.0 / 60.0));
+            renderer.set_editor_overlay_visibility(false, false);
         }
     }
 
