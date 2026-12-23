@@ -31,9 +31,9 @@
 //    width on screen at the hit's distance (none for a mirror; none for a
 //    lobe estimate, which already is the light over the pixel's whole lobe:
 //    blurring it by that lobe again widens a lamp's highlight), shared out
-//    over the frames of the history it feeds, wider while that is short,
-//    stopped by the surface, the roughness and the hit
-//    distance. Its second result is the output and the next frame's history.
+//    over the frames of the history it feeds (a share under a pixel is
+//    lighter taps, not none), wider while that is short, stopped by the
+//    surface, the roughness and the hit distance. Its second result is the output and the next frame's history.
 //
 // No weight depends on the radiance a sample carries, but that one sample past
 // every scale of what a settled history holds is held to `DENOISE_OUTLIER`
@@ -442,11 +442,11 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let hit = select(0.0, b.x, b.x > 0.0 && b.x < 0.99 * MISS);
     let alpha = g.roughness * g.roughness;
     let lobe_estimate = (params.flags & 4u) != 0u;
+    let lobe = select(hit * alpha / (params.pixel_scale * (g.depth + hit) + 1e-6), 0.0, lobe_estimate);
     // Its result is the next frame's history, blurred again: over a history of
     // n frames n such blurs add up (their squares), so each is the nth part
-    // of the lobe's.
-    var radius = select(hit * alpha / (params.pixel_scale * (g.depth + hit) + 1e-6), 0.0, lobe_estimate)
-        / sqrt(max(a.w, 1.0));
+    // of the lobe's. A lobe within its own pixel needs none.
+    var radius = select(lobe / sqrt(max(a.w, 1.0)), 0.0, lobe < 0.5);
     // Short histories reach further, in proportion to how rough the lobe is.
     let young = sqrt(DENOISE_SETTLED_SAMPLES / max(a.w, 1.0)) - 1.0;
     radius = max(radius, 2.0 * young * saturate(g.roughness * 5.0));
@@ -465,15 +465,21 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     // horizontally when the surface is nearly edge-on vertically.
     let aniso_x = mix(max(abs(g.nv.x), 0.35), 1.0, cos_v);
     let aniso_y = mix(max(abs(g.nv.y), 0.35), 1.0, cos_v);
-    let step_xy = vec2<i32>(
-        i32(round(base_step * min(aniso_y / max(aniso_x, 0.35), 1.0))),
-        i32(round(base_step * min(aniso_x / max(aniso_y, 0.35), 1.0))),
+    let reach = base_step * vec2<f32>(
+        min(aniso_y / max(aniso_x, 0.35), 1.0),
+        min(aniso_x / max(aniso_y, 0.35), 1.0),
     );
-    if max(step_xy.x, step_xy.y) < 1 {
+    if max(reach.x, reach.y) <= 0.0 {
         textureStore(out_a, p, a);
         textureStore(out_b, p, b);
         return;
     }
+    // The B-spline of a reach that is no whole number of pixels: taps at the
+    // next whole step, weighted to its variance (`reach^2 / 2`). A settled
+    // history's reach is under a pixel, and rounding it would drop the blur.
+    let step_xy = max(ceil(reach), vec2<f32>(1.0));
+    let spread = 0.5 * reach * reach / (step_xy * step_xy);
+    let side = 0.5 * spread / (1.0 - spread);
     let own = select(0.0, 1.0, a.w > 0.0);
     var sum = a.rgb * own;
     var lengths = max(a.w, 0.0) * own;
@@ -481,15 +487,14 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             if x == 0 && y == 0 { continue; }
-            let q = p + vec2<i32>(x * max(step_xy.x, 1), y * max(step_xy.y, 1));
+            let q = p + vec2<i32>(x, y) * vec2<i32>(step_xy);
             if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.size)) { continue; }
             let other = textureLoad(in_a, q, 0);
             if other.w <= 0.0 { continue; }
             let there = guide(q);
             if there.sky { continue; }
             let other_hit = textureLoad(in_b, q, 0).x;
-            // 1/2 a step of the B-spline a ring.
-            let ring = (2.0 - f32(abs(x))) * (2.0 - f32(abs(y))) / 4.0;
+            let ring = select(side.x, 1.0, x == 0) * select(side.y, 1.0, y == 0);
             let w = ring * surface_stops_weight(g.x, g.nv, there.x, there.nv, footprint(g))
                 * roughness_weight(g.roughness, there.roughness)
                 * saturate(1.0 - abs(other_hit - b.x) / (0.5 * b.x + 4.0 * footprint(g) + select(0.0, 1.0e6, a.w <= 0.0)));

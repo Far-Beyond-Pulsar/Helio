@@ -1664,6 +1664,71 @@ fn a_lobe_estimate_keeps_its_edge() {
     }
 }
 
+/// The same edge in a traced reflection: a settled one is blurred to the
+/// width its lobe has on screen, once. Each frame's two B-splines (steps of a
+/// quarter and half the lobe's radius r over the root of the history's n
+/// frames, each of variance step^2 / 2) add up over the n frames a history
+/// averages: r^2 (1/16 + 1/4) / 2 in all, with the 3x3 pixels a sample is
+/// shared between, 2/3. Within a tenth: the shares of a lobe's density. (With
+/// each frame's blur the lobe's own width it was the root of n as wide; with
+/// steps rounded to whole pixels it was none.)
+#[test]
+fn a_settled_reflection_is_as_wide_as_its_lobe() {
+    let Some(gpu) = support::gpu() else { return };
+    let (scene, view) = (wall_scene(), front_view());
+    // The wall's: 4 m away, of roughness 0.5.
+    let pixel = 2.0 * (0.5 * view.fov).tan() / f64::from(SIZE[1]);
+    for radius in [2.0f64, 4.0, 8.0] {
+        let share = radius * pixel / 0.25;
+        let hit = 4.0 * share / (1.0 - share);
+        let signal = Signal::radiance("test_reflection_edge", TraceBlock::One);
+        let mut f = fixture(gpu, signal);
+        let traced = signal.traced_size(SIZE);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        let (tex1, view1) = make_half_tex(gpu, traced, signal.inputs[1]);
+        let s0: Vec<[f32; 4]> = (0..traced[0] * traced[1])
+            .map(|i| {
+                let y = if ((i % traced[0]) as usize) < EDGE {
+                    1.0
+                } else {
+                    0.0
+                };
+                [y, y, y, hit as f32]
+            })
+            .collect();
+        support::write_half(gpu, &tex0, &s0);
+        support::write_half(gpu, &tex1, &vec![[0.0, 0.0, 1.0, 1.0]; s0.len()]);
+        for _ in 0..8 * MAX_HISTORY as usize {
+            f.draw(&scene, &view, DVec3::ZERO);
+            f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+        }
+        let pass = f
+            .graph
+            .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
+            .expect("radiance denoiser built");
+        let out = support::read(gpu, &pass.textures().unwrap()[0]);
+        // The edge's slope down the middle row is the filter's profile.
+        let row = &out[(SIZE[1] / 2 * SIZE[0]) as usize..][..SIZE[0] as usize];
+        let slope = row
+            .windows(2)
+            .enumerate()
+            .map(|(x, w)| (x as f64, f64::from(w[0][0] - w[1][0])));
+        let (mut total, mut first, mut second) = (0.0, 0.0, 0.0);
+        for (x, d) in slope {
+            total += d;
+            first += d * x;
+            second += d * x * x;
+        }
+        let width = (second / total - (first / total).powi(2)).sqrt();
+        let expected = (radius * radius * (1.0 / 16.0 + 1.0 / 4.0) / 2.0 + 2.0 / 3.0).sqrt();
+        println!("lobe of {radius} pixels: {width:.3} wide, {expected:.3} expected");
+        assert!(
+            (width / expected - 1.0).abs() < 0.1,
+            "a lobe of {radius} pixels: {width} wide, not {expected}"
+        );
+    }
+}
+
 /// A frame whose samples found no light says nothing of how far the light
 /// came from: the hit distance, which the reflected image is followed by and
 /// the blur stops at, stays the lit frames'. A traced direction that saw the
