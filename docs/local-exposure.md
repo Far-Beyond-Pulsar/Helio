@@ -35,6 +35,22 @@ dark ground the sky may burn out. At 1 the sky counts as any other pixel, as in 
 any light (space) never counts: a planet on black was once metered as half void and blown out. A picture
 where nothing counts keeps its exposure.
 
+## The tone curve after it
+
+`tonemap_operator` picks the curve that takes the exposed picture to the display; AgX punchy is the
+default. `FilmAdjustable` is a film curve whose parts are settings, for a look the fixed curves do not
+give. It works on each channel by itself, on the log10 of its light:
+
+| Setting | Default | Range | Meaning |
+|---|---|---|---|
+| `film_slope` | 0.88 | 0.4 to 1.5 | Steepness of the straight middle part. |
+| `film_toe` | 0.55 | 0 to 0.8 | Share of the display's range the dark end takes; higher is deeper shade. |
+| `film_shoulder` | 0.26 | 0 to 0.9 | Share the bright end takes to roll off; higher is softer. |
+| `film_white_clip` | 0.04 | 0 to 0.2 | How far above white the shoulder aims; higher reaches white sooner. |
+
+Middle grey stays at 0.18 (at the far corners of the ranges it falls to 0.171 at the lowest). Over the
+whole of the ranges the curve only rises. Volumes blend the four with the other tone map settings.
+
 ## How it works
 
 1. **Pivot.** EVs are measured from the scene luminance that the frame's exposure brings to middle grey

@@ -3,6 +3,12 @@ use super::PostProcessPass;
 /// `tonemap_agx` (its punchy look when `punchy`) on scene-linear `inputs`,
 /// read back display-linear.
 fn agx(inputs: &[[f32; 3]], punchy: bool) -> Vec<[f32; 3]> {
+    curve(inputs, &format!("tonemap_agx(x, {punchy})"))
+}
+
+/// The pass's WGSL expression `call` of the colour `x` on scene-linear `inputs`,
+/// read back display-linear.
+fn curve(inputs: &[[f32; 3]], call: &str) -> Vec<[f32; 3]> {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = instance.request_adapter(&Default::default()).await.unwrap();
@@ -12,17 +18,18 @@ fn agx(inputs: &[[f32; 3]], punchy: bool) -> Vec<[f32; 3]> {
             .unwrap();
         let probe = format!(
             "{}\n@group(1) @binding(0) var<storage, read_write> probe: array<vec4<f32>>;\n\
-             @compute @workgroup_size(1) fn probe_agx(@builtin(global_invocation_id) id: vec3<u32>) {{\n\
-                 probe[id.x] = vec4<f32>(tonemap_agx(probe[id.x].rgb, {punchy}), 1.0);\n\
+             @compute @workgroup_size(1) fn probe_curve(@builtin(global_invocation_id) id: vec3<u32>) {{\n\
+                 let x = probe[id.x].rgb;\n\
+                 probe[id.x] = vec4<f32>({call}, 1.0);\n\
              }}",
             helio_core::shader::resolve(&PostProcessPass::build_shader_source(&[])),
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("AgX probe"),
+            label: Some("Curve probe"),
             source: wgpu::ShaderSource::Wgsl(probe.into()),
         });
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("AgX probe linear"),
+            label: Some("Curve probe linear"),
             min_filter: wgpu::FilterMode::Linear,
             mag_filter: wgpu::FilterMode::Linear,
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -32,7 +39,7 @@ fn agx(inputs: &[[f32; 3]], punchy: bool) -> Vec<[f32; 3]> {
         let agx_lut_tex = crate::create_agx_lut_texture(&device, &queue);
         let agx_lut_view = agx_lut_tex.create_view(&Default::default());
         let group0_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("AgX probe g0"),
+            label: Some("Curve probe g0"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
@@ -53,7 +60,7 @@ fn agx(inputs: &[[f32; 3]], punchy: bool) -> Vec<[f32; 3]> {
             ],
         });
         let group1_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("AgX probe g1"),
+            label: Some("Curve probe g1"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -66,15 +73,15 @@ fn agx(inputs: &[[f32; 3]], punchy: bool) -> Vec<[f32; 3]> {
             }],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("AgX probe pl"),
+            label: Some("Curve probe pl"),
             bind_group_layouts: &[Some(&group0_layout), Some(&group1_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("AgX probe"),
+            label: Some("Curve probe"),
             layout: Some(&pipeline_layout),
             module: &shader,
-            entry_point: Some("probe_agx"),
+            entry_point: Some("probe_curve"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -281,4 +288,73 @@ fn agx_punchy_keeps_the_hue_of_dark_colours() {
         apart(3),
         apart(0)
     );
+}
+
+/// Lottes keeps black black, rises to white at 16, and puts middle grey near
+/// middle grey (0.267).
+#[test]
+#[ignore = "requires a GPU"]
+fn lottes_keeps_black_black_and_rises() {
+    let inputs = [0.0f32, 0.001, 0.01, 0.05, 0.18, 0.5, 1.0, 4.0, 16.0, 64.0].map(|v| [v; 3]);
+    let out: Vec<f32> = curve(&inputs, "tonemap_lottes(x)")
+        .iter()
+        .map(|c| c[1])
+        .collect();
+    assert!(out[0].abs() < 1e-6, "black: {out:?}");
+    assert!(out[..9].windows(2).all(|w| w[1] > w[0]), "rising: {out:?}");
+    assert!((out[4] - 0.267).abs() < 2e-3, "middle grey: {out:?}");
+    assert!(
+        (out[8] - 1.0).abs() < 2e-3 && (out[9] - 1.0).abs() < 2e-3,
+        "white: {out:?}"
+    );
+}
+
+/// The film curve at its defaults, against values worked out from its formula
+/// apart from the shader; and at the corners of the settings' ranges it keeps
+/// black black, never falls, ends near white and holds middle grey.
+#[test]
+#[ignore = "requires a GPU"]
+fn the_film_curve_follows_its_formula_and_rises_everywhere() {
+    let grey = |v: &[f32]| v.iter().map(|&v| [v; 3]).collect::<Vec<_>>();
+    let film = |inputs: &[f32], [slope, toe, shoulder, clip]: [f32; 4]| -> Vec<f32> {
+        let call = format!("tonemap_film(x, {slope:?}, {toe:?}, {shoulder:?}, {clip:?})");
+        curve(&grey(inputs), &call).iter().map(|c| c[1]).collect()
+    };
+    let defaults = crate::PostProcessSettings::default();
+    let parts = [
+        defaults.film_slope,
+        defaults.film_toe,
+        defaults.film_shoulder,
+        defaults.film_white_clip,
+    ];
+    let out = film(&[0.0, 0.01, 0.05, 0.18, 0.5, 1.0, 4.0, 16.0], parts);
+    for (got, want) in out
+        .iter()
+        .zip([0.0, 0.0017, 0.0248, 0.18, 0.5184, 0.7234, 0.9442, 1.0])
+    {
+        assert!((got - want).abs() < 1e-3, "{out:?}");
+    }
+    let ramp: Vec<f32> = std::iter::once(0.0)
+        .chain((0..80).map(|i| 1e-3 * 2f32.powf(i as f32 * 0.2)))
+        .chain([0.18])
+        .collect();
+    for parts in [
+        [0.4f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.4, 0.8, 0.9, 0.2],
+        [1.5, 0.0, 0.9, 0.0],
+        [1.5, 0.8, 0.0, 0.2],
+        [1.5, 0.8, 0.9, 0.0],
+    ] {
+        let out = film(&ramp, parts);
+        assert!(out[0] < 1e-3, "{parts:?}: black {}", out[0]);
+        assert!(
+            out[..81].windows(2).all(|w| w[1] >= w[0] - 1e-4),
+            "{parts:?} falls: {out:?}"
+        );
+        assert!(
+            (0.165..=0.181).contains(&out[81]),
+            "{parts:?}: middle grey {}",
+            out[81]
+        );
+    }
 }

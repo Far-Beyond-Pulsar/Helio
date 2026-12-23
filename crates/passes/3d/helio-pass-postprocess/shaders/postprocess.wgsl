@@ -562,17 +562,21 @@ fn tonemap_uncharted2(x: vec3<f32>) -> vec3<f32> {
     return saturate(uncharted2_curve(x) * white_scale);
 }
 
-fn lottes_curve(v: vec3<f32>, a: f32, b: f32, c: f32, d: f32) -> vec3<f32> {
-    return ((v * (a * v + b)) / (v * (a - 1.0) * v + (b + 1.0))) * c + d;
-}
-
+// Lottes, "Advanced Techniques and Optimization of HDR Color Pipelines"
+// (GDC 2016): x^a / (x^(a d) b + c), contrast `a` and shoulder `d`, with b and
+// c solved so that middle grey lands on `mid_out` and `hdr_max` on 1.
 fn tonemap_lottes(x: vec3<f32>) -> vec3<f32> {
     let a = 1.6; let d = 0.977;
+    let hdr_max = 16.0;
     let mid_in = 0.18;
     let mid_out = 0.267;
-    let b = (-d * mid_in + (a - 1.0) * mid_out) / ((a - 1.0) * d * mid_in + mid_out);
-    let c = (a * d * mid_in + (a - 1.0) * b * mid_out) / ((a - 1.0) * d * mid_in + mid_out);
-    return saturate(lottes_curve(x, a, b, c, d));
+    let max_a = pow(hdr_max, a); let max_ad = pow(hdr_max, a * d);
+    let mid_a = pow(mid_in, a); let mid_ad = pow(mid_in, a * d);
+    let scale = (max_ad - mid_ad) * mid_out;
+    let b = (max_a * mid_out - mid_a) / scale;
+    let c = (max_ad * mid_a - max_a * mid_ad * mid_out) / scale;
+    let v = clamp(x, vec3<f32>(0.0), vec3<f32>(hdr_max));
+    return saturate(pow(v, vec3<f32>(a)) / (pow(v, vec3<f32>(a * d)) * b + c));
 }
 
 // AgX: scene-linear Rec.709 into its inset working space, log2 encoded over
@@ -643,6 +647,36 @@ fn tonemap_agx(x: vec3<f32>, punchy: bool) -> vec3<f32> {
     return saturate(reference * (dot(mapped, luma) / reference_luma));
 }
 
+// A film curve per channel with adjustable parts, on the log10 of the light: a
+// straight line of slope `slope`, a sigmoid toe under it and a sigmoid shoulder
+// over it, joined smoothly. `toe` and `shoulder` are the shares of the display's
+// range each takes, `white_clip` how far above white the shoulder aims (the
+// larger, the sooner it reaches white). Middle grey stays at 0.18 while the toe
+// reaches it. Kept rising over the ranges clamped to here.
+fn tonemap_film(x: vec3<f32>, slope: f32, toe: f32, shoulder: f32, white_clip: f32) -> vec3<f32> {
+    let grey = 0.18;
+    let k = clamp(slope, 0.4, 1.5);
+    let toe_height = 1.0 - clamp(toe, 0.0, 0.8);
+    let white = 1.0 + clamp(white_clip, 0.0, 0.2);
+    let shoulder_height = white - clamp(shoulder, 0.0, 0.9);
+    let bend = grey / toe_height - 1.0;
+    let log_grey = log2(grey) / log2(10.0);
+    let toe_at = log_grey - 0.5 * log((1.0 + bend) / (1.0 - bend)) * toe_height / k;
+    let line = toe_height / k - toe_at;
+    let shoulder_at = (white - shoulder_height) / k - line;
+    let v = log2(max(x, vec3<f32>(1e-10))) / log2(10.0);
+    let straight = k * (v + line);
+    let low = 2.0 * toe_height / (1.0 + exp(-2.0 * k / toe_height * (v - toe_at)));
+    let high = white - 2.0 * shoulder_height / (1.0 + exp(2.0 * k / shoulder_height * (v - shoulder_at)));
+    let toe_part = select(straight, low, v < vec3<f32>(toe_at));
+    let shoulder_part = select(straight, high, v > vec3<f32>(shoulder_at));
+    let span = shoulder_at - toe_at;
+    var t = saturate((v - toe_at) / select(min(span, -1e-4), max(span, 1e-4), span >= 0.0));
+    if span < 0.0 { t = 1.0 - t; }
+    t = t * t * (3.0 - 2.0 * t);
+    return saturate(mix(toe_part, shoulder_part, t));
+}
+
 fn apply_tonemap(color: vec3<f32>) -> vec3<f32> {
     let op = postprocess.tonemap_operator;
     if op == 5u { return color; } // None — skip
@@ -655,6 +689,9 @@ fn apply_tonemap(color: vec3<f32>) -> vec3<f32> {
     if op == 4u { return tonemap_lottes(c); }
     if op == 6u { return tonemap_agx(c, false); }
     if op == 7u { return tonemap_agx(c, true); }
+    if op == 8u {
+        return tonemap_film(c, postprocess.film_slope, postprocess.film_toe, postprocess.film_shoulder, postprocess.film_white_clip);
+    }
     return c; // fallback: pass through
 }
 
