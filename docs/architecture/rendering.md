@@ -11804,9 +11804,11 @@ much with TSR on and not without it, which is how the regression pictures
 - *The taps' depth test* reaches further than a step now (a tap lies up to
   1.75 pixels from the surface's position): past one it bounds the plane's own
   hyperbola instead of the line through it.
-- *What it takes away with the blur* is the averaging the blur did: the
-  signals' own filters are what is left to remove noise in a TSR view, as in
-  one without jitter.
+- *The noise does not come back with the detail*: in `reflection_flicker`'s
+  lamp room under TSR the reflections (roughness 0.3) went from 0.38 of their
+  mean from the rays' own light to 0.24 and move as much as before (0.075 of
+  the mean a frame), and the indirect diffuse moves less, 0.0115 against
+  0.0170: a resampled history is stirred as well as blurred.
 
 `a_still_view_s_jitter_does_not_blur_its_history`: an edge on a wall under the
 engine's jitter, 2.41 pixels wide with the history read at the jittered
