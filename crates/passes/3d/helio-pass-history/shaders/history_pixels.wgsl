@@ -1,5 +1,6 @@
 //!use helio_prelude
 //!use frame_history
+//!use frame_surface
 // Where a pixel was (`helio_frame_api::history::PIXELS`) and this frame's
 // guides for the next one, one thread a pixel at the internal resolution.
 //
@@ -41,6 +42,8 @@
 @group(0) @binding(5) var<uniform> history: HistoryReprojection;
 @group(0) @binding(6) var previous_depth: texture_2d<f32>;
 @group(0) @binding(7) var previous_normal: texture_2d<f32>;
+@group(0) @binding(12) var sss_tex: texture_2d<f32>;
+@group(0) @binding(13) var extra_tex: texture_2d<f32>;
 @group(0) @binding(8) var out_depth: texture_storage_2d<r32float, write>;
 @group(0) @binding(9) var out_normal: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(10) var out_pixels: texture_storage_2d<rgba16float, write>;
@@ -138,6 +141,56 @@ fn axis_of(p: vec2<i32>, axis: vec2<i32>, origin: vec2<i32>, at: vec2<f32>, expe
     return a;
 }
 
+// The texels of the 2x2 around a position that held the pixel's surface, and
+// how much of the bilinear footprint they are.
+struct Taps {
+    bits: u32,
+    weight: f32,
+}
+
+// How little of a footprint may be missing for it to count as whole: the
+// rounding of a position that lies on a texel's centre, in pixels.
+const WHOLE: f32 = 0.001;
+
+// The taps around `at`, for a surface that was at `seen` (view depth
+// `expected`, normal `n`): a tap's offset from `seen` in current pixel steps
+// (`inverse`) bounds how far its depth may be from it, by the change over a
+// step in proportion, and past one step (the jitter's step moves a tap up to
+// 1.75 away) as a plane's does: its inverse depth is linear on screen, so with
+// a change c over one step from depth d it has lost q = o c / (d + c) of its
+// inverse depth o steps away and lies d q / (1 - q) deeper (held to d: this close
+// to a horizon a pixel spans more than its own distance).
+fn taps_at(at: vec2<f32>, seen: vec2<f32>, size: vec2<i32>, n: vec3<f32>, sky: bool, expected: f32,
+           floor_tolerance: f32, inverse: mat2x2<f32>, change: vec2<f32>) -> Taps {
+    let base = floor(at - 0.5);
+    let f = at - 0.5 - base;
+    var out = Taps(0u, 0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let corner = vec2<i32>(i32(i & 1u), i32(i >> 1u));
+        let t = vec2<i32>(base) + corner;
+        if any(t < vec2<i32>(0)) || any(t >= size) {
+            continue;
+        }
+        let d = textureLoad(previous_depth, t, 0).r;
+        let o = inverse * (vec2<f32>(t) + 0.5 - seen);
+        let q = min(dot(abs(o), change / max(expected + change, vec2<f32>(1e-6))), 0.5);
+        let tolerance = floor_tolerance + max(dot(abs(o), change), expected * q / (1.0 - q));
+        var same = false;
+        if sky {
+            // Sky continues where the previous frame saw sky.
+            same = d <= 0.0;
+        } else if d > 0.0 && abs(d - expected) <= tolerance {
+            same = dot(n, textureLoad(previous_normal, t, 0).xyz) > 0.0;
+        }
+        if same {
+            let w = select(1.0 - f, f, corner == vec2<i32>(1));
+            out.bits |= 1u << i;
+            out.weight += w.x * w.y;
+        }
+    }
+    return out;
+}
+
 @compute @workgroup_size(8, 8)
 fn history_pixels(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>,
                   @builtin(local_invocation_index) thread: u32) {
@@ -170,7 +223,12 @@ fn history_pixels(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgro
     var roughness = 0.0;
     if !sky {
         n = helio_gbuffer_normal(textureLoad(normal_tex, p, 0).xyz);
-        roughness = textureLoad(orm_tex, p, 0).g;
+        // Past a one-texel stand-in (no extension targets): zero, no flag.
+        roughness = gbuffer_sharpest_roughness(
+            textureLoad(orm_tex, p, 0).g,
+            textureLoad(sss_tex, min(p, vec2<i32>(textureDimensions(sss_tex)) - 1), 0),
+            textureLoad(extra_tex, min(p, vec2<i32>(textureDimensions(extra_tex)) - 1), 0),
+        );
     }
     textureStore(out_depth, p, vec4<f32>(vd, 0.0, 0.0, 0.0));
     textureStore(out_normal, p, vec4<f32>(n, roughness));
@@ -216,24 +274,21 @@ fn history_pixels(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgro
                 floor_tolerance += MOVING_DEPTH * vd;
             }
         }
-        let base = vec2<i32>(floor(previous - 0.5));
-        for (var i = 0u; i < 4u; i++) {
-            let t = base + vec2<i32>(i32(i & 1u), i32(i >> 1u));
-            if any(t < vec2<i32>(0)) || any(t >= size) {
-                continue;
+        // Where its history is: the position without the jitter's step, or
+        // the position itself where more of the texels around it held this
+        // surface (a silhouette, whose own texel the jitter may have given to
+        // the other surface).
+        let seen = previous;
+        let still = history_unjittered(history, seen / vec2<f32>(size)) * vec2<f32>(size);
+        let own = taps_at(still, seen, size, n, sky, expected, floor_tolerance, inverse, vec2<f32>(ax.change, ay.change));
+        previous = still;
+        taps = own.bits;
+        if own.weight < 1.0 - WHOLE {
+            let there = taps_at(seen, seen, size, n, sky, expected, floor_tolerance, inverse, vec2<f32>(ax.change, ay.change));
+            if there.weight > own.weight {
+                previous = seen;
+                taps = there.bits;
             }
-            let d = textureLoad(previous_depth, t, 0).r;
-            // The tap's offset from the position in current pixel steps.
-            let o = inverse * (vec2<f32>(t) + 0.5 - previous);
-            let tolerance = floor_tolerance + abs(o.x) * ax.change + abs(o.y) * ay.change;
-            var same = false;
-            if sky {
-                // Sky continues where the previous frame saw sky.
-                same = d <= 0.0;
-            } else if d > 0.0 && abs(d - expected) <= tolerance {
-                same = dot(n, textureLoad(previous_normal, t, 0).xyz) > 0.0;
-            }
-            taps |= select(0u, 1u << i, same);
         }
     }
     textureStore(out_pixels, p, vec4<f32>(previous - centre, f32(taps), f32(flags)));

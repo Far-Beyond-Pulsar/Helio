@@ -190,3 +190,11 @@ fn gbuffer_surface_at(t: GBufferSurfaceTexels) -> SurfaceData {
         t.extra.b,
     );
 }
+
+// The roughness of a surface's sharpest lobe, from its G-buffer texels: a clear
+// coat's own where one lies over the base. What a filter of reflected light
+// (the denoiser) must keep apart, however rough the base.
+fn gbuffer_sharpest_roughness(roughness: f32, sss: vec4<f32>, extra: vec4<f32>) -> f32 {
+    let coated = (u32(round(max(extra.a, 0.0))) & SURFACE_FLAG_CLEARCOAT) != 0u && sss.x > 0.0;
+    return select(roughness, min(roughness, sss.a), coated);
+}

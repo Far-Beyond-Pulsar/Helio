@@ -28,7 +28,12 @@
 //                             lights a point by many lights (the deferred
 //                             lighting: building the frame a light cost it
 //                             0.1 ms in indoor_cathedral_gi)
-//   bsdf_eval_specular(p, wi) `bsdf_eval_prepared`'s specular lobe alone
+//   bsdf_prepare_on(s, wo, face)
+//                             the same for a surface whose drawn face is
+//                             known: a clear coat lies on that
+//   bsdf_eval_specular(p, wi) `bsdf_eval_prepared`'s specular lobe and layers
+//   bsdf_specular_albedo_of(p)
+//                             what those reflect of light from every direction
 //   bsdf_body_reflectance(p), bsdf_body_light(p, wi)
 //                             the rest of it (diffuse, and through a thin
 //                             surface) as a reflectance times a light
@@ -79,10 +84,20 @@
 //   reciprocal in any case.
 // - **Through a thin two-sided surface** (`SURFACE_FLAG_TWO_SIDED`): light
 //   from behind passes as `subsurface_color / pi` (Lambert on the far side).
+// - **Layers over all that** (`bsdf_layers`), each reflecting its own share of
+//   what arrives and leaving the rest to the base (`bsdf_layers_keep`, by the
+//   view: Kulla and Conty's albedo scaling, Unreal's and Filament's cloth and
+//   clear coat):
+//   - a clear coat (`SURFACE_FLAG_CLEARCOAT`): a dielectric's GGX lobe
+//     (reflectance 0.04) of its own roughness, times its strength. It lies on
+//     the drawn face, not on the base's normal map (`bsdf_prepare_on`);
+//   - a sheen (`SURFACE_FLAG_SHEEN`): a cloth's fibres, Charlie's distribution
+//     (Estevez and Kulla 2017) with Neubelt's visibility, times its colour,
+//     scaled where seen from the side it would return more than it receives.
 //
 // Sampling: the diffuse and through lobes by the cosine, the specular lobe
-// by GGX's visible normals (Heitz 2018; spherical caps, Dupuy and Benyoub
-// 2023). Importance sampling needs no particular BSDF: every density is the
+// and the clear coat by GGX's visible normals (Heitz 2018; spherical caps,
+// Dupuy and Benyoub 2023), the sheen by the diffuse lobe's cosine. Importance sampling needs no particular BSDF: every density is the
 // mixture's and a sample's weight is `bsdf_eval / bsdf_pdf`, so the estimate
 // is unbiased for the function evaluated whichever lobe drew it. The
 // compensation and the coupling are in the weight; the densities are the
@@ -109,6 +124,15 @@ const BSDF_LOBE_NONE: u32 = 0u;
 const BSDF_LOBE_DIFFUSE: u32 = 1u;
 const BSDF_LOBE_SPECULAR: u32 = 2u;
 const BSDF_LOBE_THROUGH: u32 = 3u;
+const BSDF_LOBE_COAT: u32 = 4u;
+
+const BSDF_LAYERS: u32 = SURFACE_FLAG_SHEEN | SURFACE_FLAG_CLEARCOAT;
+// A lacquer's reflectance head-on (index of refraction 1.5).
+const BSDF_COAT_F0: vec3<f32> = vec3<f32>(0.04);
+// The narrowest fibre spread of a sheen and the least `sin(theta_h)^2` its
+// distribution takes (Filament's, for half floats).
+const BSDF_SHEEN_MIN_ALPHA: f32 = 0.07;
+const BSDF_SHEEN_MIN_SIN2: f32 = 0.0078125;
 
 struct BsdfSample {
     // Leaving the surface (unit), toward where the light comes from.
@@ -270,16 +294,17 @@ fn bsdf_diffuse_albedo(s: SurfaceData) -> vec3<f32> {
 // reciprocal lobe and the wrapped one alike.
 fn bsdf_diffuse_reflectance(s: SurfaceData, cos_o: f32) -> vec3<f32> {
     let e = bsdf_albedo(cos_o, bsdf_alphas(s));
-    return bsdf_diffuse_albedo(s) * (1.0 - bsdf_reflected(e, s.specular_f0));
+    return bsdf_diffuse_albedo(s) * (1.0 - bsdf_reflected(e, s.specular_f0)) * bsdf_layers_keep(s, cos_o);
 }
 
 // The directional albedo reflected into view angle `cos_o` (`bsdf_albedo`
 // over `s`): diffuse plus specular directional albedo, non-zero even for
-// black-albedo metals/mirrors with specular_f0 > 0.
+// black-albedo metals/mirrors with specular_f0 > 0, and what its layers
+// reflect.
 fn bsdf_directional_albedo(s: SurfaceData, cos_o: f32) -> vec3<f32> {
     let e = bsdf_albedo(cos_o, bsdf_alphas(s));
     let spec = bsdf_reflected(e, s.specular_f0);
-    return bsdf_diffuse_albedo(s) * (1.0 - spec) + spec;
+    return (bsdf_diffuse_albedo(s) * (1.0 - spec) + spec) * bsdf_layers_keep(s, cos_o) + bsdf_layers_albedo(s, cos_o);
 }
 
 // The diffuse lobe's share of light arriving at `cos_i` (n.wi) against
@@ -314,6 +339,11 @@ struct BsdfPrepared {
     // The diffuse lobe's factors but the light's: `bsdf_diffuse_reflectance`
     // over pi, times the normalisation for the reciprocal lobe.
     diffuse: vec3<f32>,
+    // The normal of the face a clear coat lies on.
+    coat_n: vec3<f32>,
+    // The share of the base its layers leave (`bsdf_layers_keep`; within
+    // `compensation` and `diffuse`).
+    keep: f32,
 }
 
 // Azimuth-aware diffuse reflectance seen from world/frame direction `wo`:
@@ -326,10 +356,18 @@ fn bsdf_diffuse_reflectance_dir(s: SurfaceData, wo: vec3<f32>) -> vec3<f32> {
     }
     let lo = bsdf_local_view(bsdf_frame(s), wo);
     let e = bsdf_albedo_dir(lo, alpha);
-    return bsdf_diffuse_albedo(s) * (1.0 - bsdf_reflected(e, s.specular_f0));
+    return bsdf_diffuse_albedo(s) * (1.0 - bsdf_reflected(e, s.specular_f0)) * bsdf_layers_keep(s, lo.z);
 }
 
 fn bsdf_prepare(s: SurfaceData, wo: vec3<f32>) -> BsdfPrepared {
+    return bsdf_prepare_on(s, wo, s.normal);
+}
+
+// `bsdf_prepare` for a surface drawn on a face of normal `face`, which its
+// clear coat follows: a lacquer lies smooth over the base's normal map. A face
+// more than 60 degrees from the shading normal is no answer for this surface
+// (a depth edge's), and the shading normal stands in.
+fn bsdf_prepare_on(s: SurfaceData, wo: vec3<f32>, face: vec3<f32>) -> BsdfPrepared {
     let frame = bsdf_frame(s);
     let lo = bsdf_local_view(frame, wo);
     let alpha = bsdf_alphas(s);
@@ -338,7 +376,79 @@ fn bsdf_prepare(s: SurfaceData, wo: vec3<f32>) -> BsdfPrepared {
     if (s.flags & SURFACE_FLAG_SUBSURFACE) == 0u {
         diffuse *= bsdf_diffuse_normalisation(alpha, s.specular_f0);
     }
-    return BsdfPrepared(s, frame, wo, lo, alpha, bsdf_compensation(e, s.specular_f0), diffuse);
+    let coat_n = select(s.normal, face, dot(face, s.normal) > 0.5);
+    var keep = 1.0;
+    if (s.flags & BSDF_LAYERS) != 0u {
+        keep = bsdf_layers_keep(s, dot(coat_n, wo));
+    }
+    return BsdfPrepared(s, frame, wo, lo, alpha, bsdf_compensation(e, s.specular_f0) * keep, diffuse * keep, coat_n, keep);
+}
+
+// ── Layers ───────────────────────────────────────────────────────────────────
+
+// What the surface's layers reflect of light from every direction above, seen
+// from `cos_o`: each its lobe's albedo.
+fn bsdf_layers_albedo(s: SurfaceData, cos_o: f32) -> vec3<f32> {
+    if (s.flags & SURFACE_FLAG_CLEARCOAT) != 0u {
+        return s.subsurface_color.x * bsdf_specular_albedo(bsdf_albedo(cos_o, bsdf_coat_alpha(s)), BSDF_COAT_F0);
+    }
+    if (s.flags & SURFACE_FLAG_SHEEN) != 0u {
+        return s.subsurface_color * min(bsdf_sheen_albedo_fit(cos_o, s.subsurface_radius), 1.0);
+    }
+    return vec3<f32>(0.0);
+}
+
+// The share of the base the layers leave, seen from `cos_o`: one share for
+// the three colours, the most reflected one's, so a coloured sheen does not
+// tint the base with its complement.
+fn bsdf_layers_keep(s: SurfaceData, cos_o: f32) -> f32 {
+    if (s.flags & BSDF_LAYERS) == 0u { return 1.0; }
+    let taken = bsdf_layers_albedo(s, cos_o);
+    return max(1.0 - max(taken.x, max(taken.y, taken.z)), 0.0);
+}
+
+// The layers' lobes times the cosine, for the light toward `wi`.
+fn bsdf_layers(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
+    if (p.s.flags & SURFACE_FLAG_CLEARCOAT) != 0u {
+        return bsdf_coat_lobe(p.s, p.coat_n, p.wo, wi);
+    }
+    if (p.s.flags & SURFACE_FLAG_SHEEN) != 0u {
+        return p.s.subsurface_color * bsdf_sheen_lobe(p.s.normal, p.wo, wi, p.s.subsurface_radius);
+    }
+    return vec3<f32>(0.0);
+}
+
+// The coat's surface: a plain one on `coat_n`.
+fn bsdf_coat_frame(s: SurfaceData, coat_n: vec3<f32>) -> BsdfFrame {
+    var coat = s;
+    coat.normal = coat_n;
+    coat.flags = 0u;
+    return bsdf_frame(coat);
+}
+
+fn bsdf_coat_alpha(s: SurfaceData) -> vec2<f32> {
+    return vec2<f32>(clamp(s.subsurface_radius * s.subsurface_radius, BSDF_MIN_ALPHA, BSDF_MAX_ALPHA));
+}
+
+fn bsdf_coat_lobe(s: SurfaceData, coat_n: vec3<f32>, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
+    let frame = bsdf_coat_frame(s, coat_n);
+    let li = bsdf_to_local(frame, wi);
+    if li.z <= 0.0 { return vec3<f32>(0.0); }
+    let lo = bsdf_local_view(frame, wo);
+    let f = bsdf_fresnel(max(dot(normalize(lo + li), lo), 0.0), BSDF_COAT_F0);
+    return s.subsurface_color.x * bsdf_specular(bsdf_coat_alpha(s), lo, li, f);
+}
+
+fn bsdf_sheen_lobe(n: vec3<f32>, wo: vec3<f32>, wi: vec3<f32>, roughness: f32) -> f32 {
+    let cos_i = dot(n, wi);
+    if cos_i <= 0.0 { return 0.0; }
+    let cos_o = max(dot(n, wo), 1e-3);
+    let cos_h = dot(n, normalize(wo + wi));
+    let inv = 1.0 / max(roughness * roughness, BSDF_SHEEN_MIN_ALPHA);
+    let sin2 = max(1.0 - cos_h * cos_h, BSDF_SHEEN_MIN_SIN2);
+    let d = (2.0 + inv) * pow(sin2, 0.5 * inv) / (2.0 * BSDF_PI);
+    let v = 1.0 / (4.0 * (cos_i + cos_o - cos_i * cos_o));
+    return d * v * cos_i / max(bsdf_sheen_albedo_fit(cos_o, roughness), 1.0);
 }
 
 // GGX's specular lobe times the cosine, `F D V cos_i`, from local `lo` (the
@@ -383,6 +493,14 @@ fn bsdf_crown_sheen(s: SurfaceData, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
 }
 
 fn bsdf_eval_prepared(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
+    if (p.s.flags & BSDF_LAYERS) != 0u {
+        return bsdf_eval_base(p, wi) + bsdf_layers(p, wi);
+    }
+    return bsdf_eval_base(p, wi);
+}
+
+// `bsdf_eval_prepared` below its layers.
+fn bsdf_eval_base(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
     let s = p.s;
     let li = bsdf_to_local(p.frame, wi);
     let cos_i = li.z;
@@ -414,14 +532,14 @@ fn bsdf_eval_prepared(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
     return p.diffuse * (1.0 - bsdf_reflected(e, s.specular_f0)) * (cos_i * surface_crown_spread(s)) + specular + through_broad;
 }
 
-// `bsdf_eval_prepared` without its specular lobe as a reflectance times a
+// `bsdf_eval_prepared` without its specular lobe and layers as a reflectance times a
 // light: `bsdf_body_reflectance(p) * bsdf_body_light(p, wi) / pi`. A signal of
 // the light alone (the lights' direct pass) is filtered across a surface's
 // texture and has its reflectance back where it is shown, light that comes
 // through a leaf included.
 fn bsdf_body_reflectance(p: BsdfPrepared) -> vec3<f32> {
     let e = bsdf_albedo_dir(p.lo, p.alpha);
-    return bsdf_diffuse_albedo(p.s) * (1.0 - bsdf_reflected(e, p.s.specular_f0)) + bsdf_through_colour(p.s);
+    return bsdf_diffuse_albedo(p.s) * (1.0 - bsdf_reflected(e, p.s.specular_f0)) * p.keep + bsdf_through_colour(p.s);
 }
 
 // What a thin surface lets through (none for the others).
@@ -453,11 +571,27 @@ fn bsdf_body_light(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
     return select(front, mix(front, vec3<f32>(through), colour / max(body, vec3<f32>(1e-20))), body > vec3<f32>(0.0));
 }
 
-// `bsdf_eval_prepared`'s specular lobe alone (compensated, times the
-// cosine) for the light toward `wi`: what a consumer that writes its
+// `bsdf_eval_prepared`'s specular lobe (compensated, times the cosine) and
+// its layers for the light toward `wi`: what a consumer that writes its
 // specular light apart from its diffuse light (the lights' direct pass)
-// takes, the diffuse lobe being the rest.
+// takes, the body being the rest.
 fn bsdf_eval_specular(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
+    if (p.s.flags & BSDF_LAYERS) != 0u {
+        return bsdf_specular_base(p, wi) + bsdf_layers(p, wi);
+    }
+    return bsdf_specular_base(p, wi);
+}
+
+// What `bsdf_eval_specular` integrates to over every direction: what a signal
+// of the specular light is divided by to be filtered, and multiplied by where
+// it is shown.
+fn bsdf_specular_albedo_of(p: BsdfPrepared) -> vec3<f32> {
+    let base = bsdf_reflected(bsdf_albedo_dir(p.lo, p.alpha), p.s.specular_f0);
+    if (p.s.flags & BSDF_LAYERS) == 0u { return base; }
+    return base * p.keep + bsdf_layers_albedo(p.s, dot(p.coat_n, p.wo));
+}
+
+fn bsdf_specular_base(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
     if (p.s.flags & SURFACE_FLAG_CROWN_SHEEN) != 0u {
         return bsdf_crown_sheen(p.s, p.wo, wi);
     }
@@ -517,18 +651,22 @@ fn bsdf_smith_lambda(w: vec3<f32>, alpha: vec2<f32>) -> f32 {
 }
 
 // The share of `bsdf_sample`'s draws each lobe takes (diffuse, specular,
-// through): in proportion to an estimate of what it reflects toward `wo`.
-fn bsdf_lobe_weights(s: SurfaceData, cos_o: f32) -> vec3<f32> {
+// through, clear coat): in proportion to an estimate of what it reflects
+// toward `wo`. A sheen's share is the diffuse lobe's: it is as wide.
+fn bsdf_lobe_weights(s: SurfaceData, cos_o: f32) -> vec4<f32> {
     let f = bsdf_fresnel(cos_o, s.specular_f0);
     var albedo = s.albedo.rgb;
     if (s.flags & SURFACE_FLAG_SUBSURFACE) != 0u {
         albedo = mix(albedo, s.subsurface_color, 0.5);
     }
-    let diffuse = bsdf_luminance(albedo * (1.0 - s.metallic) * (1.0 - f));
+    let keep = bsdf_layers_keep(s, cos_o);
+    let layers = bsdf_luminance(bsdf_layers_albedo(s, cos_o));
+    let coated = (s.flags & SURFACE_FLAG_CLEARCOAT) != 0u;
+    let diffuse = bsdf_luminance(albedo * (1.0 - s.metallic) * (1.0 - f)) * keep + select(layers, 0.0, coated);
     let through = select(0.0, bsdf_luminance(s.subsurface_color), (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u);
-    let w = vec3<f32>(diffuse, bsdf_luminance(f), through);
-    let sum = w.x + w.y + w.z;
-    if !(sum > 0.0) { return vec3<f32>(0.0); }
+    let w = vec4<f32>(diffuse, bsdf_luminance(f) * keep, through, select(0.0, layers, coated));
+    let sum = w.x + w.y + w.z + w.w;
+    if !(sum > 0.0) { return vec4<f32>(0.0); }
     return w / sum;
 }
 
@@ -548,15 +686,24 @@ fn bsdf_pdf(s: SurfaceData, wo: vec3<f32>, wi: vec3<f32>) -> f32 {
     // too (those samples carry no light): its density is counted wherever
     // the half vector is a microfacet's, so a direction the light through
     // a thin surface shares is weighed by both lobes' densities.
-    let h = normalize(lo + bsdf_to_local(frame, wi));
-    var specular = 0.0;
-    if h.z > 0.0 {
-        let alpha = bsdf_alphas(s);
-        let g1 = 1.0 / (1.0 + bsdf_smith_lambda(lo, alpha));
-        specular = g1 * bsdf_ggx_d(h, alpha) / (4.0 * lo.z);
-    }
+    let specular = bsdf_visible_normal_pdf(lo, bsdf_to_local(frame, wi), bsdf_alphas(s));
     let diffuse = select(lobes.z * -cos_i, lobes.x * cos_i, cos_i > 0.0) / BSDF_PI;
-    return diffuse + lobes.y * specular;
+    var pdf = diffuse + lobes.y * specular;
+    if lobes.w > 0.0 {
+        let coat = bsdf_coat_frame(s, s.normal);
+        pdf += lobes.w * bsdf_visible_normal_pdf(bsdf_local_view(coat, wo), bsdf_to_local(coat, wi), bsdf_coat_alpha(s));
+    }
+    return pdf;
+}
+
+// The density with which `bsdf_sample_visible_normal` reflects local `lo`
+// into local `li`.
+fn bsdf_visible_normal_pdf(lo: vec3<f32>, li: vec3<f32>, alpha: vec2<f32>) -> f32 {
+    let h = normalize(lo + li);
+    // Opposite directions have no half vector: no density, not a NaN.
+    if !(h.z > 0.0) { return 0.0; }
+    let g1 = 1.0 / (1.0 + bsdf_smith_lambda(lo, alpha));
+    return g1 * bsdf_ggx_d(h, alpha) / (4.0 * lo.z);
 }
 
 fn bsdf_sample(s: SurfaceData, wo: vec3<f32>, u: vec3<f32>) -> BsdfSample {
@@ -564,7 +711,7 @@ fn bsdf_sample(s: SurfaceData, wo: vec3<f32>, u: vec3<f32>) -> BsdfSample {
     let frame = bsdf_frame(s);
     let lo = bsdf_local_view(frame, wo);
     let lobes = bsdf_lobe_weights(s, lo.z);
-    if lobes.x + lobes.y + lobes.z <= 0.0 { return none; }
+    if lobes.x + lobes.y + lobes.z + lobes.w <= 0.0 { return none; }
     var wi: vec3<f32>;
     var lobe: u32;
     if u.x < lobes.x {
@@ -574,6 +721,12 @@ fn bsdf_sample(s: SurfaceData, wo: vec3<f32>, u: vec3<f32>) -> BsdfSample {
         let h = bsdf_sample_visible_normal(lo, bsdf_alphas(s), u.yz);
         wi = bsdf_to_world(frame, reflect(-lo, h));
         lobe = BSDF_LOBE_SPECULAR;
+    } else if u.x < lobes.x + lobes.y + lobes.w {
+        let coat = bsdf_coat_frame(s, s.normal);
+        let coat_lo = bsdf_local_view(coat, wo);
+        let h = bsdf_sample_visible_normal(coat_lo, bsdf_coat_alpha(s), u.yz);
+        wi = bsdf_to_world(coat, reflect(-coat_lo, h));
+        lobe = BSDF_LOBE_COAT;
     } else {
         wi = -bsdf_to_world(frame, bsdf_cosine_direction(u.yz));
         lobe = BSDF_LOBE_THROUGH;
@@ -884,3 +1037,21 @@ fn bsdf_albedo_average_aniso_fit(alpha: vec2<f32>) -> vec3<f32> {
     return base + (d_a * d_a) * am;
 }
 // END helio-bsdf-fit
+
+// BEGIN helio-sheen-fit (generated by `cargo run --release -p helio-bsdf-fit`; do not edit)
+// The largest error of `bsdf_sheen_albedo_fit` against quadrature of the
+// lobe, over n.wo 0.02 to 1 and every roughness it takes.
+const BSDF_SHEEN_FIT_ERROR: f32 = 0.0055;
+
+fn bsdf_sheen_albedo_fit(cos_o: f32, roughness: f32) -> f32 {
+    let mu = clamp(cos_o, 0.02, 1.0);
+    let q = 1.0 / clamp(roughness, sqrt(BSDF_SHEEN_MIN_ALPHA), 1.0);
+    var h = 0.0;
+    h = h * mu + (1.2014159e0 + q * (-6.13392e-1 + q * (6.524793e-1)));
+    h = h * mu + (-1.1250516e0 + q * (-1.6514057e0 + q * (-7.156224e-1)));
+    h = h * mu + (1.0941061e0 + q * (2.017439e0 + q * (5.765905e-2)));
+    h = h * mu + (-8.139702e-1 + q * (-1.5277144e0 + q * (-4.907871e-3)));
+    h = h * mu + (-9.4973105e-1 + q * (4.9242467e-1 + q * (-3.5352457e-2)));
+    return exp(h);
+}
+// END helio-sheen-fit

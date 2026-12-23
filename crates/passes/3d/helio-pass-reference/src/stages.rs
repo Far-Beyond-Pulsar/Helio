@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use helio_core::{PassContext, RenderPass, Result as HelioResult};
 
-use crate::{entry, Shared, IMAGE, PATHS, REFERENCE_DIFFUSE_VIEW};
+use crate::{entry, Buffers, Shared, IMAGE, PATHS, REFERENCE_DIFFUSE_VIEW, SNAPSHOT};
 
 /// What a stage does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,48 +212,58 @@ pub struct ReferenceImage {
     pub snapshot: Option<wgpu::Buffer>,
 }
 
-/// The mean over the scene colour where one of the views is shown.
-pub struct ReferenceDisplay {
+/// The real-time scene colour at the image's pixels, copied on a frame a host
+/// asked for it ([`ReferenceDisplay::request_snapshot`]): as it was lit,
+/// before the overlays, transparency and anti-aliasing.
+pub(crate) struct ReferenceSnapshot {
     shared: Arc<Shared>,
     color: &'static str,
     layout: wgpu::BindGroupLayout,
-    snapshot_layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
-    snapshot: wgpu::ComputePipeline,
+    pipeline: wgpu::ComputePipeline,
     view: wgpu::Buffer,
     reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
-impl ReferenceDisplay {
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        shared: Arc<Shared>,
-        color: &'static str,
-        format: wgpu::TextureFormat,
-    ) -> Self {
-        let buffer_entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let fragment = wgpu::ShaderStages::FRAGMENT;
+fn buffer_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    ty: wgpu::BufferBindingType,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn display_module(device: &wgpu::Device) -> wgpu::ShaderModule {
+    helio_core::shader::module(
+        device,
+        "Reference display",
+        helio_core::include_wgsl!("../shaders/reference_display.wgsl"),
+    )
+}
+
+/// The `DisplayView` uniform both passes write for themselves: they see scene
+/// colours of different sizes.
+fn display_view(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Reference display view"),
+        size: 32,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+impl ReferenceSnapshot {
+    pub(crate) fn new(device: &wgpu::Device, shared: Arc<Shared>, color: &'static str) -> Self {
         let compute = wgpu::ShaderStages::COMPUTE;
-        let read = wgpu::BufferBindingType::Storage { read_only: true };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Reference display"),
-            entries: &[
-                buffer_entry(0, fragment, read),
-                buffer_entry(1, fragment, read),
-                buffer_entry(2, fragment, wgpu::BufferBindingType::Uniform),
-            ],
-        });
-        let snapshot_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Reference snapshot"),
             entries: &[
                 buffer_entry(2, compute, wgpu::BufferBindingType::Uniform),
@@ -274,24 +284,162 @@ impl ReferenceDisplay {
                 ),
             ],
         });
-        let module = helio_core::shader::module(
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Reference snapshot"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = helio_core::shader::create_compute_pipeline(
             device,
-            "Reference display",
-            helio_core::include_wgsl!("../shaders/reference_display.wgsl"),
+            wgpu::ComputePipelineDescriptor {
+                label: Some("Reference snapshot"),
+                layout: Some(&pipeline_layout),
+                module: &display_module(device),
+                entry_point: Some("reference_snapshot"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
         );
-        let pipeline_layout = |label, layout: &wgpu::BindGroupLayout| {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: &[Some(layout)],
-                immediate_size: 0,
-            })
+        Self {
+            shared,
+            color,
+            layout,
+            pipeline,
+            view: display_view(device),
+            reads: helio_frame_api::static_names(&[IMAGE, color]),
+        }
+    }
+}
+
+impl RenderPass for ReferenceSnapshot {
+    fn name(&self) -> &'static str {
+        "ReferenceSnapshot"
+    }
+
+    fn reads(&self) -> &'static [&'static str] {
+        self.reads
+    }
+
+    fn writes(&self) -> &'static [&'static str] {
+        &[SNAPSHOT]
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let mut state = self.shared.state.lock().unwrap();
+        let Some(b) = state.buffers.clone().filter(|_| state.paths > 0) else {
+            return Ok(());
         };
-        let display_layout = pipeline_layout("Reference display", &layout);
-        let pipeline = helio_core::shader::create_render_pipeline(
+        let Some(color) = ctx
+            .registry
+            .texture_view(helio_core::ResourceKey::new(self.color))
+        else {
+            return Ok(());
+        };
+        if !std::mem::take(&mut state.snapshot_requested) {
+            return Ok(());
+        }
+        state.snapshot_taken = true;
+        drop(state);
+        write_view(ctx.queue, &self.view, &b, color, 0);
+        let group = self.shared.cache.bind_group(
+            ctx.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("Reference snapshot"),
+                layout: &self.layout,
+                entries: &[
+                    entry(2, &self.view),
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(color),
+                    },
+                    entry(4, &b.snapshot),
+                ],
+            },
+        );
+        let mut cmds = ctx.graphics_cmds();
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Reference snapshot"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, Some(&group), &[]);
+        pass.set_pipeline(&self.pipeline);
+        pass.dispatch_workgroups((b.size[0] * b.size[1]).div_ceil(64), 1, 1);
+        Ok(())
+    }
+}
+
+/// `DisplayView` for `color`, whose own size it takes (the scene colour is
+/// at the output's resolution once an upscaler ran).
+fn write_view(
+    queue: &wgpu::Queue,
+    view: &wgpu::Buffer,
+    b: &Buffers,
+    color: &wgpu::TextureView,
+    mode: u32,
+) {
+    let size = color.texture().size();
+    let data = [b.size[0], b.size[1], size.width, size.height, mode, 0, 0, 0];
+    helio_core::upload::write_buffer(queue, view, 0, bytemuck::cast_slice(&data));
+}
+
+/// The mean over the resolved scene colour where one of the views is shown,
+/// and a host's handle on the image.
+///
+/// After anti-aliasing, not before: the image is already the mean of paths
+/// jittered over each pixel, and both anti-aliasing filters take its speckles
+/// for aliasing or flicker and remove part of their light (the converged
+/// cathedral lost 2 to 7% of its indirect light to FXAA).
+pub struct ReferenceDisplay {
+    shared: Arc<Shared>,
+    color: &'static str,
+    layout: wgpu::BindGroupLayout,
+    /// The pipeline for the scene colour's format, made the first time a view
+    /// is shown (an upscaler's output has its own format).
+    pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    view: wgpu::Buffer,
+    reads: &'static [&'static str],
+    writes: &'static [&'static str],
+}
+
+impl ReferenceDisplay {
+    pub(crate) fn new(device: &wgpu::Device, shared: Arc<Shared>, color: &'static str) -> Self {
+        let fragment = wgpu::ShaderStages::FRAGMENT;
+        let read = wgpu::BufferBindingType::Storage { read_only: true };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Reference display"),
+            entries: &[
+                buffer_entry(0, fragment, read),
+                buffer_entry(1, fragment, read),
+                buffer_entry(2, fragment, wgpu::BufferBindingType::Uniform),
+            ],
+        });
+        Self {
+            shared,
+            color,
+            layout,
+            pipeline: None,
+            view: display_view(device),
+            reads: helio_frame_api::static_names(&[IMAGE, SNAPSHOT, color]),
+            writes: helio_frame_api::static_names(&[color]),
+        }
+    }
+
+    fn pipeline(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        let module = display_module(device);
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Reference display"),
+            bind_group_layouts: &[Some(layout)],
+            immediate_size: 0,
+        });
+        helio_core::shader::create_render_pipeline(
             device,
             wgpu::RenderPipelineDescriptor {
                 label: Some("Reference display"),
-                layout: Some(&display_layout),
+                layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &module,
                     entry_point: Some("vs_main"),
@@ -314,35 +462,7 @@ impl ReferenceDisplay {
                 multiview_mask: None,
                 cache: None,
             },
-        );
-        let snapshot_pipeline_layout = pipeline_layout("Reference snapshot", &snapshot_layout);
-        let snapshot = helio_core::shader::create_compute_pipeline(
-            device,
-            wgpu::ComputePipelineDescriptor {
-                label: Some("Reference snapshot"),
-                layout: Some(&snapshot_pipeline_layout),
-                module: &module,
-                entry_point: Some("reference_snapshot"),
-                compilation_options: Default::default(),
-                cache: None,
-            },
-        );
-        Self {
-            shared,
-            color,
-            layout,
-            snapshot_layout,
-            pipeline,
-            snapshot,
-            view: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Reference display view"),
-                size: 32,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            reads: helio_frame_api::static_names(&[IMAGE, color]),
-            writes: helio_frame_api::static_names(&[color]),
-        }
+        )
     }
 
     /// The reference's image while one of its views is shown (none
@@ -359,7 +479,7 @@ impl ReferenceDisplay {
     }
 
     /// Asks for the real-time scene colour at the image's pixels on the next
-    /// frame, taken before the reference covers it
+    /// frame, as it was lit
     /// ([`ReferenceImage::snapshot`]).
     pub fn request_snapshot(&self) {
         let mut state = self.shared.state.lock().unwrap();
@@ -439,52 +559,34 @@ impl RenderPass for ReferenceDisplay {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let mut state = self.shared.state.lock().unwrap();
-        let Some(b) = state.buffers.clone().filter(|_| state.paths > 0) else {
+        let state = self.shared.state.lock().unwrap();
+        // Measured, not shown: the scene colour stays the real-time image.
+        let Some(b) = state
+            .buffers
+            .clone()
+            .filter(|_| state.paths > 0 && state.shown())
+        else {
             return Ok(());
         };
+        let mode = u32::from(state.mode == REFERENCE_DIFFUSE_VIEW);
+        drop(state);
         let Some(color) = ctx
             .registry
             .texture_view(helio_core::ResourceKey::new(self.color))
         else {
             return Ok(());
         };
-        let mode = u32::from(state.mode == REFERENCE_DIFFUSE_VIEW);
-        let view = [b.size[0], b.size[1], ctx.width, ctx.height, mode, 0, 0, 0];
-        helio_core::upload::write_buffer(ctx.queue, &self.view, 0, bytemuck::cast_slice(&view));
-        let cache = &self.shared.cache;
-        if std::mem::take(&mut state.snapshot_requested) {
-            let group = cache.bind_group(
-                ctx.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("Reference snapshot"),
-                    layout: &self.snapshot_layout,
-                    entries: &[
-                        entry(2, &self.view),
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(color),
-                        },
-                        entry(4, &b.snapshot),
-                    ],
-                },
-            );
-            let mut cmds = ctx.graphics_cmds();
-            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Reference snapshot"),
-                timestamp_writes: None,
-            });
-            pass.set_bind_group(0, Some(&group), &[]);
-            pass.set_pipeline(&self.snapshot);
-            pass.dispatch_workgroups((b.size[0] * b.size[1]).div_ceil(64), 1, 1);
-            state.snapshot_taken = true;
+        write_view(ctx.queue, &self.view, &b, color, mode);
+        let format = color.texture().format();
+        if self
+            .pipeline
+            .as_ref()
+            .is_none_or(|(made, _)| *made != format)
+        {
+            self.pipeline = Some((format, Self::pipeline(ctx.device, &self.layout, format)));
         }
-        // Measured, not shown: the scene colour stays the real-time image.
-        if !state.shown() {
-            return Ok(());
-        }
-        drop(state);
-        let group = cache.bind_group(
+        let pipeline = &self.pipeline.as_ref().expect("made above").1;
+        let group = self.shared.cache.bind_group(
             ctx.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("Reference display"),
@@ -514,7 +616,7 @@ impl RenderPass for ReferenceDisplay {
             multiview_mask: None,
         };
         let mut pass = ctx.begin_render_pass(&descriptor);
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, Some(&group), &[]);
         pass.draw(0..3, 0..1);
         Ok(())

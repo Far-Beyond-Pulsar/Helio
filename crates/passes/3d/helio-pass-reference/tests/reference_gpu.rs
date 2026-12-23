@@ -699,17 +699,17 @@ fn render_held(
         .with(ReferenceFeature)
         .register_into(&mut registry);
     let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
-    let node = registry
-        .get("helio.pass.reference")
-        .expect("the node is registered");
-    let params = node.effective_params(&Default::default());
-    node.run(&mut NodeBuild {
-        graph: &mut graph,
-        env: &mut env,
-        params: &params,
-        node_id: "reference",
-    })
-    .expect("the reference builds");
+    for id in ["helio.pass.reference", "helio.pass.reference_display"] {
+        let node = registry.get(id).expect("the node is registered");
+        let params = node.effective_params(&Default::default());
+        node.run(&mut NodeBuild {
+            graph: &mut graph,
+            env: &mut env,
+            params: &params,
+            node_id: id,
+        })
+        .expect("the reference builds");
+    }
     graph.lock(SIZE, SIZE);
     graph.set_debug_mode(REFERENCE_VIEW);
     let mut input = Input {
