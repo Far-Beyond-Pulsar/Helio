@@ -6303,7 +6303,10 @@ G-buffer writes) is retaken once.
 **Deterministic runs, from what the examples already offer.** Every case
 renders at a fixed step of 1/60 s (`Renderer::set_frame_delta_override`), with
 its clock held or stepped by the frame: the GI examples' captures
-(`SurfaceCapture::configure`), voxel_craft's tour (its sun held or stepped
+(`SurfaceCapture::configure`, which also keeps the editor's ground grid and
+line layers out of the picture: the grid lies on world y = 0, so over a floor
+at that height it shows on one GPU and not on another), voxel_craft's tour
+(its sun held or stepped
 1/60 s a frame), voxel_flight's `HELIO_VOXEL_FLIGHT_HOLD_FRAMES` (the clock
 still while the view settles, then running by the frame; the last
 `HELIO_VOXEL_FLIGHT_BURST` frames saved), and the harness's `still` step (the
