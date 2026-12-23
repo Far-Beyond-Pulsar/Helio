@@ -3278,6 +3278,16 @@ cache's size.
    false alarm once in 16,000 updates, so a part fills its longest history
    unrestarted 996 times in 1000); the bounced part restarts with the
    indirect.
+   *(Added in the lighting review:)* a middle mean of 16 updates, apart from
+   the history's by 0.61 deviations (the same 4 standard deviations),
+   restarts a part as well, and a part whose means are 2.5 of the 4 apart
+   takes its next updates at once instead of at its refresh. The fast mean
+   cannot judge a part whose update deviates by more than half its mean, so
+   such cells forgot a lamp at 1/64 an update of 21 frames: in
+   `pixel_gather`'s room an eighth of the bounced light was left 400 frames
+   after the lamp went out and a tenth after 631; now a tenth is left after
+   121 to 124. A still scene lights as many cells as before
+   (1,490 a frame against 1,485; 1,626 against 1,595 with 64 lamps).
 
 **The probes read the cache** (GI's `gi_light`; *the stand-ins, the hold
 and the projection over the lit hits below are replaced in "GI on the
