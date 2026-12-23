@@ -42,6 +42,8 @@
 
 use std::f64::consts::PI;
 
+pub mod sheen;
+
 /// The narrowest lobe the surface contract has (`BSDF_MIN_ALPHA`).
 pub const MIN_ALPHA: f64 = 0.002025;
 /// The fit's grazing end: views below it take its value (n.wo 0.02).
@@ -1218,8 +1220,12 @@ pub fn wgsl(fit: &Fit) -> String {
 
 /// The region of `file` from [`BEGIN`] to [`END`] (both lines included).
 pub fn region(file: &str) -> Option<&str> {
-    let start = file.find(BEGIN)?;
-    let end = start + file[start..].find(END)? + END.len();
+    region_between(file, BEGIN, END)
+}
+
+fn region_between<'a>(file: &'a str, begin: &str, end_mark: &str) -> Option<&'a str> {
+    let start = file.find(begin)?;
+    let end = start + file[start..].find(end_mark)? + end_mark.len();
     let end = end + file[end..].find('\n').map_or(file.len() - end, |n| n + 1);
     Some(&file[start..end])
 }

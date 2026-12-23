@@ -372,7 +372,7 @@ impl RadianceCacheKey {
     }
 }
 
-/// `RadianceCacheEntry` (see the WGSL), 96 bytes.
+/// `RadianceCacheEntry` (see the WGSL), 104 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct RadianceCacheEntry {
@@ -394,12 +394,18 @@ pub struct RadianceCacheEntry {
     /// Irradiance from the light those surfaces reflect of the cache's own
     /// (the later bounces); a read's indirect light is `indirect + bounced`.
     pub bounced: [f32; 3],
-    /// Updates folded into `bounced` (bits 0..8).
+    /// Updates folded into `bounced` (bits 0..8); bits 16..31
+    /// [`Self::sample_point`]'s low bits.
     pub bounced_history: u32,
     /// How far from the cell's point, along its surface, its rays found
     /// nothing in the way, in [`WAYS`] directions (f16 pairs, metres;
     /// `radiance_cache_holds`: a reader past that reads a finer cell).
     pub clear: [u32; 4],
+    /// The hit that read the cell's light last (one a frame), packed as
+    /// [`Self::point`], and its normal: where the next light samples of
+    /// [`Self::direct`] are taken.
+    pub sample_point: u32,
+    pub sample_normal: u32,
 }
 
 impl RadianceCacheEntry {
@@ -492,7 +498,7 @@ mod tests {
         assert_eq!(RadianceCacheFrame::BYTES, 64);
         assert_eq!(RadianceCacheSlot::BYTES, 8);
         assert_eq!(std::mem::size_of::<RadianceCacheKey>(), 28);
-        assert_eq!(RadianceCacheEntry::BYTES, 96);
+        assert_eq!(RadianceCacheEntry::BYTES, 104);
     }
 
     #[test]

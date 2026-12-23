@@ -773,9 +773,11 @@ kinds.**
 
 As built, step 5 (2026-11-02): the presets name no feature pair.
 - Features declare what they need of the others in their own preparers:
-  the voxel feature, while it has terrain, inserts
-  `helio_pass_tsr::StochasticSamples` (TSR reads the stochastic mask); it
-  inserted `helio_gi_api::TerrainTracer` too (GI updated without a TLAS),
+  the voxel feature, while it had terrain, inserted
+  `helio_pass_tsr::StochasticSamples` (TSR read a mask of the sun samples
+  the terrain rotated over pixels; deleted once the direct pass sampled and
+  denoised the sun, since nothing wrote the mask any more) and
+  `helio_gi_api::TerrainTracer` (GI updated without a TLAS),
   which r1 deleted: the terrain registers a ray-stream tracer, and GI
   builds wherever `stream::traced` > 0 (`rendering.md`). `GiSettings::terrain_traced`,
   `with_voxel_terrain` and the presets' voxel check are gone; a host adds a

@@ -144,6 +144,10 @@ const RADIANCE_CACHE_WAYS: u32 = 8u;
 // terrain streamed in finer, an edit, a finer level of detail drawn), so it
 // holds no value and the next mark seats it at that mark's hit.
 const RADIANCE_CACHE_UNSEATED: u32 = 0xffffffffu;
+// What a mark was to its cell (`radiance_cache_mark_key`): the one that
+// claimed it, the first of this frame, or (0) another.
+const RADIANCE_CACHE_CLAIMED: u32 = 1u;
+const RADIANCE_CACHE_FIRST: u32 = 2u;
 
 // The frame's cache. `origin_xy`, `origin_z`: the frame's origin in whole
 // 1024 m (64-bit two's complement a component: x lo, x hi, y lo, y hi; z lo,
@@ -181,7 +185,7 @@ struct RadianceCacheKey {
     z_hi: u32,
 }
 
-// A slot's cell, 96 bytes: its key; the point its light is gathered at, as a
+// A slot's cell, 104 bytes: its key; the point its light is gathered at, as a
 // 15-bit unorm an axis in the cell (its layer along the side's axis: the
 // key's units, `radiance_cache_place`; `point` its top 10 bits an axis, 10:10:10;
 // `history` bits 16..31 its low 5, 5:5:5) and that side's normal
@@ -191,7 +195,13 @@ struct RadianceCacheKey {
 // (`direct`), from what the cell's rays meet as they meet it (`indirect`:
 // what surfaces emit and reflect of the lights' light, the sky) and from
 // the light those surfaces reflect of the cache's own (`bounced`: the later
-// bounces); `bounced_history`: the updates folded into `bounced` (0..8);
+// bounces); `bounced_history`: bits 0..8 the updates folded into `bounced`,
+// bits 16..31 the low bits of `sample_point`, as `history`'s of `point`;
+// `sample_point`, `sample_normal`: the hit that read the cell's light last
+// (one a frame), where its next light samples are taken: the cell's direct
+// light is the mean over the hits that read it, not the light at the one
+// point it was seated at (`radiance_cache_entry_sample`; a leaves' cell
+// gathers about its axis and takes them at its own point);
 // `clear`: how far from the cell's point, along its surface, its rays found
 // nothing in the way, in RADIANCE_CACHE_WAYS directions
 // (`radiance_cache_holds`: f16 pairs, metres; RADIANCE_CACHE_FAR open, 0 not
@@ -207,6 +217,8 @@ struct RadianceCacheEntry {
     bounced: array<f32, 3>,
     bounced_history: u32,
     clear: array<u32, 4>,
+    sample_point: u32,
+    sample_normal: u32,
 }
 
 // What a read found: the irradiance at the cell, the level it came from (for
@@ -563,10 +575,12 @@ fn radiance_cache_walk_from(p: vec3<f32>, n: vec3<f32>, space: u32, level: u32, 
         let key = radiance_cache_key_on(p, side, at, space);
         none.level = at;
         var s = RADIANCE_CACHE_NONE;
+        var first = false;
         if mark {
             let m = radiance_cache_mark_key(key, p, n);
             s = m.x;
-            none.claimed = m.y != 0u;
+            none.claimed = m.y == RADIANCE_CACHE_CLAIMED;
+            first = m.y == RADIANCE_CACHE_FIRST;
         } else {
             s = radiance_cache_find(key);
         }
@@ -578,6 +592,12 @@ fn radiance_cache_walk_from(p: vec3<f32>, n: vec3<f32>, space: u32, level: u32, 
             return none;
         }
         let light = radiance_cache_light_at(e, p, n);
+        if first && light == RADIANCE_CACHE_HOLDS {
+            let q = radiance_cache_pack_point(p, at, side);
+            radiance_cache_entries[s].sample_point = q.x;
+            radiance_cache_entries[s].sample_normal = scene_pack_unit(n);
+            radiance_cache_entries[s].bounced_history = (e.bounced_history & 0xffffu) | q.y;
+        }
         if light != RADIANCE_CACHE_BLOCKED {
             let miss = select(RADIANCE_CACHE_MISS_NONE, RADIANCE_CACHE_MISS_UNEXPLORED, light == RADIANCE_CACHE_UNKNOWN);
             return RadianceCacheIrradiance(
@@ -730,12 +750,26 @@ fn radiance_cache_pack_point(p: vec3<f32>, level: u32, side: u32) -> vec2<u32> {
 // Entry `e`'s point, in the frame's space (within 1/32768 of its cell an
 // axis, of its layer along its side's axis, of where the hit was).
 fn radiance_cache_entry_point(e: RadianceCacheEntry) -> vec3<f32> {
+    return radiance_cache_unpack_point(e, e.point, e.history >> 16u);
+}
+
+// Where entry `e`'s light samples are taken, in the frame's space (on the
+// side of `sample_normal`): a hit its light held for, so within reach of its
+// point and as near to it along its surface as any reader. A lamp within a
+// cell's width of a wall lights a spot of it: from the cell's own point its
+// light would be the spot's or the shade's for as long as the cell lives.
+fn radiance_cache_entry_sample(e: RadianceCacheEntry) -> vec3<f32> {
+    return radiance_cache_unpack_point(e, e.sample_point, e.bounced_history >> 16u);
+}
+
+// `radiance_cache_pack_point`'s point (`point` its top bits, `fine` its low
+// ones) in entry `e`'s cell.
+fn radiance_cache_unpack_point(e: RadianceCacheEntry, point: u32, fine: u32) -> vec3<f32> {
     let level = e.key.tag & 31u;
     let side = radiance_cache_tag_side(e.key.tag);
     let o = radiance_cache_origin_cell(level, side);
     let c = vec3<f32>(vec3<i32>(bitcast<i32>(e.key.x_lo - o[0].x), bitcast<i32>(e.key.y_lo - o[1].x), bitcast<i32>(e.key.z_lo - o[2].x)));
-    let high = vec3<u32>(e.point & 1023u, (e.point >> 10u) & 1023u, (e.point >> 20u) & 1023u);
-    let fine = e.history >> 16u;
+    let high = vec3<u32>(point & 1023u, (point >> 10u) & 1023u, (point >> 20u) & 1023u);
     let low = vec3<u32>(fine & 31u, (fine >> 5u) & 31u, (fine >> 10u) & 31u);
     let q = c + (vec3<f32>((high << vec3<u32>(5u)) | low) + 0.5) / 32768.0;
     // Back from the key's units to the level's cells.
@@ -754,7 +788,9 @@ fn radiance_cache_entry_point(e: RadianceCacheEntry) -> vec3<f32> {
 // holds it (an empty slot of its bucket, or of the next where that is full;
 // its point and normal this hit's, a place in the new cells' queue).
 // RADIANCE_CACHE_NONE where the publisher's share of claims turned away, two
-// full buckets or a full queue keep it out (a read then finds nothing); in y, 1 where this mark claimed it.
+// full buckets or a full queue keep it out (a read then finds nothing); in y,
+// RADIANCE_CACHE_CLAIMED where this mark claimed it, RADIANCE_CACHE_FIRST where
+// it is the frame's first of the cell.
 fn radiance_cache_mark_key(key: RadianceCacheKey, p: vec3<f32>, n: vec3<f32>) -> vec2<u32> {
     let base = radiance_cache_bucket(key);
     let check = radiance_cache_checksum(key);
@@ -766,15 +802,14 @@ fn radiance_cache_mark_key(key: RadianceCacheKey, p: vec3<f32>, n: vec3<f32>) ->
     for (var k = 0u; k < 2u * RADIANCE_CACHE_BUCKET; k++) {
         let s = (base + k) & wrap;
         if atomicLoad(&radiance_cache_slots[s].state) == check {
-            radiance_cache_used(s, key, p, n, frame);
-            return vec2<u32>(s, 0u);
+            return vec2<u32>(s, radiance_cache_used(s, key, p, n, frame));
         }
     }
     var i = 0u;
     var retry = 0u;
     // This mark's place in the queue, once reserved.
     var place = RADIANCE_CACHE_NONE;
-    var claimed = RADIANCE_CACHE_NONE;
+    var claimed = vec2<u32>(RADIANCE_CACHE_NONE, 0u);
     loop {
         if i >= 2u * RADIANCE_CACHE_BUCKET { break; }
         let s = (base + i) & wrap;
@@ -792,10 +827,10 @@ fn radiance_cache_mark_key(key: RadianceCacheKey, p: vec3<f32>, n: vec3<f32>) ->
             let claim = atomicCompareExchangeWeak(&radiance_cache_slots[s].state, 0u, check);
             if claim.exchanged {
                 let at = radiance_cache_pack_point(p, key.tag & 31u, radiance_cache_tag_side(key.tag));
-                radiance_cache_entries[s] = RadianceCacheEntry(key, at.x, scene_pack_unit(n), at.y, array<f32, 3>(0.0, 0.0, 0.0), array<f32, 3>(0.0, 0.0, 0.0), array<f32, 3>(0.0, 0.0, 0.0), 0u, array<u32, 4>(0u, 0u, 0u, 0u));
+                radiance_cache_entries[s] = RadianceCacheEntry(key, at.x, scene_pack_unit(n), at.y, array<f32, 3>(0.0, 0.0, 0.0), array<f32, 3>(0.0, 0.0, 0.0), array<f32, 3>(0.0, 0.0, 0.0), at.y, array<u32, 4>(0u, 0u, 0u, 0u), at.x, scene_pack_unit(n));
                 atomicStore(&radiance_cache_slots[s].used, frame);
                 atomicStore(&radiance_cache_slots[place].state, s);
-                return vec2<u32>(s, 1u);
+                return vec2<u32>(s, RADIANCE_CACHE_CLAIMED);
             }
             // A weak exchange may fail with the slot still empty: once more.
             if claim.old_value == 0u && retry == 0u {
@@ -807,30 +842,32 @@ fn radiance_cache_mark_key(key: RadianceCacheKey, p: vec3<f32>, n: vec3<f32>) ->
         retry = 0u;
         if state == check {
             // Another mark claimed it meanwhile.
-            radiance_cache_used(s, key, p, n, frame);
-            claimed = s;
+            claimed = vec2<u32>(s, radiance_cache_used(s, key, p, n, frame));
             break;
         }
         i++;
     }
     // A place reserved for a claim another mark won: nothing in it.
     if place != RADIANCE_CACHE_NONE { atomicStore(&radiance_cache_slots[place].state, RADIANCE_CACHE_NONE); }
-    return vec2<u32>(claimed, 0u);
+    return claimed;
 }
 
 // Slot `s`'s cell (`key`) used on frame `frame` by a mark of frame point `p`
 // (side `n`). An unseated cell takes this hit's point and normal, with no
 // value and its ways unexplored (two marks at once may mix their points'
 // bits: a point still in the cell, which its rays then judge again).
-fn radiance_cache_used(s: u32, key: RadianceCacheKey, p: vec3<f32>, n: vec3<f32>, frame: u32) {
+// RADIANCE_CACHE_FIRST for the frame's first mark of the cell, exactly one.
+fn radiance_cache_used(s: u32, key: RadianceCacheKey, p: vec3<f32>, n: vec3<f32>, frame: u32) -> u32 {
     if radiance_cache_entries[s].point == RADIANCE_CACHE_UNSEATED {
         let at = radiance_cache_pack_point(p, key.tag & 31u, radiance_cache_tag_side(key.tag));
         radiance_cache_entries[s].normal = scene_pack_unit(n);
         radiance_cache_entries[s].history = at.y;
         radiance_cache_entries[s].clear = array<u32, 4>(0u, 0u, 0u, 0u);
+        radiance_cache_entries[s].bounced_history = at.y;
+        radiance_cache_entries[s].sample_point = at.x;
+        radiance_cache_entries[s].sample_normal = scene_pack_unit(n);
         radiance_cache_entries[s].point = at.x;
     }
-    if atomicLoad(&radiance_cache_slots[s].used) != frame {
-        atomicStore(&radiance_cache_slots[s].used, frame);
-    }
+    if atomicLoad(&radiance_cache_slots[s].used) == frame { return 0u; }
+    return select(0u, RADIANCE_CACHE_FIRST, atomicExchange(&radiance_cache_slots[s].used, frame) != frame);
 }

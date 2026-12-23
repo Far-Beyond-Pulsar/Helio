@@ -33,9 +33,9 @@
 //!    the streams meet lights, `Stream::meeting_lights`) is counted once.
 //! 3. [`ReferenceAccumulate`]: each path's radiance into its pixel's 32-bit
 //!    float sum and count. No cache, no denoiser, no clamp.
-//! 4. [`ReferenceDisplay`]: the mean over the scene colour, where the host
-//!    chose the reference's debug view ([`REFERENCE_VIEW`],
-//!    [`REFERENCE_DIFFUSE_VIEW`]).
+//! 4. [`ReferenceDisplay`] (a node of its own, after anti-aliasing): the mean
+//!    over the resolved scene colour, where the host chose the reference's
+//!    debug view ([`REFERENCE_VIEW`], [`REFERENCE_DIFFUSE_VIEW`]).
 //!
 //! The sum restarts when the camera (`camera_generation`), the frame's
 //! origin, the image or what
@@ -79,6 +79,7 @@ use helio_frame_api::{FrameNode, Slot};
 use helio_settings::{number, Group, Resolved};
 
 mod stages;
+use stages::ReferenceSnapshot;
 pub use stages::{ReferenceAccumulate, ReferenceDisplay, ReferenceImage, ReferenceStage, Step};
 
 /// The debug view of the reference's image.
@@ -685,6 +686,20 @@ impl Feature for ReferenceFeature {
             .once_per_frame()
             .in_slot(Slot::Lighting, 900),
         );
+        registrar.node(
+            NodeDescriptor::new(
+                "helio.pass.reference_display",
+                "Debug: Reference Display",
+                "Passes: Debug",
+                "The reference path tracer's image over the resolved scene colour while one of \
+                 its debug views is shown. Builds nothing without the reference.",
+                build_display,
+            )
+            .with_generated_pins()
+            .once_per_frame()
+            // Before the camera's lens, which bends the image it replaces too.
+            .in_slot(Slot::Resolved, -900),
+        );
     }
 }
 
@@ -741,6 +756,43 @@ fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
 
     // Every pass from here on, the tracers' and samplers' included, is
     // scheduled only while a view shows the reference (module docs).
+    gated(build, &shared, |build| {
+        build_stages(build, &shared, &streams, &device)
+    })?;
+    build.env.shared(|| Built(shared));
+    Ok(())
+}
+
+/// The reference built so far, for its display's node.
+struct Built(Arc<Shared>);
+
+/// The display's node: see [`ReferenceDisplay`] for why it is apart.
+fn build_display(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
+    let Some(shared) = build
+        .env
+        .shared_existing::<Built>()
+        .map(|built| built.0.clone())
+    else {
+        return Ok(());
+    };
+    let device = build.env.device.clone();
+    let color = helio_frame_api::color::current(build.env);
+    gated(build, &shared, |build| {
+        build.graph.add_pass(Box::new(ReferenceDisplay::new(
+            &device,
+            shared.clone(),
+            color,
+        )));
+        Ok(())
+    })
+}
+
+/// Builds passes that are members only while the reference is active.
+fn gated(
+    build: &mut NodeBuild<'_, '_>,
+    shared: &Arc<Shared>,
+    passes: impl FnOnce(&mut NodeBuild<'_, '_>) -> Result<(), String>,
+) -> Result<(), String> {
     let gate: helio_core::MemberGate = {
         let shared = shared.clone();
         Arc::new(move || shared.state.lock().unwrap().active())
@@ -751,7 +803,7 @@ fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         None => gate,
     };
     build.graph.set_member_gate(Some(gate));
-    let built = build_stages(build, &shared, &streams, &device);
+    let built = passes(build);
     build.graph.set_member_gate(outer);
     built
 }
@@ -814,11 +866,10 @@ fn build_stages(
         shared: shared.clone(),
     }));
     let color = helio_frame_api::color::current(build.env);
-    build.graph.add_pass(Box::new(ReferenceDisplay::new(
+    build.graph.add_pass(Box::new(ReferenceSnapshot::new(
         device,
         shared.clone(),
         color,
-        build.env.scene_format(),
     )));
     Ok(())
 }
@@ -826,6 +877,7 @@ fn build_stages(
 /// Internal resource chaining the reference's passes in order.
 const PATHS: &str = "reference_paths";
 const IMAGE: &str = "reference_image";
+const SNAPSHOT: &str = "reference_snapshot";
 
 /// The frame's start: buffers while a view is shown, the sum restarted on
 /// change, the camera rays.
