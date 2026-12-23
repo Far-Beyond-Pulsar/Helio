@@ -1054,6 +1054,7 @@ name = "helio-pass-hiz"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "glam",
  "helio-core",
  "helio-frame-api",
  "log",
