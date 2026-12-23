@@ -183,7 +183,12 @@ impl Renderer {
             (None, None, None)
         };
         #[cfg(target_arch = "wasm32")]
-        let (xr_depth_texture, xr_depth_view, xr_depth_view_layer0) = (None, None, None);
+        // No OpenXR in a browser. Nothing there names the types, so they are.
+        let (xr_depth_texture, xr_depth_view, xr_depth_view_layer0): (
+            Option<wgpu::Texture>,
+            Option<wgpu::TextureView>,
+            Option<wgpu::TextureView>,
+        ) = (None, None, None);
 
         let coordinate_space_table = super::coordinate_spaces::CoordinateSpaceTable::new(&device);
         let mut graph = RenderGraph::new_with_external_device(&device, &queue);
