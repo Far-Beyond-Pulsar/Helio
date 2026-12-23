@@ -36,6 +36,9 @@ impl RenderGraph {
                 builders[i].read(name);
             }
         }
+        let writes = self.passes.iter().map(|pass| pass.writes());
+        self.transient_buffers
+            .set_last_uses(last_uses(&builders, writes));
         self.build_resource_lifetimes(&builders);
     }
 
@@ -345,6 +348,39 @@ impl RenderGraph {
     }
 }
 
+/// The last pass that declares each name, reading or writing it, under any
+/// name it is published as ([`ResourceBuilder::publish_alias`]).
+fn last_uses(
+    builders: &[ResourceBuilder],
+    writes: impl Iterator<Item = &'static [&'static str]>,
+) -> std::collections::HashMap<&'static str, usize> {
+    let mut last = std::collections::HashMap::new();
+    for (pass, (builder, writes)) in builders.iter().zip(writes).enumerate() {
+        for d in builder.declarations() {
+            last.insert(d.name, pass);
+        }
+        for &name in writes {
+            last.insert(name, pass);
+        }
+    }
+    // A use only ever moves to a later pass, so this ends.
+    let mut moved = true;
+    while moved {
+        moved = false;
+        for &(from, to) in builders.iter().flat_map(|b| &b.published_aliases) {
+            let Some(&use_of_to) = last.get(to) else {
+                continue;
+            };
+            let use_of_from = last.entry(from).or_insert(use_of_to);
+            if *use_of_from < use_of_to {
+                *use_of_from = use_of_to;
+                moved = true;
+            }
+        }
+    }
+    last
+}
+
 /// `allocation` and every name its view can be published under, through any
 /// chain of the passes' [`ResourceBuilder::publish_alias`] declarations.
 fn published_names<'a>(allocation: &'a str, builders: &[ResourceBuilder]) -> Vec<&'a str> {
@@ -366,6 +402,20 @@ fn published_names<'a>(allocation: &'a str, builders: &[ResourceBuilder]) -> Vec
 #[cfg(test)]
 mod publication_alias_tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_used_until_the_last_pass_that_declares_it_or_what_it_is_published_as() {
+        let mut passes: [ResourceBuilder; 4] = std::array::from_fn(|_| ResourceBuilder::new());
+        passes[1].read("rays");
+        passes[1].publish_alias("rays", "shown");
+        passes[2].read_optional("hits");
+        passes[3].read("shown");
+        let writes: [&'static [&'static str]; 4] = [&["rays", "hits", "unread"], &[], &[], &[]];
+        let last = last_uses(&passes, writes.into_iter());
+        assert_eq!(last["rays"], 3, "through its other name");
+        assert_eq!(last["hits"], 2, "an optional read too");
+        assert_eq!(last["unread"], 0);
+    }
 
     #[test]
     fn a_chain_of_publications_is_followed_to_every_name() {
