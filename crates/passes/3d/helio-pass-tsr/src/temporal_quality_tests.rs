@@ -935,6 +935,36 @@ fn light_switch_frames(
     Some((settled, stale))
 }
 
+/// How many frames late a still view shows light that changes by the factor
+/// `step` every frame, once it has settled into the change: the median over
+/// the pixels of the time at which the light was what is shown.
+fn drifting_light_lag(quality: TsrQuality, content: Content, step: f32) -> Option<f32> {
+    const FRAMES: i32 = 48;
+    let mut fixture = Fixture::new(quality, [128, 128])?;
+    for _ in 0..64 {
+        fixture.frame(content);
+    }
+    let mut output = Vec::new();
+    let mut lit = content;
+    for frame in 1..=FRAMES {
+        lit.brightness = content.brightness * step.powi(frame);
+        output = fixture.frame(lit);
+    }
+    let mut settled = Fixture::new(quality, [128, 128])?;
+    let mut truth = Vec::new();
+    for _ in 0..64 {
+        truth = settled.frame(lit);
+    }
+    let mut late: Vec<f32> = output
+        .iter()
+        .zip(&truth)
+        .filter(|(o, t)| **o > 1e-4 && **t > 1e-4)
+        .map(|(o, t)| (t / o).ln() / step.ln())
+        .collect();
+    late.sort_by(f32::total_cmp);
+    Some(late[late.len() / 2])
+}
+
 /// A bar `width` output pixels wide sweeping right at `speed` output pixels
 /// per frame, moved either
 /// by itself (no motion vectors: only the history rectification can drop the
@@ -1081,6 +1111,10 @@ fn emissive_trail_pixels(
 //   light    detail x0.2 / x5    never (7.5 %    4-5 / 1         2-3 / 2
 //   (frames, N and Q)            stale at 64)
 //            foliage x0.2 / x5   -               7 / never       3 / 3
+//   drift    detail x1.03 / /1.03     -          16 / 2          0.3 / 2
+//   (late,   foliage x1.03 / /1.03    -          32 / 35         14 / 12
+//   frames; software Vulkan device; the middle column: the detector that
+//   took a constant distance for noise)
 //   trails   6 px bar, object    96 px           0 px            0 px
 //   camera   6 px bar, error N/Q -               0.0026/0.0034   0.0031/0.0039
 //
@@ -1124,9 +1158,15 @@ fn still_foliage_does_not_shimmer() {
         let Some(m) = still_metrics(quality, Content::FOLIAGE) else {
             return;
         };
-        eprintln!("TSR {quality:?}: foliage flicker {:.5} (input {:.5}) mean |dL|/frame, display {:.5}, \
+        eprintln!(
+            "TSR {quality:?}: foliage flicker {:.5} (input {:.5}) mean |dL|/frame, display {:.5}, \
             {:.2} % changing >2 %, error vs truth {:.5}",
-            m.flicker, m.input_flicker, m.display_flicker, m.changing * 100.0, m.error);
+            m.flicker,
+            m.input_flicker,
+            m.display_flicker,
+            m.changing * 100.0,
+            m.error
+        );
         assert!(
             m.changing < 0.005,
             "{quality:?}: {:.2} % of foliage pixels change by over 2 % a frame",
@@ -1159,6 +1199,36 @@ fn light_switch_without_motion_does_not_ghost() {
                 assert!(frames.is_some_and(|f| f <= 8),
                     "{quality:?} {name}: light x{factor} left stale history for {frames:?} frames ({:.1} % at 64)",
                     stale * 100.0);
+            }
+        }
+    }
+}
+
+/// Light that grows or fades a little every frame over surfaces whose
+/// samples are noisy: each step is far under the noise, so only the mean of
+/// many frames tells. A lamp driving past a still view does this; history
+/// was kept as if the distance it fell behind were noise, and the lamp's
+/// light stayed on the walls it had left.
+#[test]
+fn light_that_drifts_is_followed() {
+    for content in [Content::DETAIL, Content::FOLIAGE] {
+        for quality in [TsrQuality::Native, TsrQuality::Quality] {
+            for step in [1.03f32, 1.0 / 1.03] {
+                let Some(behind) = drifting_light_lag(quality, content, step) else {
+                    return;
+                };
+                let name = if content.foliage { "foliage" } else { "detail" };
+                eprintln!(
+                    "TSR {quality:?} {name}: light x{step:.3} a frame is {behind:.1} frames behind"
+                );
+                // The noisier the samples, the more frames it takes to tell a
+                // drift from them; kept as noise, it was 16 frames late on
+                // the detail and 29 to 35 on the foliage.
+                let most = if content.foliage { 16.0 } else { 4.0 };
+                assert!(
+                    behind <= most,
+                    "{quality:?} {name}: light x{step:.3} a frame is shown {behind:.1} frames late"
+                );
             }
         }
     }

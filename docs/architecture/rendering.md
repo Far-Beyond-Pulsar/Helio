@@ -11858,6 +11858,26 @@ shown at 0.909, 0.876 and 0.858 of itself (the derivation says 0.909, 0.876,
 480x270 its distance from the path tracer went from 0.187 of the light to 0.090
 (TSR: 0.198 to 0.098), 0.039 with everything held still, before and after.
 
+**TSR follows light that drifts.** With the camera still and the lamps moving,
+a lamp's light stayed on the walls it had left, in patches. TSR's fine change
+detector took a fast running mean of the distance between input and history
+less a slow one, so a constant distance was no change. Light that drifts
+leaves history exactly that: a constant distance behind.
+
+- *The mean distance itself is the test* now, against its own noise (the
+  innovations' deviation, scaled to the running mean's). History holds the
+  input's mean, so a distance beyond the noise is history that is out of date.
+- *Both sides are means over the same 3x3 samples.* The Gaussian weights the
+  test used favoured the output pixel, whose sample the jitter moves: on a wire
+  the two sides then differ for good, which is why the slow mean was there.
+- *A change starts the mean again* from the frame's own distance.
+
+`light_that_drifts_is_followed`: a ramp across fine detail is shown at most 2
+frames late (16 before) and across foliage 8 to 14 (29 to 35 before). In
+`lights_moving`'s city at 480x270 with the camera held, the mean relative error
+to the path tracer went from 0.380 to 0.201 (0.164 with TSR off), with nothing
+moving from 0.079 to 0.069.
+
 `a_still_view_s_jitter_does_not_blur_its_history`: an edge on a wall under the
 engine's jitter, 2.41 pixels wide with the history read at the jittered
 position (the sum above says 2.40), within its own pixel now.
