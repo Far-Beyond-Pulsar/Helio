@@ -3089,7 +3089,7 @@ ones, a unit test):
 | `RadianceCacheFrame` (`radiance_cache_frame`, a uniform) | 64 | the frame's origin in whole 1024 m (64-bit two's complement an axis), the slots (0: no cache), the frame's number, the origin's rest below 1024 m (0 for an engine frame), the eye angle, the eye in the frame's space |
 | `RadianceCacheSlot` (`radiance_cache_slots`) | 8 | `state` (the key's checksum, 0 empty), `used` (the frame a reader last marked it); after the hash's slots, the new cells' queue (`slot_rows`: its count, then `slots / 4` places, a new cell's slot each) |
 | `RadianceCacheKey` | 28 | `tag` (level 5 bits, side 3, space 9), the world cell: x, y, z, 64 bits each |
-| `RadianceCacheEntry` (`radiance_cache_entries`, a slot each) | 96 | key; point (15 bits an axis in the cell: its top 10:10:10 here, its low 5:5:5 in `history` from bit 16); normal (`scene_pack_unit`); history (bits 0..16: updates folded, direct 8 bits, indirect 8; 0 no value); direct, indirect and bounced irradiance (3 f32 each, W/m^2); the bounced part's updates; the clear distances (8 f16) |
+| `RadianceCacheEntry` (`radiance_cache_entries`, a slot each) | 104 | key; point (15 bits an axis in the cell: its top 10:10:10 here, its low 5:5:5 in `history` from bit 16); normal (`scene_pack_unit`); history (bits 0..16: updates folded, direct 8 bits, indirect 8; 0 no value); direct, indirect and bounced irradiance (3 f32 each, W/m^2); the bounced part's updates (bits 16..31: the sample point's low bits); the clear distances (8 f16); where the direct part's next light samples are taken, a point as above and its normal |
 
 `//!use frame_radiance_cache` (with `frame_ray_stream`), for a shader that
 binds the three under those names:
@@ -3161,7 +3161,9 @@ size. The api crate holds no `static`, `thread_local!` or
   point moved toward a thin wall let the wall's far side read 7.3 of the
   near side's 8.7 (the old distances shrunk by the move instead kept the
   far side dark, but cut so many reads short that a furnace's cells no
-  longer settled within the tests' guard).
+  longer settled within the tests' guard). *(Since "A cell's direct light is
+  its readers'": the point stays, and the light samples are taken at the hits
+  that read the cell.)*
 - **Where a cell's light holds** (`radiance_cache_light_at`). A cell wider
   than an occluder beside it spans both of its sides (a floor's cell across
   a wall standing on it, a wall's across a slab against it): the same side,
@@ -3246,7 +3248,8 @@ cache's size.
    neither it nor its light sample there is light arriving at the surface,
    and the update is the mean of the other rays (a closed furnace's corner
    cells otherwise took a ray in 128 as black). Three parts:
-   - **direct**: the light samples at the cell's point;
+   - **direct**: the light samples at the cell's point *(now at the hit
+     that read it last: "A cell's direct light is its readers'")*;
    - **indirect**: `pi` times the rays' mean of what their hits send as the
      rays meet them (emission, the light samples' light off the hit, the
      sky);
@@ -11716,3 +11719,53 @@ footprint: after a 5x5 filter and 8 frames the error falls from 0.0284 to
 drawn from a tile's presampled set and then resampled, so neighbouring numbers
 do not name neighbouring choices, and the reuse assumes a neighbour's sample
 was drawn independently of its own.
+
+**A cell's direct light is its readers'.** A cell of the radiance cache took
+its light samples at the point it was seated at, for as long as it lived. A
+lamp nearer a wall than the wall's cell is wide lights a spot of that cell (the
+cathedral's window lamps stand 45 cm from their wall; the cells its rays read
+there are up to metres wide), so the whole cell held the spot's light or the
+shade's, whichever its first mark fell in, and everything lit by it stayed too
+bright or too dark until the cell was evicted.
+
+- *The sample point* (`RadianceCacheEntry::sample_point`, `sample_normal`) is
+  the hit of the frame's first mark whose light the cell holds: exactly one
+  writer a cell a frame (the exchange of the slot's `used`). The cell's direct
+  part is then the mean of the light over the places that read it, the
+  prefiltered light a reader of the whole cell asks for.
+- *The cell's own point stays*: its rays start there and its clear distances
+  are measured from it, so a thin wall's two sides stay apart
+  (`a_wall_thinner_than_its_cells_keeps_its_light_on_its_side`), which moving
+  the point itself had broken. A sample point is a place the cell's light
+  already held for, so it is never past an occluder.
+- *With multiple importance sampling*: a ray that meets a sampled light is
+  still weighed against the light sample's density at the ray's own start. The
+  two techniques' weights add up to 1 at one point, not across the cell; the
+  difference is the change of a sample's share over the cell, for lights with
+  an area only (a delta light is all light sample).
+- `GIShadow` takes the sample's place from the query it answers, not from the
+  cell, which a later reader may have written since.
+
+The cathedral's indirect light over its path-traced image's (1,600 frames,
+means over five regions, both builds side by side on lavapipe at 320 by 180):
+
+| | left wall | right wall | floor, left | floor, right | altar |
+|---|---|---|---|---|---|
+| before | 1.24 | 1.17 | 1.20 | 1.09 | 0.93 |
+| after | 1.03 | 1.03 | 1.00 | 0.99 | 0.94 |
+
+`a_cell_beside_a_lamp_holds_the_mean_of_what_reads_it` seats a cell in a
+lamp's spot and one in the shade and holds both to the mean over their
+readers. What is left in this scene is noise: a pixel's ray that finds a
+lamp's spot is a sample far over its neighbours, and shows as a soft blob for
+some frames, before and after alike.
+
+**The reference's image is shown after anti-aliasing.** `ReferenceDisplay`
+wrote it over the scene colour before FXAA or TSR, both of which take its
+speckles for aliasing or flicker and remove part of their light: on screen the
+converged cathedral's indirect was 5 to 11% darker than the path tracer's own
+sums, and every `path_traced` case judged against such a picture read as too
+bright. The display is now a node of its own at `Slot::Resolved`
+(`helio.pass.reference_display`), before the lens, and takes the image
+bilinearly where the frame is upscaled; the same picture is within 1% of the
+sums. The path-traced references have to be taken again.
