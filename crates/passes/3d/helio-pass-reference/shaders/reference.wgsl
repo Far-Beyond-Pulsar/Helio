@@ -335,10 +335,13 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
                         // The diffuse lobe's share of the BSDF along the
                         // direction (light through a thin surface is
                         // diffuse): the BSDF less the same surface with
-                        // nothing to scatter (its specular lobe alone).
+                        // nothing to scatter (its specular lobe and
+                        // layers alone, a layer's colour being its own).
                         var specular_only = s;
                         specular_only.albedo = vec4<f32>(vec3<f32>(0.0), s.albedo.a);
-                        specular_only.subsurface_color = vec3<f32>(0.0);
+                        if (s.flags & BSDF_LAYERS) == 0u {
+                            specular_only.subsurface_color = vec3<f32>(0.0);
+                        }
                         let full = bsdf_eval(s, wo, b.wi);
                         let share = (full - bsdf_eval(specular_only, wo, b.wi)) / max(full, vec3<f32>(1e-30));
                         path.flags |= REFERENCE_DIFFUSE_FIRST | first_share_bits(select(share, vec3<f32>(1.0), through));
@@ -354,8 +357,11 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
                     // twice a GGX lobe's alpha (the tangent of its width)
                     // for a specular sample, a diffuse lobe's 90-degree cone
                     // for the others.
-                    let alpha = bsdf_alphas(s);
-                    let lobe = select(2.0, 2.0 * sqrt(alpha.x * alpha.y), b.lobe == BSDF_LOBE_SPECULAR);
+                    var lobe = 2.0;
+                    if b.lobe == BSDF_LOBE_SPECULAR || b.lobe == BSDF_LOBE_COAT {
+                        let alpha = select(bsdf_alphas(s), bsdf_coat_alpha(s), b.lobe == BSDF_LOBE_COAT);
+                        lobe = 2.0 * sqrt(alpha.x * alpha.y);
+                    }
                     path.cone = scene_ray_cone(footprint, scene_ray_spread(cone_ray(path.cone)) + lobe, RAY_MASK_ALL);
                     next = SceneRay(at + face * (sign(side_i) * scene_surface_offset(at, 0.0)), REFERENCE_REACH, b.wi, exact_cone(scene_ray_space(ray)));
                     want_next = true;

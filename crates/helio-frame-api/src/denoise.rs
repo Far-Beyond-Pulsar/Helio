@@ -97,30 +97,27 @@
 //! What a later kind adds: a [`SignalKind`] variant with its two tables and
 //! its snippet; [`Signal`], [`filter`] and the registration stay.
 //!
-//! **Visibility** ([`SignalKind::Visibility`]): scalar visibility over a
-//! light cone of half-angle `alpha` (an infinite light's disc), written as
-//! running `(S, U, d, confidence)` where `S` is the sum of visible disc
-//! samples and `U` is the sum of unweighted disc samples (so `S / U` is the
-//! occlusion ratio independent of light brightness), `d` is the blocker
-//! distance (`>= VISIBILITY_MISS` when unoccluded), and `w` is optional
-//! confidence:
+//! **Visibility** ([`SignalKind::Visibility`]): the share of a light that
+//! arrives over its cone of half-angle `alpha` (an infinite light's disc), per
+//! channel: what stands in the way may let some colours through (stained
+//! glass, a leaf). One sample a traced pixel:
 //!
-//! | input | format | x | y | z | w |
-//! |---|---|---|---|---|---|
-//! | 0 | `Rgba16Float` | `S` (visible) | `U` (unweighted; `<= 0`: backface-culled / invalid, excluded from filtering) | blocker distance (m; `VISIBILITY_MISS`: none) | confidence in [0, 1] |
-//! | 1 | `Rgba16Float` | optional `1x1` `2 * tan(alpha)` | override active (> 0) | 0 | 0 |
+//! | input | format | x, y, z | w |
+//! |---|---|---|---|
+//! | 0 | `Rgba16Float` | the share that arrives, per channel | blocker distance (m; `VISIBILITY_MISS`: none; `< 0`: the pixel says nothing, excluded from filtering) |
+//! | 1 | `Rgba16Float` | optional `1x1`: x `2 * tan(alpha)`, y override active (> 0) | 0 |
 //!
 //! The denoiser runs a single-texture pipeline (`A`, `M`, `N`) with spatial
-//! penumbra radius `max(2 * d * tan(alpha), RADIUS_MIN_PIXELS * footprint)`
-//! and no `a + b . n` normal reconstruction. Its single output, at the
-//! internal resolution:
+//! penumbra radius `max(2 * d * tan(alpha), RADIUS_MIN_PIXELS * footprint)`,
+//! the channels by the same weights, and no `a + b . n` normal
+//! reconstruction. It takes no [`Signal::confidence`]. Its single output, at
+//! the internal resolution:
 //!
-//! | output | format | x | y | z | w |
-//! |---|---|---|---|---|---|
-//! | 0 | `Rgba16Float` | `S` | `U` | 1 / blocker distance (harmonic mean) | samples' worth `N` (< 0: none) |
+//! | output | format | x, y, z | w |
+//! |---|---|---|---|
+//! | 0 | `Rgba16Float` | the share that arrives, per channel | 1 / blocker distance (harmonic mean; `< 0`: none) |
 //!
-//! Read with [`VISIBILITY_SNIPPET`]'s `denoise_visibility_ratio(out0)` (`S / U`
-//! in `[0, 1]`, falling back to `1.0` when `U <= 0`).
+//! Read either with [`VISIBILITY_SNIPPET`]'s `denoise_visibility`.
 
 use std::sync::Arc;
 
@@ -161,8 +158,8 @@ pub const VISIBILITY_FAR: f32 = 256.0;
 /// Marker opting a shader into [`VISIBILITY_SNIPPET`].
 pub const VISIBILITY_MARKER: &str = "//!use frame_denoise_visibility";
 /// The visibility signal's encodings (`shaders/denoise_visibility.wgsl`):
-/// `denoise_visibility_ratio` (`S / U` in `[0, 1]`, `1.0` when `U <= 0`),
-/// `denoise_visibility_samples`, `denoise_visibility_input`.
+/// `denoise_visibility` (the share that arrives, 1 where a pixel holds none)
+/// and `DENOISE_VISIBILITY_NONE`, what such a pixel writes.
 pub const VISIBILITY_SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(VISIBILITY_MARKER, "shaders/denoise_visibility.wgsl");
 
@@ -174,8 +171,8 @@ pub enum SignalKind {
     Irradiance,
     /// The radiance along a sampled direction or lobe estimate (module docs).
     Radiance(RadianceSample),
-    /// Scalar visibility `(S, U, blocker_distance, confidence)` over a cone of
-    /// half-angle `alpha` (module docs).
+    /// The share of a light that arrives, per channel, and its blocker's
+    /// distance, over a cone of half-angle `alpha` (module docs).
     Visibility {
         /// Cone half-angle `alpha` in radians stored via `f32::to_bits`.
         angular_radius_bits: u32,
@@ -286,8 +283,10 @@ pub struct Signal {
     /// The producer writes a confidence (input 1's w) that the signal's
     /// history still describes the light: 1 where nothing it knows of
     /// changed, toward 0 where a revalidated sample or a cache entry it
-    /// read changed. Without one the denoiser keeps history by geometry
-    /// alone.
+    /// read changed. One less it is the share of the light that changed
+    /// this frame, which says how much history is worth keeping
+    /// (`denoise_history_kept`). Without one the denoiser keeps history by
+    /// geometry alone.
     pub confidence: bool,
     /// An irradiance signal's next history is the filter's result, not the
     /// pixel's own samples: the filter's work accumulates over frames, so

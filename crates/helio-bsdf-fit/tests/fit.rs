@@ -118,3 +118,33 @@ fn the_committed_fit_is_within_its_bound() {
 fn the_committed_fit_is_the_generators() {
     assert_eq!(wgsl(&helio_bsdf_fit::fit()), committed());
 }
+
+/// The sheen layer's albedo, evaluated in f32 as the shader evaluates it,
+/// within its stated bound of quadrature on points it was not made on, and
+/// the quadrature itself settled (twice the points move it by less than a
+/// tenth of the bound).
+#[test]
+fn the_committed_sheen_fit_is_within_its_bound() {
+    use helio_bsdf_fit::sheen;
+    let region = sheen::region(COMMITTED)
+        .expect("surface_bsdf.wgsl has the sheen region")
+        .replace("\r\n", "\n");
+    let fit = sheen::parse(&region).expect("the region parses");
+    assert_eq!(
+        sheen::wgsl(&fit),
+        region,
+        "the region is not what its numbers write"
+    );
+    let bound = f64::from(fit.bound);
+    assert!(bound < 0.01, "the fit's bound {bound} is not under 0.01");
+    let worst = sheen::worst_error(&fit);
+    assert!(worst <= bound, "{worst} past {bound}");
+    for (mu, r) in [(0.02, 0.27), (0.3, 0.27), (1.0, 0.5), (0.1, 1.0)] {
+        let coarse = sheen::albedo(mu, r, sheen::QUADRATURE);
+        let fine = sheen::albedo(mu, r, 2 * sheen::QUADRATURE);
+        assert!(
+            (coarse - fine).abs() < 0.1 * bound,
+            "n.wo {mu}, roughness {r}: {coarse} against {fine}"
+        );
+    }
+}

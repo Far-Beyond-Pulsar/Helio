@@ -257,6 +257,8 @@ pub struct Fixture {
     /// This frame's camera uniforms.
     pub camera: GpuCameraUniforms,
     pub origin: DVec3,
+    /// Every surface's roughness.
+    pub roughness: f32,
     stats: helio_core::FrameStats,
 }
 
@@ -451,6 +453,7 @@ impl Fixture {
             texels: Vec::new(),
             camera: GpuCameraUniforms::zeroed(),
             origin: DVec3::ZERO,
+            roughness: 0.5,
             stats,
         }
     }
@@ -464,7 +467,7 @@ impl Fixture {
         let mut depth = vec![0f32; w * h];
         let mut normal = vec![[0f32; 4]; w * h];
         let mut velocity = vec![[0f32; 4]; w * h];
-        let orm = vec![[1.0f32, 0.5, 0.0, 0.0]; w * h];
+        let orm = vec![[1.0f32, self.roughness, 0.0, 0.0]; w * h];
         let albedo = vec![[0.5f32, 0.5, 0.5, 1.0]; w * h];
         let mut texels = vec![Texel::default(); w * h];
         let previous = self.previous.as_ref().map(|p| p.view).unwrap_or(*view);
