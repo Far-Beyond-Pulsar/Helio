@@ -178,6 +178,9 @@ const DISC_TAU: f32 = 6.2831853;
 const DISC_GOLDEN_ANGLE: f32 = 2.39996323;
 const DISC_TAPS: i32 = 12;
 const VIS_MAX_RADIUS_PX: f32 = 24.0;
+// Under 3 / 25, the least distance from the samples' mean at which `accumulate`
+// pulls a visibility's history in.
+const VIS_EVEN: f32 = 0.119;
 
 // The blocks around a record of `length` frames whose records stand, with
 // it, on a settled estimate's samples: a disc of radius r holds about r^2 of
@@ -488,11 +491,24 @@ fn accumulate(id: vec2<u32>) {
     // while snapping genuine shadow step changes within 1-2 frames.
     if DENOISE_VISIBILITY && (params.flags & 2u) != 0u && length > 0.0 {
         let center_block = p / vec2<i32>(i32(side));
+        let hist_r = saturate(history.a.rgb);
+        // The range below is never narrower than 3 / 25 to either side of the
+        // samples' mean, so a history no sample is further from is in it: where
+        // the light is even, the samples alone say so, without their surfaces.
+        var apart = false;
+        for (var j = 0; j < 25 && !apart; j++) {
+            let nb = center_block + vec2<i32>(j % 5 - 2, j / 5 - 2);
+            if any(nb < vec2<i32>(0)) || any(nb >= vec2<i32>(params.traced)) {
+                continue;
+            }
+            let ns0 = finite4(textureLoad(signal0, nb, 0));
+            apart = ns0.w >= 0.0 && any(abs(saturate(ns0.rgb) - hist_r) > vec3<f32>(VIS_EVEN));
+        }
         let depth_tol = max(0.05 * g.depth, footprint(g) * 4.0);
         var v_sum = vec3<f32>(0.0);
         var v_sq = vec3<f32>(0.0);
         var v_count = 0.0;
-        for (var j = 0; j < 25; j++) {
+        for (var j = 0; j < 25 && apart; j++) {
             let nb = center_block + vec2<i32>(j % 5 - 2, j / 5 - 2);
             if any(nb < vec2<i32>(0)) || any(nb >= vec2<i32>(params.traced)) {
                 continue;
@@ -524,7 +540,6 @@ fn accumulate(id: vec2<u32>) {
             // from uncertain: n of them seen lit are compatible with 1 - 3 / n
             // (95%, the rule of three).
             let v_pad = max(2.0 * v_sigma, vec3<f32>(3.0 / v_count));
-            let hist_r = saturate(history.a.rgb);
             let dist = abs(hist_r - v_mean);
             if any(dist > v_pad) {
                 // A share that went from one end to the other is a change
