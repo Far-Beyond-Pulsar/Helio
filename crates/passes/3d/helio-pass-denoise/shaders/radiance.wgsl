@@ -44,7 +44,8 @@
 // (`half_unbiased`).
 
 struct DenoiseParams {
-    inv_proj: mat4x4<f32>,
+    view_x: vec4<f32>,
+    view_y: vec4<f32>,
     view_rotation: mat4x4<f32>,
     proj_zw: vec4<f32>,
     size: vec2<u32>,
@@ -116,11 +117,14 @@ struct Guide {
 }
 
 fn view_point(q: vec2<i32>, vd: f32) -> vec3<f32> {
-    let z = params.proj_zw;
-    let d = (z.z - vd * z.x) / (z.w - vd * z.y);
-    let uv = (vec2<f32>(q) + 0.5) / vec2<f32>(params.size);
-    let v = params.inv_proj * vec4<f32>(helio_uv_to_ndc(uv), d, 1.0);
-    return v.xyz / v.w;
+    let ndc = helio_uv_to_ndc((vec2<f32>(q) + 0.5) / vec2<f32>(params.size));
+    let kx = params.view_x;
+    let ky = params.view_y;
+    return vec3<f32>(
+        ndc.x * (kx.x * vd + kx.y) + kx.z * vd + kx.w,
+        ndc.y * (ky.x * vd + ky.y) + ky.z * vd + ky.w,
+        -vd,
+    );
 }
 
 fn guide(p: vec2<i32>) -> Guide {

@@ -65,9 +65,11 @@
 //                                                the filtered record holds
 
 struct DenoiseParams {
-    // The view's inverse projection (view space from clip; no frame-space
-    // translation, so positions keep their precision far from the origin).
-    inv_proj: mat4x4<f32>,
+    // View-space x and y from ndc and view depth (`view_from_ndc` in lib.rs):
+    // ndc * (x * depth + y) + z * depth + w. No frame-space translation, so
+    // positions keep their precision far from the origin.
+    view_x: vec4<f32>,
+    view_y: vec4<f32>,
     // The view's rotation (frame space to view space; no translation): the
     // guides' normals are frame space, their positions view space.
     view_rotation: mat4x4<f32>,
@@ -175,13 +177,14 @@ struct Guide {
 // The view-space point at pixel `q` (clamped into the image) of view depth
 // `vd` (positive).
 fn view_point(q: vec2<i32>, vd: f32) -> vec3<f32> {
-    // The raw depth of view depth vd (`helio_view_depth` inverted), then
-    // the view-space point through the inverse projection.
-    let z = params.proj_zw;
-    let d = (z.z - vd * z.x) / (z.w - vd * z.y);
-    let uv = (vec2<f32>(q) + 0.5) / vec2<f32>(params.size);
-    let v = params.inv_proj * vec4<f32>(helio_uv_to_ndc(uv), d, 1.0);
-    return v.xyz / v.w;
+    let ndc = helio_uv_to_ndc((vec2<f32>(q) + 0.5) / vec2<f32>(params.size));
+    let kx = params.view_x;
+    let ky = params.view_y;
+    return vec3<f32>(
+        ndc.x * (kx.x * vd + kx.y) + kx.z * vd + kx.w,
+        ndc.y * (ky.x * vd + ky.y) + ky.z * vd + ky.w,
+        -vd,
+    );
 }
 
 fn guide(p: vec2<i32>) -> Guide {

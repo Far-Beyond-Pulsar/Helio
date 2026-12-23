@@ -255,7 +255,8 @@ pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Params {
-    inv_proj: [f32; 16],
+    view_x: [f32; 4],
+    view_y: [f32; 4],
     view_rotation: [f32; 16],
     proj_zw: [f32; 4],
     size: [u32; 2],
@@ -271,14 +272,28 @@ struct Params {
 
 const PARAMS_BYTES: u64 = std::mem::size_of::<Params>() as u64;
 
+/// View-space x and y of projection `p` (column-major) as the shaders read
+/// them: `[a, b, c, d]` with `ndc * (a * depth + b) + c * depth + d`. The
+/// first two rows of `p` solved for x and y at a known view depth, for a
+/// perspective, an off-axis and an orthographic projection alike; the inverse
+/// matrix and its divide a texel would give the same point for four times the
+/// arithmetic, at every tap and every step between two taps.
+fn view_from_ndc(p: &[f32; 16]) -> [[f32; 4]; 2] {
+    [0, 1].map(|axis| {
+        let at = |i: usize| f64::from(p[i]);
+        let scale = at(5 * axis);
+        [-at(11), at(15), at(8 + axis), -at(12 + axis)].map(|v| (v / scale) as f32)
+    })
+}
+
 impl Params {
     /// The frame's parameters for `signal` in the view `ctx` prepares
     /// (`primed`: its history is there).
     fn of(ctx: &PrepareContext, signal: &Signal, settings: &DenoiseSettings, primed: bool) -> Self {
         let camera = ctx.camera_data;
         let size = [ctx.width.max(1), ctx.height.max(1)];
-        let proj = glam::DMat4::from_cols_array(&camera.proj.map(f64::from));
         let p = camera.proj;
+        let [view_x, view_y] = view_from_ndc(&p);
         // The view matrix's rotation alone (frame space to view space).
         let v = camera.view;
         let lobe_estimate = matches!(signal.kind, SignalKind::Radiance(RadianceSample::Lobe));
@@ -286,7 +301,8 @@ impl Params {
             .angular_radius()
             .map_or(0.0, |alpha| 2.0 * alpha.clamp(0.0, 1.56).tan());
         Self {
-            inv_proj: proj.inverse().to_cols_array().map(|v| v as f32),
+            view_x,
+            view_y,
             view_rotation: [
                 v[0], v[1], v[2], 0.0, v[4], v[5], v[6], 0.0, v[8], v[9], v[10], 0.0, 0.0, 0.0,
                 0.0, 1.0,
@@ -1090,6 +1106,31 @@ mod tests {
             .find(|(_, ty)| ty.name.as_deref() == Some("DenoiseParams"))
             .unwrap();
         assert_eq!(u64::from(layouter[handle].size), PARAMS_BYTES);
+    }
+
+    /// The shaders' view-space point is the inverse projection's, for a
+    /// jittered perspective (a finite and an infinite far plane), an off-axis
+    /// one (a headset's eye) and an orthographic view.
+    #[test]
+    fn a_view_point_is_the_inverse_projection_s() {
+        let jitter = glam::DMat4::from_translation(glam::DVec3::new(3.1e-4, -2.2e-4, 0.0));
+        let projections = [
+            jitter * glam::DMat4::perspective_infinite_reverse_rh(1.0, 16.0 / 9.0, 0.05),
+            jitter * glam::DMat4::perspective_rh(0.6, 2.1, 500.0, 0.1),
+            glam::DMat4::frustum_rh(-0.12, 0.07, -0.06, 0.09, 0.1, 400.0),
+            jitter * glam::DMat4::orthographic_rh(-30.0, 26.0, -11.0, 17.0, 200.0, 0.1),
+        ];
+        for proj in projections {
+            let [kx, ky] = view_from_ndc(&proj.to_cols_array().map(|v| v as f32))
+                .map(|k| k.map(f64::from));
+            for (x, y, depth) in [(0.0, 0.0, 1.0), (-0.9, 0.7, 3.5), (0.99, -0.99, 150.0)] {
+                let of = |k: [f64; 4], ndc: f64| ndc * (k[0] * depth + k[1]) + k[2] * depth + k[3];
+                let point = glam::DVec3::new(of(kx, x), of(ky, y), -depth);
+                let back = proj.project_point3(point);
+                assert!((back.x - x).abs() < 1e-5, "{proj}: {} for {x}", back.x);
+                assert!((back.y - y).abs() < 1e-5, "{proj}: {} for {y}", back.y);
+            }
+        }
     }
 
     #[test]
