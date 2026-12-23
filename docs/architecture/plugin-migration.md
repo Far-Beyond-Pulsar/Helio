@@ -3713,3 +3713,23 @@ its existing rigid routes using the engine's space producer extension.
   component plays one, or its own fields as a single emitter, through the same
   rows. The plugin's editor crate edits them, and a saved file reloads in
   every scene playing it.
+
+## As built: planets' seas
+
+- **A sea is one kind of water with one of three bases** (the water plugin's
+  `places`, `water_place.wgsl`): flat, round about its owner's centre, or a
+  level lake on a planet's side. A volume's row says which; every pass that asks
+  where the surface is (surface, caustics, underwater fog and shafts, spray,
+  transmission) asks the snippet, so none knows of planets. The waves are one
+  tangent patch that turns with the camera, faded before it wraps.
+- **`helio_frame_api::depth::COVER_DEPTH`**: the depth of what is drawn over the
+  opaque scene before the media are laid over it. The water writes it, the fog's
+  composite ends at the nearer of it and the scene's depth. Before, the fog went
+  on to the bed, and to the sky where the sea has no bed in view, which turned
+  the far water grey. It replaces the water plugin's own `water_surface_depth`.
+  A planar mirror and the ripples of what moves through the water are flat
+  water's only.
+- **Where a liquid is, for the game**, is Pulsar's `pulsar_liquids`: one question
+  (how deep, which way is up, how it flows, how dense), answered by any plugin
+  that has liquid, asked by physics, characters and scripts. Helio has no part
+  in it.
