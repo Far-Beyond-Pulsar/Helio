@@ -24,6 +24,8 @@ const MAX_RAY_DIST:  f32 = 100.0;
 const THICKNESS:     f32 = 0.02;
 const NORMAL_OFFSET: f32 = 0.002;
 const FADE_START:    f32 = 0.6;
+// Every caster but `helio_frame_api::rays::stream::INSTANCE_PARTIAL`: hits are taken as they are here.
+const SOLID_CASTERS: u32 = 0xBFu;
 
 // Transmission query contract: nearest opaque endpoint, then tint only the
 // segment before it. Candidate traversal order is unspecified, so accumulating
@@ -37,7 +39,7 @@ fn ray_query_hit_position(world_pos: vec3<f32>, normal: vec3<f32>, R: vec3<f32>)
     // Force candidates when metadata is present, including generic TLAS inputs
     // whose BLAS opacity may not yet match their material classification.
     rayQueryInitialize(&rq, acc_struct,
-        RayDesc(select(0x01u,0x02u,transmitting), 0xFFu, 0.001, MAX_RAY_DIST, origin, R));
+        RayDesc(select(0x01u,0x02u,transmitting), SOLID_CASTERS, 0.001, MAX_RAY_DIST, origin, R));
     while rayQueryProceed(&rq) {
         let candidate=rayQueryGetCandidateIntersection(&rq);
         if all(ray_transmission_of(candidate.instance_index)==vec3<f32>(0.0)) {
@@ -52,7 +54,7 @@ fn ray_query_hit_position(world_pos: vec3<f32>, normal: vec3<f32>, R: vec3<f32>)
     if transmitting {
         var tint_query: ray_query;
         rayQueryInitialize(&tint_query,acc_struct,
-            RayDesc(0x02u,0xFFu,0.001,hit.t,origin,R));
+            RayDesc(0x02u,SOLID_CASTERS,0.001,hit.t,origin,R));
         while rayQueryProceed(&tint_query) {
             let sheet=rayQueryGetCandidateIntersection(&tint_query);
             // Strict endpoint exclusion also rejects coplanar endpoint hits.
