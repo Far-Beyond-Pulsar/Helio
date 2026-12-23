@@ -1,5 +1,6 @@
 //!use helio_prelude
 //!use frame_history
+//!use frame_surface
 // Where a pixel was (`helio_frame_api::history::PIXELS`) and this frame's
 // guides for the next one, one thread a pixel at the internal resolution.
 //
@@ -41,6 +42,8 @@
 @group(0) @binding(5) var<uniform> history: HistoryReprojection;
 @group(0) @binding(6) var previous_depth: texture_2d<f32>;
 @group(0) @binding(7) var previous_normal: texture_2d<f32>;
+@group(0) @binding(12) var sss_tex: texture_2d<f32>;
+@group(0) @binding(13) var extra_tex: texture_2d<f32>;
 @group(0) @binding(8) var out_depth: texture_storage_2d<r32float, write>;
 @group(0) @binding(9) var out_normal: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(10) var out_pixels: texture_storage_2d<rgba16float, write>;
@@ -170,7 +173,12 @@ fn history_pixels(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgro
     var roughness = 0.0;
     if !sky {
         n = helio_gbuffer_normal(textureLoad(normal_tex, p, 0).xyz);
-        roughness = textureLoad(orm_tex, p, 0).g;
+        // Past a one-texel stand-in (no extension targets): zero, no flag.
+        roughness = gbuffer_sharpest_roughness(
+            textureLoad(orm_tex, p, 0).g,
+            textureLoad(sss_tex, min(p, vec2<i32>(textureDimensions(sss_tex)) - 1), 0),
+            textureLoad(extra_tex, min(p, vec2<i32>(textureDimensions(extra_tex)) - 1), 0),
+        );
     }
     textureStore(out_depth, p, vec4<f32>(vd, 0.0, 0.0, 0.0));
     textureStore(out_normal, p, vec4<f32>(n, roughness));

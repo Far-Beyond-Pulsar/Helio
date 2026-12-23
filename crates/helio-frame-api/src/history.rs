@@ -85,7 +85,8 @@ pub const REPROJECTION: &str = "history_reprojection";
 /// once a frame by the publisher. Next frame they are [`PREVIOUS_DEPTH`]
 /// (the textures swap; nothing is copied).
 pub const DEPTH: &str = "history_depth";
-/// This frame's shading normal (xyz, frame space) and roughness (w)
+/// This frame's shading normal (xyz, frame space) and the roughness of the
+/// surface's sharpest lobe (w: a clear coat's own where one lies over it)
 /// (`Rgba16Float`); next frame's [`PREVIOUS_NORMAL`].
 pub const NORMAL: &str = "history_normal";
 /// Last frame's view depth (`R32Float`, positive, 0 for sky or nothing).

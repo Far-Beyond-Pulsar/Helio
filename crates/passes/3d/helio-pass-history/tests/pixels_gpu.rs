@@ -341,3 +341,73 @@ fn a_first_frame_has_no_history() {
         assert_eq!(t[3] as u32 & pixel_flags::HAS_PREVIOUS, 0);
     }
 }
+
+/// The roughness a filter of reflected light keeps apart by is the sharpest
+/// lobe's: a clear coat's where one lies over the base (here over the left
+/// half of the image), the base's elsewhere and where no surface extension is
+/// drawn. A sheen's spread, in the same fields, is no sharp lobe.
+#[test]
+fn a_clear_coat_s_roughness_guides_the_filters() {
+    let Some(gpu) = support::gpu() else { return };
+    let target = |texel: &dyn Fn(u32) -> [f32; 4]| {
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("surface extension"),
+            size: wgpu::Extent3d {
+                width: SIZE[0],
+                height: SIZE[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let texels: Vec<[f32; 4]> = (0..SIZE[0] * SIZE[1]).map(|i| texel(i % SIZE[0])).collect();
+        gpu.queue.write_texture(
+            texture.as_image_copy(),
+            bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(SIZE[0] * 16),
+                rows_per_image: None,
+            },
+            texture.size(),
+        );
+        texture.create_view(&Default::default())
+    };
+    // `SURFACE_FLAG_CLEARCOAT` and `SURFACE_FLAG_SHEEN`; strength 1, roughness
+    // 0.125 (the fixture's base is 0.5).
+    let sss = target(&|_| [1.0, 0.0, 0.0, 0.125]);
+    let extra = target(&|x| [0.0, 0.0, 0.0, if x < SIZE[0] / 2 { 32.0 } else { 16.0 }]);
+    for coated in [false, true] {
+        let mut f = fixture(gpu);
+        f.draw(
+            &scene(),
+            &camera(DVec3::new(0.3, 3.0, 2.0), DVec2::ZERO),
+            DVec3::ZERO,
+        );
+        if coated {
+            f.run(&[
+                (helio_frame_api::gbuffer::SSS, &sss),
+                (helio_frame_api::gbuffer::EXTRA, &extra),
+            ]);
+        } else {
+            f.run(&[]);
+        }
+        let pass = f
+            .graph
+            .find_pass::<helio_pass_history::HistoryPixelsPass>()
+            .expect("the graph holds the pixels pass");
+        let guides = support::read(gpu, &pass.normal_texture().expect("a frame ran"));
+        for (i, (texel, guide)) in f.texels.iter().zip(&guides).enumerate() {
+            if texel.hit.is_none() {
+                continue;
+            }
+            let left = (i as u32 % SIZE[0]) < SIZE[0] / 2;
+            let expected = if coated && left { 0.125 } else { 0.5 };
+            assert_eq!(guide[3], expected, "texel {i}, coated {coated}");
+        }
+    }
+}

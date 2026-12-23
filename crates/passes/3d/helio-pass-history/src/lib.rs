@@ -14,7 +14,8 @@
 //! its guides. A view unseen for [`MAX_VIEWS`] others is dropped.
 //!
 //! **Cost.** The reprojection is a 128-byte upload a frame. The pixels pass
-//! is one dispatch over the internal pixels: a depth, normal, roughness and
+//! is one dispatch over the internal pixels: a depth, normal, roughness (and
+//! the two surface extension targets, whose clear coat is sharper) and
 //! velocity read, the neighbours' depth, normal and reprojection once a
 //! texel into workgroup memory (an 8x8 tile and its ring), four reads of each
 //! previous guide, three writes. Memory: 4 + 8 bytes a pixel of guides,
@@ -29,6 +30,7 @@ use std::sync::{Arc, Mutex};
 use bytemuck::{Pod, Zeroable};
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 use helio_feature_api::NodeBuild;
+use helio_frame_api::gbuffer::{EXTRA, SSS, VELOCITY};
 use helio_frame_api::history::{
     self, rebase_previous_view, HistoryPublisher, HistoryReprojection, DEPTH, NORMAL, PIXELS,
     PREVIOUS_DEPTH, PREVIOUS_NORMAL, REPROJECTION,
@@ -297,7 +299,7 @@ pub struct HistoryPixelsPass {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     info: wgpu::Buffer,
-    no_velocity: wgpu::TextureView,
+    zero: wgpu::TextureView,
     cache: helio_core::gpu_cache::GpuCache,
     /// This frame's dispatch ran (a frame without a G-buffer publishes
     /// nothing).
@@ -314,10 +316,21 @@ impl HistoryPixelsPass {
             .and_then(|v| v.guides.as_ref())
             .map(|g| g.pixels_texture.clone())
     }
+
+    /// The [`NORMAL`] texture of the view the last frame rendered (as
+    /// [`Self::pixels_texture`]).
+    pub fn normal_texture(&self) -> Option<wgpu::Texture> {
+        let mut views = self.views.lock().unwrap();
+        views
+            .active()
+            .and_then(|v| v.guides.as_ref())
+            .map(|g| g.normal[g.latest].texture().clone())
+    }
 }
 
 /// The snippets `history_pixels.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 1] = [history::SNIPPET];
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 2] =
+    [history::SNIPPET, helio_frame_api::gbuffer::SURFACE_SNIPPET];
 
 impl HistoryPixelsPass {
     fn new(device: &wgpu::Device, views: Shared) -> Self {
@@ -367,6 +380,8 @@ impl HistoryPixelsPass {
                 storage(9, history::PREVIOUS_NORMAL_FORMAT.to_wgpu()),
                 storage(10, history::PIXELS_FORMAT.to_wgpu()),
                 buffer(11, wgpu::BufferBindingType::Uniform),
+                texture(12, float),
+                texture(13, float),
             ],
         });
         let module = helio_core::shader::module_with(
@@ -397,10 +412,11 @@ impl HistoryPixelsPass {
                 cache: None,
             },
         );
-        // No velocity: every pixel moves with the camera (w = 0).
-        let no_velocity = device
+        // No velocity: every pixel moves with the camera (w = 0). No surface
+        // extensions: no flag.
+        let zero = device
             .create_texture(&wgpu::TextureDescriptor {
-                label: Some("History no velocity"),
+                label: Some("History absent target"),
                 size: wgpu::Extent3d {
                     width: 1,
                     height: 1,
@@ -424,7 +440,7 @@ impl HistoryPixelsPass {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            no_velocity,
+            zero,
             cache: helio_core::gpu_cache::GpuCache::new(),
             ran: false,
         }
@@ -461,7 +477,9 @@ impl RenderPass for HistoryPixelsPass {
     fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
         builder.read(helio_frame_api::gbuffer::GROUP);
         builder.read(helio_frame_api::gbuffer::DEPTH);
-        builder.read_optional(helio_frame_api::gbuffer::VELOCITY);
+        for name in [VELOCITY, SSS, EXTRA] {
+            builder.read_optional(name);
+        }
     }
 
     fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::graph::RenderSize) {
@@ -496,12 +514,11 @@ impl RenderPass for HistoryPixelsPass {
         )) else {
             return Ok(());
         };
-        let velocity = ctx
-            .registry
-            .texture_view(helio_core::ResourceKey::new(
-                helio_frame_api::gbuffer::VELOCITY,
-            ))
-            .cloned();
+        let [velocity, sss, extra] = [VELOCITY, SSS, EXTRA].map(|name| {
+            ctx.registry
+                .texture_view(helio_core::ResourceKey::new(name))
+                .cloned()
+        });
         let guides = view.guides.as_mut().expect("prepared");
         // The previous slot holds the view's last frame when it wrote it the
         // frame before this one (the reprojection counted this frame first).
@@ -527,7 +544,7 @@ impl RenderPass for HistoryPixelsPass {
                     texture_entry(0, ctx.depth),
                     texture_entry(1, gbuffer.views[1]),
                     texture_entry(2, gbuffer.views[2]),
-                    texture_entry(3, velocity.as_ref().unwrap_or(&self.no_velocity)),
+                    texture_entry(3, velocity.as_ref().unwrap_or(&self.zero)),
                     buffer_entry(4, ctx.camera),
                     buffer_entry(5, &view.reprojection),
                     texture_entry(6, &guides.depth[previous]),
@@ -536,6 +553,8 @@ impl RenderPass for HistoryPixelsPass {
                     texture_entry(9, &guides.normal[next]),
                     texture_entry(10, &guides.pixels),
                     buffer_entry(11, &self.info),
+                    texture_entry(12, sss.as_ref().unwrap_or(&self.zero)),
+                    texture_entry(13, extra.as_ref().unwrap_or(&self.zero)),
                 ],
             },
         );
