@@ -100,6 +100,23 @@ fn denoise_irradiance(out0: vec4<f32>, out1: vec4<f32>, n: vec3<f32>) -> vec3<f3
 // (`helio_frame_api::denoise::SETTLED_SAMPLES`).
 const DENOISE_SETTLED_SAMPLES: f32 = 16.0;
 
+// How many times what a settled history holds one sample may bring. Light
+// that comes in one sample in this many or more keeps its mean; a rarer spike
+// (a path that found a lamp by chance) would light its pixel, and all the
+// pixels it is spread over, for a history's length. Four settled estimates.
+const DENOISE_OUTLIER: f32 = 4.0 * DENOISE_SETTLED_SAMPLES;
+
+// The share of a sample of luminance `y` kept against a settled history of
+// luminance `held`. A black history is no measure of one: all of it. A pixel's
+// own history is no measure of rare light either: light found once in 16
+// frames has faded from half of them when it is found again. A sample past its
+// pixel's history is held to the mean of the histories around it, where they
+// hold more.
+fn denoise_outlier_share(y: f32, held: f32) -> f32 {
+    let limit = DENOISE_OUTLIER * held;
+    return select(1.0, limit / max(y, 1e-30), held > 0.0 && y > limit);
+}
+
 // The samples' worth behind the denoiser's output (below 0: no light yet).
 fn denoise_irradiance_samples(out0: vec4<f32>) -> f32 {
     return out0.w;

@@ -1616,6 +1616,34 @@ pub fn content_excluding(env: &mut BuildEnv<'_>, exclude: &str) -> ContentFn {
     Arc::new(move |scene| samplers.iter().any(|holds| holds(scene)))
 }
 
+/// Whether a pass of this graph asks for the frame's lights at the view's own
+/// pixels ([`sample`]), so the lights a ray from such a pixel can meet are
+/// already in the pixel's direct light. A consumer whose rays gather indirect
+/// light leaves a met light's emission out only then: without such a pass
+/// (the direct light off, or evaluated in closed form, which has no emitting
+/// meshes) what its rays meet is the only way that light reaches the pixel.
+///
+/// Shared through [`pixels_sampled`]; read it while the frame runs, as the
+/// pass that says so may build after its readers.
+#[derive(Clone, Debug, Default)]
+pub struct PixelsSampled(Arc<std::sync::OnceLock<()>>);
+
+impl PixelsSampled {
+    /// The graph samples the frame's lights at the view's pixels.
+    pub fn set(&self) {
+        let _ = self.0.set(());
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
+/// This graph's [`PixelsSampled`].
+pub fn pixels_sampled(env: &mut BuildEnv<'_>) -> PixelsSampled {
+    env.shared(PixelsSampled::default).clone()
+}
+
 /// The names of the samplers that would answer a batch in this graph.
 pub fn sampler_names(env: &mut BuildEnv<'_>) -> Vec<&'static str> {
     supported(env)
