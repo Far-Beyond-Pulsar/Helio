@@ -90,7 +90,7 @@ use bytemuck::{Pod, Zeroable};
 use helio_core::shader::ShaderSnippet;
 use helio_feature_api::{BuildEnv, FeatureRegistrar, NodeBuild};
 
-use super::stream::{Stream, StreamHeader};
+use super::stream::{header_buffer, Stream};
 
 /// Marker opting a shader into [`SNIPPET`] (with `frame_ray_stream`, whose
 /// packings it uses, and `frame_hash`, its choices' hash:
@@ -413,16 +413,38 @@ impl LightBatch {
     }
 }
 
-/// A batch's buffers, made and held by its consumer, which writes the header
-/// and the queries, clears the samples each frame ([`Self::clear`]) and
-/// publishes them ([`Self::publish`]).
+/// A batch's buffers, made by its consumer, which writes the header and the
+/// queries, clears the samples each frame ([`Self::clear`]) and publishes them
+/// ([`Self::publish`]): the frame's rows ([`Self::of_frame`]) or its own
+/// ([`Self::new`]), as a ray stream's
+/// ([`StreamBuffers`](super::stream::StreamBuffers)).
 pub struct LightBatchBuffers {
+    /// The points the rows are for: the buffers may be larger.
+    rows: u64,
     pub header: wgpu::Buffer,
     pub queries: wgpu::Buffer,
     pub samples: wgpu::Buffer,
 }
 
 impl LightBatchBuffers {
+    /// Row buffers for this frame, up to `batch`'s capacity
+    /// ([`helio_core::PassContext::lease_buffer`]); `header` is the consumer's
+    /// own ([`header_buffer`](super::stream::header_buffer)).
+    pub fn of_frame(
+        ctx: &helio_core::PassContext<'_>,
+        batch: &LightBatch,
+        header: &wgpu::Buffer,
+    ) -> Self {
+        let rows = u64::from(batch.capacity.max(1));
+        let lease = |name, label, bytes| ctx.lease_buffer(name, label, rows * bytes);
+        Self {
+            rows,
+            header: header.clone(),
+            queries: lease(batch.queries, "Light queries", LightQuery::BYTES),
+            samples: lease(batch.samples, "Light samples", LightSample::BYTES),
+        }
+    }
+
     pub fn new(device: &wgpu::Device, batch: &LightBatch) -> Self {
         let rows = u64::from(batch.capacity.max(1));
         let buffer = |what: &str, size: u64, usage: wgpu::BufferUsages| {
@@ -434,11 +456,8 @@ impl LightBatchBuffers {
             })
         };
         Self {
-            header: buffer(
-                "light header",
-                StreamHeader::BYTES,
-                wgpu::BufferUsages::INDIRECT,
-            ),
+            rows,
+            header: header_buffer(device, &format!("{} light header", batch.name)),
             queries: buffer(
                 "light queries",
                 rows * LightQuery::BYTES,
@@ -455,7 +474,7 @@ impl LightBatchBuffers {
     /// Clears the samples: no point has one. Recorded before the tree
     /// chooses.
     pub fn clear(&self, cmds: &mut helio_core::CommandRecorder<'_>) {
-        cmds.clear_buffer(&self.samples, 0, None);
+        cmds.clear_buffer(&self.samples, 0, Some(self.rows * LightSample::BYTES));
     }
 
     /// Publishes the buffers under `batch`'s resource names.
@@ -512,10 +531,18 @@ impl LightPdfBatch {
     }
 }
 
-/// A density batch's buffers, made and held by its consumer, which writes
-/// the header and the queries, clears the densities and radiances each frame
-/// ([`Self::clear`]) and publishes them ([`Self::publish`]).
+/// Bytes of a density (an `f32`) and of a sampler radiance (a `vec4<f32>`).
+const DENSITY_BYTES: u64 = 4;
+const RADIANCE_BYTES: u64 = 16;
+
+/// A density batch's buffers, made by its consumer, which writes the header
+/// and the queries, clears the densities and radiances each frame
+/// ([`Self::clear`]) and publishes them ([`Self::publish`]): the frame's rows
+/// ([`Self::of_frame`]) or its own ([`Self::new`]), as a ray stream's
+/// ([`StreamBuffers`](super::stream::StreamBuffers)).
 pub struct LightPdfBatchBuffers {
+    /// The queries the rows are for: the buffers may be larger.
+    rows: u64,
     pub header: wgpu::Buffer,
     pub queries: wgpu::Buffer,
     pub densities: wgpu::Buffer,
@@ -523,6 +550,25 @@ pub struct LightPdfBatchBuffers {
 }
 
 impl LightPdfBatchBuffers {
+    /// Row buffers for this frame, up to `batch`'s capacity
+    /// ([`helio_core::PassContext::lease_buffer`]); `header` is the consumer's
+    /// own ([`header_buffer`](super::stream::header_buffer)).
+    pub fn of_frame(
+        ctx: &helio_core::PassContext<'_>,
+        batch: &LightPdfBatch,
+        header: &wgpu::Buffer,
+    ) -> Self {
+        let rows = u64::from(batch.capacity.max(1));
+        let lease = |name, label, bytes| ctx.lease_buffer(name, label, rows * bytes);
+        Self {
+            rows,
+            header: header.clone(),
+            queries: lease(batch.queries, "Light density queries", LightPdfQuery::BYTES),
+            densities: lease(batch.densities, "Light densities", DENSITY_BYTES),
+            radiances: lease(batch.radiances, "Light density radiances", RADIANCE_BYTES),
+        }
+    }
+
     pub fn new(device: &wgpu::Device, batch: &LightPdfBatch) -> Self {
         let rows = u64::from(batch.capacity.max(1));
         let buffer = |what: &str, size: u64, usage: wgpu::BufferUsages| {
@@ -534,25 +580,30 @@ impl LightPdfBatchBuffers {
             })
         };
         Self {
-            header: buffer(
-                "pdf header",
-                StreamHeader::BYTES,
-                wgpu::BufferUsages::INDIRECT,
-            ),
+            rows,
+            header: header_buffer(device, &format!("{} pdf header", batch.name)),
             queries: buffer(
                 "pdf queries",
                 rows * LightPdfQuery::BYTES,
                 wgpu::BufferUsages::empty(),
             ),
-            densities: buffer("pdf densities", rows * 4, wgpu::BufferUsages::COPY_SRC),
-            radiances: buffer("pdf radiances", rows * 16, wgpu::BufferUsages::COPY_SRC),
+            densities: buffer(
+                "pdf densities",
+                rows * DENSITY_BYTES,
+                wgpu::BufferUsages::COPY_SRC,
+            ),
+            radiances: buffer(
+                "pdf radiances",
+                rows * RADIANCE_BYTES,
+                wgpu::BufferUsages::COPY_SRC,
+            ),
         }
     }
 
     /// Clears the densities and radiances: no hit met a sampled light.
     pub fn clear(&self, cmds: &mut helio_core::CommandRecorder<'_>) {
-        cmds.clear_buffer(&self.densities, 0, None);
-        cmds.clear_buffer(&self.radiances, 0, None);
+        cmds.clear_buffer(&self.densities, 0, Some(self.rows * DENSITY_BYTES));
+        cmds.clear_buffer(&self.radiances, 0, Some(self.rows * RADIANCE_BYTES));
     }
 
     /// Publishes the buffers under `batch`'s resource names.

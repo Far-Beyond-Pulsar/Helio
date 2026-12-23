@@ -105,9 +105,13 @@ a shader permutation.
 
 A **ray stream** is a frame contract (`helio_frame_api::rays::stream`):
 
-- A consumer declares a `Stream` (a name, a class, a capacity), owns its
-  buffers (`StreamBuffers`) and writes rays into them: `SceneRay`, 32 bytes,
-  frame space.
+- A consumer declares a `Stream` (a name, a class, a capacity), takes its
+  buffers for the frame (`StreamBuffers::of_frame`; the header is its own)
+  and writes rays into them: `SceneRay`, 32 bytes, frame space. The rows are
+  shared: `PassContext::lease_buffer` holds a buffer until the last scheduled
+  pass that declares its name, then the next stage takes it over and the name
+  leaves the registry. A pass that reads a stream therefore declares it, and
+  a writer clears or writes every row that is read.
 - Each kind registers one `Tracer`. For a stream, the tracer's pass reads
   the rays and writes, into each ray's `SceneHit` (16 bytes), the nearer of
   what is there and its own hit. For a nearest-hit stream the tracer that

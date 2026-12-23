@@ -310,6 +310,16 @@ pub struct PassContext<'a> {
 }
 
 impl<'a> PassContext<'a> {
+    /// A buffer of at least `size` bytes for the graph resource `name`, which
+    /// this pass declares it writes and publishes: shared with the frame's
+    /// other stages, this one's until the last pass that declares `name`.
+    /// Take it in `execute` every frame and keep it only for `publish`; it
+    /// holds what its last user left, and work with it is recorded on
+    /// [`Self::graphics_cmds`] ([`crate::graph::TransientBufferPool::lease`]).
+    pub fn lease_buffer(&self, name: &'static str, label: &'static str, size: u64) -> wgpu::Buffer {
+        self.transient_buffers.lease(self.device, name, label, size)
+    }
+
     /// Upload bytes into a GPU buffer, as `Queue::write_buffer` (before the
     /// frame's work): with the frame's other writes, in one upload
     /// (`FrameUploads::defer`).
