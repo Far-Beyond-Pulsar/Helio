@@ -11668,14 +11668,14 @@ measured depth along the view axis, where the readers pick a cascade by
 distance from the eye: in the corners of a wide view the shadows stopped short.
 Both ends are distances now.
 
-**The farthest pyramid follows the pipelines.** `HiZBuildPass` reuses the
-farthest pyramid while the camera, the scene and the draw segments are the ones
-its depth was drawn from. A draw whose pipeline is still compiling leaves no
-depth and changes none of these, so with the camera and the scene at rest the
-pyramid built from those empty frames was kept for good: nothing was culled by
-occlusion, and the cascades had no far end to measure. Compiles finished
-(`helio_core::compile::finished`) are now one of its inputs, and a bundle is
-ready before it is counted.
+**The farthest pyramid is built every frame.** `HiZBuildPass` used to keep it
+while the camera, the scene and the draw segments were the ones its depth was
+drawn from. Much that reaches depth is none of these: a pipeline that finishes
+compiling, virtual geometry whose pages arrive, a plant in the wind, an
+impostor. With the camera at rest the pyramid of whichever frame came last was
+kept for good: what stood behind a surface that had since gone stayed hidden,
+and a decal pass that took it for the scene's depth left whole cliffs black
+until a setting changed. A camera that moves pays for the build anyway.
 
 **Layers belong to the surface's BSDF.** A sheen and a clear coat were lobes of
 the deferred lighting alone. The direct pass's signals knew nothing of them, so
