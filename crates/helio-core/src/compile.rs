@@ -21,7 +21,7 @@
 //! reads zero at both ends, so a judged frame also has to leave [`started`]
 //! unchanged.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Compile jobs started and not finished in this process (the host's count,
@@ -39,6 +39,15 @@ pub fn started() -> usize {
     crate::runtime::shared()
         .compiles_started
         .load(Ordering::Acquire)
+}
+
+/// Compile jobs finished in this process: what a frame draws can change with
+/// it while the scene and the camera do not, as a bundle that was not ready
+/// was drawn without. Never more than have finished.
+pub fn finished() -> usize {
+    // In this order: a job that starts in between only lowers the answer.
+    let started = started();
+    started.saturating_sub(in_flight())
 }
 
 /// A bundle of pipelines being built off the frame.
@@ -95,10 +104,12 @@ impl<T: Send + Sync + 'static> Compiling<T> {
                     (started - asked).as_secs_f64(),
                     started.elapsed().as_secs_f64()
                 );
+                // Ready before it is counted finished: a frame that sees the
+                // count draws with the bundle.
+                outcome.set(built);
                 crate::runtime::shared()
                     .compiles_in_flight
                     .fetch_sub(1, Ordering::AcqRel);
-                outcome.set(built);
             }
         };
         crate::runtime::shared()
@@ -201,14 +212,35 @@ fn build_checked<T>(
 /// stand-in the pass picks) instead of waiting for the backend's shader
 /// compiler. A variant that fails to build is logged by its job and then answers
 /// `None` like one still compiling; it is not retried until [`clear`](Self::clear).
+///
+/// Every edit of a material is a new key, so the variants nobody asks for any
+/// more are forgotten: when one more is started past [`KEPT_VARIANTS`], those
+/// not asked for in the last [`IDLE_ASKS`] asks go. A frame asks for each
+/// variant it draws, so one in use is never among them, however many there are.
 pub struct Variants<K, T> {
-    entries: std::collections::HashMap<K, Compiling<T>>,
+    entries: std::collections::HashMap<K, Variant<T>>,
+    /// How many times any variant was asked for.
+    asks: AtomicU64,
 }
+
+struct Variant<T> {
+    compiling: Compiling<T>,
+    /// [`Variants::asks`] when this one was last asked for.
+    asked: AtomicU64,
+}
+
+/// Variants kept whether or not anything asks for them.
+const KEPT_VARIANTS: usize = 64;
+
+/// Asks without a variant's own before it counts as unused: minutes of a small
+/// scene's frames, and many times the variants the largest one draws.
+const IDLE_ASKS: u64 = 100_000;
 
 impl<K, T> Default for Variants<K, T> {
     fn default() -> Self {
         Self {
             entries: Default::default(),
+            asks: AtomicU64::new(0),
         }
     }
 }
@@ -232,26 +264,61 @@ where
         build: impl FnOnce(&wgpu::Device) -> T + Send + 'static,
     ) -> Option<&T> {
         if !self.entries.contains_key(key) {
-            self.entries
-                .insert(key.clone(), Compiling::start(device, label(), build));
+            self.forget_unused();
+            self.entries.insert(
+                key.clone(),
+                Variant {
+                    compiling: Compiling::start(device, label(), build),
+                    asked: AtomicU64::new(0),
+                },
+            );
         }
-        self.entries.get(key)?.ready()
+        self.ready(key)
+    }
+
+    /// Makes room for one more (see the type's doc). A compile still running
+    /// finishes and is dropped.
+    fn forget_unused(&mut self) {
+        if self.entries.len() < KEPT_VARIANTS {
+            return;
+        }
+        let asks = *self.asks.get_mut();
+        self.entries
+            .retain(|_, variant| asks - *variant.asked.get_mut() < IDLE_ASKS);
+    }
+
+    /// The variant `key`, noting that it was asked for.
+    fn ask(&self, key: &K) -> Option<&Compiling<T>> {
+        let ask = self.asks.fetch_add(1, Ordering::Relaxed) + 1;
+        let variant = self.entries.get(key)?;
+        variant.asked.store(ask, Ordering::Relaxed);
+        Some(&variant.compiling)
     }
 
     /// Whether `key` was asked for (built, failed or still compiling).
     pub fn contains(&self, key: &K) -> bool {
-        self.entries.contains_key(key)
+        self.ask(key).is_some()
     }
 
     /// The variant `key` if it is built, without starting anything.
     pub fn ready(&self, key: &K) -> Option<&T> {
-        self.entries.get(key).and_then(Compiling::ready)
+        self.ask(key).and_then(Compiling::ready)
+    }
+
+    /// Why `key` could not be built, once its compile ended so.
+    pub fn failed(&self, key: &K) -> Option<&str> {
+        self.ask(key).and_then(Compiling::failed)
     }
 
     /// Blocks until `key` is built or has failed: for tests and offline tools
     /// that have no frame to keep drawing. `None` when it was never asked for.
     pub fn wait(&self, key: &K) -> Option<Result<&T, &str>> {
-        self.entries.get(key).map(Compiling::wait)
+        self.ask(key).map(Compiling::wait)
+    }
+
+    /// Every variant's compile, in no order.
+    pub fn compiles(&self) -> impl Iterator<Item = &Compiling<T>> {
+        self.entries.values().map(|variant| &variant.compiling)
     }
 
     /// Forgets every variant (the pass's state they were built for changed).
@@ -371,6 +438,65 @@ pub(crate) fn ready<T>(future: impl std::future::Future<Output = Option<T>>) -> 
     match future.as_mut().poll(&mut context) {
         std::task::Poll::Ready(value) => value,
         std::task::Poll::Pending => None,
+    }
+}
+
+#[cfg(test)]
+mod variants_tests {
+    use super::*;
+
+    fn device() -> Option<wgpu::Device> {
+        let instance = wgpu::Instance::new(crate::wgpu_instance_descriptor());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        pollster::block_on(adapter.request_device(&Default::default()))
+            .ok()
+            .map(|(device, _)| device)
+    }
+
+    /// An editing session: the scene draws `drawn` variants every frame and one
+    /// more material that is edited between frames.
+    fn edit(device: &wgpu::Device, drawn: usize, edits: usize, frames_between: usize) -> usize {
+        let mut variants = Variants::<usize, usize>::new();
+        let ask = |variants: &mut Variants<usize, usize>, key: usize| {
+            let started = !variants.contains(&key);
+            variants.get(device, &key, || format!("variant {key}"), move |_| key);
+            started
+        };
+        for key in 0..drawn {
+            ask(&mut variants, key);
+        }
+        for edit in 0..edits {
+            for _ in 0..frames_between {
+                for key in 0..drawn {
+                    assert!(!ask(&mut variants, key), "a drawn variant stays");
+                }
+                ask(&mut variants, drawn + edit);
+            }
+        }
+        for compile in variants.compiles() {
+            compile.wait().expect("built");
+        }
+        variants.len()
+    }
+
+    #[test]
+    fn variants_nobody_draws_any_more_are_forgotten() {
+        let Some(device) = device() else { return };
+        // 11 variants a frame, each asked for twice: 22000 asks from one edit
+        // to the next, so an edit is unused five edits later.
+        let kept = edit(&device, 10, 200, 1000);
+        assert!(
+            kept <= KEPT_VARIANTS,
+            "{kept} variants kept after 200 edits"
+        );
+    }
+
+    #[test]
+    fn variants_in_use_stay_past_the_number_kept() {
+        let Some(device) = device() else { return };
+        let drawn = 3 * KEPT_VARIANTS;
+        let kept = edit(&device, drawn, 20, 300);
+        assert!((drawn..drawn + 20).contains(&kept), "{kept}");
     }
 }
 

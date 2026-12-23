@@ -129,6 +129,9 @@ struct DepthInputs {
     /// `helio_core::resource_keys::depth_draw_signature`, 0 when no pass
     /// publishes one.
     draw_signature: u64,
+    /// `helio_core::compile::finished`: a draw whose pipeline was still
+    /// compiling left no depth.
+    pipelines_built: usize,
 }
 
 /// Reuse bookkeeping for the farthest pyramid.
@@ -730,6 +733,7 @@ impl RenderPass for HiZBuildPass {
                     .registry
                     .get(helio_core::resource_keys::depth_draw_signature())
                     .unwrap_or(0),
+                pipelines_built: helio_core::compile::finished(),
             });
 
         if self.depth_copy_supported && (nearest_wanted || farthest_rebuild) {
@@ -885,6 +889,7 @@ mod tests {
             camera_generation,
             scene_signature,
             draw_signature,
+            pipelines_built: 0,
         }
     }
 
@@ -929,7 +934,16 @@ mod tests {
     /// from the first depth drawn after the change.
     #[test]
     fn a_change_rebuilds_from_the_first_depth_drawn_after_it() {
-        for changed in [inputs(2, 7, 42), inputs(1, 8, 42), inputs(1, 7, 43)] {
+        let compiled = DepthInputs {
+            pipelines_built: 1,
+            ..inputs(1, 7, 42)
+        };
+        for changed in [
+            inputs(2, 7, 42),
+            inputs(1, 8, 42),
+            inputs(1, 7, 43),
+            compiled,
+        ] {
             let mut source = PyramidSource::default();
             run(&mut source, inputs(1, 7, 42), 4);
             assert_eq!(

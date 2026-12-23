@@ -862,7 +862,7 @@ WGSL, and a GPU round trip of both surface encodings, `tests/surface_gpu.rs`):
 
 | Row | Bytes | Fields |
 |---|---|---|
-| `SceneRay` | 32 | `origin: vec3<f32>`, `t_max: f32`, `dir: vec3<f32>`, `cone: u32`: bits 0..11 the spread (a half float's top 11 bits), 11..15 the caster mask (`RAY_MASK_STATIC` 1, `RAY_MASK_MOVABLE` 2, `RAY_MASK_ALL` 0xf), 15..24 the space (`SCENE_SPACE_ANY` 0, or slot + 1), 24..32 the width (0 none, else `2^((bits - 160) / 8)` m) |
+| `SceneRay` | 32 | `origin: vec3<f32>`, `t_max: f32`, `dir: vec3<f32>`, `cone: u32`: bits 0..11 the spread (a half float's top 11 bits), 11..15 the caster mask (`RAY_MASK_STATIC` 1, `RAY_MASK_MOVABLE` 2, `RAY_MASK_SURFACES` both, `RAY_MASK_VOLUMES` 4, `RAY_MASK_ALL` 0xf), 15..24 the space (`SCENE_SPACE_ANY` 0, or slot + 1), 24..32 the width (0 none, else `2^((bits - 160) / 8)` m) |
 | `SceneHit` | 16 | unchanged |
 | `SceneSurface` | 32 | `normal` (shading, `scene_pack_unit`), `face` (same), `base_color` (RGBA8: albedo, metallic), `params` (RGBA8: roughness, ao, subsurface radius as r / (1 + r), flags), `emissive` (RGB9E5), `specular` (F0 10:10:10 unorm), `subsurface` (RGB9E5: subsurface colour, or the share let through from behind with `SURFACE_FLAG_TWO_SIDED`), `anisotropy` (aniso x 8 bits, y 8, rotation 16 as a fraction of a turn); unpacks with alpha 1 |
 | `LightQuery` | 32 | `position: vec3<f32>`, `width: f32` (footprint), `normal: u32` (packed), `random: u32` (two 16-bit uniforms: where on a light), `pick: u32` (uniform: the choices), `space: u32` (bits 0..16 the ray encoding, bit 31 `LIGHT_QUERY_ANY_SIDE`) |
@@ -1609,7 +1609,11 @@ tracer over the streams and light batches, knowing no kind:
   each pixel's paths in 32-bit floats (a path that came back not finite is
   counted as no light); no cache, no denoiser, no clamp. A frame any tracer
   answered short of (`stream::Answers`: geometry it could not trace yet) is
-  traced but not summed.
+  traced but not summed. Its
+  streams and batches are exact (`rays::exact`): a kind shades no hit and no
+  light sample with a stand-in for its material. The meshes answer a frame
+  short while a material program is compiling, waits for its graph or failed,
+  or past the programs one evaluation takes, and report why.
 - **The sky** on a miss is the atmosphere's sky table back to radiance
   (GI's probe rays take it the same way); the sun's disc is not in it, the
   sun being a delta light the sampler samples, so it is counted once.
@@ -6094,15 +6098,21 @@ radiance cache.
   the 3x3 blocks' samples, each weighed by the pixel's lobe toward the
   sample's hit over the lobe it was drawn from; history at the reflected
   image's previous position for smooth surfaces, the surface's for rough
-  ones; two a-trous steps sized by the lobe on screen at the hit's
-  distance; `max_history` frames. Only where history moved on screen (more
+  ones; two a-trous steps that give a settled reflection its lobe's width on
+  screen at the hit's distance once, each frame its share over the history's
+  length (under a pixel: lighter taps); `max_history` frames. Only where history moved on screen (more
   than a pixel, full from three) is it held to the samples' spread (tighter
   the narrower the lobe) and a smooth surface's kept to 8 frames. The clamp
   is the one step that depends on radiance. Applied to still pixels too, as
   first built, a lamp-lit room's reflections moved by 16.4% of their mean a
   frame at roughness 0.1 and came out about 6% darker, a frame's few samples
-  mostly missing the lamp; with the gate, 4.1% (5.2% at 0.3, indirect
-  diffuse 3.3% in the same frames; `reflection_flicker`). What it costs: what
+  mostly missing the lamp; with the gate, 4.3% (8.3% at 0.3;
+  `reflection_flicker`). At 0.3 it was 5.2% while every frame blurred the
+  history by the whole lobe again, about the root of 32 times too wide: that
+  image was 0.88 of its mean from the rays' own light and today's is 0.26 (the
+  same test), and a simulation of the room finds nothing gained by a width
+  other than the lobe's. At 0.1 both are 1.5 from it: the lamp's image is
+  sharper than the 3x3 blocks' reuse (open). What the gate costs: what
   moves in a reflection seen by a still eye lags by up to `max_history`
   frames (not measured). A fast history to clamp against, as NRD's anti-lag,
   would see that and is not built.
@@ -11158,7 +11168,7 @@ WGSL constant in the attribute).
   - Decoupled `HelioRenderer::keep_rendering` from `driven` / `temporal_activity` in `frame.rs` so forced rendering never resets `temporal_settling` while still keeping `is_idle = false`; normal idle residency eviction (`FOOTPRINT_IDLE_SHRINK`, `Planner::evict`) is unchanged.
   - Updated `voxel_editor_harness.rs` in `still` mode to wait for `helio_core::compile::in_flight() == 0` before stepping frames and default `voxels.generate_ms = 0.0` (unbounded within per-frame batch caps) unless explicitly overridden.
   - Verified on fresh copies of `assets/examples/voxel_planet`: Run 1 (584 s cold) vs Run 2 (159 s warm) agree to `lit: mad = 0.000418, tile_max = 0.005693, lum_ratio = 1.000298` and `indirect: mad = 0.000224, tile_max = 0.001879, lum_ratio = 1.000052` (down from `0.002` drift / `0.0138` `tile_max`).
-- **`gi_outdoor_default` busy-machine variance eliminated (`gi`, `helio-capture`):**
+- **`gi_outdoor_default` busy-machine variance eliminated (`gi`, `helio-capture`; the ring is since replaced by the CPU schedule, see "The bounce's light"):**
   - Replaced GI's asynchronous CPU `map_read` + `Held` mutex + `ReadbackPool` (`integrate.rs`) with a 100% GPU-side 4-frame `GI_HELD` ring buffer (`gi_merge_held` compute pass in `gi_update.wgsl`, zero CPU readback), waited on `helio_core::compile::in_flight() == 0` in `helio-capture`, and made `outdoor_gi.rs` yaw a pure function of `capture.upcoming()`.
   - Repeat runs of `gi_outdoor_default` agree to `mad = 0.000081, tile_max = 0.000761, lum_ratio = 1.000064`, `temporal.events = 0`, `temporal.speckle_px = 0`, `gpu_graphics_ms = 16.78–16.81 ms` (down from `0.008–0.010` `tile_max` variance).
 - **Shader binding reflection beyond emitters (`helio-core`, `gi`, `lights`, `voxel`, `foliage`):**
@@ -11475,3 +11485,139 @@ the light itself, which no guide (depth, normal, hit distance) shows.
   after a cut 1k 1.127 to 0.131. Direct light at street level flickers 17%
   more in motion (0.0138 to 0.0161): the lobe blur also hid grain. Highlights
   on a smooth floor break up in motion before and after. 9.4 MB more memory.
+
+## As built: What the review of r1 to r6 found, first part
+
+A review of the lighting rewrite against the code before it found shadows and
+light that one step's removal had taken from a later step's readers. This is
+the part about direct light, its shadows and its denoiser.
+
+**Every reader of a light's shadow asks the same question.** With hardware ray
+queries the shadow atlas is not built unless a reader demands it, and glass and
+fog did not: they read a stand-in that is lit everywhere.
+
+- `helio_light_api::shadows_traced(env)` says whether a graph's lights are
+  shadowed by rays, `shadow_maps_built` whether the atlas is.
+- `helio_mesh_api::RayOccluders` (`ray_occlusion.wgsl`) is one ray's
+  transmittance through the frame's acceleration structure, cut-outs and tinted
+  glass included, for a shader that has a point and a light and no ray stream.
+  The meshes' tracer shares its alpha and tint code.
+- Transparent surfaces have three programs (`SurfaceShadows::{None, Maps,
+  Rays}`). With rays a fragment keeps `shadow_rays` of its cluster's lights by
+  weighted reservoirs and traces those, so its cost does not follow the number
+  of lamps; the estimate is unbiased (`traced_lights.rs`).
+- Volumetric and ray fog build their shaft shader over the maps' or the rays'
+  `shaft_caster_visibility`. Froxels take their taps in turn, a share a frame,
+  and take them all in the frame a shadow moves.
+
+**The sun has one size.** `GpuLight::shape.y` of a directional light is its
+angular radius in radians, written by `sun_angular_radius` (Emitter Disk's where
+it is shown, else Source Radius; 0 is the real sun's 0.2679 degrees), its
+tangent scaled by Shadow Softness. `light_shadow_size(light)` is the one reader
+for the maps' penumbra, the sun rays and the shaded disk. Before, the new sun
+pass read a field that stayed 0 unless Emitter Disk was on: razor sharp shadows.
+
+**Light through a leaf is in the sampled signal.** The signal was the light
+before the diffuse colour, front only. It is `bsdf_body_light` now, times
+`bsdf_body_reflectance` where it is shown: diffuse, subsurface and transmitted
+light as one reflectance times one light (`bsdf_gpu.rs`: equal to
+`bsdf_eval_prepared` less its specular lobe).
+
+**Shadow rays leave the face, not the shading normal.** `direct_face_normal`
+is the sun rays' rule, shared by the local lights' visibility rows. The first
+stage keeps the face's normal for the neighbours' rows.
+
+**The boiling filter limits what is stored.** It ran after the spatial stage
+on the shaded weight, so the reservoir that boiled went into history whole. It
+runs at the end of the temporal stage, on the reservoir itself, which then has
+one sample's confidence. Without reuse it does not run: nothing boils.
+
+**The denoiser**
+
+- *Radiance:* an unlit sample keeps the pixel's hit distance (it was stored as
+  0, so a highlight's reprojection followed the surface for the frames after
+  it). Hit distances average as nearness, `1/d`. The spatial radius falls with
+  the square root of the history's length, so a settled reflection is not
+  blurred again each frame.
+- *Irradiance:* a young record is filtered to `sqrt(16 / length)` blocks with a
+  twelve-tap disc, which fades out as it settles, in place of a fixed floor
+  under 4 frames.
+- *Outliers:* both filters limit a sample far over a settled history by one
+  rule, `denoise_outlier_share`, in place of leaving out neighbours 64 times
+  brighter: that loses their light, a limit on the fresh sample is forgotten.
+- *Visibility:* a history is held to what its neighbourhood shows give or take
+  `max(2 sigma, 3 / n)`. The mean of `n` rays that all agree can still be
+  `3 / n` off (the rule of three); without it, a penumbra near 0 or 1 was
+  pushed to the end.
+
+**One sun shadow on surfaces.** The direct pass's infinite lights
+(`direct_infinite`) trace every directional light's visibility on the primary
+view. The older sun ray pass (`SunRayPass`) stayed beside it, built only where
+the direct pass was off, and with it four settings that no default picture
+read: sun rays a pixel, cut-out tests, the ray range, canopy boxes. The pass and
+the settings are gone; what they did that the direct pass did not is in it now:
+
+- *`shadows.sun_mode` = `maps` works again.* The ray stream of the infinite
+  lights is asked `from_shadow_maps`: a kind that draws into the shadow maps
+  leaves the stream alone (no pass, no cost), the lights' atlas tracer answers
+  for it, and a kind that draws none (voxel terrain) still traces. It is what a
+  device without ray queries gets, so there is no second look to keep.
+- *A shadow ray meets surfaces only* (`RAY_MASK_SURFACES`). A far canopy's
+  boxes dim light for a crowd of crowns; each is a cell's bounds, so on a slope
+  it holds air, and the direct pass had brought back the straight-edged dark
+  bands the sun ray pass had been cured of. Only the light at a bounce's hit
+  asks for them (`RAY_MASK_VOLUMES`). The meshes test it on the candidate: the
+  acceleration structure's own mask is full.
+- *The canopy cover grid* (`shadows.sun_far_cover`, `sun_far_cover_from`) dims
+  the sun past the traced crowns again, in the pack stage: exact at every pixel
+  and nothing to denoise. `CANOPY_COVER_SNIPPET` (helio-mesh-api) reads it.
+
+No range came back: the direct pass traces the sun to the horizon since r6, and
+terrain far off is a real caster.
+
+**Not done here:** particles, lens flares and the neural fog and fluid passes
+read the atlas the same way glass did. Coloured glass still tints the sun's
+shadow grey on opaque surfaces.
+
+**The bounce's light**
+
+- *A frame says whether its pixels sample lights.* `light_samples::PixelsSampled`
+  (`rays/light_samples.rs`) is set by the pass that does, while the graph is
+  built, and read by the gather while it runs. An emitter that a pixel's ray
+  hits is counted by the gather only where nothing else samples it: with the
+  direct pass on, its light arrives as direct light, with it off (or the
+  analytic tier, which knows no emitters) the hit is all there is, and leaving
+  it out lost every glowing object's light. The gather's guide leaves it out by
+  the same rule.
+- *The traced specular layer names itself.* `traced_specular::TracedSpecular`
+  holds the roughness the traced layer reaches, set by its node after it has
+  its layer. It was an offer made before anyone knew whether a layer was left:
+  where a preset had none, the direct pass left emitters' highlights to a
+  reflection that was never drawn.
+- *A probe that came in keeps its place.* The CPU schedule updates it again
+  `READY_FRAMES` (4) after its first update, when that one can be read, then
+  goes back to the turn. It replaces the ring of held probes on the GPU, which
+  dropped the ones that did not fit when the camera moved fast.
+- *A light that goes out takes its history with it.* The gather's validation
+  keeps the reservoir's receiver and sets its confidence to 0, and the temporal
+  stage hands that on before it tests the history, so the filter after it sees
+  a young pixel and not a settled one.
+
+**The sun's cascades reach what the view shows.** `view_depth_bounds.wgsl` read
+one coarse level of the depth pyramids. A cell of the farthest pyramid that
+holds any sky says 0, so the horizon, which always shares its cells with the
+sky, was left out: level ground under open sky ended the last split at tens of
+metres, and the shadows past it came and went as the view turned. It measures
+level 2 now and reads the texels of the cells that touch the sky. It also
+measured depth along the view axis, where the readers pick a cascade by
+distance from the eye: in the corners of a wide view the shadows stopped short.
+Both ends are distances now.
+
+**The farthest pyramid follows the pipelines.** `HiZBuildPass` reuses the
+farthest pyramid while the camera, the scene and the draw segments are the ones
+its depth was drawn from. A draw whose pipeline is still compiling leaves no
+depth and changes none of these, so with the camera and the scene at rest the
+pyramid built from those empty frames was kept for good: nothing was culled by
+occlusion, and the cascades had no far end to measure. Compiles finished
+(`helio_core::compile::finished`) are now one of its inputs, and a bundle is
+ready before it is counted.

@@ -29,7 +29,9 @@
 //                             lighting: building the frame a light cost it
 //                             0.1 ms in indoor_cathedral_gi)
 //   bsdf_eval_specular(p, wi) `bsdf_eval_prepared`'s specular lobe alone
-//                             (the diffuse lobe is the rest)
+//   bsdf_body_reflectance(p), bsdf_body_light(p, wi)
+//                             the rest of it (diffuse, and through a thin
+//                             surface) as a reflectance times a light
 //
 // `wo` and `wi` are unit vectors leaving the surface (toward the eye, toward
 // the light), about the surface's normal as it is: a writer that knows the
@@ -410,6 +412,45 @@ fn bsdf_eval_prepared(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
     // light arriving from `wi`, scaled on a crown's front by `surface_crown_spread`.
     let e = bsdf_albedo_dir(li, p.alpha);
     return p.diffuse * (1.0 - bsdf_reflected(e, s.specular_f0)) * (cos_i * surface_crown_spread(s)) + specular + through_broad;
+}
+
+// `bsdf_eval_prepared` without its specular lobe as a reflectance times a
+// light: `bsdf_body_reflectance(p) * bsdf_body_light(p, wi) / pi`. A signal of
+// the light alone (the lights' direct pass) is filtered across a surface's
+// texture and has its reflectance back where it is shown, light that comes
+// through a leaf included.
+fn bsdf_body_reflectance(p: BsdfPrepared) -> vec3<f32> {
+    let e = bsdf_albedo_dir(p.lo, p.alpha);
+    return bsdf_diffuse_albedo(p.s) * (1.0 - bsdf_reflected(e, p.s.specular_f0)) + bsdf_through_colour(p.s);
+}
+
+// What a thin surface lets through (none for the others).
+fn bsdf_through_colour(s: SurfaceData) -> vec3<f32> {
+    return select(vec3<f32>(0.0), s.subsurface_color, (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u);
+}
+
+// The share of light arriving from `wi` that `bsdf_body_reflectance` reflects
+// or lets through (its cosine included): each of the two lobes' own, averaged
+// by their colours. Without a body (black, or metal) the front lobe's.
+fn bsdf_body_light(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
+    let cos_i = dot(p.frame.n, wi);
+    var front = vec3<f32>(0.0);
+    if cos_i > 0.0 {
+        if (p.s.flags & SURFACE_FLAG_SUBSURFACE) != 0u {
+            let w = bsdf_wrap(p.s);
+            front = vec3<f32>((cos_i + w) / (1.0 + 2.0 * w));
+        } else {
+            let e = bsdf_albedo_dir(bsdf_to_local(p.frame, wi), p.alpha);
+            front = (1.0 - bsdf_reflected(e, p.s.specular_f0)) * bsdf_diffuse_normalisation(p.alpha, p.s.specular_f0)
+                * (cos_i * surface_crown_spread(p.s));
+        }
+    }
+    let colour = bsdf_through_colour(p.s);
+    let body = bsdf_body_reflectance(p);
+    if all(colour <= vec3<f32>(0.0)) { return front; }
+    let broad = (p.s.flags & SURFACE_FLAG_BROAD_TRANSMISSION) != 0u;
+    let through = select(select(0.0, -cos_i, cos_i < -1e-4), 0.5 * (1.0 - cos_i), broad);
+    return select(front, mix(front, vec3<f32>(through), colour / max(body, vec3<f32>(1e-20))), body > vec3<f32>(0.0));
 }
 
 // `bsdf_eval_prepared`'s specular lobe alone (compensated, times the

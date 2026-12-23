@@ -15,6 +15,7 @@
 //! - **Convergence**: the furnace's RMS error over the image falls as
 //!   1 / sqrt(N): four times the frames, half the error.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytemuck::Zeroable;
@@ -581,6 +582,58 @@ fn render_with(
     light_samples: bool,
     bsdf_samples: bool,
 ) -> (Vec<Vec3>, u32) {
+    let (sums, summed) = render_held(
+        gpu,
+        scene,
+        camera,
+        depth,
+        &[(frames, false)],
+        light_samples,
+        bsdf_samples,
+    );
+    let means = sums
+        .iter()
+        .map(|s| Vec3::new(s[0], s[1], s[2]) / s[3].max(1.0))
+        .collect();
+    (means, summed)
+}
+
+/// A pass marking its stream answered short while `short` is set, as a kind
+/// whose surfaces are not ready does.
+struct Short {
+    short: Arc<AtomicBool>,
+    answers: Arc<stream::Answers>,
+    writes: &'static [&'static str],
+}
+
+impl RenderPass for Short {
+    fn name(&self) -> &'static str {
+        "TestShort"
+    }
+
+    fn writes(&self) -> &'static [&'static str] {
+        self.writes
+    }
+
+    fn execute(&mut self, _ctx: &mut PassContext) -> HelioResult<()> {
+        if self.short.load(Ordering::Relaxed) {
+            self.answers.short();
+        }
+        Ok(())
+    }
+}
+
+/// The reference's sums (rgb, and the paths summed) after `runs` of frames,
+/// each run's frames answered short or not, and the frames it counts.
+fn render_held(
+    gpu: &'static Gpu,
+    scene: Scene,
+    camera: GpuCameraUniforms,
+    depth: u32,
+    runs: &[(u32, bool)],
+    light_samples: bool,
+    bsdf_samples: bool,
+) -> (Vec<[f32; 4]>, u32) {
     use wgpu::util::DeviceExt;
     let scene_buffer = gpu
         .device
@@ -626,7 +679,19 @@ fn render_with(
         debug_mode: REFERENCE_VIEW,
         ..Default::default()
     });
-    stream::offer(&mut env, tracer(scene_buffer.clone()));
+    let short = Arc::new(AtomicBool::new(false));
+    let mut test_tracer = tracer(scene_buffer.clone());
+    let held = short.clone();
+    test_tracer.surface = Arc::new(move |build: &mut NodeBuild<'_, '_>, s: &Stream, _| {
+        let answers = stream::answers(build.env, s);
+        build.graph.add_pass(Box::new(Short {
+            short: held.clone(),
+            answers,
+            writes: helio_frame_api::static_names(&s.surfaces.into_iter().collect::<Vec<_>>()),
+        }));
+        Ok(())
+    });
+    stream::offer(&mut env, test_tracer);
     light_samples::offer(&mut env, sampler(scene_buffer));
     light_samples::offer_tree(&mut env, helio_pass_light_tree::tree());
     let mut registry = NodeRegistry::new();
@@ -677,7 +742,11 @@ fn render_with(
         texture(wgpu::TextureFormat::Rgba8Unorm),
         texture(wgpu::TextureFormat::Depth32Float),
     );
-    for _ in 0..frames {
+    for held in runs
+        .iter()
+        .flat_map(|&(frames, held)| std::iter::repeat_n(held, frames as usize))
+    {
+        short.store(held, Ordering::Relaxed);
         let mut resources = helio_core::ResourceRegistry::empty();
         graph
             .execute_with_registry(&input, &target, &depth_view, &mut resources)
@@ -691,13 +760,32 @@ fn render_with(
         .find_pass::<ReferenceDisplay>()
         .and_then(ReferenceDisplay::image)
         .expect("the reference holds its image while its view is shown");
-    let sums = read(gpu, &image.image);
-    let means = sums
-        .iter()
-        .take((SIZE * SIZE) as usize)
-        .map(|s| Vec3::new(s[0], s[1], s[2]) / s[3].max(1.0))
-        .collect();
-    (means, image.frames)
+    let mut sums = read(gpu, &image.image);
+    sums.truncate((SIZE * SIZE) as usize);
+    (sums, image.frames)
+}
+
+/// A frame a kind answered short is not summed, and once it answers in full
+/// the image is summed again.
+#[test]
+fn a_held_image_is_summed_again_once_answered_in_full() {
+    let Some(gpu) = gpu() else {
+        skipped("a_held_image_is_summed_again_once_answered_in_full");
+        return;
+    };
+    let sums = |runs: &[(u32, bool)]| {
+        render_held(gpu, furnace(0.5, 1.0), room_camera(), 2, runs, true, true).0
+    };
+    let held = sums(&[(4, true)]);
+    assert!(held.iter().all(|s| s[3] == 0.0), "held frames were summed");
+    let resumed = sums(&[(4, true), (3, false)]);
+    assert!(resumed.iter().all(|s| s[3] == 3.0 && s[0] > 0.0));
+}
+
+/// Says a test did not run. Not `eprintln!`: the harness captures it.
+fn skipped(test: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "SKIPPED (no GPU adapter): {test}");
 }
 
 fn furnace(albedo: f32, emission: f32) -> Scene {
@@ -855,4 +943,94 @@ fn reference_technique_settings_parse_and_converge() {
             "{name}: {mean} against {expected}"
         );
     }
+}
+
+/// The reference is what other techniques are compared against: it declares
+/// every nearest stream and light batch exact (`rays::exact`) before the
+/// kinds build their passes, so none shades a hit with a stand-in.
+#[test]
+fn the_reference_asks_for_exact_surfaces_and_light_samples() {
+    use wgpu::util::DeviceExt;
+    let Some(gpu) = gpu() else {
+        skipped("the_reference_asks_for_exact_surfaces_and_light_samples");
+        return;
+    };
+    let buffer = |usage| {
+        gpu.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: &[0; 512],
+                usage,
+            })
+    };
+    let scene = buffer(wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE);
+    let camera = buffer(wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE);
+    let stats = helio_core::FrameStats::new(&gpu.device);
+    let frame = FrameDesc {
+        width: SIZE,
+        height: SIZE,
+        internal_width: SIZE,
+        internal_height: SIZE,
+        surface_format: wgpu::TextureFormat::Rgba8Unorm,
+        xr: false,
+    };
+    let mut env = BuildEnv::new(
+        &gpu.device,
+        &gpu.queue,
+        frame,
+        &camera,
+        &camera,
+        &stats,
+        true,
+    )
+    .with_setting(ReferenceSettings {
+        max_depth: 3,
+        ..Default::default()
+    });
+
+    let streams = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = streams.clone();
+    let mut test_tracer = tracer(scene.clone());
+    test_tracer.surface = Arc::new(move |build: &mut NodeBuild<'_, '_>, stream: &Stream, _| {
+        let exact = helio_frame_api::rays::exact::required(build.env, stream.header);
+        seen.lock().unwrap().push((stream.name, exact));
+        Ok(())
+    });
+    let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = batches.clone();
+    let mut test_sampler = sampler(scene);
+    test_sampler.resolve = Some(Arc::new(
+        move |build: &mut NodeBuild<'_, '_>, batch: &light_samples::LightBatch, _| {
+            let exact = helio_frame_api::rays::exact::required(build.env, batch.header);
+            seen.lock().unwrap().push(exact);
+            Ok(())
+        },
+    ));
+    stream::offer(&mut env, test_tracer);
+    light_samples::offer(&mut env, test_sampler);
+    light_samples::offer_tree(&mut env, helio_pass_light_tree::tree());
+
+    let mut registry = NodeRegistry::new();
+    FeatureSet::new()
+        .with(ReferenceFeature)
+        .register_into(&mut registry);
+    let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
+    let node = registry
+        .get("helio.pass.reference")
+        .expect("the node is registered");
+    let params = node.effective_params(&Default::default());
+    node.run(&mut NodeBuild {
+        graph: &mut graph,
+        env: &mut env,
+        params: &params,
+        node_id: "reference",
+    })
+    .expect("the reference builds");
+
+    let streams = streams.lock().unwrap();
+    assert_eq!(streams.len(), 3, "a nearest stream a depth");
+    assert!(streams.iter().all(|(_, exact)| *exact), "{streams:?}");
+    let batches = batches.lock().unwrap();
+    assert_eq!(batches.len(), 3, "a light batch a depth");
+    assert!(batches.iter().all(|exact| *exact), "{batches:?}");
 }
