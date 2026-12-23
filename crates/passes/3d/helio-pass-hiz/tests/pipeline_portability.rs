@@ -24,6 +24,7 @@ fn validate_depth_copy_round_trip(device: &wgpu::Device, queue: &wgpu::Queue, ba
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
     let r32 = device.create_texture(&wgpu::TextureDescriptor {
@@ -35,6 +36,7 @@ fn validate_depth_copy_round_trip(device: &wgpu::Device, queue: &wgpu::Queue, ba
         format: wgpu::TextureFormat::R32Float,
         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let intermediate = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("HiZ Portability Intermediate"),

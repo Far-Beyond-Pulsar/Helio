@@ -1867,12 +1867,14 @@ impl RenderGraph {
         }
     }
 
+    /// Executes the graph with no host-provided resources. Returns what
+    /// [`Self::execute_with_registry`] does.
     pub fn execute(
         &mut self,
         scene: &dyn SceneInput,
         target: &wgpu::TextureView,
         depth: &wgpu::TextureView,
-    ) -> Result<wgpu::SubmissionIndex> {
+    ) -> Result<Option<wgpu::SubmissionIndex>> {
         let mut registry = crate::ResourceRegistry::empty();
         self.execute_with_registry(scene, target, depth, &mut registry)
     }
@@ -1882,13 +1884,16 @@ impl RenderGraph {
     /// External inputs are written with typed [`crate::ResourceKey`] values
     /// before execution, and every pass observes the same registry through
     /// `PassContext::registry` and `PrepareContext::registry`.
+    ///
+    /// Returns the frame's submission, or `None` when wgpu refused it (the
+    /// device's error handler has the reason).
     pub fn execute_with_registry(
         &mut self,
         scene: &dyn SceneInput,
         target: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         registry: &mut crate::ResourceRegistry<'_>,
-    ) -> Result<wgpu::SubmissionIndex> {
+    ) -> Result<Option<wgpu::SubmissionIndex>> {
         // Descriptor slices retained by passes are frame-scoped. Reuse the
         // executor-owned arena before recording begins; it remains alive until
         // this method returns and the command buffers have been submitted.
@@ -3060,6 +3065,7 @@ impl RenderGraph {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             tex.create_view(&wgpu::TextureViewDescriptor::default())
         };
@@ -3081,6 +3087,7 @@ impl RenderGraph {
                     format: wgpu::TextureFormat::Depth32Float,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 tex.create_view(&wgpu::TextureViewDescriptor::default())
             });

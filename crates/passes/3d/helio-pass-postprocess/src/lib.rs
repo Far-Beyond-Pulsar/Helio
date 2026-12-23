@@ -124,6 +124,7 @@ impl LocalExposureGrid {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let storage_view = texture.create_view(&Default::default());
         let sampled_view = texture.create_view(&Default::default());
@@ -903,6 +904,7 @@ impl PostProcessPass {
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -949,6 +951,7 @@ impl PostProcessPass {
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -966,6 +969,7 @@ impl PostProcessPass {
             format: wgpu::TextureFormat::Rg16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -1003,6 +1007,7 @@ impl PostProcessPass {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         // Identity: (0,0,0,1) = black input maps to black, but for LUT we use
         // the identity where coord (r,g,b) returns (r,g,b). 1x1x1 can't hold
@@ -1278,6 +1283,7 @@ impl PostProcessPass {
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             sampled_views.push(tex.create_view(&wgpu::TextureViewDescriptor {
                 label: Some(&format!("Bloom Mip {} Sampled", i)),
@@ -1971,6 +1977,7 @@ impl BloomSum {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let sampled_view = texture.create_view(&Default::default());
         let storage_view = texture.create_view(&Default::default());

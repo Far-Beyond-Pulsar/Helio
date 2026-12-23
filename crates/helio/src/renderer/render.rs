@@ -424,7 +424,7 @@ impl Renderer {
         // A frame that failed before submitting still owes the host's work.
         self.graph.submit_host_work(&self.queue);
         self.stats.submitted();
-        self.last_submission = Some(executed?);
+        self.last_submission = executed?;
         drop(resource_registry);
         self.graph_time_ms = _graph_start.elapsed().as_secs_f64() as f32 * 1000.0;
 

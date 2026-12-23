@@ -79,6 +79,7 @@ impl PixelTargets {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let color_snapshot_prev_view =
             color_snapshot_prev.create_view(&wgpu::TextureViewDescriptor::default());

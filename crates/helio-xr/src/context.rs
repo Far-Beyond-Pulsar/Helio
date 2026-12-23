@@ -9,7 +9,7 @@
 //! [`wgpu::Adapter::create_device_from_hal`].
 //!
 //! This is a port of the `indite` crate's `context.rs` (celphase, MIT /
-//! Apache-2.0 dual licensed) adapted to the wgpu 30.0.0 hal API surface
+//! Apache-2.0 dual licensed) adapted to the wgpu 31 hal API surface
 //! (`ExposedAdapter.capabilities.limits`, `device_from_raw` taking
 //! `limits: &Limits` and `memory_hints`).
 
@@ -111,6 +111,9 @@ pub fn create_wgpu_instance(
             flags,
             MemoryBudgetThresholds::default(),
             false,
+            // OpenXR presents the headset's images, and nothing here is DX12.
+            wgpu::VulkanSwapchainKind::default(),
+            None,
             None,
         )
     }
@@ -357,6 +360,7 @@ fn create_device_through_openxr(
         experimental_features: ExperimentalFeatures::default(),
         memory_hints,
         trace: Trace::default(),
+        default_queue: wgpu::QueueDescriptor::default(),
     });
     let (device, queue) = unsafe { wgpu_adapter.create_device_from_hal(hal_device, &device_desc) }
         .map_err(|e| XrError::GraphicsUnavailable(format!("wgpu create_device_from_hal: {e:?}")))?;

@@ -664,6 +664,7 @@ pub mod sky {
                 format: SKY_RADIANCE_FORMAT,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default())
     }
@@ -739,6 +740,7 @@ pub mod sun_transmittance {
                 format: FORMAT,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         let frame = device.create_buffer(&wgpu::BufferDescriptor {

@@ -5,7 +5,7 @@
 A kind-agnostic, GPU-driven renderer in Rust on wgpu
 
 [![Rust](https://img.shields.io/badge/rust-stable-orange?logo=rust)](https://www.rust-lang.org/)
-[![wgpu](https://img.shields.io/badge/wgpu-30-blue)](https://wgpu.rs/)
+[![wgpu](https://img.shields.io/badge/wgpu-31-blue)](https://wgpu.rs/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>

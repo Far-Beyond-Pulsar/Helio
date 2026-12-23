@@ -1258,6 +1258,9 @@ impl TlasManager {
                 input.transform,
                 input.custom_data,
                 mask(masks, i),
+                // Read only by ray tracing pipelines; Helio traces with ray queries.
+                0,
+                wgpu::AccelerationStructureInstanceFlags::empty(),
             ));
             self.last_handles[i] = handle;
             rewritten = true;

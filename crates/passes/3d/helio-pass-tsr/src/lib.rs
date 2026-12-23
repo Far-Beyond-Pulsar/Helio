@@ -262,6 +262,7 @@ fn output_texture(
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -477,6 +478,7 @@ impl TsrPass {
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let reactivity_fallback_view = reactivity_fallback.create_view(&Default::default());
         // Zero: no texel has a motion vector (w = 0), all move with the camera.
@@ -493,6 +495,7 @@ impl TsrPass {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let motion_fallback_view = motion_fallback.create_view(&Default::default());
 

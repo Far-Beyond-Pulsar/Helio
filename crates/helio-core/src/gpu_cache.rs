@@ -704,6 +704,9 @@ mod tests {
     #[test]
     fn caches_go_with_their_owners_and_devices() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        // Held by each device's lost callback, so it goes when the device does,
+        // and a device goes only after every resource made from it.
+        let mut live = Vec::new();
         for _ in 0..4 {
             let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
             else {
@@ -714,6 +717,9 @@ mod tests {
             else {
                 return;
             };
+            let alive = std::sync::Arc::new(());
+            live.push(std::sync::Arc::downgrade(&alive));
+            device.set_device_lost_callback(move |_, _| _ = &alive);
             let cache = GpuCache::new();
             let layout = layout(&device);
             let buffer = storage(&device, 16 << 20);
@@ -730,6 +736,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             for _ in 0..8 {
                 group(&cache, &device, &layout, &buffer);
@@ -738,18 +745,7 @@ mod tests {
             }
             // Cache, resources and device dropped, in no particular order.
         }
-        let Some(report) = instance.generate_report() else {
-            return;
-        };
-        let hub = &report.hub;
-        let live = [
-            ("buffers", hub.buffers.num_allocated),
-            ("textures", hub.textures.num_allocated),
-            ("texture views", hub.texture_views.num_allocated),
-            ("bind groups", hub.bind_groups.num_allocated),
-            ("devices", hub.devices.num_allocated),
-        ];
-        assert!(live.iter().all(|(_, n)| *n == 0), "still alive: {live:?}");
+        assert_eq!(live.iter().filter(|device| device.strong_count() > 0).count(), 0);
     }
 
     fn target(device: &wgpu::Device, size: u32, usage: wgpu::TextureUsages) -> wgpu::Texture {
@@ -766,6 +762,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     }
 

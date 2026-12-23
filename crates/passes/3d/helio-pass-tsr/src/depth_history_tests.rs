@@ -42,6 +42,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let coverage_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("test transparency coverage"),
@@ -52,6 +53,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let coverage_view = coverage_texture.create_view(&Default::default());
         let depth = device.create_texture(&wgpu::TextureDescriptor {
@@ -63,6 +65,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let current_view = current.create_view(&Default::default());
         let depth_view = depth.create_view(&Default::default());
