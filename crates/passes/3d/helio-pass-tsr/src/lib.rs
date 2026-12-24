@@ -502,7 +502,11 @@ impl TsrPass {
             label: Some("TSR Sharpen BGL"),
             entries: &[
                 tex_entry(10, wgpu::TextureSampleType::Float { filterable: true }),
-                uniform_entry(6), // tsr (the sharpening's share)
+                // tsr (the sharpening's share), read by the draw.
+                wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ..uniform_entry(6)
+                },
             ],
         });
         let sharpen_bind_groups = histories
