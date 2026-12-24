@@ -12087,5 +12087,5 @@ left of the old light then stayed under the locks of thin features: cream dots
 along Sponza's silhouettes. It learns from each frame's distance to the mean before
 it now, as the fine detector does. In `light_that_fell_leaves_no_dots`, 64 frames
 after the light has fallen to an eighth over 32 frames, 0.0% to 0.2% of the pixels
-are over a quarter too bright, from 5% to 9%; light that drifts across foliage is
-shown 4 to 6 frames late, from 8 to 11; a still view is as calm as it was.
+are over a quarter too bright, from 5% to 14%; light that drifts across foliage is
+shown 4 to 6 frames late, from 8 to 14; a still view is as calm as it was.

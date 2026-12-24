@@ -1240,7 +1240,7 @@ fn light_switch_without_motion_does_not_ghost() {
 /// The first frames of a view, before its bounced light has arrived, and any
 /// lamp that dims: the old light is gone from every pixel, thin features and
 /// silhouettes too. A gradual fall was learnt as noise, and a wire's lock kept
-/// what was left of the old light: 3% to 9% of the pixels were dots.
+/// what was left of the old light: 5% to 14% of the pixels were dots.
 #[test]
 fn light_that_fell_leaves_no_dots() {
     for quality in [TsrQuality::Quality, TsrQuality::Performance] {
