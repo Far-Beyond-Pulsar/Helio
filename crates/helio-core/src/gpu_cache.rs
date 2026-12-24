@@ -351,6 +351,13 @@ impl BindGroupSlot {
         group
     }
 
+    /// The bind group it holds now, for a second use in the frame that asked
+    /// for it. A site that kept the group itself would keep what it binds past
+    /// a buffer's replacement.
+    pub fn held(&self) -> Option<wgpu::BindGroup> {
+        lock(&self.held).as_ref().map(|(_, group)| group.clone())
+    }
+
     /// [`Self::get`] for whole buffers, `buffers[i]` at binding `i`.
     pub fn buffers(
         &self,
