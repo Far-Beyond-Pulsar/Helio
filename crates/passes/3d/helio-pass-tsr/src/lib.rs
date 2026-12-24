@@ -500,14 +500,14 @@ impl TsrPass {
         });
         let sharpen_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("TSR Sharpen BGL"),
-            entries: &[tex_entry(
-                10,
-                wgpu::TextureSampleType::Float { filterable: true },
-            )],
+            entries: &[
+                tex_entry(10, wgpu::TextureSampleType::Float { filterable: true }),
+                uniform_entry(6), // tsr (the sharpening's share)
+            ],
         });
         let sharpen_bind_groups = histories
             .each_ref()
-            .map(|history| make_sharpen_bg(device, &sharpen_bgl, history));
+            .map(|history| make_sharpen_bg(device, &sharpen_bgl, history, &uniform_buf));
 
         // ── Blit BGL ──────────────────────────────────────────────────────────
         let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -863,14 +863,21 @@ fn make_sharpen_bg(
     device: &wgpu::Device,
     bgl: &wgpu::BindGroupLayout,
     history: &History,
+    uniform: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("TSR Sharpen BG"),
         layout: bgl,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 10,
-            resource: wgpu::BindingResource::TextureView(&history.color_view),
-        }],
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::TextureView(&history.color_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: uniform.as_entire_binding(),
+            },
+        ],
     })
 }
 
@@ -1163,7 +1170,7 @@ impl RenderPass for TsrPass {
         self.sharpen_bind_groups = self
             .histories
             .each_ref()
-            .map(|history| make_sharpen_bg(device, &self.sharpen_bgl, history));
+            .map(|history| make_sharpen_bg(device, &self.sharpen_bgl, history, &self.uniform_buf));
         self.blit_bind_group = make_blit_bg(
             device,
             &self.blit_bgl,
