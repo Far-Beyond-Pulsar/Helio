@@ -670,10 +670,9 @@ rows a pass bins by tracer and material, which is the wavefront answer.
 
 #### A stream states the surface detail it needs
 
-`Stream::detail` (`SurfaceDetail`): **`Diffuse`** (base colour, emission,
-the shading normal, the share let through from behind, at the ray's
-footprint; roughness and metalness as the material's constants; what a
-probe, a radiance cache's update or a diffuse bounce lights) and **`Full`**
+`Stream::detail` (`SurfaceDetail`): **`Diffuse`** (base colour, roughness,
+metalness, emission, the shading normal, the share let through from behind,
+at the ray's footprint; what a probe, a radiance cache's update or a diffuse bounce lights) and **`Full`**
 (the material evaluated as the G-buffer's drawers evaluate it: its template
 or graph, normal maps, every `SurfaceData` field, at the ray's footprint;
 reflections, a specular bounce, the reference). A tracer answers at least
@@ -1093,9 +1092,9 @@ its pixel reads the level the raster read there.
 
 **Detail.** `default_pbr_surface` reads the pipeline constant
 `MATERIAL_SURFACE_DIFFUSE` (false for every drawer): set, it returns base
-colour and emission at the footprint, the vertex normal, and the material's
-constant roughness and metalness, with no normal, ORM, occlusion or specular
-texture read and no specular anti-aliasing. One module a program, two
+colour, roughness, metalness and emission at the footprint and the vertex
+normal, with no normal, occlusion or specular texture read and no specular
+anti-aliasing. One module a program, two
 pipelines (one a `SurfaceDetail`); the compiler drops what the diffuse one
 does not read. A program still runs at `Diffuse`, so a graph's base colour
 is the graph's in GI.
@@ -12056,6 +12055,14 @@ answer now, for the opaque and the transparent surfaces and for the clear coat:
 `a_rough_surface_reflects_the_sky_as_wide_as_its_lobe` compares it with the sky
 gathered through the lobe: 0.4% to 4% of the sky's mean off under a sun at 60
 degrees, where the unfiltered sky was up to 21% off.
+
+**A bounce of light knows what is metal.** `SurfaceDetail::Diffuse` took a
+material's constant metalness. A glTF material with a packed roughness and
+metalness map leaves both factors at 1, so all of Sponza sent light back as
+rough bare metal: against the path tracer (views 23 and 63, frame 160 of the
+walk) its indirect light was 0.38 of what it should be, and is 0.82 with the map
+read (`diffuse_streams_skip_what_a_diffuse_consumer_does_not_read`). The false
+sky above had hidden it.
 
 **A moving shadow is as sharp as a still one.** The denoiser reads a visibility's
 history between texels wherever the surface moves on the screen, and 32 frames of

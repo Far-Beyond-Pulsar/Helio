@@ -537,10 +537,9 @@ pub enum RayClass {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SurfaceDetail {
     /// What a diffuse consumer lights (probes, a radiance cache, diffuse
-    /// bounces): base colour, emission, the shading normal and the share let
-    /// through from behind, at the ray's footprint (`scene_ray_footprint`:
-    /// textures at the mip the cone covers); roughness and metalness as the
-    /// material's constants.
+    /// bounces): base colour, roughness, metalness, emission, the shading
+    /// normal and the share let through from behind, at the ray's footprint
+    /// (`scene_ray_footprint`: textures at the mip the cone covers).
     Diffuse,
     /// The material in full, as the G-buffer's drawers evaluate it (its
     /// template or graph, normal maps, every `SurfaceData` field), at the
