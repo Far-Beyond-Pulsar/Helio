@@ -65,6 +65,7 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
+use helio_core::shader::DeferredCompute;
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 use helio_feature_api::{
     BuildEnv, Feature, FeatureRegistrar, NodeBuild, NodeDescriptor, ParamDesc,
@@ -420,14 +421,14 @@ impl State {
 /// The pipelines every pass of a graph's reference shares.
 struct Kernels {
     layout: wgpu::BindGroupLayout,
-    camera: wgpu::ComputePipeline,
-    shade: wgpu::ComputePipeline,
-    shade_headers: wgpu::ComputePipeline,
-    shadow: wgpu::ComputePipeline,
-    shadow_header: wgpu::ComputePipeline,
-    resolve: wgpu::ComputePipeline,
-    accumulate: wgpu::ComputePipeline,
-    ask: wgpu::ComputePipeline,
+    camera: DeferredCompute,
+    shade: DeferredCompute,
+    shade_headers: DeferredCompute,
+    shadow: DeferredCompute,
+    shadow_header: DeferredCompute,
+    resolve: DeferredCompute,
+    accumulate: DeferredCompute,
+    ask: DeferredCompute,
     frame: wgpu::Buffer,
     /// A uniform a stage holding its depth and the samplers its rays meet.
     stages: Vec<wgpu::Buffer>,
@@ -532,7 +533,9 @@ impl Kernels {
         });
         let constants = stats.slot_constants(&[("REFERENCE_STAT", "rays.reference")]);
         let pipeline = |entry: &str| {
-            helio_core::shader::create_compute_pipeline(
+            // Compiled with the build's other pipelines: the tracer's own
+            // compile one after another on the build thread otherwise.
+            helio_core::shader::create_compute_pipeline_deferred(
                 device,
                 wgpu::ComputePipelineDescriptor {
                     label: Some(entry),

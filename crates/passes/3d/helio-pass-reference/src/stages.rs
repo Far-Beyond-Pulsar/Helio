@@ -219,7 +219,7 @@ pub(crate) struct ReferenceSnapshot {
     shared: Arc<Shared>,
     color: &'static str,
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
+    pipeline: helio_core::shader::DeferredCompute,
     view: wgpu::Buffer,
     reads: &'static [&'static str],
 }
@@ -289,7 +289,7 @@ impl ReferenceSnapshot {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = helio_core::shader::create_compute_pipeline(
+        let pipeline = helio_core::shader::create_compute_pipeline_deferred(
             device,
             wgpu::ComputePipelineDescriptor {
                 label: Some("Reference snapshot"),

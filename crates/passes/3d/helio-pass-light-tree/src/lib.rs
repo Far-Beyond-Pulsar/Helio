@@ -1275,6 +1275,44 @@ impl RenderPass for LightTreePass {
     }
 }
 
+/// The sample kernels a graph build made, by the shader's composed text.
+#[derive(Default)]
+struct SampleKernels(std::collections::HashMap<String, SampleKernel>);
+
+/// A batch's own group layout and the kernel over it.
+type SampleKernel = (wgpu::BindGroupLayout, helio_core::shader::DeferredCompute);
+
+/// The kernel over `source`, whose group 1 is `evaluation`'s.
+fn sample_kernel(
+    device: &wgpu::Device,
+    source: &str,
+    evaluation: &wgpu::BindGroupLayout,
+) -> SampleKernel {
+    let layout = layout(
+        device,
+        "Light sample batch",
+        &[storage(0, true), storage(1, true), storage(2, false)],
+    );
+    let module = helio_core::shader::module(device, "Light sample batch", source);
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Light sample batch"),
+        bind_group_layouts: &[Some(&layout), Some(evaluation)],
+        immediate_size: 0,
+    });
+    let pipeline = helio_core::shader::create_compute_pipeline_deferred(
+        device,
+        wgpu::ComputePipelineDescriptor {
+            label: Some("Light sample batch"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("sample_batch"),
+            compilation_options: Default::default(),
+            cache: None,
+        },
+    );
+    (layout, pipeline)
+}
+
 /// Evaluates one [`LightBatch`] in a single pass over the frame's composed
 /// light-evaluation group (`//!use frame_light_evaluate`, `@group(1)`):
 /// every query gets `light_evaluate_sample(q)` (the tree's choice + the owning
@@ -1307,36 +1345,24 @@ impl LightSamplePass {
                 ..Default::default()
             },
         )?;
-        let layout = layout(
-            env.device,
-            "Light sample batch",
-            &[storage(0, true), storage(1, true), storage(2, false)],
-        );
         let source = helio_core::shader::source_text(
             "Light sample batch",
             helio_core::include_wgsl!("../shaders/light_batch.wgsl"),
         );
         let resolved = evaluation.resolve(&source, &[stream::SNIPPET, light_samples::SNIPPET]);
-        let module =
-            helio_core::shader::module(env.device, "Light sample batch", resolved.as_str());
-        let pipeline_layout = env
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Light sample batch"),
-                bind_group_layouts: &[Some(&layout), Some(evaluation.layout())],
-                immediate_size: 0,
-            });
-        let pipeline = helio_core::shader::create_compute_pipeline_deferred(
-            env.device,
-            wgpu::ComputePipelineDescriptor {
-                label: Some("Light sample batch"),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some("sample_batch"),
-                compilation_options: Default::default(),
-                cache: None,
-            },
-        );
+        // Every batch of a graph runs the same kernel (a batch names only the
+        // buffers bound at run time), so the first one's is every one's.
+        let kernels = &mut env.shared(SampleKernels::default).0;
+        let (layout, pipeline) = match kernels.get(resolved.as_str()) {
+            Some(made) => made.clone(),
+            None => {
+                let made = sample_kernel(env.device, resolved.as_str(), evaluation.layout());
+                env.shared(SampleKernels::default)
+                    .0
+                    .insert(resolved.as_str().to_owned(), made.clone());
+                made
+            }
+        };
         let mut reads = vec![batch.header, batch.queries, batch.samples];
         for &r in evaluation.reads() {
             if !reads.contains(&r) {

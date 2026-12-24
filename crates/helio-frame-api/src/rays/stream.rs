@@ -687,10 +687,42 @@ impl Stream {
     }
 }
 
-/// A stream's buffers, made and held by its consumer's generator pass, which
-/// writes the header and the rays, clears the hits each frame
-/// ([`Self::clear`]) and publishes them ([`Self::publish`]).
+/// Bytes of a row of a stream's origins (a `u32`).
+const ORIGIN_BYTES: u64 = 4;
+
+/// The buffer of a stream's or a batch's [`StreamHeader`], held across frames.
+pub fn header_buffer(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: StreamHeader::BYTES,
+        usage: wgpu::BufferUsages::INDIRECT
+            | wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// Writes the header of a frame holding `count` rays, for a consumer that
+/// knows its count on the CPU (one that compacts on the GPU writes the header
+/// there).
+pub fn set_count(queue: &wgpu::Queue, header: &wgpu::Buffer, count: u32) {
+    helio_core::upload::write_buffer(
+        queue,
+        header,
+        0,
+        bytemuck::bytes_of(&StreamHeader::of(count)),
+    );
+}
+
+/// A stream's buffers, made by its consumer's generator pass, which writes the
+/// header and the rays, clears the hits each frame ([`Self::clear`]) and
+/// publishes them ([`Self::publish`]). The rows are the frame's
+/// ([`Self::of_frame`]): shared with the frame's other stages, since no
+/// stream's rows outlive it. A consumer outside a graph, or one shown rarely
+/// enough to drop them whole, holds its own ([`Self::new`]).
 pub struct StreamBuffers {
+    /// The rays the rows are for: the buffers may be larger.
+    rows: u64,
     pub header: wgpu::Buffer,
     pub rays: wgpu::Buffer,
     pub hits: wgpu::Buffer,
@@ -699,6 +731,31 @@ pub struct StreamBuffers {
 }
 
 impl StreamBuffers {
+    /// Row buffers for this frame, up to `stream`'s capacity, under the
+    /// resource names the calling pass declares it writes
+    /// ([`helio_core::PassContext::lease_buffer`]); `header` is the
+    /// consumer's own ([`header_buffer`]).
+    pub fn of_frame(
+        ctx: &helio_core::PassContext<'_>,
+        stream: &Stream,
+        header: &wgpu::Buffer,
+    ) -> Self {
+        let rows = u64::from(stream.capacity.max(1));
+        let lease = |name, label, bytes| ctx.lease_buffer(name, label, rows * bytes);
+        Self {
+            rows,
+            header: header.clone(),
+            rays: lease(stream.rays, "Ray stream rays", SceneRay::BYTES),
+            hits: lease(stream.hits, "Ray stream hits", SceneHit::BYTES),
+            surfaces: stream
+                .surfaces
+                .map(|name| lease(name, "Ray stream surfaces", SceneSurface::BYTES)),
+            origins: stream
+                .origins
+                .map(|name| lease(name, "Ray stream origins", ORIGIN_BYTES)),
+        }
+    }
+
     pub fn new(device: &wgpu::Device, stream: &Stream) -> Self {
         let rows = u64::from(stream.capacity.max(1));
         let buffer = |what: &str, size: u64, usage: wgpu::BufferUsages| {
@@ -710,11 +767,8 @@ impl StreamBuffers {
             })
         };
         Self {
-            header: buffer(
-                "ray header",
-                StreamHeader::BYTES,
-                wgpu::BufferUsages::INDIRECT,
-            ),
+            rows,
+            header: header_buffer(device, &format!("{} ray header", stream.name)),
             rays: buffer("rays", rows * SceneRay::BYTES, wgpu::BufferUsages::empty()),
             hits: buffer("hits", rows * SceneHit::BYTES, wgpu::BufferUsages::COPY_SRC),
             surfaces: stream.surfaces.map(|_| {
@@ -726,7 +780,7 @@ impl StreamBuffers {
             }),
             origins: stream
                 .origins
-                .map(|_| buffer("origins", rows * 4, wgpu::BufferUsages::empty())),
+                .map(|_| buffer("origins", rows * ORIGIN_BYTES, wgpu::BufferUsages::empty())),
         }
     }
 
@@ -734,20 +788,15 @@ impl StreamBuffers {
     /// that knows its count on the CPU (one that compacts on the GPU writes
     /// the header there).
     pub fn set_count(&self, queue: &wgpu::Queue, count: u32) {
-        helio_core::upload::write_buffer(
-            queue,
-            &self.header,
-            0,
-            bytemuck::bytes_of(&StreamHeader::of(count)),
-        );
+        set_count(queue, &self.header, count);
     }
 
     /// Clears the hits: no ray has met anything, every occlusion ray gets
     /// through. The generator records it before the tracers run.
     pub fn clear(&self, cmds: &mut helio_core::CommandRecorder<'_>) {
-        cmds.clear_buffer(&self.hits, 0, None);
+        cmds.clear_buffer(&self.hits, 0, Some(self.rows * SceneHit::BYTES));
         if let Some(origins) = &self.origins {
-            cmds.clear_buffer(origins, 0, None);
+            cmds.clear_buffer(origins, 0, Some(self.rows * ORIGIN_BYTES));
         }
     }
 

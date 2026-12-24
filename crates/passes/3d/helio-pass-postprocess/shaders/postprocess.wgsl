@@ -131,8 +131,9 @@ fn luminance(c: vec3<f32>) -> f32 {
 // ── cs_exposure: metering histograms, then one windowed mean ─────────────────
 //
 // Every 4th pixel's log2 luminance into a 64-bin histogram (half an EV a bin,
-// -16 to +16) per workgroup; sky and space (nothing drawn: `helio_is_sky`)
-// are not metered: a planet on black is exposed for the planet. The
+// -16 to +16) per workgroup. A pixel where nothing was drawn (`helio_is_sky`)
+// counts as much as `exposure_sky_weight` says, and not at all where it is
+// empty space without light: a planet on black is exposed for the planet. The
 // reduction sums the histograms and averages the bins between the 10th and
 // 90th percentiles, so a few specular glints or deep shadows do not swing
 // the exposure (UE's histogram metering).
@@ -142,6 +143,10 @@ const EXPOSURE_LOG_MIN: f32 = -16.0;
 const EXPOSURE_BIN_EV: f32 = 0.5;
 const EXPOSURE_LOW: f32 = 0.1;
 const EXPOSURE_HIGH: f32 = 0.9;
+// What a drawn pixel adds to its bin; the sky adds its weight's share of it.
+const EXPOSURE_COUNT: f32 = 16.0;
+// Luminance under which a pixel of sky is empty space.
+const EXPOSURE_EMPTY: f32 = 0.00001;
 
 var<workgroup> wg_sum:   array<f32, 256>;
 var<workgroup> wg_count: array<u32, 256>;
@@ -164,10 +169,12 @@ fn cs_exposure(@builtin(global_invocation_id) gid: vec3<u32>,
     if all(pixel < dims) {
         let depth_dims = textureDimensions(depth_input);
         let at = min(pixel * depth_dims / dims, depth_dims - 1u);
-        if !helio_is_sky(textureLoad(depth_input, vec2<i32>(at), 0)) {
-            let col = textureLoad(hdr_input, vec2<i32>(pixel), 0).rgb;
-            atomicAdd(&wg_hist[exposure_bin(log2(max(luminance(col), 0.00001)))], 1u);
+        let light = luminance(textureLoad(hdr_input, vec2<i32>(pixel), 0).rgb);
+        var weight = 1.0;
+        if helio_is_sky(textureLoad(depth_input, vec2<i32>(at), 0)) {
+            weight = select(0.0, saturate(postprocess.exposure_sky_weight), light > EXPOSURE_EMPTY);
         }
+        atomicAdd(&wg_hist[exposure_bin(log2(max(light, 0.00001)))], u32(round(EXPOSURE_COUNT * weight)));
     }
     workgroupBarrier();
     if lidx < EXPOSURE_BINS {
@@ -198,7 +205,7 @@ fn cs_exposure_reduce(@builtin(local_invocation_index) lid: u32) {
     if lid != 0u { return; }
     var total = 0.0;
     for (var b = 0u; b < EXPOSURE_BINS; b++) { total += wg_sum[b]; }
-    // Nothing metered (all sky): the exposure stays where it is.
+    // Nothing metered (sky that does not count): the exposure stays where it is.
     if total < 1.0 { return; }
     let low = total * EXPOSURE_LOW;
     let high = total * EXPOSURE_HIGH;
@@ -299,6 +306,14 @@ fn local_exposure_active() -> bool {
 // log2 of the scene luminance the tone curve receives as middle grey.
 fn local_exposure_pivot() -> f32 {
     var scale = exposure_scale();
+    // The metered average exists only under automatic exposure. It is the one
+    // the exposure holds: a scene brighter or darker than the limits allow is
+    // exposed, and measured, at the limit.
+    if postprocess.local_exposure_pivot == 1u && postprocess.exposure_mode == 1u {
+        let grey = log2(0.18);
+        return grey - clamp(grey - avg_luminance[1],
+            postprocess.exposure_min, postprocess.exposure_max);
+    }
     if postprocess.tonemap_operator != 5u {
         scale *= postprocess.tonemap_exposure / postprocess.tonemap_white_point;
     }
@@ -431,6 +446,12 @@ fn local_exposure_scale(color: vec3<f32>, uv: vec2<f32>) -> f32 {
     return exp2(textureSampleLevel(le_grid, linear_samp, vec3<f32>(uv, z), 0.0).x);
 }
 
+// The share `fraction` of the light leaves the picture for its blur: between
+// the two, so none is added.
+fn bloom_scatter(image: vec3<f32>, blurred: vec3<f32>, fraction: f32) -> vec3<f32> {
+    return mix(image, blurred, clamp(fraction, 0.0, 1.0));
+}
+
 // ── cs_bloom_down_extract: extract brights from HDR → mip 0 ───────────────────
 
 @compute @workgroup_size(8, 8)
@@ -462,20 +483,24 @@ fn cs_bloom_down_extract(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     color *= 0.25;
 
-    let l = luminance(color);
-    let knee = postprocess.bloom_knee;
-    let thresh = postprocess.bloom_threshold;
-    var excess: f32;
-    if l <= thresh - knee {
-        excess = 0.0;
-    } else if l >= thresh {
-        excess = l - thresh;
-    } else {
-        let t = (l - (thresh - knee)) / knee;
-        excess = t * t * knee * 0.25;
+    var brights = color;
+    // Scatter mode keeps all the light in the pyramid; fs_uber takes its share.
+    if postprocess.bloom_mode == 0u {
+        let l = luminance(color);
+        let knee = postprocess.bloom_knee;
+        let thresh = postprocess.bloom_threshold;
+        var excess: f32;
+        if l <= thresh - knee {
+            excess = 0.0;
+        } else if l >= thresh {
+            excess = l - thresh;
+        } else {
+            let t = (l - (thresh - knee)) / knee;
+            excess = t * t * knee * 0.25;
+        }
+        brights = color * (excess / max(l, 0.0001));
+        brights *= postprocess.bloom_intensity * postprocess.blend_weight_bloom;
     }
-    var brights = color * (excess / max(l, 0.0001));
-    brights *= postprocess.bloom_intensity * postprocess.blend_weight_bloom;
     textureStore(bloom_dst, vec2<i32>(ix, iy), vec4<f32>(brights * postprocess.bloom_tint, 0.0));
 }
 
@@ -555,17 +580,21 @@ fn tonemap_uncharted2(x: vec3<f32>) -> vec3<f32> {
     return saturate(uncharted2_curve(x) * white_scale);
 }
 
-fn lottes_curve(v: vec3<f32>, a: f32, b: f32, c: f32, d: f32) -> vec3<f32> {
-    return ((v * (a * v + b)) / (v * (a - 1.0) * v + (b + 1.0))) * c + d;
-}
-
+// Lottes, "Advanced Techniques and Optimization of HDR Color Pipelines"
+// (GDC 2016): x^a / (x^(a d) b + c), contrast `a` and shoulder `d`, with b and
+// c solved so that middle grey lands on `mid_out` and `hdr_max` on 1.
 fn tonemap_lottes(x: vec3<f32>) -> vec3<f32> {
     let a = 1.6; let d = 0.977;
+    let hdr_max = 16.0;
     let mid_in = 0.18;
     let mid_out = 0.267;
-    let b = (-d * mid_in + (a - 1.0) * mid_out) / ((a - 1.0) * d * mid_in + mid_out);
-    let c = (a * d * mid_in + (a - 1.0) * b * mid_out) / ((a - 1.0) * d * mid_in + mid_out);
-    return saturate(lottes_curve(x, a, b, c, d));
+    let max_a = pow(hdr_max, a); let max_ad = pow(hdr_max, a * d);
+    let mid_a = pow(mid_in, a); let mid_ad = pow(mid_in, a * d);
+    let scale = (max_ad - mid_ad) * mid_out;
+    let b = (max_a * mid_out - mid_a) / scale;
+    let c = (max_ad * mid_a - max_a * mid_ad * mid_out) / scale;
+    let v = clamp(x, vec3<f32>(0.0), vec3<f32>(hdr_max));
+    return saturate(pow(v, vec3<f32>(a)) / (pow(v, vec3<f32>(a * d)) * b + c));
 }
 
 // AgX: scene-linear Rec.709 into its inset working space, log2 encoded over
@@ -636,6 +665,139 @@ fn tonemap_agx(x: vec3<f32>, punchy: bool) -> vec3<f32> {
     return saturate(reference * (dot(mapped, luma) / reference_luma));
 }
 
+// The film curve per channel with adjustable parts, on the log10 of the light: a
+// straight line of slope `slope`, a sigmoid toe under it and a sigmoid shoulder
+// over it, joined smoothly. `toe` and `shoulder` are the shares of the display's
+// range each takes, `white_clip` how far above white the shoulder aims (the
+// larger, the sooner it reaches white). Middle grey stays at 0.18 while the toe
+// reaches it. Kept rising over the ranges clamped to here.
+fn tonemap_film(x: vec3<f32>, slope: f32, toe: f32, shoulder: f32, white_clip: f32) -> vec3<f32> {
+    return saturate(film_curve(x, slope, toe, shoulder, white_clip));
+}
+
+// `tonemap_film` before its clamp to the display's range: up to 1 + white_clip.
+fn film_curve(x: vec3<f32>, slope: f32, toe: f32, shoulder: f32, white_clip: f32) -> vec3<f32> {
+    let grey = 0.18;
+    let k = clamp(slope, 0.4, 1.5);
+    let toe_height = 1.0 - clamp(toe, 0.0, 0.8);
+    let white = 1.0 + clamp(white_clip, 0.0, 0.2);
+    let shoulder_height = white - clamp(shoulder, 0.0, 0.9);
+    let bend = grey / toe_height - 1.0;
+    let log_grey = log2(grey) / log2(10.0);
+    let toe_at = log_grey - 0.5 * log((1.0 + bend) / (1.0 - bend)) * toe_height / k;
+    let line = toe_height / k - toe_at;
+    let shoulder_at = (white - shoulder_height) / k - line;
+    let v = log2(max(x, vec3<f32>(1e-10))) / log2(10.0);
+    let straight = k * (v + line);
+    let low = 2.0 * toe_height / (1.0 + exp(-2.0 * k / toe_height * (v - toe_at)));
+    let high = white - 2.0 * shoulder_height / (1.0 + exp(2.0 * k / shoulder_height * (v - shoulder_at)));
+    let toe_part = select(straight, low, v < vec3<f32>(toe_at));
+    let shoulder_part = select(straight, high, v > vec3<f32>(shoulder_at));
+    let span = shoulder_at - toe_at;
+    var t = saturate((v - toe_at) / select(min(span, -1e-4), max(span, 1e-4), span >= 0.0));
+    if span < 0.0 { t = 1.0 - t; }
+    t = t * t * (3.0 - 2.0 * t);
+    return mix(toe_part, shoulder_part, t);
+}
+
+// ── Wide-gamut film (tone map operator 9) ──────────────────────────────────────
+// The film curve applied in ACEScg (AP1) primaries with the published ACES
+// reference transform's glow and red adjustments and its blue light artifact
+// correction, and graded in that space (`color_grade_wide`). A curve per
+// Rec.709 channel makes a dark colour purer the darker it is: bluish shade turns
+// bluer. Matrices: linear Rec.709 (D65) <-> AP1 (D60) by Bradford, AP1 <-> AP0.
+
+const AP1_LUMA: vec3<f32> = vec3<f32>(0.2722287, 0.6740818, 0.0536895);
+
+fn ap1_from_rec709(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(vec3<f32>(0.6131949, 0.3395153, 0.0473681), c),
+        dot(vec3<f32>(0.0702050, 0.9163328, 0.0134492), c),
+        dot(vec3<f32>(0.0206189, 0.1095672, 0.8696059), c));
+}
+
+fn rec709_from_ap1(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(vec3<f32>(1.7047800, -0.6216933, -0.0832457), c),
+        dot(vec3<f32>(-0.1302596, 1.1408311, -0.0105485), c),
+        dot(vec3<f32>(-0.0240091, -0.1289999, 1.1532490), c));
+}
+
+// The ACES glow (a lift of dark saturated colours) and red modifier, in AP0.
+fn aces_sweeteners(ap1: vec3<f32>) -> vec3<f32> {
+    var c = vec3<f32>(
+        dot(vec3<f32>(0.6954522, 0.1406787, 0.1638691), ap1),
+        dot(vec3<f32>(0.0447946, 0.8596711, 0.0955343), ap1),
+        dot(vec3<f32>(-0.0055259, 0.0040252, 1.0015007), ap1));
+    let high = max(c.r, max(c.g, c.b));
+    let low = min(c.r, min(c.g, c.b));
+    let saturation = (max(high, 1e-10) - max(low, 1e-10)) / max(high, 1e-2);
+    let chroma = sqrt(max(c.b * (c.b - c.g) + c.g * (c.g - c.r) + c.r * (c.r - c.b), 0.0));
+    let yc = (c.b + c.g + c.r + 1.75 * chroma) / 3.0;
+    let s = (saturation - 0.4) / 0.2;
+    let t = max(1.0 - abs(s / 2.0), 0.0);
+    let gain = 0.05 * (1.0 + sign(s) * (1.0 - t * t)) / 2.0;
+    let mid = 0.08;
+    var glow = 0.0;
+    if yc <= mid * 2.0 / 3.0 {
+        glow = gain;
+    } else if yc < mid * 2.0 {
+        glow = gain * (mid / yc - 0.5);
+    }
+    c *= 1.0 + glow;
+    var hue = 0.0;
+    if !(c.r == c.g && c.g == c.b) {
+        hue = atan2(sqrt(3.0) * (c.g - c.b), 2.0 * c.r - c.g - c.b) * (180.0 / 3.14159265);
+    }
+    // The hue is already within +-180 degrees of red.
+    let near_red = smoothstep(0.0, 1.0, 1.0 - abs(2.0 * hue / 135.0));
+    c.r += near_red * near_red * saturation * (0.03 - c.r) * (1.0 - 0.82);
+    return max(vec3<f32>(
+        dot(vec3<f32>(1.4514393, -0.2365107, -0.2149286), c),
+        dot(vec3<f32>(-0.0765538, 1.1762297, -0.0996759), c),
+        dot(vec3<f32>(0.0083161, -0.0060324, 0.9977163), c)), vec3<f32>(0.0));
+}
+
+// The curve's share of the blue correction (the source of the constant 0.6 is
+// the engines this operator is meant to match: part of the correction, not all).
+const BLUE_CORRECTION: f32 = 0.6;
+
+fn tonemap_film_wide(x: vec3<f32>, slope: f32, toe: f32, shoulder: f32, white_clip: f32) -> vec3<f32> {
+    var c = ap1_from_rec709(x);
+    // Blue light artifact correction (the ACES look transform), undone after the
+    // curve so that white stays white.
+    let corrected = vec3<f32>(
+        dot(vec3<f32>(0.9386394, 0.0, 0.0613606), c),
+        dot(vec3<f32>(0.0, 0.8307941, 0.1692059), c),
+        c.b);
+    c = mix(c, corrected, BLUE_CORRECTION);
+    var w = aces_sweeteners(c);
+    w = mix(vec3<f32>(dot(w, AP1_LUMA)), w, 0.96);
+    var t = film_curve(w, slope, toe, shoulder, white_clip);
+    t = max(mix(vec3<f32>(dot(t, AP1_LUMA)), t, 0.93), vec3<f32>(0.0));
+    let restored = vec3<f32>(
+        dot(vec3<f32>(1.0653749, 0.0, -0.0653710), t),
+        dot(vec3<f32>(0.0, 1.2036635, -0.2036677), t),
+        t.b);
+    t = mix(t, restored, BLUE_CORRECTION);
+    return saturate(rec709_from_ap1(t));
+}
+
+// The wide-gamut operator's grade, in AP1 and in the order saturation, contrast
+// (around 0.18), gamma, gain, offset.
+fn color_grade_wide(color: vec3<f32>) -> vec3<f32> {
+    if postprocess.lut_platform > 0u { return color; }
+    var c = ap1_from_rec709(color);
+    let luma = dot(c, AP1_LUMA);
+    let range_gain = tonal_gain(luma, postprocess.shadows_gain, postprocess.midtones_gain,
+        postprocess.highlights_gain, postprocess.shadows_max, postprocess.highlights_min);
+    c = max(mix(vec3<f32>(luma), c, postprocess.color_saturation), vec3<f32>(0.0));
+    c = 0.18 * pow(c / 0.18, postprocess.color_contrast);
+    c = pow(c, postprocess.color_gamma);
+    c = c * postprocess.color_gain * range_gain + postprocess.color_offset;
+    return rec709_from_ap1(c);
+}
+
 fn apply_tonemap(color: vec3<f32>) -> vec3<f32> {
     let op = postprocess.tonemap_operator;
     if op == 5u { return color; } // None — skip
@@ -648,6 +810,12 @@ fn apply_tonemap(color: vec3<f32>) -> vec3<f32> {
     if op == 4u { return tonemap_lottes(c); }
     if op == 6u { return tonemap_agx(c, false); }
     if op == 7u { return tonemap_agx(c, true); }
+    if op == 8u {
+        return tonemap_film(c, postprocess.film_slope, postprocess.film_toe, postprocess.film_shoulder, postprocess.film_white_clip);
+    }
+    if op == 9u {
+        return tonemap_film_wide(c, postprocess.film_slope, postprocess.film_toe, postprocess.film_shoulder, postprocess.film_white_clip);
+    }
     return c; // fallback: pass through
 }
 
@@ -714,13 +882,28 @@ fn apply_wheel_grade(color: vec3<f32>) -> vec3<f32> {
     return mix(color, graded, postprocess.lut_intensity);
 }
 
+// The gain of light of luminance `l` from the gains of the three tonal ranges:
+// shadows fade out from black to `shadows_max`, highlights fade in from
+// `highlights_min` to 1, midtones take the rest.
+fn tonal_gain(l: f32, shadows: vec3<f32>, midtones: vec3<f32>, highlights: vec3<f32>,
+              shadows_max: f32, highlights_min: f32) -> vec3<f32> {
+    let one = vec3<f32>(1.0);
+    if all(shadows == one) && all(midtones == one) && all(highlights == one) { return one; }
+    let ws = 1.0 - smoothstep(0.0, max(shadows_max, 1e-4), l);
+    let wh = smoothstep(min(highlights_min, 0.999), 1.0, l);
+    let wm = max(1.0 - ws - wh, 0.0);
+    return (shadows * ws + midtones * wm + highlights * wh) / (ws + wm + wh);
+}
+
 // Scene-linear grading (without a LUT): gain, offset and gamma, contrast in
 // log2 around middle grey (it keeps 0.18 and spreads stops), saturation
 // around luminance (it keeps brightness).
 fn color_grade(color: vec3<f32>) -> vec3<f32> {
     if postprocess.lut_platform > 0u { return color; }
     var c = color;
-    c = c * postprocess.color_gain + postprocess.color_offset;
+    let range_gain = tonal_gain(luminance(c), postprocess.shadows_gain, postprocess.midtones_gain,
+        postprocess.highlights_gain, postprocess.shadows_max, postprocess.highlights_min);
+    c = c * postprocess.color_gain * range_gain + postprocess.color_offset;
     c = pow(max(c, vec3<f32>(0.0)), postprocess.color_gamma);
     c = 0.18 * pow(c / 0.18, postprocess.color_contrast);
     c = mix(vec3<f32>(luminance(c)), c, postprocess.color_saturation);
@@ -756,7 +939,9 @@ fn planckian_xy(t_in: f32) -> vec2<f32> {
 
 // White balance: the light of `white_temp` K (tint along green-magenta)
 // adapted to the 6500 K white by Bradford's transform, in linear Rec.709:
-// a scene lit at 3200 K reads neutral at 3200; 6500 K changes nothing.
+// a scene lit at 3200 K reads neutral at 3200; 6500 K changes nothing. The
+// wide-gamut operator takes daylight (the CIE D series) from 4000 K up and
+// adapts to D65, as the engines it matches define a white temperature.
 fn white_balance(color: vec3<f32>) -> vec3<f32> {
     if postprocess.white_balance_enabled == 0u { return color; }
     // Rows of the matrices.
@@ -776,8 +961,18 @@ fn white_balance(color: vec3<f32>) -> vec3<f32> {
         vec3<f32>(3.2406, -1.5372, -0.4986),
         vec3<f32>(-0.9689, 1.8758, 0.0415),
         vec3<f32>(0.0557, -0.2040, 1.0570)));
-    let source = planckian_xy(postprocess.white_temp) + vec2<f32>(0.0, postprocess.white_tint * 0.02);
-    let white = planckian_xy(6500.0);
+    var source = planckian_xy(postprocess.white_temp);
+    var white = planckian_xy(6500.0);
+    if postprocess.tonemap_operator == 9u {
+        white = vec2<f32>(0.31270, 0.32900);
+        let t = clamp(postprocess.white_temp, 1667.0, 25000.0);
+        if t >= 4000.0 {
+            var x = 0.244063 + 0.09911e3 / t + 2.9678e6 / (t * t) - 4.6070e9 / (t * t * t);
+            if t > 7000.0 { x = 0.237040 + 0.24748e3 / t + 1.9018e6 / (t * t) - 2.0064e9 / (t * t * t); }
+            source = vec2<f32>(x, -3.0 * x * x + 2.87 * x - 0.275);
+        }
+    }
+    source += vec2<f32>(0.0, postprocess.white_tint * 0.02);
     let gain = (bradford * xy_to_xyz(white)) / (bradford * xy_to_xyz(source));
     return max(to_rgb * (bradford_inverse * (gain * (bradford * (to_xyz * color)))), vec3<f32>(0.0));
 }
@@ -790,11 +985,23 @@ fn xy_to_xyz(xy: vec2<f32>) -> vec3<f32> {
 // ── Vignette ───────────────────────────────────────────────────────────────────
 
 fn apply_vignette(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
-    if postprocess.vignette_enabled == 0u { return color; }
+    if postprocess.vignette_enabled == 0u || postprocess.vignette_model != 0u { return color; }
     let center = uv - 0.5;
     let dist = length(center * vec2<f32>(1.0 / max(postprocess.vignette_roundness, 0.001), 1.0));
     let vignette = 1.0 - saturate(dist * postprocess.vignette_smoothness) * postprocess.vignette_intensity;
     return mix(postprocess.vignette_color, color, vignette);
+}
+
+// The share of light a lens passes at `uv`, by the cosine-fourth law of the
+// angle between the pixel's ray and the lens axis, read off the projection.
+// `strength` scales the squared tangent: 1 is the law, 0 nothing. A parallel
+// projection has no lens angle.
+fn vignette_natural(proj: mat4x4<f32>, uv: vec2<f32>, strength: f32) -> f32 {
+    if abs(proj[2][3]) < 0.5 { return 1.0; }
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let tangent = (ndc + vec2<f32>(proj[2][0], proj[2][1])) / vec2<f32>(proj[0][0], proj[1][1]);
+    let d = 1.0 + max(strength, 0.0) * dot(tangent, tangent);
+    return 1.0 / (d * d);
 }
 
 // ── Film grain ─────────────────────────────────────────────────────────────────
@@ -824,11 +1031,18 @@ fn grain_noise(position: vec2<f32>, size: f32, frame: u32) -> f32 {
     return dot(values, weights) / length(weights);
 }
 
-// `position` is the output pixel (`@builtin(position)`), `frame` the frame
-// index.
-fn apply_grain(color: vec3<f32>, position: vec2<f32>, frame: u32) -> vec3<f32> {
+// The grain's width in output pixels for a picture `height` pixels high.
+fn grain_pixels(size: f32, scales_with_height: bool, height: f32) -> f32 {
+    let scaled = select(size, size * height / 1080.0, scales_with_height);
+    return max(scaled, 0.01);
+}
+
+// `position` is the output pixel (`@builtin(position)`), `height` the output's
+// height in pixels, `frame` the frame index.
+fn apply_grain(color: vec3<f32>, position: vec2<f32>, height: f32, frame: u32) -> vec3<f32> {
     if postprocess.grain_enabled == 0u { return color; }
-    let grain = grain_noise(position, max(postprocess.grain_size, 0.01), frame);
+    let size = grain_pixels(postprocess.grain_size, postprocess.grain_scales_with_height != 0u, height);
+    let grain = grain_noise(position, size, frame);
     // HDR output keeps values above 1, where `1 - l` is negative.
     let amount = postprocess.grain_intensity * pow(max(1.0 - luminance(color), 0.0), postprocess.grain_response);
     return color + grain * amount;
@@ -909,7 +1123,8 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     // 1. Exposure — one scene-linear multiplier for image, bloom and glare;
     // the image also takes its local exposure.
     let exposure = exposure_scale();
-    color *= exposure * local_exposure_scale(color, uv);
+    let local_gain = local_exposure_scale(color, uv);
+    color *= exposure * local_gain;
 
     // 2. Bloom composite. Bloom was extracted from pre-exposure radiance, so it
     // takes the same exposure as the image it came from.
@@ -918,7 +1133,14 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
         bloom += sample_bspline(bloom_sum, uv);
         // Mean over the chain: every mip carries the same extracted energy, so
         // bloom_intensity is the fraction of it scattered, not five times that.
-        color += bloom * (exposure / 5.0);
+        if postprocess.bloom_mode == 0u {
+            color += bloom * (exposure / 5.0);
+        } else {
+            // The blurred light takes the pixel's own exposure, so a flat
+            // picture comes out as it went in.
+            color = bloom_scatter(color, bloom * (exposure * local_gain / 5.0),
+                postprocess.bloom_intensity * postprocess.blend_weight_bloom);
+        }
     }
 
     // 2b. Glare: optical light the frame's glare publisher scattered, in the
@@ -928,11 +1150,19 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     // 1x1 black stand-in and adds nothing.
     color += max(sample_bspline(glare_input, uv), vec3<f32>(0.0)) * exposure;
 
-    // 3. Color grading
-    color = color_grade(color);
+    // 2c. Natural vignette: the lens's falloff is scene light, so the tone
+    // curve takes it with the rest.
+    if postprocess.vignette_enabled != 0u && postprocess.vignette_model == 1u {
+        color *= vignette_natural(cameras[0].proj, uv, postprocess.vignette_natural_strength);
+    }
 
-    // 4. White balance
-    color = white_balance(color);
+    // 3./4. Color grading and white balance. The wide-gamut operator balances
+    // the light first and grades in its own space.
+    if postprocess.tonemap_operator == 9u {
+        color = color_grade_wide(white_balance(color));
+    } else {
+        color = white_balance(color_grade(color));
+    }
 
     // 5. Tonemapping
     color = apply_tonemap(color);
@@ -951,7 +1181,7 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     color = apply_vignette(color, uv);
 
     // 7. Film grain
-    color = apply_grain(color, in.pos.xy, u32(cameras[0].jitter_frame.z));
+    color = apply_grain(color, in.pos.xy, in.pos.y / in.uv.y, u32(cameras[0].jitter_frame.z));
 
     //%P2
 

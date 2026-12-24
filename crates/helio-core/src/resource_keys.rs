@@ -91,8 +91,9 @@ pub const fn render_environment<T>() -> ResourceKey<T> {
 /// first frame only start drawing once their draw counts reach the CPU, frames
 /// later, with camera and scene unchanged throughout.
 ///
-/// Passes that cache work derived from a frame's depth (Hi-Z) treat that depth
-/// as current only while camera, scene and this signature all hold. Depth
+/// Not a promise that depth holds still while it does: virtual geometry,
+/// impostors and plants reach depth without contributing, so nothing may keep
+/// work derived from a depth by it (the Hi-Z pyramid did, and froze). Depth
 /// producers contribute with [`fold_depth_draw_signature`]; readers declare
 /// [`DEPTH_DRAW_SIGNATURE`] in `reads()` so they run after every producer.
 #[inline]

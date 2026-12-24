@@ -66,7 +66,10 @@ fn grain(grain_size: f32, frame: u32) -> Vec<f32> {
     };
     let out = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
     let readback = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-    let source = probe_source().replace("PROBE_CALL", "apply_grain(grey, position, probe_frame)");
+    let source = probe_source().replace(
+        "PROBE_CALL",
+        "apply_grain(grey, position, f32(size.y), probe_frame)",
+    );
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("Film grain probe"),
         source: wgpu::ShaderSource::Wgsl(helio_core::shader::resolve(&source).into_owned().into()),
