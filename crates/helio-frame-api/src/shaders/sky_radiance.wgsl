@@ -11,8 +11,8 @@
 // lit ground below the horizon, without the suns' discs (each sun is a
 // light its samplers sample), the stars, a panorama or the clouds.
 // Towards the ground a sky may ask for black instead
-// (`SkyFrame.directional_light_count.z`): the sky above, and the irradiance
-// `sky_table` holds, keep the light of the ground.
+// (`SkyFrame.directional_light_count.z`): the sky above stays, and the
+// irradiance `sky_table` holds is integrated from the black too.
 
 // The log of the radiance table at `uvw`, bilinear within its slice.
 fn sky_radiance_read(uvw: vec3<f32>) -> vec3<f32> {
