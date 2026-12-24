@@ -12108,7 +12108,7 @@ found what standing pictures had not.
 capture covers a surface, its environment was `sky_radiance_eval(R)`: the sky in
 the one direction a mirror would show, for every roughness, with no regard for a
 roof. Indoors every bump of a normal map turned from sky blue to ground brown as
-the view moved. `surface_environment` (`//!use surface_environment`) is the one
+the view moved. `//!use surface_environment` holds the one
 answer now, for the opaque and the transparent surfaces and for the clear coat:
 
 - `specular_lobe_bands(roughness)` is what the lobe keeps of each band of
@@ -12117,7 +12117,10 @@ answer now, for the opaque and the transparent surfaces and for the clear coat:
   shares, plus what the radiance table holds beyond them at the share of band 3.
   A mirror's is `sky_radiance_eval` itself and the widest is `sky_table_eval`.
 - The sky it can see is the bounced light's to say, which knows it: the share of
-  the open sky's ambient that arrives at the surface, never more than all.
+  the open sky's ambient that arrives at the surface, never more than all
+  (`surface_sky_share`). It is asked first, and the deferred pass asks for the
+  environment only where its traced reflections leave some of it: a pixel whose
+  lobe is as wide as the cosine's, or that a reflection covers, works out no sky.
 
 `a_rough_surface_reflects_the_sky_as_wide_as_its_lobe` compares it with the sky
 gathered through the lobe: 0.4% to 4% of the sky's mean off under a sun at 60
@@ -12151,8 +12154,10 @@ ten of the rays of a vault's arch, and the light they would have brought was los
 the bounced light, the shadows and the reflections alike. A traced instance's row says
 how far its triangles may lie from the mesh (`RayInstance::copy_error`, the largest
 error of the clusters the copy was cut from, 0 for an exact one), and a ray passes a hit
-whose triangle's plane is within that distance of its origin, nearer than 32 of them
-(`mesh_ray_own_copy`). What is drawn is a cut too, off the mesh by up to
+it meets from behind whose triangle's plane is within that distance of its origin, nearer
+than 32 of them (`mesh_ray_own_copy`). From behind alone: a ray from the foot of a wall is
+that near the floor's plane too, and one that passed the floor brought the light under the
+building in, a bright line along every wall of Sponza's arcades. What is drawn is a cut too, off the mesh by up to
 `RAY_DRAWN_ERROR` pixels, so a pixel's ray is allowed that many of its footprints more.
 A ray stopped at its own surface's copy starts again just past it, three times at most
 (`a_ray_does_not_meet_the_copy_of_the_surface_it_leaves`,

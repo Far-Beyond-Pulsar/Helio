@@ -631,8 +631,8 @@ pub mod sky {
     pub const SURFACE_ENVIRONMENT_MARKER: &str = "//!use surface_environment";
 
     /// What a surface's specular lobe finds where no traced or captured
-    /// reflection answers (`surface_environment`): the sky through the lobe,
-    /// as far as the bounced light says it reaches the surface. With
+    /// reflection answers: the sky through the lobe (`surface_sky`), as far as
+    /// the bounced light says it reaches the surface (`surface_sky_share`). With
     /// [`SKY_SNIPPET`], [`SKY_TABLE_SNIPPET`], [`SKY_RADIANCE_SNIPPET`],
     /// [`SURFACE_AMBIENT_SNIPPET`] and their bindings.
     pub const SURFACE_ENVIRONMENT_SNIPPET: helio_core::shader::ShaderSnippet =

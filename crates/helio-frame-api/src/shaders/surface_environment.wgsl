@@ -40,9 +40,9 @@ fn surface_sky(from_camera: vec3<f32>, r: vec3<f32>, bands: vec3<f32>, ambient: 
     return surface_ambient(from_camera, r, ambient, under_sky);
 }
 
-// What that lobe gathers at a surface of normal `n` where nothing traced it:
-// `sky`, as far as the sky reaches the surface, and past that the light
-// around it.
+// How much of the sky that lobe gathers at a surface of normal `n` where
+// nothing traced it: the light is `mix(bounced.rgb, sky, share)`, and at 0 no
+// one need work the sky out.
 //
 // `bounced` is the frame's indirect irradiance / pi there (`w` how much it
 // holds the pixel): what arrives about `n` with everything in the way. Its
@@ -50,13 +50,13 @@ fn surface_sky(from_camera: vec3<f32>, r: vec3<f32>, bands: vec3<f32>, ambient: 
 // the lobe meets surfaces, whose mean radiance about `n` it is. A lobe as wide
 // as the cosine's gathers `bounced` itself. Without it the sky is open: an
 // interior then mirrors a sky it cannot see.
-fn surface_environment(sky: vec3<f32>, from_camera: vec3<f32>, n: vec3<f32>, bands: vec3<f32>, ambient: vec3<f32>, under_sky: bool, bounced: vec4<f32>) -> vec3<f32> {
-    if bounced.w <= 0.0 { return sky; }
+fn surface_sky_share(from_camera: vec3<f32>, n: vec3<f32>, bands: vec3<f32>, ambient: vec3<f32>, under_sky: bool, bounced: vec4<f32>) -> f32 {
+    // 1 for a mirror, 0 for a lobe as wide as the cosine's.
+    let narrow = saturate(3.0 * bands.x - 2.0);
+    if bounced.w <= 0.0 { return 1.0; }
+    if narrow <= 0.0 { return 1.0 - bounced.w; }
     let y = vec3<f32>(0.2126, 0.7152, 0.0722);
     let open = max(dot(surface_ambient(from_camera, n, ambient, under_sky), y), 1e-6);
     let reaches = saturate(dot(bounced.rgb, y) / open);
-    // 0 for a mirror, 1 for a lobe as wide as the cosine's.
-    let width = saturate(3.0 * (1.0 - bands.x));
-    let found = mix(mix(bounced.rgb, sky, reaches), bounced.rgb, width);
-    return mix(sky, found, bounced.w);
+    return mix(1.0, narrow * reaches, bounced.w);
 }
