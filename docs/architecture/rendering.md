@@ -2021,8 +2021,9 @@ comparisons are the examples').
 6. Grass traced; emissive surfaces as light samples (r5 owns the lights'
    side); HLFS on `light_incidence` and the frame's BSDF; the reference
    restarting on state outside SceneDB; deforming static meshes in the
-   engine TLAS (Pulsar-Native#1744); two TLAS projections
-   (Pulsar-Native#1739).
+   engine TLAS (Pulsar-Native#1744). (The two TLAS projections stay: the
+   engine world's and the standalone hosts' read different scenes over the
+   same BLAS and TLAS managers, emitter table and rows; Pulsar-Native#1739.)
 
 ## 5. r3: one denoiser, a radiance cache, indirect diffuse a pixel
 
@@ -2131,7 +2132,8 @@ the work twice); r5 moves them.
 radiance; a visibility), the resolution it was traced at against the
 internal one, its hit distance, and optionally a **confidence** in [0, 1]
 that its history still describes the light (the producer knows: a
-reservoir's revalidated sample, a cache entry that changed). It gets back
+reservoir's revalidated sample, a cache entry that changed), or by how much
+its light **changed** ("The history moves with the light"). It gets back
 the filtered signal at the internal resolution. `denoise::filter(build,
 &signal)` adds the registered denoiser's passes after the producer's, as
 `stream::trace` adds the tracers'. With none registered the signal passes
@@ -2592,7 +2594,7 @@ design says.
 
 - A producer declares `Signal::irradiance(name, TraceBlock)` (`One`,
   `Four`, `Sixteen`: one traced pixel each 1, 2x2 or 4x4 internal pixels),
-  optionally `.with_confidence()`; writes `<name>_signal0` and
+  optionally `.with_confidence()` or `.with_change()`; writes `<name>_signal0` and
   `<name>_signal1` (`Rgba16Float`, `Signal::traced_size`, one texel a block)
   every frame; then calls `denoise::filter(build, &signal)` after the passes
   that write them, and reads what `Filtered` names: the denoiser's
@@ -2605,7 +2607,7 @@ design says.
   frames, the blocks of a side x side group out of phase.
 - Inputs: 0 = (luminance, Co, Cg of the irradiance estimate at the traced
   normal, hit distance in metres; past the half float's range: none); 1 =
-  (the luminance-weighted arrival direction, confidence). A producer sums
+  (the luminance-weighted arrival direction, confidence or change). A producer sums
   its samples with `denoise_irradiance_add(input, L cos / pdf, dir)`. The
   denoiser reads a sample as the linear irradiance `a + b . n` exact at the
   traced normal, `b` = 3/4 of the luminance-weighted direction (over a
@@ -7057,7 +7059,7 @@ rays.
   gathers every sampler's records into one leaf array and builds the top
   level on the GPU (Morton codes of the records' centroids with an
   orientation term, a radix sort, Karras's LBVH emission, a bottom-up pass
-  for bounds, cones and power) **only when the record set changes**, refits
+  for bounds, cones and power) **only when a record has no place in it**, refits
   the ancestors of changed records otherwise, and shifts every node on a
   frame-origin move (O(nodes), on the move only). It is a member while any
   batch can be (the light grid's rule today).
@@ -7587,7 +7589,7 @@ dimension.
 | | scales with | not with |
 |---|---|---|
 | Records | lights and emitting instances that changed | lights that did not |
-| Tree build | records, on a set change; refit with changed records; one pass on an origin move | frames, world size |
+| Tree build | records, when a light has no place in it; refit with changed records; one pass on an origin move | frames, world size |
 | Bottom trees (emitters) | emissive triangles of a (mesh, material), when baked | instances, frames |
 | A choice | O(log N) nodes | the light count past that, distance, the world |
 | Direct pass, local lights and emitters | traced pixels times candidates, plus 2-3 occlusion rays a traced pixel | lights, emitters, the scene |
@@ -8995,11 +8997,17 @@ the tree under the batches' joined member gate):
   level by level from the deepest (a node's depth is at most 95: the common
   prefix of 64 key bits and 31 position bits grows each level). No
   workgroup reads a bound another is writing. Null slots stay in the tree
-  (sorted after the live ones), so a light appearing in one is a refit.
+  (sorted after the placed ones), so a light appearing in one is a refit. A
+  light that goes out stays where it was, dark: its record keeps its last
+  box at power 0 and sorts by it in later builds.
 - *When*: a change of slots or of a sampler's buffer builds that frame; a
-  light appearing, leaving or turning between local and directional is
-  refitted at once and counted (`set_changes`), and the CPU reads the
-  counters back without waiting and builds a few frames later. A moved
+  light appearing in a slot that holds no place for it, or turning between
+  local and directional, is refitted at once and counted (`set_changes`),
+  and the CPU reads the counters back without waiting and builds a few
+  frames later. A light going out, or coming back within its own range of
+  where it went out, is a refit only, so blinking lamps never build (before,
+  each blink did: the samplers reported every light that appeared or left as
+  a change of the set, and the tree has the place, so the tree judges). A moved
   light refits its ancestors (marked on the way up, each once, then one
   dispatch a level, the level count read back from the last build). An
   origin move shifts every node and record; the lights compare their new
@@ -10010,7 +10018,8 @@ irradiance kind's (temporal through the frame's history, records, the
 a-trous spatial steps sized by history length, reconstruction), with the
 same weights independent of the light (the mean is kept), the record radius
 the penumbra's (twice `d tan(alpha)`, at least a footprint; `alpha` the
-light's angular radius, a per-signal parameter) and no normal
+light's angular radius, a per-signal parameter; a bound since "A shadow is as
+wide as it is drawn", not the filter's width) and no normal
 reconstruction: one shader of `helio-pass-denoise` specialised by kind, not
 a copy. One signal a budgeted infinite light.
 
@@ -10630,7 +10639,7 @@ Helio and the lights, meshes and GI plugins on `render/r6-s6`.
   spatial combine and the signals. It names no kind and reads only frame
   contracts. Reservoir: 36 bytes as decided (light, point, `W` in the
   light's measure, the target it was taken against, M in 16ths with the
-  luminance at its receiver as a half, the receiver from the eye, normal
+  luminance arriving at its receiver (its incidence included) as a half, the receiver from the eye, normal
   8:8 and a surface flag).
 - **Settings**: the lights' api `DIRECT` group (`helio_settings`), host
   group registered by the plugin, mapped by `configure_renderer`:
@@ -10647,7 +10656,8 @@ Helio and the lights, meshes and GI plugins on `render/r6-s6`.
   `bsdf_eval_specular` (the BSDF's specular lobe alone; `bsdf_eval_prepared`
   calls the same `bsdf_specular_lobe`).
 - **The signals**: diffuse as `Signal::irradiance("direct_diffuse")` with a
-  confidence (`a W cos_i bsdf_diffuse_light_share` along the light's
+  confidence, since then its change ("The history moves with the light")
+  (`a W cos_i bsdf_diffuse_light_share` along the light's
   direction: demodulated by `bsdf_diffuse_reflectance / pi`); specular in
   `Signal::radiance("direct_specular")`'s textures in the decided form (b):
   input 0 the estimate over the pixel's own lobe (`bsdf_eval_specular a W`)
@@ -11851,6 +11861,94 @@ shown at 0.909, 0.876 and 0.858 of itself (the derivation says 0.909, 0.876,
 10,000 lamps, a quarter of them driving, TSR on); on a software rasteriser at
 480x270 its distance from the path tracer went from 0.187 of the light to 0.090
 (TSR: 0.198 to 0.098), 0.039 with everything held still, before and after.
+
+**The history moves with the light.** The law above trades lag for noise: in
+the moving city it still showed the lamps' light 4 frames behind them, all of it
+the denoiser's (the reservoirs alone, no history after them: 0). A producer
+that knows its lights knows more than how much of the history is still true: it
+knows by how much it is wrong.
+
+- *`Signal::change`*, in the confidence's place in an irradiance signal: by how
+  much the luminance arriving at the pixel changed since the last frame. The
+  denoiser moves its history by that before the frame joins it, so a mean over
+  any length is a mean of this frame's light. Light that left takes its share of
+  the history; light that came is added alike to every normal, since the history
+  knows no direction for it. The length is still the law's, for the change's
+  share: what the producer's word misses is of its size.
+- *The lights' direct pass* has it for one light evaluation it already made. The
+  reservoir kept from the last frame is an estimate of all the light at its
+  place, `W` times its sample's; the same sample now, less then, is the same
+  estimate of the change. The reservoir keeps its sample's luminance by its
+  incidence now, so a lamp that only moves around a place is a change too. A
+  lamp gone answers nothing: what it gave is told from what was reflected of it.
+- *A mean over an 8x8 tile*, joined bilinearly between tiles: one reservoir
+  names one lamp of many, and says its change for all of them.
+- *What it does not know*: light that reaches a place it did not reach last
+  frame is in no reservoir there, and a shadow that moves is not a lamp's change.
+  Both come in at the history's pace, as before.
+- *Why not RTXDI's gradients*, which this resembles (the change of each kept
+  sample, filtered over neighbours): they become a confidence, which can only
+  shorten the history. Tried here so, 4.0 frames of lag against 4.25.
+
+`the_change_of_the_light_is_told` (a room's light grown, dimmed, moved and put
+out: told +365 of +358, -824 of -804, +33 of +42, -1397 of -1380, exactly 0
+while it stays); `light_whose_change_is_said_is_shown_at_once`. The city at
+480x270 without TSR, against the path tracer: 0.5 frames of lag (4.25 before);
+mean relative error 0.162 with camera and lamps moving (0.202), 0.126 with the
+lamps alone (0.164), the camera alone and nothing moving as before (0.131,
+0.068).
+
+**A surface's layers are evaluated apart in the reuse stages.** The sheen and
+clear coat, written into every evaluation, took "Direct: temporal" from 0.35 to
+0.90 ms and "Direct: combine" from 0.29 to 0.32 (`lights_many_1k`, 1440p, a
+laptop's RTX card) in scenes where no surface has either: a shader holds the
+registers of all its branches, and more. `bsdf_prepare_base`, `bsdf_eval_base`
+and `bsdf_layers_lobe` let a stage of many lights evaluate the base first, and
+the layers after it where a surface has any. That alone won back half at most
+(0.65 ms; 0.96 of 1.16 in `lights_many_sun`, 0.43 before the layers), so the two
+stages are built twice (`DIRECT_LAYERS`): without the layers for every tile, and
+with them for the tiles that hold a surface that has some. The candidates stage
+says which those are, and writes the second build's indirect dispatch, which is
+of no groups in a frame without any. A receiver whose spatial neighbour has
+layers is combined by the second build too, since it weighs the light at that
+neighbour. *(Unreal's Substrate sorts its tiles by how many closures they hold
+for the same reason.)*
+
+**A shadow is as wide as it is drawn.** The visibility filter spread every
+shadow over a disc of its penumbra's whole width, settled or not, on top of the
+penumbra its samples already draw: NRD's SIGMA sizes its blur so because it
+filters a frame's samples with little history. Behind 32 frames of it the
+far blocker of `sun_penumbra` lost its umbra, and a dark ring stood where the
+disc's reach ended. Now visibility takes the disc as irradiance does, only while
+its history is short and only as wide as that needs, and never wider than the
+penumbra. The blocker's distance is a mean over the samples that met one: over
+all of them, a place where a tenth of the light is stopped took its blocker for
+ten times as far, and a penumbra ten times as wide. Mean error of that shadow
+against the path tracer, in percent of the lit ground, at 480x320: 3.17 to 0.42
+settled, 1.30 to 0.93 in its first frame; the near pillar's 1.59 to 1.10; with
+one ray for 2x2 pixels 3.74 to 1.13. Flicker as before (0.05). Tests:
+`a_settled_shadow_is_as_wide_as_it_is_drawn` (the old filter lit columns 7
+pixels outside a shadow by 0.95), `a_young_shadow_is_filled_in_over_its_own_penumbra`.
+
+**TSR follows light that drifts.** With the camera still and the lamps moving,
+a lamp's light stayed on the walls it had left, in patches. TSR's fine change
+detector took a fast running mean of the distance between input and history
+less a slow one, so a constant distance was no change. Light that drifts
+leaves history exactly that: a constant distance behind.
+
+- *The mean distance itself is the test* now, against its own noise (the
+  innovations' deviation, scaled to the running mean's). History holds the
+  input's mean, so a distance beyond the noise is history that is out of date.
+- *Both sides are means over the same 3x3 samples.* The Gaussian weights the
+  test used favoured the output pixel, whose sample the jitter moves: on a wire
+  the two sides then differ for good, which is why the slow mean was there.
+- *A change starts the mean again* from the frame's own distance.
+
+`light_that_drifts_is_followed`: a ramp across fine detail is shown at most 2
+frames late (16 before) and across foliage 8 to 14 (29 to 35 before). In
+`lights_moving`'s city at 480x270 with the camera held, the mean relative error
+to the path tracer went from 0.380 to 0.201 (0.164 with TSR off), with nothing
+moving from 0.079 to 0.069.
 
 `a_still_view_s_jitter_does_not_blur_its_history`: an edge on a wall under the
 engine's jitter, 2.41 pixels wide with the history read at the jittered

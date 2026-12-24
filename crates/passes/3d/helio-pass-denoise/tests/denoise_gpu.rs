@@ -596,6 +596,56 @@ fn light_that_keeps_changing_is_followed() {
     }
 }
 
+/// Light whose producer says by how much it changed (`Signal::with_change`) is
+/// shown as it is, whatever it does: the history is moved to this frame's
+/// light before the frame joins it, so a mean over any length has no lag. The
+/// length is still the law's for the change's share (what the producer's word
+/// misses is unknown), and light that stays keeps its whole history.
+#[test]
+fn light_whose_change_is_said_is_shown_at_once() {
+    let Some(gpu) = support::gpu() else { return };
+    let signal = Signal::irradiance("test_change", TraceBlock::One).with_change();
+    let mut f = fixture(gpu, signal);
+    let p = Producer::new(gpu, signal, 0.0);
+    let (scene, view) = (wall_scene(), front_view());
+    let mut light = 1.0f64;
+    converge(&mut f, |f| {
+        frame(f, &p, &scene, &view, DVec3::ZERO, |_| Field::flat(1.0), 0.0)
+    });
+    let settled = lengths(&f);
+    assert!(settled.iter().any(|&l| l == MAX_HISTORY));
+    // Growing, fading, a jump up, a jump down, then light coming out of none.
+    let steps = [1.02, 1.08, 0.97, 0.9, 1.0, 5.0, 0.2, 1.0, 0.0];
+    for (i, factor) in steps.into_iter().enumerate() {
+        let was = light;
+        light *= factor;
+        if light == 0.0 {
+            // A half float has no smaller step to divide by: compared below.
+            light = 1e-3;
+        }
+        let field = Field::flat(light);
+        let change = (light - was) as f32;
+        frame(&mut f, &p, &scene, &view, DVec3::ZERO, |_| field, change);
+        let worst = denoised(&f)
+            .iter()
+            .flatten()
+            .map(|y| (y / light - 1.0).abs())
+            .fold(0.0, f64::max);
+        println!("step {i}: {was:.4} to {light:.4}, off by {worst:.4} at worst");
+        // Two half floats' rounding, against the change's size.
+        assert!(worst < 0.005 * (was / light).max(1.0), "step {i}: {worst}");
+        let share = (1.0 - was.min(light) / was.max(light)) as f32;
+        let longest = lengths(&f).into_iter().fold(0.0, f32::max);
+        if share > 0.0 {
+            let kept = (0.25 / share).powi(2).cbrt() - 1.0 / 3.0;
+            assert!(
+                longest <= kept.max(0.0) + 1.05,
+                "step {i}: length {longest}, {kept} kept"
+            );
+        }
+    }
+}
+
 /// A producer that pauses for a frame leaves a history the frame's guides no
 /// longer lead to: the signal starts over with what it brings, and holds
 /// nothing of the light before the pause.
@@ -1370,13 +1420,12 @@ fn visibility_no_pixel_holds_reads_as_unoccluded() {
     }
 }
 
-/// `SignalKind::Visibility` widens its spatial blur with blocker distance
-/// (`max(2 * d * tan(alpha), RADIUS_MIN_PIXELS * footprint)`): a near contact
-/// edge (`d = 0.02 m`) stays sharp while a far blocker edge (`d = 12.0 m`)
-/// blurs smoothly across neighbouring lit pixels, including via live `signal1`
-/// penumbra scale override.
+/// A shadow with no history is filled in from its neighbours over its own
+/// penumbra at most (`2 * d * tan(alpha)`): one of a contact (`d = 0.02 m`)
+/// stays sharp in its first frame, one of a far blocker (`d = 12 m`) is spread,
+/// also where the light's angle comes from `signal1`.
 #[test]
-fn visibility_penumbra_stays_sharp_near_contact_and_widens_with_distance() {
+fn a_young_shadow_is_filled_in_over_its_own_penumbra() {
     let Some(gpu) = support::gpu() else { return };
     let scene = wall_scene();
     let view = front_view();
@@ -1390,7 +1439,7 @@ fn visibility_penumbra_stays_sharp_near_contact_and_widens_with_distance() {
             support::write_half(gpu, &tex1, &[[s, 1.0, 0.0, 0.0]]);
         }
         let half_x = SIZE[0] / 2;
-        for _ in 0..6 {
+        {
             f.draw(&scene, &view, DVec3::ZERO);
             let mut data = Vec::with_capacity((traced[0] * traced[1]) as usize);
             for _by in 0..traced[1] {
@@ -1411,10 +1460,10 @@ fn visibility_penumbra_stays_sharp_near_contact_and_widens_with_distance() {
         }
         let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
         let pixels = support::read(gpu, &out[0]);
-        // Measure shadow darkening (`1 - vis`) in the unoccluded band 2..7 px past the edge.
+        // Measure shadow darkening (`1 - vis`) in the second and third lit columns past the edge.
         let y = SIZE[1] as usize / 2;
         let row = &pixels[y * SIZE[0] as usize..(y + 1) * SIZE[0] as usize];
-        let band: Vec<f32> = (half_x as usize + 2..half_x as usize + 7)
+        let band: Vec<f32> = (half_x as usize + 1..half_x as usize + 3)
             .map(|x| 1.0 - visibility(row[x])[0])
             .collect();
         band.iter().sum::<f32>() / band.len() as f32
@@ -1425,20 +1474,79 @@ fn visibility_penumbra_stays_sharp_near_contact_and_widens_with_distance() {
     // Static angle 0 overridden by live signal1 = 2 * tan(0.25).
     let live_far_leak = measure_leak(0.0, Some(2.0 * 0.25f32.tan()), 12.0);
     println!(
-        "visibility penumbra leak 6..18px past edge: near={near_leak:.4}, far={far_leak:.4}, live_far={live_far_leak:.4}"
+        "shadow in the second and third lit columns: near={near_leak:.4}, far={far_leak:.4}, live_far={live_far_leak:.4}"
     );
     assert!(
         near_leak < 0.02,
         "near contact shadow leaked too far: {near_leak}"
     );
     assert!(
-        far_leak > near_leak + 0.15,
+        far_leak > near_leak + 0.05,
         "far blocker did not widen penumbra relative to near contact (near={near_leak}, far={far_leak})"
     );
     assert!(
         (live_far_leak - far_leak).abs() < 0.03,
         "live signal1 penumbra override differed from static angle (far={far_leak}, live={live_far_leak})"
     );
+}
+
+/// A settled shadow is as wide as it is drawn: of a strip across the wall,
+/// its two penumbras `width` pixels each, every column's mean is the share its
+/// samples were drawn with. A blur of the penumbra's own width (what NRD's
+/// SIGMA filters a frame's samples with) would leave the 8 pixel umbra lit by a
+/// quarter and shadow a ring as wide as the penumbra outside.
+///
+/// The bound: the 3x3 that is left at most (variance 1/2 pixel^2, twice, and
+/// the pixel's own share beside it) moves a ramp's ends, where its slope 1 /
+/// width sets in, by under 0.4 / width; the columns' noise is under a
+/// hundredth (112 rows of 32 frames and more).
+#[test]
+fn a_settled_shadow_is_as_wide_as_it_is_drawn() {
+    const UMBRA: f64 = 8.0;
+    let Some(gpu) = support::gpu() else { return };
+    let scene = wall_scene();
+    let view = front_view();
+    let centre = f64::from(SIZE[0]) / 2.0;
+    for width in [4.0f64, 24.0] {
+        let share = |x: u32| {
+            let from_edge = (f64::from(x) + 0.5 - centre).abs() - (UMBRA + width) / 2.0;
+            (from_edge / width + 0.5).clamp(0.0, 1.0)
+        };
+        let signal = Signal::visibility("test_vis_width", TraceBlock::One, 0.05);
+        let mut f = vis_fixture(gpu, signal);
+        let traced = signal.traced_size(SIZE);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        for _ in 0..(MAX_HISTORY as usize * 2) {
+            f.draw(&scene, &view, DVec3::ZERO);
+            let x_of = |i: usize| f.texels[i].hit.expect("the wall fills the view").point.x;
+            let pixel = x_of(1) - x_of(0);
+            let blocker = (width * pixel / (2.0 * 0.05f64.tan())) as f32;
+            let data: Vec<[f32; 4]> = (0..traced[0] * traced[1])
+                .map(|i| {
+                    if random(i, f.frame as u32) < share(i % traced[0]) {
+                        grey(1.0, denoise::VISIBILITY_MISS)
+                    } else {
+                        grey(0.0, blocker)
+                    }
+                })
+                .collect();
+            support::write_half(gpu, &tex0, &data);
+            f.run(&[(signal.inputs[0], &view0)]);
+        }
+        let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
+        let pixels = support::read(gpu, &out[0]);
+        for x in 0..SIZE[0] {
+            let mean = (0..SIZE[1])
+                .map(|y| f64::from(visibility(pixels[(y * SIZE[0] + x) as usize])[0]))
+                .sum::<f64>()
+                / f64::from(SIZE[1]);
+            let truth = share(x);
+            assert!(
+                (mean - truth).abs() < 0.4 / width + 0.02,
+                "a penumbra of {width} pixels: column {x} is lit {mean:.3}, not {truth:.3}"
+            );
+        }
+    }
 }
 
 /// `SignalKind::Visibility`: backface-culled taps (`NO_VISIBILITY`) and
