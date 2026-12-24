@@ -18,19 +18,19 @@ struct GpuPostProcessUniforms {
     color_contrast:         vec3<f32>,
     exposure_speed_down:                  f32,
     color_gamma:            vec3<f32>,
-    _pad6:                  f32,
+    exposure_sky_weight:    f32,
     color_gain:             vec3<f32>,
-    _pad7:                  f32,
+    film_toe:               f32,
     color_offset:           vec3<f32>,
-    _pad8:                  f32,
+    film_shoulder:          f32,
     white_temp:             f32,
     white_tint:             f32,
     white_balance_enabled:  u32,
-    _pad9:                  f32,
+    film_slope:             f32,
     tonemap_operator:       u32,
     tonemap_exposure:       f32,
     tonemap_white_point:    f32,
-    _pad10:                 f32,
+    film_white_clip:        f32,
     vignette_intensity:     f32,
     vignette_smoothness:    f32,
     vignette_roundness:     f32,
@@ -41,7 +41,7 @@ struct GpuPostProcessUniforms {
     local_exposure_highlight_contrast: f32,
     local_exposure_shadow_contrast:    f32,
     local_exposure_detail_strength:    f32,
-    _pad_local_exposure:               f32,
+    local_exposure_pivot:              u32,
     grain_intensity:        f32,
     grain_response:         f32,
     grain_size:             f32,
@@ -49,7 +49,7 @@ struct GpuPostProcessUniforms {
     motion_blur_amount:     f32,
     motion_blur_max:        f32,
     motion_blur_enabled:    u32,
-    _pad13:                 f32,
+    grain_scales_with_height: u32,
     blend_weight_bloom:        f32,
     blend_weight_motion_blur:  f32,
     blend_weight_vignette:     f32,
@@ -78,5 +78,12 @@ struct GpuPostProcessUniforms {
     lut_intensity:             f32,   // 356
     lut_platform:              u32,   // 360
     _pad_grading_end:          f32,   // 364
+    // ── Film settings (48 bytes) ──
+    shadows_gain:              vec3<f32>, // 368
+    vignette_model:            u32,   // 380
+    midtones_gain:             vec3<f32>, // 384
+    vignette_natural_strength: f32,   // 396
+    highlights_gain:           vec3<f32>, // 400
+    bloom_mode:                u32,   // 412
 }
 

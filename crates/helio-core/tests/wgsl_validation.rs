@@ -33,6 +33,8 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_pass_hiz::HIZ_SNIPPET,
     helio_frame_api::diagnostics::HEATMAP_SNIPPET,
     helio_frame_api::denoise::IRRADIANCE_SNIPPET,
+    helio_frame_api::denoise::VISIBILITY_SNIPPET,
+    helio_pass_denoise::HALF_SNIPPET,
     helio_frame_api::history::SNIPPET,
     helio_frame_api::history::SURFACE_STOPS_SNIPPET,
     helio_frame_api::history::SURFACE_SEEN_SNIPPET,

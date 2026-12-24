@@ -33,6 +33,9 @@ pub(crate) struct Shared {
     /// Every [`GpuCache`](crate::gpu_cache::GpuCache), for a resize to drop
     /// what is over the targets it replaced, whichever copy made the cache.
     pub(crate) gpu_caches: Mutex<Vec<Weak<Mutex<crate::gpu_cache::Caches>>>>,
+    /// Every [`BindGroupSlot`](crate::gpu_cache::BindGroupSlot)'s bind group,
+    /// for the same reason.
+    pub(crate) bind_group_slots: Mutex<Vec<Weak<Mutex<Option<crate::gpu_cache::HeldGroup>>>>>,
     /// The driver pipeline caches, by device address.
     pub(crate) driver_caches: Mutex<HashMap<usize, DriverCacheRecord>>,
     /// Pipeline compile jobs started and not finished.
@@ -91,9 +94,12 @@ fn layout() -> u64 {
     };
     eat(std::mem::size_of::<Shared>() as u64);
     eat(std::mem::align_of::<Shared>() as u64);
-    eat(cfg!(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))) as u64);
+    eat(cfg!(all(
+        feature = "shader-hot-reload",
+        not(target_arch = "wasm32")
+    )) as u64);
     // Bump when `Shared`'s fields change meaning without changing size.
-    eat(3);
+    eat(4);
     hash
 }
 
@@ -139,6 +145,18 @@ impl helio_tasks::TaskHost for ForwardTasks {
 
     fn submit(&self, spec: helio_tasks::JobSpec, work: helio_tasks::JobWork) {
         self.0.submit(spec, work);
+    }
+
+    fn compute(&self, job: Box<dyn FnOnce() + Send>) {
+        self.0.compute(job);
+    }
+
+    fn parallelism(&self) -> usize {
+        self.0.parallelism()
+    }
+
+    fn parallel(&self, lanes: usize, work: &(dyn Fn(usize) + Sync)) {
+        self.0.parallel(lanes, work);
     }
 }
 

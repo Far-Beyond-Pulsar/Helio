@@ -52,8 +52,31 @@ struct SkyFrame {
     // metadata (radius, brightness, texture kind, enabled).
     directional_lights: array<vec4<f32>, 96>,
     // x: directional count, y: resolved sky sun's light-list row + 1 (0 = none),
-    // z..w: unused.
+    // z: non-zero, a ray that misses towards the planet's ground returns black
+    // (`sky_radiance_eval`), w: unused.
     directional_light_count: vec4<u32>,
+    // What the clouds add to the sky's light round the eye, as L2 spherical
+    // harmonics of radiance about the world's axes (rgb): the drawn clouds
+    // less the clear sky they cover (negative where they are darker). The
+    // tables above hold the clear sky; `sky_table_eval` and
+    // `sky_radiance_eval` add this. Zero without clouds, and where the sky's
+    // cloud capture is off.
+    cover_sky: array<vec4<f32>, 9>,
+}
+
+// The nine L2 harmonics of unit `d` (the order of `SkyFrame.cover_sky`).
+fn sky_cover_basis(d: vec3<f32>) -> array<f32, 9> {
+    return array<f32, 9>(
+        0.282095,
+        0.488603 * d.y,
+        0.488603 * d.z,
+        0.488603 * d.x,
+        1.092548 * d.x * d.y,
+        1.092548 * d.y * d.z,
+        0.315392 * (3.0 * d.z * d.z - 1.0),
+        1.092548 * d.x * d.z,
+        0.546274 * (d.x * d.x - d.y * d.y),
+    );
 }
 
 // The sky anywhere in the atmosphere, for a unit sun, by altitude
