@@ -148,9 +148,18 @@ impl Kernels {
                 entries,
             })
         };
+        // The drawn face (`history::FACE`).
+        let face = |binding| wgpu::BindGroupLayoutEntry {
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            ..texture(binding)
+        };
         let shared_layout = layout(
             "Denoise radiance shared",
-            &[texture(0), texture(1), texture(2), uniform(3)],
+            &[texture(0), texture(1), texture(2), uniform(3), face(4)],
         );
         let temporal_layout = layout(
             "Denoise radiance temporal",
@@ -257,6 +266,7 @@ impl RadianceDenoisePass {
             history::PIXELS,
             history::DEPTH,
             history::NORMAL,
+            history::FACE,
             history::PREVIOUS_DEPTH,
             history::PREVIOUS_NORMAL,
             history::REPROJECTION,
@@ -356,6 +366,7 @@ impl RenderPass for RadianceDenoisePass {
             Some(pixels),
             Some(depth),
             Some(normal),
+            Some(face),
             Some(previous_depth),
             Some(previous_normal),
             Some(reprojection),
@@ -365,6 +376,7 @@ impl RenderPass for RadianceDenoisePass {
             view(history::PIXELS),
             view(history::DEPTH),
             view(history::NORMAL),
+            view(history::FACE),
             view(history::PREVIOUS_DEPTH),
             view(history::PREVIOUS_NORMAL),
             ctx.registry.buffer_binding(history::REPROJECTION),
@@ -403,6 +415,7 @@ impl RenderPass for RadianceDenoisePass {
                 texture_entry(1, normal),
                 texture_entry(2, pixels),
                 buffer_entry(3, &k.params),
+                texture_entry(4, face),
             ],
         );
         let temporal_group = group(

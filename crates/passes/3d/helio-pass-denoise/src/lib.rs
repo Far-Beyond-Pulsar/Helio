@@ -488,9 +488,25 @@ impl Kernels {
                 entries,
             })
         };
+        // The drawn face (`history::FACE`).
+        let face = |binding| wgpu::BindGroupLayoutEntry {
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            ..texture(binding)
+        };
         let shared_layout = layout(
             "Denoise shared",
-            &[texture(0), texture(1), texture(2), uniform(3), texture(4)],
+            &[
+                texture(0),
+                texture(1),
+                texture(2),
+                uniform(3),
+                texture(4),
+                face(5),
+            ],
         );
         let temporal_layout = layout(
             "Denoise temporal",
@@ -676,7 +692,12 @@ impl DenoisePass {
         } else {
             signal.inputs.to_vec()
         };
-        reads.extend([history::PIXELS, history::DEPTH, history::NORMAL]);
+        reads.extend([
+            history::PIXELS,
+            history::DEPTH,
+            history::NORMAL,
+            history::FACE,
+        ]);
         let writes = if visibility {
             &signal.outputs[..1]
         } else {
@@ -809,11 +830,12 @@ impl RenderPass for DenoisePass {
         self.ran = false;
         let key = |name| helio_core::ResourceKey::new(name);
         let view = |name| ctx.registry.texture_view(key(name));
-        let (Some(signal0), Some(pixels), Some(depth), Some(normal)) = (
+        let (Some(signal0), Some(pixels), Some(depth), Some(normal), Some(face)) = (
             view(self.signal.inputs[0]),
             view(history::PIXELS),
             view(history::DEPTH),
             view(history::NORMAL),
+            view(history::FACE),
         ) else {
             // The producer or the history wrote nothing this frame: the
             // signal's own history starts over with its next frame.
@@ -863,6 +885,7 @@ impl RenderPass for DenoisePass {
                 texture_entry(2, pixels),
                 buffer_entry(3, &k.params),
                 texture_entry(4, visibility_scale),
+                texture_entry(5, face),
             ],
         );
         // What the next frame reads: the temporal result, or the outputs

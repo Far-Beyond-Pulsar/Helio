@@ -658,13 +658,13 @@ fn view_matrix_of(view: &View, origin: DVec3) -> DMat4 {
 }
 
 /// Reads `texture` back as `f32` texels of `channels` (`Rgba16Float`,
-/// `Rgba32Float` or `R32Float`).
+/// `Rgba32Float` or `R32Float`; an `R32Uint`'s bits as an `f32`'s).
 pub fn read(gpu: &Gpu, texture: &wgpu::Texture) -> Vec<[f32; 4]> {
     let size = texture.size();
     let (bytes, channels, half) = match texture.format() {
         wgpu::TextureFormat::Rgba16Float => (8, 4, true),
         wgpu::TextureFormat::Rgba32Float => (16, 4, false),
-        wgpu::TextureFormat::R32Float => (4, 1, false),
+        wgpu::TextureFormat::R32Float | wgpu::TextureFormat::R32Uint => (4, 1, false),
         other => panic!("cannot read {other:?}"),
     };
     let row = (size.width * bytes).div_ceil(256) * 256;

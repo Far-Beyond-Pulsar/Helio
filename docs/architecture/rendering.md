@@ -2622,6 +2622,8 @@ crate the spine registers through `RegisterHistory`).
   denoiser's signals, any temporal pass) takes the view's one copy; next
   frame the slots swap and they are the previous guides. The denoiser's own
   packed guide copy (16 bytes a pixel a signal) went with this.
+- **`FACE`** (`R32Uint`, octahedral): this frame's drawn face, the normal of
+  the surface the depth buffer holds ("A normal map is not another surface").
 - **`PREVIOUS_DEPTH`** (`R32Float` view depth, 0 sky) and
   **`PREVIOUS_NORMAL`** (`Rgba16Float`: shading normal, roughness): last
   frame's guides, ping-ponged by the pixels pass, valid only when the view's
@@ -2753,9 +2755,9 @@ near occluders keep contact detail and open ground filters wide; times a
 normal stop (a sample's irradiance holds the hemisphere about its traced
 normal; a normal tilted by t sees a share (1 - cos t)/2 of its
 cosine-weighted hemisphere never sampled; weight 0 at 1/8, t = 41 degrees)
-and a plane stop (two points of a surface whose normals differ by those 41
-degrees leave each other's tangent plane by tan(20.7) = 0.378 of their
-separation; a step by a whole one), and an occluder stop: no pixel on the
+and a plane stop about the drawn face (two points of a surface whose normals
+differ by those 41 degrees leave each other's tangent plane by tan(20.7) = 0.378
+of their separation; a step by a whole one), and an occluder stop: no pixel on the
 screen's segment between the two may hold a point standing out of both
 receivers' tangent planes, toward their side, by more than the plane stop
 accepts of a neighbour (0.378 of its distance and a pixel's footprint).
@@ -3684,9 +3686,8 @@ one copy for the probes', the cache's and the pixels' rays.
 1, 2, 4 for `pixels_1`, `pixels_4`, `pixels_16`):
 
 1. `GIGather`. *Near field* (a pixel): the frame points of a workgroup's
-   8x8 pixels and 4 around them read once into workgroup memory; the
-   pixel's geometric normal from its neighbours (the nearer one-sided
-   difference an axis); along 4 screen directions and both their sides,
+   8x8 pixels and 4 around them read once into workgroup memory; about the
+   pixel's drawn face (`history_face`), along 4 screen directions and both their sides,
    every pixel out to `side`, the highest occluder within the block's
    footprint (`side` pixels' width at the pixel's depth) and no farther
    closes the elevations below it, `sin^2` of its elevation of that
@@ -11612,8 +11613,8 @@ before the diffuse colour, front only. It is `bsdf_body_light` now, times
 light as one reflectance times one light (`bsdf_gpu.rs`: equal to
 `bsdf_eval_prepared` less its specular lobe).
 
-**Shadow rays leave the face, not the shading normal.** `direct_face_normal`
-is the sun rays' rule, shared by the local lights' visibility rows. The first
+**Shadow rays leave the face, not the shading normal.** The frame's
+`history_face` is the sun rays' and the local lights' visibility rows'. The first
 stage keeps the face's normal for the neighbours' rows.
 
 **The boiling filter limits what is stored.** It ran after the spatial stage
@@ -11989,6 +11990,22 @@ takes it too. In `indoor_cathedral_gi` (320x180, 12 frames 16 apart from frame
 480, 24-pixel boxes against the path tracer's sums) the bounced light moves by
 4.6% over time instead of 8.6%, a frame is 14.5% off instead of 16.4%, and the
 whole reads 0.99 of the reference (0.97 before): the limit costs no light there.
+
+**A normal map is not another surface.** The plane stop went by the shading
+normal, so a bump of 10 degrees kept half a neighbour's weight on flat ground and
+one of 20 none: every normal-mapped surface took less of each frame's samples, and
+its history grew slower. It goes by the drawn face now, and the normal stop by the
+shading normal, as before. The face is a guide of the frame's history (`FACE`,
+4 bytes a pixel): the pixels pass, which has a tile's depths in workgroup memory
+already, takes the nearer one-sided difference an axis, in view space (its
+precision does not fall with the distance from the frame's origin), and the
+shading normal where that is over 60 degrees off (a blade's or an edge's
+neighbours are other surfaces). The direct pass's `direct_face_normal` and the
+gather's `geometric_normal` worked the same thing out again a pixel each; both are
+gone. Error of a noisy signal on a wall with bumps up to 20 degrees over the same
+wall bare: 1.09 to 1.13 times, from 1.16 to 1.21
+(`a_normal_mapped_wall_is_denoised_as_one_plane`; what is left is the normal
+stop's); `the_face_guide_is_the_surface_s_own_normal`.
 
 **TSR follows light that drifts.** With the camera still and the lamps moving,
 a lamp's light stayed on the walls it had left, in patches. TSR's fine change

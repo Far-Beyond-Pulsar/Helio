@@ -65,6 +65,7 @@ struct DenoiseParams {
 @group(0) @binding(1) var guide_normal: texture_2d<f32>;
 @group(0) @binding(2) var history_pixels: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> params: DenoiseParams;
+@group(0) @binding(4) var guide_face: texture_2d<u32>;
 
 // temporal
 @group(1) @binding(0) var signal0: texture_2d<f32>;
@@ -136,6 +137,12 @@ fn guide(p: vec2<i32>) -> Guide {
     g.nv = (params.view_rotation * vec4<f32>(g.n, 0.0)).xyz;
     g.roughness = guides.w;
     return g;
+}
+
+// The drawn face at pixel `p`, which holds a surface, in view space.
+fn face_at(p: vec2<i32>) -> vec3<f32> {
+    let f = history_face(textureLoad(guide_face, p, 0).r);
+    return (params.view_rotation * vec4<f32>(f, 0.0)).xyz;
 }
 
 fn footprint(g: Guide) -> f32 {
@@ -265,6 +272,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(temp_b_out, p, vec4<f32>(0.0));
         return;
     }
+    let face = face_at(p);
     // This frame's estimate, and the 3x3 blocks' samples' mean and square
     // (their spread, what a moved history is held to).
     let side = params.side;
@@ -302,7 +310,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 let drawn = lobe_density(theirs, direction, reuse_alpha(theirs, sample.w));
                 if drawn <= 0.0 { continue; }
                 let ratio = min(lobe_density(g, toward, reuse_alpha(g, sample.w)) / drawn, RATIO_LIMIT);
-                w = ratio * surface_stops_weight(g.x, g.nv, theirs.x, theirs.nv, footprint(g))
+                w = ratio * surface_stops_weight(g.x, g.nv, face, theirs.x, theirs.nv, footprint(g))
                     * roughness_weight(g.roughness, theirs.roughness);
             } else {
                 // Lobe estimate: directions are light directions (or zero when
@@ -315,7 +323,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 let lobe_half_angle = atan(max(pow(min(g.roughness, theirs.roughness), 2.0), ESTIMATE_MIN_ALPHA));
                 let normal_angle = acos(clamp(dot(g.nv, theirs.nv), -1.0, 1.0));
                 let lobe_likeness = saturate(1.0 - normal_angle / (2.0 * lobe_half_angle));
-                w = surface_stops_weight(g.x, g.nv, theirs.x, theirs.nv, footprint(g))
+                w = surface_stops_weight(g.x, g.nv, face, theirs.x, theirs.nv, footprint(g))
                     * roughness_weight(g.roughness, theirs.roughness)
                     * lobe_likeness;
                 let tent = saturate(1.0 - abs(vec2<f32>(p - q)) / f32(side));
@@ -452,6 +460,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(out_b, p, b);
         return;
     }
+    let face = face_at(p);
     // The lobe's width on screen: its spread over the hit's distance, seen
     // at the reflected image's. A lobe estimate holds the whole lobe's light
     // already.
@@ -511,7 +520,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
             if there.sky { continue; }
             let other_hit = textureLoad(in_b, q, 0).x;
             let ring = select(side.x, 1.0, x == 0) * select(side.y, 1.0, y == 0);
-            let w = ring * surface_stops_weight(g.x, g.nv, there.x, there.nv, footprint(g))
+            let w = ring * surface_stops_weight(g.x, g.nv, face, there.x, there.nv, footprint(g))
                 * roughness_weight(g.roughness, there.roughness)
                 * saturate(1.0 - abs(other_hit - b.x) / (0.5 * b.x + 4.0 * footprint(g) + select(0.0, 1.0e6, a.w <= 0.0)));
             sum += other.rgb * w;

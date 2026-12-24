@@ -18,9 +18,9 @@
 //! the two surface extension targets, whose clear coat is sharper) and
 //! velocity read, the neighbours' depth, normal and reprojection once a
 //! texel into workgroup memory (an 8x8 tile and its ring), four reads of each
-//! previous guide, three writes. Memory: 4 + 8 bytes a pixel of guides,
-//! twice (this frame's and the previous), and 8 of pixels: 32 bytes a pixel
-//! a view (66 MB at 1920x1080). A view that keeps its lit colour: one more
+//! previous guide, four writes. Memory: 4 + 8 bytes a pixel of guides,
+//! twice (this frame's and the previous), 4 of faces and 8 of pixels: 36 bytes
+//! a pixel a view (75 MB at 1920x1080). A view that keeps its lit colour: one more
 //! dispatch over the internal pixels and 8 bytes a pixel (17 MB).
 
 pub mod lit;
@@ -32,7 +32,7 @@ use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult}
 use helio_feature_api::NodeBuild;
 use helio_frame_api::gbuffer::{EXTRA, SSS, VELOCITY};
 use helio_frame_api::history::{
-    self, rebase_previous_view, HistoryPublisher, HistoryReprojection, DEPTH, NORMAL, PIXELS,
+    self, rebase_previous_view, HistoryPublisher, HistoryReprojection, DEPTH, FACE, NORMAL, PIXELS,
     PREVIOUS_DEPTH, PREVIOUS_NORMAL, REPROJECTION,
 };
 
@@ -62,6 +62,7 @@ struct Guides {
     size: [u32; 2],
     depth: [wgpu::TextureView; 2],
     normal: [wgpu::TextureView; 2],
+    face: wgpu::TextureView,
     pixels: wgpu::TextureView,
     pixels_texture: wgpu::Texture,
     /// The slot the last frame wrote, and the view's `frames` then.
@@ -104,6 +105,7 @@ impl Guides {
                 texture("History normal A", normal),
                 texture("History normal B", normal),
             ],
+            face: texture("History face", history::FACE_FORMAT.to_wgpu()),
             pixels: pixels_texture.create_view(&Default::default()),
             pixels_texture,
             latest: 0,
@@ -335,6 +337,16 @@ impl HistoryPixelsPass {
             .and_then(|v| v.guides.as_ref())
             .map(|g| g.normal[g.latest].texture().clone())
     }
+
+    /// The [`FACE`] texture of the view the last frame rendered (as
+    /// [`Self::pixels_texture`]).
+    pub fn face_texture(&self) -> Option<wgpu::Texture> {
+        let mut views = self.views.lock().unwrap();
+        views
+            .active()
+            .and_then(|v| v.guides.as_ref())
+            .map(|g| g.face.texture().clone())
+    }
 }
 
 /// The snippets `history_pixels.wgsl` is built with.
@@ -391,6 +403,7 @@ impl HistoryPixelsPass {
                 buffer(11, wgpu::BufferBindingType::Uniform),
                 texture(12, float),
                 texture(13, float),
+                storage(14, history::FACE_FORMAT.to_wgpu()),
             ],
         });
         let module = helio_core::shader::module_with(
@@ -480,7 +493,7 @@ impl RenderPass for HistoryPixelsPass {
     }
 
     fn writes(&self) -> &'static [&'static str] {
-        &[PIXELS, DEPTH, NORMAL, PREVIOUS_DEPTH, PREVIOUS_NORMAL]
+        &[PIXELS, DEPTH, NORMAL, FACE, PREVIOUS_DEPTH, PREVIOUS_NORMAL]
     }
 
     fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
@@ -564,6 +577,7 @@ impl RenderPass for HistoryPixelsPass {
                     buffer_entry(11, &self.info),
                     texture_entry(12, sss.as_ref().unwrap_or(&self.zero)),
                     texture_entry(13, extra.as_ref().unwrap_or(&self.zero)),
+                    texture_entry(14, &guides.face),
                 ],
             },
         );
@@ -598,6 +612,7 @@ impl RenderPass for HistoryPixelsPass {
         let previous = guides.latest ^ 1;
         frame.write_texture_binding(DEPTH, &guides.depth[guides.latest], "HistoryPixels");
         frame.write_texture_binding(NORMAL, &guides.normal[guides.latest], "HistoryPixels");
+        frame.write_texture_binding(FACE, &guides.face, "HistoryPixels");
         frame.write_texture_binding(PREVIOUS_DEPTH, &guides.depth[previous], "HistoryPixels");
         frame.write_texture_binding(PREVIOUS_NORMAL, &guides.normal[previous], "HistoryPixels");
         frame.write_texture_binding(PIXELS, &guides.pixels, "HistoryPixels");

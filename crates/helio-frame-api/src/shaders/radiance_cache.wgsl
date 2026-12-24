@@ -450,7 +450,7 @@ fn radiance_cache_light_at(e: RadianceCacheEntry, p: vec3<f32>, n: vec3<f32>) ->
     let along = radiance_cache_along(normal, p - point);
     let size = radiance_cache_size(e.key.tag & 31u);
     let near = RADIANCE_CACHE_NEAR * size;
-    if surface_stops_weight(point, normal, p, n, size / f32(RADIANCE_CACHE_LAYERS)) <= 0.0 { return RADIANCE_CACHE_BLOCKED; }
+    if surface_stops_weight(point, normal, normal, p, n, size / f32(RADIANCE_CACHE_LAYERS)) <= 0.0 { return RADIANCE_CACHE_BLOCKED; }
     let clear = radiance_cache_clear(e, u32(along.x));
     if clear == 0.0 {
         return select(RADIANCE_CACHE_UNKNOWN, RADIANCE_CACHE_HOLDS, along.y <= near);

@@ -420,6 +420,45 @@ fn a_noisy_signal_converges_to_its_field_within_the_bound() {
     }
 }
 
+/// A normal map bends the light, not the surface: bumps of up to 20 degrees
+/// leave a wall one plane, young and settled. What the filter still gives up is
+/// the normal stop's (a sample taken at one bump holds a part of another's
+/// hemisphere): an eighth more error than on the bare wall. With the plane
+/// stop along the bumps it was a fifth.
+#[test]
+fn a_normal_mapped_wall_is_denoised_as_one_plane() {
+    let Some(gpu) = support::gpu() else { return };
+    let field = Field::flat(1.0);
+    let view = front_view();
+    let rms = |mapped: bool, frames: usize| {
+        let signal = Signal::irradiance("test_irradiance", TraceBlock::Four);
+        let mut f = fixture(gpu, signal);
+        let p = Producer::new(gpu, signal, 0.5);
+        let mut scene = wall_scene();
+        if mapped {
+            scene.bumps = Some(std::sync::Arc::new(stone));
+        }
+        for _ in 0..frames {
+            frame(&mut f, &p, &scene, &view, DVec3::ZERO, |_| field, 1.0);
+        }
+        let out = denoised(&f);
+        let lit: Vec<f64> = out.iter().flatten().map(|y| y - 1.0).collect();
+        (lit.iter().map(|e| e * e).sum::<f64>() / lit.len() as f64).sqrt()
+    };
+    for frames in [2, 8, 48] {
+        let flat = rms(false, frames);
+        let mapped = rms(true, frames);
+        println!("after {frames} frames: rms {flat:.4} flat, {mapped:.4} normal mapped");
+        assert!(mapped < 1.15 * flat, "{frames}: {mapped} against {flat}");
+    }
+}
+
+/// A normal map of stones a few centimetres apart, up to 20 degrees off.
+fn stone(x: DVec3, n: DVec3) -> DVec3 {
+    let tilt = 0.36 / 2f64.sqrt();
+    n + DVec3::new((x.x * 37.0).sin(), (x.y * 41.0 + 1.0).sin(), 0.0) * tilt
+}
+
 /// A wall (1) behind a box (4) that moves by itself, then a camera that
 /// moves: no pixel shows the other surface's light. Noise free, so what
 /// remains is the half floats' rounding: 2% bounds a ghost of the other

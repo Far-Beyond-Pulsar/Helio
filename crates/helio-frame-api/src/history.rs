@@ -97,6 +97,12 @@ pub const DEPTH: &str = "history_depth";
 /// surface's sharpest lobe (w: a clear coat's own where one lies over it)
 /// (`Rgba16Float`); next frame's [`PREVIOUS_NORMAL`].
 pub const NORMAL: &str = "history_normal";
+/// This frame's drawn face at each pixel (`R32Uint`, `history_face` in
+/// [`SNIPPET`]): the unit normal of the surface the depth buffer holds, frame
+/// space, which a normal map or smoothed vertex normals do not bend. What a
+/// plane test and a shadow ray's origin go by. The shading normal's where
+/// depth tells no face (a pixel alone, a silhouette).
+pub const FACE: &str = "history_face";
 /// Last frame's view depth (`R32Float`, positive, 0 for sky or nothing).
 pub const PREVIOUS_DEPTH: &str = "history_previous_depth";
 /// Last frame's shading normal (xyz, frame space) and roughness (w)
@@ -111,6 +117,7 @@ pub const PREVIOUS_NORMAL: &str = "history_previous_normal";
 /// exact in a half float.
 pub const PIXELS: &str = "history_pixels";
 
+pub const FACE_FORMAT: ResourceFormat = ResourceFormat::R32Uint;
 pub const PREVIOUS_DEPTH_FORMAT: ResourceFormat = ResourceFormat::R32Float;
 pub const PREVIOUS_NORMAL_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
 pub const PIXELS_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;

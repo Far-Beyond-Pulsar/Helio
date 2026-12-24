@@ -96,13 +96,15 @@ struct DenoiseParams {
 // the pixel holds none) with penumbra-scaled spatial radius.
 override DENOISE_VISIBILITY: bool = false;
 
-// The frame's guides at a pixel (`helio_frame_api::history::DEPTH`, `NORMAL`).
+// The frame's guides at a pixel (`helio_frame_api::history::DEPTH`, `NORMAL`,
+// `FACE`).
 @group(0) @binding(0) var guide_depth: texture_2d<f32>;
 @group(0) @binding(1) var guide_normal: texture_2d<f32>;
 @group(0) @binding(2) var history_pixels: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> params: DenoiseParams;
 // Optional 1x1 `x = 2.0 * tan(alpha), y > 0.0` live penumbra override.
 @group(0) @binding(4) var visibility_scale: texture_2d<f32>;
+@group(0) @binding(5) var guide_face: texture_2d<u32>;
 
 // temporal
 @group(1) @binding(0) var signal0: texture_2d<f32>;
@@ -227,15 +229,21 @@ fn record_radius(g: Guide, inverse_hit: f32) -> f32 {
     return max(numerator / max(inverse_hit, 1e-12), min_r);
 }
 
-// Whether `q` lies on `p`'s surface: the frame's surface stops, in view
-// space.
-fn surface_weight(p: Guide, q: Guide) -> f32 {
-    return surface_stops_weight(p.x, p.nv, q.x, q.nv, footprint(p));
+// The drawn face at pixel `p`, which holds a surface, in view space.
+fn face_at(p: vec2<i32>) -> vec3<f32> {
+    let f = history_face(textureLoad(guide_face, p, 0).r);
+    return (params.view_rotation * vec4<f32>(f, 0.0)).xyz;
+}
+
+// Whether `q` lies on `p`'s surface, whose drawn face is `face`: the frame's
+// surface stops, in view space.
+fn surface_weight(p: Guide, face: vec3<f32>, q: Guide) -> f32 {
+    return surface_stops_weight(p.x, p.nv, face, q.x, q.nv, footprint(p));
 }
 
 // How well the irradiance of a record at `q`, valid over `radius`, serves `p`.
-fn geometry_weight(p: Guide, q: Guide, radius: f32) -> f32 {
-    return saturate(1.0 - distance(p.x, q.x) / radius) * surface_weight(p, q);
+fn geometry_weight(p: Guide, face: vec3<f32>, q: Guide, radius: f32) -> f32 {
+    return saturate(1.0 - distance(p.x, q.x) / radius) * surface_weight(p, face, q);
 }
 
 // The view-space point at pixel `q` and a pixel's footprint there (0: the
@@ -366,6 +374,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         store_temp(p, empty, 0.0, vec3<f32>(0.0));
         return;
     }
+    let face = face_at(p);
     // This frame's samples at the pixel.
     let side = params.side;
     let fside = f32(side);
@@ -398,7 +407,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         // a radius from it would weigh the sample by its light; contact
         // detail finer than a block is the producer's (a gather's near
         // field), and the records' radius stops the spatial stage.
-        let w = w_space * surface_weight(g, gt);
+        let w = w_space * surface_weight(g, face, gt);
         if w <= 0.0 || !seen(p, t, g, gt) {
             continue;
         }
@@ -599,6 +608,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(out_n, b, vec4<f32>(length, 0.0, 0.0, 0.0));
         return;
     }
+    let face = face_at(rb);
     // Whether this record is young enough for the disc to reach past the 3x3.
     let reach = young_reach(length);
     let young = reach > 2.0;
@@ -625,7 +635,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         if DENOISE_VISIBILITY {
             if tap_a.w > 0.0 {
                 let gq_p = guide(representative(q));
-                if !gq_p.sky && surface_weight(g, gq_p) > 0.0 {
+                if !gq_p.sky && surface_weight(g, face, gq_p) > 0.0 {
                     pooled += tap_a.w;
                     blocker_count += 1.0;
                 }
@@ -690,7 +700,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             // The neighbour's record held over the footprint's radius, and
             // seen from ours.
-            w *= geometry_weight(g, gq, radius);
+            w *= geometry_weight(g, face, gq, radius);
             if w <= 0.0 || !seen(rb, rq, g, gq) {
                 continue;
             }
@@ -754,6 +764,7 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         return;
     }
+    let face = face_at(p);
     let oa = textureLoad(own_a, p, 0);
     var ob = vec4<f32>(0.0);
     if !DENOISE_VISIBILITY {
@@ -800,7 +811,7 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
                 continue;
             }
             let inv_hit = select(rb.w, ra.w, DENOISE_VISIBILITY);
-            w *= geometry_weight(g, gq, record_radius(gq, inv_hit));
+            w *= geometry_weight(g, face, gq, record_radius(gq, inv_hit));
             if w <= 0.0 || !seen(p, r, g, gq) {
                 continue;
             }
