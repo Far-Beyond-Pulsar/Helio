@@ -114,6 +114,10 @@ pub(crate) struct PipelineBuild {
     id: String,
     kind: BuildKind,
     slot: Arc<BuildSlot>,
+    /// The graph of a build that ended, while the pipelines its passes need to
+    /// draw what is on the screen compile (`RenderGraph::prewarm`).
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    warming: Option<RenderGraph>,
     /// Set when the build is dropped unfinished (replaced, superseded): the
     /// job stops at its next node and compiles nothing more.
     cancel: Arc<AtomicBool>,
@@ -322,6 +326,8 @@ impl Renderer {
             id,
             kind: BuildKind::Pipeline { inherit },
             slot,
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            warming: None,
             cancel,
             again,
             started,
@@ -402,6 +408,8 @@ impl Renderer {
             id,
             kind,
             slot,
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            warming: None,
             cancel,
             again: None,
             started,
@@ -487,6 +495,10 @@ impl Renderer {
 
     /// Installs the pipeline build that has ended (waiting for it when `wait`).
     pub(crate) fn finish_pipeline_build(&mut self, wait: bool) {
+        #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+        if !self.warm_shader_reload(wait) {
+            return;
+        }
         let result = match &self.pipeline_build {
             None => return,
             Some(build) if wait => build.slot.wait(),
@@ -530,6 +542,49 @@ impl Renderer {
                 self.finish_shader_reload(result, build.started, build.built_for);
             }
         }
+    }
+
+    /// Whether the build in flight may be installed as far as edited shaders
+    /// are concerned: the graph built with them stays back until its passes
+    /// can draw what the ones on the screen draw, and is refused when a
+    /// pipeline they need does not build.
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    fn warm_shader_reload(&mut self, wait: bool) -> bool {
+        let Some(build) = &mut self.pipeline_build else {
+            return true;
+        };
+        if build.kind != BuildKind::ShaderReload {
+            return true;
+        }
+        let (slot, warming) = (Arc::clone(&build.slot), build.warming.take());
+        let graph = match warming {
+            Some(graph) => graph,
+            None => {
+                let ended = if wait { Some(slot.wait()) } else { slot.take() };
+                match ended {
+                    None => return false,
+                    Some(Err(failure)) => {
+                        slot.set(Err(failure));
+                        return true;
+                    }
+                    Some(Ok(mut graph)) => {
+                        self.prewarm_shader_reload(&mut graph);
+                        graph
+                    }
+                }
+            }
+        };
+        match graph.prewarmed(wait) {
+            Ok(false) => {
+                if let Some(build) = &mut self.pipeline_build {
+                    build.warming = Some(graph);
+                }
+                return false;
+            }
+            Ok(true) => slot.set(Ok(graph)),
+            Err(reason) => slot.set(Err(PipelineFailure::new(reason))),
+        }
+        true
     }
 
     /// Resized while a build ran: the graph sizes its textures in place.

@@ -22,7 +22,9 @@ instead of the text built in.
 3. **Build** (`Renderer::poll_shader_reload`). The graph is built again off
    the frame thread while the old one draws. It takes over every module and
    pipeline the edit leaves as it is (`shader::reuse`), so only the edited
-   shaders compile.
+   shaders compile. Pipelines a pass makes when a frame first asks for them
+   (a material's, `compile::Variants`) compile before the new graph goes in
+   (`RenderPass::prewarm`): what is on the screen stays on it.
 4. **Swap**. The passes the edit changes replace the old ones and the rest
    keep their state, where the graph's `SwapPolicy` vouches for them; otherwise
    the whole graph is replaced. A shader the GPU refuses is rolled back.

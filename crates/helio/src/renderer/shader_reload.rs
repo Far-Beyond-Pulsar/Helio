@@ -22,6 +22,10 @@
 //! Which passes may be swapped together is the graph builder's
 //! [`SwapPolicy`](helio_core::SwapPolicy); see its docs for the audit.
 //!
+//! What a pass compiles when a frame first asks for it (a material's pipeline)
+//! is not in the build: the replacement is held back until its passes have the
+//! pipelines the ones on the screen draw with (`RenderGraph::prewarm`).
+//!
 //! An edit accepted while a replacement builds starts the build again with
 //! both; one accepted while the pipeline is being changed for another reason
 //! waits for that change. A host whose builds block
@@ -41,7 +45,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use helio_core::graph::plan_selective_swap;
+use helio_core::graph::{plan_selective_swap, SwapPlan};
 use helio_core::shader::hot;
 use helio_core::shader::reuse::{BuiltPipelines, Reused};
 use helio_core::RenderGraph;
@@ -349,13 +353,7 @@ impl Renderer {
         mut replacement: RenderGraph,
         changed: &[std::path::PathBuf],
     ) -> ReloadMode {
-        // A status screen has no passes of the pipeline to swap.
-        let selective = if self.pipeline_status.is_ready() {
-            self.try_selective_swap(&mut replacement, changed)
-        } else {
-            Err("the pipeline is not rendering".to_owned())
-        };
-        match selective {
+        match self.try_selective_swap(&mut replacement, changed) {
             Ok(passes) => ReloadMode::Selective { passes },
             Err(reason) => {
                 // A fresh `PipelineFormatCache` comes with the new graph, so
@@ -368,13 +366,17 @@ impl Renderer {
         }
     }
 
-    /// Moves the passes the change affects from `replacement` into the live
-    /// graph. On `Err` nothing was changed and `replacement` is intact.
-    fn try_selective_swap(
-        &mut self,
-        replacement: &mut RenderGraph,
+    /// The passes of `replacement` that carry the shader edits in `changed`,
+    /// or why it has to be used whole.
+    fn plan_swap(
+        &self,
+        replacement: &RenderGraph,
         changed: &[std::path::PathBuf],
-    ) -> Result<Vec<&'static str>, String> {
+    ) -> Result<SwapPlan, String> {
+        if !self.pipeline_status.is_ready() {
+            // A status screen has no passes of the pipeline to swap.
+            return Err("the pipeline is not rendering".to_owned());
+        }
         let attribution = hot::attribute_changes(changed);
         if !attribution.is_complete() {
             let reason = if attribution.unattributed.is_empty() {
@@ -387,12 +389,32 @@ impl Renderer {
 
         let live = self.graph.pass_identities();
         let fresh = replacement.pass_identities();
-        let plan = plan_selective_swap(
+        plan_selective_swap(
             &live,
             &fresh,
             &attribution.crates(),
             replacement.swap_policy(),
-        )?;
+        )
+    }
+
+    /// Has the passes of `replacement` that are about to draw compile what
+    /// drawing takes before they do.
+    pub(crate) fn prewarm_shader_reload(&self, replacement: &mut RenderGraph) {
+        let Some((batch, _)) = &self.shader_reload.building else {
+            return;
+        };
+        let plan = self.plan_swap(replacement, &batch.paths).ok();
+        replacement.prewarm(&self.graph, plan.as_ref().map(|plan| &plan.picks[..]));
+    }
+
+    /// Moves the passes the change affects from `replacement` into the live
+    /// graph. On `Err` nothing was changed and `replacement` is intact.
+    fn try_selective_swap(
+        &mut self,
+        replacement: &mut RenderGraph,
+        changed: &[std::path::PathBuf],
+    ) -> Result<Vec<&'static str>, String> {
+        let plan = self.plan_swap(replacement, changed)?;
         self.graph.check_swap(replacement, &plan.picks)?;
 
         // New passes get the settings the host applies to every rebuilt graph
