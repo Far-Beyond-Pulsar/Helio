@@ -101,6 +101,14 @@
 //! meeting the wall alike). Positions and normals are the frame's guides
 //! (`helio_frame_api::history::DEPTH`, `NORMAL`), one copy a view.
 //!
+//! **Tiles.** A visibility traced at every pixel is all light or all shadow
+//! over most of an image. Each 8x8 tile's temporal results say what it holds;
+//! where all the tiles a pixel's filter reaches (four around its own) hold one
+//! of the two, a mean of them is it, so the spatial stage does not run there
+//! and the reconstruction writes the pixel's own value, within 1/1024 of the
+//! filter's. A pixel without a sample there takes the tile's light, unless no
+//! tile around holds any. The history is the temporal result either way.
+//!
 //! **Cost** (internal pixels `P`, blocks `P / side^2`): temporal 4 sample and
 //! 4 history taps a pixel, reconstruction 4 record taps a pixel, records and
 //! 2 x 9 spatial taps a block, each tap that passes the geometry weight also
@@ -126,7 +134,7 @@ use helio_frame_api::denoise::{
     self, Denoiser, RadianceSample, RegisterDenoiser, Signal, SignalKind,
 };
 use helio_frame_api::history::{self, Need};
-use helio_settings::{number, Group, Resolved};
+use helio_settings::{Resolved, DENOISE};
 
 /// The least history a setting may ask: a 2x2 block's traced pixel comes
 /// back every four frames, so a shorter history would never hold a sample
@@ -141,45 +149,43 @@ pub struct DenoiseSettings {
     /// light that changes without the producer saying so lags by it (32
     /// frames: half a second at 60 Hz). A producer that says so may take more.
     pub max_history: f32,
+    /// Iterations of a visibility's spatial stage (1 or 2). The second, a 3x3,
+    /// joins the four turns of the first one's disc: without it the grain a
+    /// disc of 12 taps leaves in a penumbra stays.
+    pub visibility_passes: u32,
+    /// The roughest surface whose drawn radiance (a traced reflection) is
+    /// filtered; a rougher one's output holds none, as the sky's. A producer
+    /// that draws no sample past a roughness loses, at that limit, what a
+    /// neighbour past it lent; a lobe estimate is filtered everywhere.
+    pub reflection_roughness: f32,
 }
 
 impl Default for DenoiseSettings {
     fn default() -> Self {
-        Self { max_history: 32.0 }
+        Self {
+            max_history: 32.0,
+            visibility_passes: SPATIAL_ITERATIONS as u32,
+            reflection_roughness: 1.0,
+        }
     }
 }
-
-/// The denoiser's host settings.
-pub static DENOISE: Group = Group {
-    key: "denoise",
-    title: "Denoiser",
-    description: "The frame's denoiser: temporal accumulation through the frame's history, a wide \
-                  reconstruction where history is short, a spatial stage stopped by geometry",
-    settings: &[number(
-        "max_history",
-        "Denoiser History",
-        "Denoiser",
-        (4.0, 128.0, 1.0),
-        32.0,
-        "The most frames of history a pixel keeps: more is less noise, and more lag where the \
-         light changes without its producer saying so",
-    )],
-};
 
 impl DenoiseSettings {
     /// The settings `settings` (of [`DENOISE`]) hold.
     pub fn from_settings(settings: &Resolved) -> Self {
-        let default = Self::default();
+        debug_assert_eq!(settings.group().key, DENOISE.key);
         Self {
-            max_history: settings
-                .optional("max_history")
-                .map_or(default.max_history, |v| v as f32),
+            max_history: settings.number("max_history") as f32,
+            visibility_passes: settings.number("visibility_passes") as u32,
+            reflection_roughness: settings.number("reflection_roughness") as f32,
         }
     }
 
     fn clamped(self) -> Self {
         Self {
             max_history: self.max_history.clamp(MIN_HISTORY, 1024.0),
+            visibility_passes: self.visibility_passes.clamp(1, SPATIAL_ITERATIONS as u32),
+            reflection_roughness: self.reflection_roughness.clamp(0.1, 1.0),
         }
     }
 }
@@ -198,6 +204,16 @@ impl Feature for DenoiseFeature {
     }
 }
 
+/// The denoiser with the spatial stage run in every tile (module docs,
+/// "Tiles"): what a test holds [`denoiser`]'s result against.
+#[doc(hidden)]
+pub fn denoiser_without_tiles() -> Denoiser {
+    Denoiser {
+        filter: Arc::new(|build, signal| filter(build, signal, false)),
+        ..denoiser()
+    }
+}
+
 /// The denoiser this crate registers (a test or a host without features
 /// offers it with `denoise::offer`).
 pub fn denoiser() -> Denoiser {
@@ -209,7 +225,7 @@ pub fn denoiser() -> Denoiser {
                 SignalKind::Irradiance | SignalKind::Radiance(_) | SignalKind::Visibility { .. }
             )
         }),
-        filter: Arc::new(filter),
+        filter: Arc::new(|build, signal| filter(build, signal, true)),
     }
 }
 
@@ -220,16 +236,16 @@ fn settings(env: &BuildEnv<'_>) -> DenoiseSettings {
         .clamped()
 }
 
-fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal) -> Result<(), String> {
+fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal, tiles: bool) -> Result<(), String> {
     // The guides, history and where each pixel was are the frame's.
     if !history::request(build, Need::Pixels)? {
         return Err("the denoiser reads the frame's history, which no publisher offers".into());
     }
     let (device, queue, settings) = (build.env.device, build.env.queue, settings(build.env));
     match signal.kind {
-        SignalKind::Irradiance | SignalKind::Visibility { .. } => build
-            .graph
-            .add_pass(Box::new(DenoisePass::new(device, queue, *signal, settings))),
+        SignalKind::Irradiance | SignalKind::Visibility { .. } => build.graph.add_pass(Box::new(
+            DenoisePass::new(device, queue, *signal, settings, tiles),
+        )),
         SignalKind::Radiance(_) => build.graph.add_pass(Box::new(RadianceDenoisePass::new(
             device, queue, *signal, settings,
         ))),
@@ -238,7 +254,7 @@ fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal) -> Result<(), String> 
 }
 
 /// The rounding every stored state goes through (`shaders/half_unbiased.wgsl`).
-const HALF_SNIPPET: helio_core::shader::ShaderSnippet =
+pub const HALF_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use denoise_half", "../shaders/half_unbiased.wgsl");
 
 /// The snippets `irradiance.wgsl` is built with.
@@ -256,7 +272,8 @@ pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Params {
-    inv_proj: [f32; 16],
+    view_x: [f32; 4],
+    view_y: [f32; 4],
     view_rotation: [f32; 16],
     proj_zw: [f32; 4],
     size: [u32; 2],
@@ -267,10 +284,25 @@ struct Params {
     max_history: f32,
     pixel_scale: f32,
     penumbra_scale: f32,
-    _pad: [u32; 6],
+    roughest: f32,
+    _pad: [u32; 5],
 }
 
 const PARAMS_BYTES: u64 = std::mem::size_of::<Params>() as u64;
+
+/// View-space x and y of projection `p` (column-major) as the shaders read
+/// them: `[a, b, c, d]` with `ndc * (a * depth + b) + c * depth + d`. The
+/// first two rows of `p` solved for x and y at a known view depth, for a
+/// perspective, an off-axis and an orthographic projection alike; the inverse
+/// matrix and its divide a texel would give the same point for four times the
+/// arithmetic, at every tap and every step between two taps.
+fn view_from_ndc(p: &[f32; 16]) -> [[f32; 4]; 2] {
+    [0, 1].map(|axis| {
+        let at = |i: usize| f64::from(p[i]);
+        let scale = at(5 * axis);
+        [-at(11), at(15), at(8 + axis), -at(12 + axis)].map(|v| (v / scale) as f32)
+    })
+}
 
 impl Params {
     /// The frame's parameters for `signal` in the view `ctx` prepares
@@ -278,8 +310,8 @@ impl Params {
     fn of(ctx: &PrepareContext, signal: &Signal, settings: &DenoiseSettings, primed: bool) -> Self {
         let camera = ctx.camera_data;
         let size = [ctx.width.max(1), ctx.height.max(1)];
-        let proj = glam::DMat4::from_cols_array(&camera.proj.map(f64::from));
         let p = camera.proj;
+        let [view_x, view_y] = view_from_ndc(&p);
         // The view matrix's rotation alone (frame space to view space).
         let v = camera.view;
         let lobe_estimate = matches!(signal.kind, SignalKind::Radiance(RadianceSample::Lobe));
@@ -287,7 +319,8 @@ impl Params {
             .angular_radius()
             .map_or(0.0, |alpha| 2.0 * alpha.clamp(0.0, 1.56).tan());
         Self {
-            inv_proj: proj.inverse().to_cols_array().map(|v| v as f32),
+            view_x,
+            view_y,
             view_rotation: [
                 v[0], v[1], v[2], 0.0, v[4], v[5], v[6], 0.0, v[8], v[9], v[10], 0.0, 0.0, 0.0,
                 0.0, 1.0,
@@ -307,7 +340,12 @@ impl Params {
             // vertical scale: 2 / (P[1][1] h)).
             pixel_scale: 2.0 / (p[5].abs().max(1e-12) * size[1] as f32),
             penumbra_scale,
-            _pad: [0; 6],
+            roughest: if lobe_estimate {
+                1.0
+            } else {
+                settings.reflection_roughness
+            },
+            _pad: [0; 5],
         }
     }
 }
@@ -318,6 +356,7 @@ const SPATIAL_ITERATIONS: usize = 2;
 const HALF: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LENGTHS: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const LENGTH: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
+const TILE: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
 /// One view's textures.
 struct Targets {
@@ -337,6 +376,9 @@ struct Targets {
     /// (none for a signal traced at every pixel: its pixels are its
     /// records), then the spatial stage's ping-pong.
     records: Vec<[wgpu::TextureView; 3]>,
+    /// What each tile holds, and the tiles around it (1x1 for a signal
+    /// without tiles).
+    tiles: [wgpu::TextureView; 2],
     /// The frame the history was written in.
     written: Option<u64>,
     /// The textures behind the views (tests read them back).
@@ -344,7 +386,7 @@ struct Targets {
 }
 
 impl Targets {
-    fn new(device: &wgpu::Device, size: [u32; 2], signal: &Signal) -> Self {
+    fn new(device: &wgpu::Device, size: [u32; 2], signal: &Signal, tiles: bool) -> Self {
         let (traced, side) = (signal.traced_size(size), signal.block.side());
         let visibility = matches!(signal.kind, SignalKind::Visibility { .. });
         let made = std::cell::RefCell::new(Vec::new());
@@ -402,7 +444,13 @@ impl Targets {
                 ]
             })
             .collect();
-        let textures = made.into_inner();
+        let textures = made.take();
+        let tile_size = if tiles {
+            size.map(|s| s.div_ceil(8))
+        } else {
+            [1, 1]
+        };
+        let tiles = ["Denoise tiles", "Denoise tiles around"].map(|l| texture(l, tile_size, TILE));
         Self {
             size,
             outputs,
@@ -410,6 +458,7 @@ impl Targets {
             lengths,
             latest: 0,
             records,
+            tiles,
             written: None,
             textures,
         }
@@ -435,10 +484,13 @@ pub(crate) const IDLE_VIEW_FRAMES: u64 = 60;
 struct Kernels {
     shared_layout: wgpu::BindGroupLayout,
     temporal_layout: wgpu::BindGroupLayout,
+    tiles_layout: wgpu::BindGroupLayout,
     records_layout: wgpu::BindGroupLayout,
     spatial_layout: wgpu::BindGroupLayout,
     reconstruct_layout: wgpu::BindGroupLayout,
     temporal: wgpu::ComputePipeline,
+    /// The tiles' stage (a signal with tiles).
+    tiles: Option<wgpu::ComputePipeline>,
     records: wgpu::ComputePipeline,
     spatial: wgpu::ComputePipeline,
     reconstruct: wgpu::ComputePipeline,
@@ -452,7 +504,7 @@ struct Kernels {
 }
 
 impl Kernels {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, visibility: bool) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, visibility: bool, tiles: bool) -> Self {
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -462,6 +514,14 @@ impl Kernels {
                 multisampled: false,
             },
             count: None,
+        };
+        let tile = |binding| wgpu::BindGroupLayoutEntry {
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            ..texture(binding)
         };
         let storage = |binding, format| wgpu::BindGroupLayoutEntry {
             binding,
@@ -504,8 +564,10 @@ impl Kernels {
                 storage(5, HALF),
                 storage(6, HALF),
                 storage(7, LENGTHS),
+                storage(29, TILE),
             ],
         );
+        let tiles_layout = layout("Denoise tiles", &[storage(29, TILE), tile(30)]);
         let records_layout = layout(
             "Denoise records",
             &[
@@ -527,6 +589,7 @@ impl Kernels {
                 storage(18, HALF),
                 storage(19, LENGTH),
                 uniform(20),
+                tile(30),
             ],
         );
         let reconstruct_layout = layout(
@@ -540,6 +603,7 @@ impl Kernels {
                 storage(26, HALF),
                 storage(27, HALF),
                 texture(28),
+                tile(30),
             ],
         );
         let module = helio_core::shader::module_with(
@@ -548,7 +612,10 @@ impl Kernels {
             helio_core::include_wgsl!("../shaders/irradiance.wgsl"),
             &SNIPPETS,
         );
-        let constants = [("DENOISE_VISIBILITY", if visibility { 1.0 } else { 0.0 })];
+        let constants = [
+            ("DENOISE_VISIBILITY", f64::from(u8::from(visibility))),
+            ("DENOISE_TILES", f64::from(u8::from(tiles))),
+        ];
         let pipeline = |entry: &str, stage: &wgpu::BindGroupLayout| {
             helio_core::shader::create_compute_pipeline(
                 device,
@@ -631,12 +698,17 @@ impl Kernels {
             })
             .collect();
         Self {
-            temporal: pipeline("temporal", &temporal_layout),
+            temporal: pipeline(
+                if tiles { "temporal_tiles" } else { "temporal" },
+                &temporal_layout,
+            ),
+            tiles: tiles.then(|| pipeline("tiles", &tiles_layout)),
             records: pipeline("records", &records_layout),
             spatial: pipeline("spatial", &spatial_layout),
             reconstruct: pipeline("reconstruct", &reconstruct_layout),
             shared_layout,
             temporal_layout,
+            tiles_layout,
             records_layout,
             spatial_layout,
             reconstruct_layout,
@@ -650,7 +722,7 @@ impl Kernels {
 
 /// The denoiser's passes for one signal (module docs): one pass, its stages
 /// dispatches of their own, each under a GPU scope (`Denoise: temporal`,
-/// `Denoise: records`, `Denoise: spatial`, `Denoise: reconstruct`).
+/// `Denoise: tiles`, `Denoise: records`, `Denoise: spatial`, `Denoise: reconstruct`).
 pub struct DenoisePass {
     signal: Signal,
     visibility: bool,
@@ -671,8 +743,11 @@ impl DenoisePass {
         queue: &wgpu::Queue,
         signal: Signal,
         settings: DenoiseSettings,
+        tiles: bool,
     ) -> Self {
         let visibility = matches!(signal.kind, SignalKind::Visibility { .. });
+        // The records are the pixels, and the history is not what is skipped.
+        let tiles = tiles && visibility && signal.block.side() == 1 && !signal.filtered_history;
         let mut reads = if visibility {
             vec![signal.inputs[0]]
         } else {
@@ -688,7 +763,7 @@ impl DenoisePass {
             signal,
             visibility,
             settings,
-            kernels: Kernels::new(device, queue, visibility),
+            kernels: Kernels::new(device, queue, visibility, tiles),
             views: Mutex::new(Vec::new()),
             active: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
@@ -844,7 +919,7 @@ impl RenderPass for DenoisePass {
         let size = entry.size;
         let targets = entry
             .targets
-            .get_or_insert_with(|| Targets::new(ctx.device, size, &self.signal));
+            .get_or_insert_with(|| Targets::new(ctx.device, size, &self.signal, k.tiles.is_some()));
         self.cache.end_frame();
         let device = ctx.device;
         let group = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry<'_>]| {
@@ -887,8 +962,14 @@ impl RenderPass for DenoisePass {
                 texture_entry(5, ta),
                 texture_entry(6, tb),
                 texture_entry(7, tm),
+                texture_entry(29, &targets.tiles[0]),
             ],
         );
+        let [holds, around] = &targets.tiles;
+        let tiles = k.tiles.as_ref().map(|pipeline| {
+            let entries = [texture_entry(29, around), texture_entry(30, holds)];
+            (pipeline, group(&k.tiles_layout, &entries))
+        });
         // The records: the blocks' (a pass of their own), or the pixels'
         // temporal result itself.
         let (records, ping, pong) = if targets.records.len() == 3 {
@@ -926,6 +1007,7 @@ impl RenderPass for DenoisePass {
                         texture_entry(18, &output[1]),
                         texture_entry(19, &output[2]),
                         buffer_entry(20, &k.iterations[i]),
+                        texture_entry(30, around),
                     ],
                 )
             };
@@ -934,7 +1016,13 @@ impl RenderPass for DenoisePass {
             iteration(0, first, &targets.records[ping]),
             iteration(1, [pa, pb, pn], &targets.records[pong]),
         ];
-        let [fa, fb, fn_] = &targets.records[pong];
+        // A visibility may be left as the first iteration has it.
+        let passes = if self.visibility {
+            self.settings.visibility_passes as usize
+        } else {
+            SPATIAL_ITERATIONS
+        };
+        let [fa, fb, fn_] = &targets.records[if passes == 1 { ping } else { pong }];
         let reconstruct = group(
             &k.reconstruct_layout,
             &[
@@ -946,6 +1034,7 @@ impl RenderPass for DenoisePass {
                 texture_entry(26, oa),
                 texture_entry(27, ob),
                 texture_entry(28, fn_),
+                texture_entry(30, around),
             ],
         );
         let pixel_groups = [targets.size[0].div_ceil(8), targets.size[1].div_ceil(8)];
@@ -979,6 +1068,16 @@ impl RenderPass for DenoisePass {
             &temporal,
             pixel_groups,
         );
+        if let Some((pipeline, group)) = &tiles {
+            stage(
+                &mut cmds,
+                ctx,
+                "Denoise: tiles",
+                pipeline,
+                group,
+                pixel_groups.map(|g| g.div_ceil(8)),
+            );
+        }
         if let Some(records) = &records {
             stage(
                 &mut cmds,
@@ -989,22 +1088,16 @@ impl RenderPass for DenoisePass {
                 traced_groups,
             );
         }
-        stage(
-            &mut cmds,
-            ctx,
-            "Denoise: spatial",
-            &k.spatial,
-            &spatial[0],
-            traced_groups,
-        );
-        stage(
-            &mut cmds,
-            ctx,
-            "Denoise: spatial",
-            &k.spatial,
-            &spatial[1],
-            traced_groups,
-        );
+        for group in &spatial[..passes] {
+            stage(
+                &mut cmds,
+                ctx,
+                "Denoise: spatial",
+                &k.spatial,
+                group,
+                traced_groups,
+            );
+        }
         stage(
             &mut cmds,
             ctx,
@@ -1096,6 +1189,31 @@ mod tests {
         assert_eq!(u64::from(layouter[handle].size), PARAMS_BYTES);
     }
 
+    /// The shaders' view-space point is the inverse projection's, for a
+    /// jittered perspective (a finite and an infinite far plane), an off-axis
+    /// one (a headset's eye) and an orthographic view.
+    #[test]
+    fn a_view_point_is_the_inverse_projection_s() {
+        let jitter = glam::DMat4::from_translation(glam::DVec3::new(3.1e-4, -2.2e-4, 0.0));
+        let projections = [
+            jitter * glam::DMat4::perspective_infinite_reverse_rh(1.0, 16.0 / 9.0, 0.05),
+            jitter * glam::DMat4::perspective_rh(0.6, 2.1, 500.0, 0.1),
+            glam::DMat4::frustum_rh(-0.12, 0.07, -0.06, 0.09, 0.1, 400.0),
+            jitter * glam::DMat4::orthographic_rh(-30.0, 26.0, -11.0, 17.0, 200.0, 0.1),
+        ];
+        for proj in projections {
+            let [kx, ky] =
+                view_from_ndc(&proj.to_cols_array().map(|v| v as f32)).map(|k| k.map(f64::from));
+            for (x, y, depth) in [(0.0, 0.0, 1.0), (-0.9, 0.7, 3.5), (0.99, -0.99, 150.0)] {
+                let of = |k: [f64; 4], ndc: f64| ndc * (k[0] * depth + k[1]) + k[2] * depth + k[3];
+                let point = glam::DVec3::new(of(kx, x), of(ky, y), -depth);
+                let back = proj.project_point3(point);
+                assert!((back.x - x).abs() < 1e-5, "{proj}: {} for {x}", back.x);
+                assert!((back.y - y).abs() < 1e-5, "{proj}: {} for {y}", back.y);
+            }
+        }
+    }
+
     #[test]
     fn host_defaults_are_the_default_settings() {
         let host = DenoiseSettings::from_settings(&DENOISE.defaults());
@@ -1107,7 +1225,7 @@ mod tests {
         let (device, _queue) = wgpu::Device::noop(&Default::default());
         let signal =
             Signal::visibility("test_vis", helio_frame_api::denoise::TraceBlock::Four, 0.01);
-        let targets = Targets::new(&device, [64, 64], &signal);
+        let targets = Targets::new(&device, [64, 64], &signal, false);
         // Output A+B + 2 lengths + 2 * (temporal A+B) + 3 * (records A+B +
         // length) = 17 textures, where all 6 unused B textures are 1x1
         // dummies (~8 B each).
@@ -1121,7 +1239,7 @@ mod tests {
         // One temporal result where the outputs are the history.
         let signal = Signal::irradiance("test_gi", helio_frame_api::denoise::TraceBlock::Four)
             .with_filtered_history();
-        let targets = Targets::new(&device, [64, 64], &signal);
+        let targets = Targets::new(&device, [64, 64], &signal, false);
         assert_eq!(targets.textures.len(), 15);
     }
 }

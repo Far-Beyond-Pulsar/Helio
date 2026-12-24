@@ -3,6 +3,12 @@ use super::PostProcessPass;
 /// `tonemap_agx` (its punchy look when `punchy`) on scene-linear `inputs`,
 /// read back display-linear.
 fn agx(inputs: &[[f32; 3]], punchy: bool) -> Vec<[f32; 3]> {
+    curve(inputs, &format!("tonemap_agx(x, {punchy})"))
+}
+
+/// The pass's WGSL expression `call` of the colour `x` on scene-linear `inputs`,
+/// read back display-linear.
+fn curve(inputs: &[[f32; 3]], call: &str) -> Vec<[f32; 3]> {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = instance.request_adapter(&Default::default()).await.unwrap();
@@ -12,17 +18,18 @@ fn agx(inputs: &[[f32; 3]], punchy: bool) -> Vec<[f32; 3]> {
             .unwrap();
         let probe = format!(
             "{}\n@group(1) @binding(0) var<storage, read_write> probe: array<vec4<f32>>;\n\
-             @compute @workgroup_size(1) fn probe_agx(@builtin(global_invocation_id) id: vec3<u32>) {{\n\
-                 probe[id.x] = vec4<f32>(tonemap_agx(probe[id.x].rgb, {punchy}), 1.0);\n\
+             @compute @workgroup_size(1) fn probe_curve(@builtin(global_invocation_id) id: vec3<u32>) {{\n\
+                 let x = probe[id.x].rgb;\n\
+                 probe[id.x] = vec4<f32>({call}, 1.0);\n\
              }}",
             helio_core::shader::resolve(&PostProcessPass::build_shader_source(&[])),
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("AgX probe"),
+            label: Some("Curve probe"),
             source: wgpu::ShaderSource::Wgsl(probe.into()),
         });
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("AgX probe linear"),
+            label: Some("Curve probe linear"),
             min_filter: wgpu::FilterMode::Linear,
             mag_filter: wgpu::FilterMode::Linear,
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -32,7 +39,7 @@ fn agx(inputs: &[[f32; 3]], punchy: bool) -> Vec<[f32; 3]> {
         let agx_lut_tex = crate::create_agx_lut_texture(&device, &queue);
         let agx_lut_view = agx_lut_tex.create_view(&Default::default());
         let group0_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("AgX probe g0"),
+            label: Some("Curve probe g0"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
@@ -53,7 +60,7 @@ fn agx(inputs: &[[f32; 3]], punchy: bool) -> Vec<[f32; 3]> {
             ],
         });
         let group1_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("AgX probe g1"),
+            label: Some("Curve probe g1"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -66,15 +73,15 @@ fn agx(inputs: &[[f32; 3]], punchy: bool) -> Vec<[f32; 3]> {
             }],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("AgX probe pl"),
+            label: Some("Curve probe pl"),
             bind_group_layouts: &[Some(&group0_layout), Some(&group1_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("AgX probe"),
+            label: Some("Curve probe"),
             layout: Some(&pipeline_layout),
             module: &shader,
-            entry_point: Some("probe_agx"),
+            entry_point: Some("probe_curve"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -201,11 +208,7 @@ fn agx_punchy_saturates_and_keeps_grey() {
     let saturation = |c: [f32; 3]| {
         let [r, g, b] = c.map(|v| v.max(0.0).powf(1.0 / 2.2));
         let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-        if max > 0.0 {
-            (max - min) / max
-        } else {
-            0.0
-        }
+        if max > 0.0 { (max - min) / max } else { 0.0 }
     };
     let inputs = [
         [0.05f32; 3],
@@ -281,4 +284,184 @@ fn agx_punchy_keeps_the_hue_of_dark_colours() {
         apart(3),
         apart(0)
     );
+}
+
+/// Lottes keeps black black, rises to white at 16, and puts middle grey near
+/// middle grey (0.267).
+#[test]
+#[ignore = "requires a GPU"]
+fn lottes_keeps_black_black_and_rises() {
+    let inputs = [0.0f32, 0.001, 0.01, 0.05, 0.18, 0.5, 1.0, 4.0, 16.0, 64.0].map(|v| [v; 3]);
+    let out: Vec<f32> = curve(&inputs, "tonemap_lottes(x)")
+        .iter()
+        .map(|c| c[1])
+        .collect();
+    assert!(out[0].abs() < 1e-6, "black: {out:?}");
+    assert!(out[..9].windows(2).all(|w| w[1] > w[0]), "rising: {out:?}");
+    assert!((out[4] - 0.267).abs() < 2e-3, "middle grey: {out:?}");
+    assert!(
+        (out[8] - 1.0).abs() < 2e-3 && (out[9] - 1.0).abs() < 2e-3,
+        "white: {out:?}"
+    );
+}
+
+/// The wide-gamut film operator at its defaults, against values worked out
+/// from the same formulas apart from the shader: grey stays grey, a dark blue
+/// is not made bluer than a curve per Rec.709 channel would make it.
+#[test]
+#[ignore = "requires a GPU"]
+fn the_wide_gamut_film_follows_its_formula() {
+    let inputs = [
+        [0.0f32, 0.0, 0.0],
+        [0.01, 0.02, 0.04],
+        [0.18, 0.18, 0.18],
+        [0.4, 0.1, 0.05],
+        [0.05, 0.2, 0.05],
+        [2.0, 1.5, 0.8],
+    ];
+    let out = curve(&inputs, "tonemap_film_wide(x, 0.88, 0.55, 0.26, 0.04)");
+    let want = [
+        [0.0f32, 0.0, 0.0],
+        [0.00155, 0.00535, 0.0164],
+        [0.18, 0.18, 0.18],
+        [0.39155, 0.08551, 0.03324],
+        [0.02347, 0.19901, 0.03136],
+        [0.86414, 0.81776, 0.69432],
+    ];
+    for (got, want) in out.iter().zip(want) {
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 2e-3, "{out:?}");
+        }
+    }
+    let narrow = curve(&inputs[1..2], "tonemap_film(x, 0.88, 0.55, 0.26, 0.04)")[0];
+    assert!(
+        out[1][2] / out[1][1] < narrow[2] / narrow[1],
+        "{out:?} {narrow:?}"
+    );
+}
+
+/// The film curve at its defaults, against values worked out from its formula
+/// apart from the shader; and at the corners of the settings' ranges it keeps
+/// black black, never falls, ends near white and holds middle grey.
+#[test]
+#[ignore = "requires a GPU"]
+fn the_film_curve_follows_its_formula_and_rises_everywhere() {
+    let grey = |v: &[f32]| v.iter().map(|&v| [v; 3]).collect::<Vec<_>>();
+    let film = |inputs: &[f32], [slope, toe, shoulder, clip]: [f32; 4]| -> Vec<f32> {
+        let call = format!("tonemap_film(x, {slope:?}, {toe:?}, {shoulder:?}, {clip:?})");
+        curve(&grey(inputs), &call).iter().map(|c| c[1]).collect()
+    };
+    let defaults = crate::PostProcessSettings::default();
+    let parts = [
+        defaults.film_slope,
+        defaults.film_toe,
+        defaults.film_shoulder,
+        defaults.film_white_clip,
+    ];
+    let out = film(&[0.0, 0.01, 0.05, 0.18, 0.5, 1.0, 4.0, 16.0], parts);
+    for (got, want) in out
+        .iter()
+        .zip([0.0, 0.0017, 0.0248, 0.18, 0.5184, 0.7234, 0.9442, 1.0])
+    {
+        assert!((got - want).abs() < 1e-3, "{out:?}");
+    }
+    let ramp: Vec<f32> = std::iter::once(0.0)
+        .chain((0..80).map(|i| 1e-3 * 2f32.powf(i as f32 * 0.2)))
+        .chain([0.18])
+        .collect();
+    for parts in [
+        [0.4f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.4, 0.8, 0.9, 0.2],
+        [1.5, 0.0, 0.9, 0.0],
+        [1.5, 0.8, 0.0, 0.2],
+        [1.5, 0.8, 0.9, 0.0],
+    ] {
+        let out = film(&ramp, parts);
+        assert!(out[0] < 1e-3, "{parts:?}: black {}", out[0]);
+        assert!(
+            out[..81].windows(2).all(|w| w[1] >= w[0] - 1e-4),
+            "{parts:?} falls: {out:?}"
+        );
+        assert!(
+            (0.165..=0.181).contains(&out[81]),
+            "{parts:?}: middle grey {}",
+            out[81]
+        );
+    }
+}
+
+/// The natural vignette passes all light at the centre, falls with the lens
+/// angle by the cosine-fourth law, and does nothing at strength 0.
+#[test]
+#[ignore = "requires a GPU"]
+fn the_natural_vignette_follows_the_cosine_fourth_law() {
+    // A 90 degree vertical and 90 degree horizontal view: at the right edge's
+    // middle the ray is 45 degrees off the axis, at a corner tan^2 is 2.
+    let proj = "mat4x4<f32>(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.1, 0.0)";
+    let at = [
+        [0.5f32, 0.5, 1.0],
+        [1.0, 0.5, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0],
+    ];
+    let out = curve(
+        &at,
+        &format!("vec3<f32>(vignette_natural({proj}, x.xy, x.z))"),
+    );
+    for (got, want) in out.iter().zip([1.0f32, 0.25, 1.0 / 9.0, 1.0]) {
+        assert!((got[0] - want).abs() < 1e-5, "{out:?}");
+    }
+}
+
+/// Scattering keeps black black, leaves a flat picture as it is, and moves
+/// light without adding any: what a bright pixel loses its blur holds.
+#[test]
+#[ignore = "requires a GPU"]
+fn scattered_bloom_adds_no_light() {
+    let out = curve(&[[0.0; 3], [3.0; 3]], "bloom_scatter(x, x, 0.3)");
+    assert_eq!(out[0], [0.0; 3]);
+    assert!((out[1][0] - 3.0).abs() < 1e-6, "{out:?}");
+    // One pixel of 8 among seven black ones, and its blur: the mean, 1.
+    let image: Vec<[f32; 3]> = (0..8)
+        .map(|i| [if i == 0 { 8.0 } else { 0.0 }; 3])
+        .collect();
+    for fraction in [0.0f32, 0.09, 0.675, 1.0, 4.0] {
+        let out = curve(
+            &image,
+            &format!("bloom_scatter(x, vec3<f32>(1.0), {fraction:?})"),
+        );
+        let total: f32 = out.iter().map(|c| c[0]).sum();
+        assert!((total - 8.0).abs() < 1e-5, "{fraction}: {out:?}");
+    }
+}
+
+/// Tonal gains: black stays black, unit gains change nothing, each range takes
+/// its own gain, and no luminance gives a NaN.
+#[test]
+#[ignore = "requires a GPU"]
+fn tonal_gains_act_on_their_own_ranges() {
+    let call = "x * tonal_gain(x.g, vec3<f32>(2.0), vec3<f32>(3.0), vec3<f32>(4.0), 0.09, 0.5)";
+    let greys = [0.0f32, 1e-6, 0.3, 1.0, 100.0].map(|v| [v; 3]);
+    let out: Vec<f32> = curve(&greys, call).iter().map(|c| c[1]).collect();
+    assert_eq!(out[0], 0.0);
+    for (got, want) in out[1..].iter().zip([2e-6f32, 0.9, 4.0, 400.0]) {
+        assert!((got - want).abs() <= want * 1e-4, "{out:?}");
+    }
+    let unit = "x * tonal_gain(x.g, vec3<f32>(1.0), vec3<f32>(1.0), vec3<f32>(1.0), 0.0, 1.0)";
+    assert_eq!(curve(&greys, unit), greys.to_vec());
+}
+
+/// Grain counts output pixels, unless it follows the picture's height.
+#[test]
+#[ignore = "requires a GPU"]
+fn grain_can_follow_the_output_height() {
+    let heights = [[1080.0f32; 3], [1440.0; 3], [2160.0; 3]];
+    let sizes = |follows: bool| -> Vec<f32> {
+        let call = format!("vec3<f32>(grain_pixels(1.5, {follows}, x.x))");
+        curve(&heights, &call).iter().map(|c| c[0]).collect()
+    };
+    assert_eq!(sizes(false), [1.5; 3]);
+    for (got, want) in sizes(true).iter().zip([1.5f32, 2.0, 3.0]) {
+        assert!((got - want).abs() < 1e-5);
+    }
 }

@@ -185,6 +185,7 @@ impl Renderer {
                 upscale.history_frames,
                 upscale.moving_history_frames,
                 upscale.filter_sigma,
+                upscale.sharpening,
             );
         }
         #[cfg(not(target_arch = "wasm32"))]

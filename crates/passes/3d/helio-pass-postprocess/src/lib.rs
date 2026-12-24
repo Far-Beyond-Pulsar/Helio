@@ -645,7 +645,7 @@ impl PostProcessPass {
                 uniform_entry(0, cfv),
                 storage_ro_entry(1, cfv),
                 sampled_tex_entry(2, cfv, false),
-                // Depth: metering skips sky and space (`cs_exposure`).
+                // Depth: metering weighs the sky apart (`cs_exposure`).
                 sampled_tex_entry(3, cfv, true),
                 sampler_entry(4, cfv, true),
                 sampler_entry(5, fv, false),

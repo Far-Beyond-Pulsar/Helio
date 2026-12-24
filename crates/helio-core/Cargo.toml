@@ -40,6 +40,7 @@ helio-scene-join = { workspace = true }
 helio-pass-postprocess = { workspace = true }
 helio-pass-perf-overlay = { path = "../passes/3d/helio-pass-perf-overlay" }
 helio-pass-light-tree = { path = "../passes/3d/helio-pass-light-tree" }
+helio-pass-denoise = { path = "../passes/3d/helio-pass-denoise" }
 
 [features]
 default = ["profiling", "shader-hot-reload"]

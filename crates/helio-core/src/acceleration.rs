@@ -99,6 +99,24 @@ pub struct BlasGeometry<'a> {
     pub index_count: u32,
 }
 
+/// Which buffer it was, without keeping it. A build reads its inputs once; a
+/// structure that kept them would hold the whole scene pool they lay in from
+/// before that pool grew, for as long as the structure lives.
+///
+/// wgpu's handles hash by an id no later buffer gets, so a buffer that is gone
+/// is never taken for one made after it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BufferIdentity(u64);
+
+impl BufferIdentity {
+    fn of(buffer: &wgpu::Buffer) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        buffer.hash(&mut hasher);
+        Self(hasher.finish())
+    }
+}
+
 /// What a refit must keep: wgpu's update rule (same size descriptors, index
 /// buffer and first index) plus the caller's topology revision.
 #[derive(PartialEq, Eq)]
@@ -106,7 +124,7 @@ struct ShapeKey {
     opaque: bool,
     topology_revision: u64,
     vertex_count: u32,
-    indices: Option<wgpu::Buffer>,
+    indices: Option<BufferIdentity>,
     first_index: u32,
     index_count: u32,
 }
@@ -115,7 +133,7 @@ struct ShapeKey {
 #[derive(PartialEq, Eq)]
 struct PositionsKey {
     positions_revision: u64,
-    vertices: wgpu::Buffer,
+    vertices: BufferIdentity,
     first_vertex: u32,
     vertex_stride: u64,
 }
@@ -178,7 +196,7 @@ impl BlasGeometry<'_> {
             opaque,
             topology_revision: self.topology_revision,
             vertex_count: self.vertex_count,
-            indices: self.indices.cloned(),
+            indices: self.indices.map(BufferIdentity::of),
             first_index: self.first_index,
             index_count: self.index_count,
         }
@@ -187,7 +205,7 @@ impl BlasGeometry<'_> {
     fn positions(&self) -> PositionsKey {
         PositionsKey {
             positions_revision: self.positions_revision,
-            vertices: self.vertices.clone(),
+            vertices: BufferIdentity::of(self.vertices),
             first_vertex: self.first_vertex,
             vertex_stride: self.vertex_stride,
         }
@@ -504,6 +522,9 @@ impl BlasManager {
     /// GPU-written indices must be within vertex_count; their contents cannot
     /// be validated here without a readback. An invalid input removes the
     /// BLAS, so the old shape is never traced.
+    ///
+    /// The input buffers are not kept: they go once this build is done, when
+    /// their owner drops them.
     pub fn build(
         &mut self,
         geometry_id: u64,

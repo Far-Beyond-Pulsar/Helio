@@ -43,6 +43,8 @@ struct Probe {
     sweep: wgpu::ComputePipeline,
     build_layout: wgpu::BindGroupLayout,
     probe_layout: wgpu::BindGroupLayout,
+    /// The auto exposure limits of the probed settings, in EV.
+    limits: std::cell::Cell<(f32, f32)>,
 }
 
 impl Probe {
@@ -137,6 +139,7 @@ impl Probe {
             sweep: pipeline(&probe_layout, "probe_local_exposure_sweep"),
             build_layout,
             probe_layout,
+            limits: std::cell::Cell::new((-16.0, 16.0)),
             device,
             queue,
         }
@@ -183,7 +186,7 @@ impl Probe {
         let device = &self.device;
         let mut uniforms = settings.to_gpu();
         uniforms.exposure_mode = ExposureMode::Auto as u32;
-        (uniforms.exposure_min, uniforms.exposure_max) = (-16.0, 16.0);
+        (uniforms.exposure_min, uniforms.exposure_max) = self.limits.get();
         uniforms.tonemap_operator = TonemapOperator::None as u32;
         let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
@@ -382,10 +385,11 @@ fn dark_half_lifts_toward_grey_without_halos_and_uniform_images_hold() {
                 "pixel ({x}, {y}): {} EV, expected {expected}",
                 ev(scale)
             );
-            // Toward middle grey, never past it.
+            // Toward middle grey, never past it (a side whose contrast is 1 stays,
+            // to the half floats' rounding).
             let out = luminance * scale;
             assert!(
-                (out - GREY).abs() < (luminance - GREY).abs(),
+                (out - GREY).abs() <= (luminance - GREY).abs() * (1.0 + 1e-5),
                 "pixel ({x}, {y}) {luminance} -> {out}"
             );
         }
@@ -414,6 +418,29 @@ fn dark_half_lifts_toward_grey_without_halos_and_uniform_images_hold() {
         }
     });
     assert!(scales.iter().all(|&s| s == 1.0));
+}
+
+/// The metered-average pivot is the average the exposure holds: with limits
+/// that hold it, what the meter read beyond them moves nothing.
+#[test]
+fn a_held_exposure_holds_the_metered_pivot() {
+    let probe = Probe::new();
+    let settings = PostProcessSettings {
+        local_exposure_pivot: LocalExposurePivot::MeteredAverage,
+        ..Default::default()
+    };
+    let (width, height) = (64u32, 64u32);
+    let dark = GREY / 16.0;
+    let run = |adapted: f32| probe.scales(&settings, width, height, adapted, |_, _| dark);
+    // Held at exposure 1 (0 EV): the pivot is middle grey.
+    probe.limits.set((0.0, 0.0));
+    let held = run(GREY.log2());
+    assert!(held[0] > 1.5, "shade under the pivot is lifted: {}", held[0]);
+    for adapted in [GREY.log2() + 3.0, GREY.log2() - 3.0] {
+        assert_eq!(run(adapted), held, "adapted {adapted}");
+    }
+    probe.limits.set((-16.0, 16.0));
+    assert!((run(dark.log2())[0] - 1.0).abs() < 0.01, "free, the image is its own average");
 }
 
 /// Texture within a region keeps its contrast at detail strength 1: the

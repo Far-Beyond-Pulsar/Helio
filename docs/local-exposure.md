@@ -25,6 +25,57 @@ removed post-process chromatic aberration). The post plugin's post-process volum
 "Local Exposure" category of the camera and volume components. Their volume override group (`override_local_exposure`) defaults off,
 like lens flare's: a volume placed for grading or fog does not replace the camera's local exposure.
 
+`local_exposure_pivot` picks what regions are measured against. `Exposure` (the default) is the
+luminance the frame's whole exposure brings to middle grey, compensation included. `MeteredAverage` is
+auto exposure's metered average, held within its limits, without compensation, so a compensated picture still has its contrast
+pulled toward the scene's own average; with manual exposure it is the same as `Exposure`.
+
+## Film settings
+
+All are off or at today's look by default; volumes and cameras set them.
+
+| Setting | Default | Range | Meaning |
+|---|---|---|---|
+| `vignette_model` | `Radial` | `Radial`, `Natural` | `Natural` darkens scene light by 1 / (1 + s tan²θ)², θ the lens angle, before the tone curve. |
+| `vignette_natural_strength` | 1.0 | 0 to 4 | s above; 1 is the cosine-fourth law. |
+| `bloom_mode` | `Add` | `Add`, `Scatter` | `Scatter` uses no threshold: the picture is mixed with its blur by `bloom_intensity`. |
+| `shadows_gain`, `midtones_gain`, `highlights_gain` | 1 | any | Gains on exposed scene light by tonal range, split at `shadows_max` and `highlights_min`. |
+| `grain_scales_with_height` | off | on, off | `grain_size` counts pixels of a picture 1080 high. |
+
+## What auto exposure meters
+
+Auto exposure averages the log luminance of the picture between its 10th and 90th percentiles
+(`cs_exposure`). `exposure_sky_weight` (0 to 1, the exposure category of the camera and volume
+components) says how much a pixel of sky counts there. At 0 what stands before the sky is exposed for
+itself: a planet, or a room with a bright window, keeps its brightness whatever is behind it, and over
+dark ground the sky may burn out. At 1 the sky counts as any other pixel, as in a camera. Sky without
+any light (space) never counts: a planet on black was once metered as half void and blown out. A picture
+where nothing counts keeps its exposure.
+
+## The tone curve after it
+
+`tonemap_operator` picks the curve that takes the exposed picture to the display; AgX punchy is the
+default. `FilmAdjustable` is a film curve whose parts are settings, for a look the fixed curves do not
+give. It works on each channel by itself, on the log10 of its light:
+
+| Setting | Default | Range | Meaning |
+|---|---|---|---|
+| `film_slope` | 0.88 | 0.4 to 1.5 | Steepness of the straight middle part. |
+| `film_toe` | 0.55 | 0 to 0.8 | Share of the display's range the dark end takes; higher is deeper shade. |
+| `film_shoulder` | 0.26 | 0 to 0.9 | Share the bright end takes to roll off; higher is softer. |
+| `film_white_clip` | 0.04 | 0 to 0.2 | How far above white the shoulder aims; higher reaches white sooner. |
+
+Middle grey stays at 0.18 (at the far corners of the ranges it falls to 0.171 at the lowest). Over the
+whole of the ranges the curve only rises. Volumes blend the four with the other tone map settings.
+
+`FilmWideGamut` takes the same four settings and applies the curve in ACEScg (AP1) primaries: the
+light is white balanced first (daylight from 4000 K up, adapted to D65), graded there in the order
+saturation, contrast around 0.18, gamma, gain and offset, then given the published ACES glow, red
+modifier and blue light artifact correction (0.6 of it, undone after the curve) with a desaturation
+of 0.96 before the curve and 0.93 after. A curve per Rec.709 channel makes a dark colour purer the
+darker it is, so bluish shade turns bluer; in the wide space it keeps its hue. It costs a few matrix
+products a pixel in the same pass.
+
 ## How it works
 
 1. **Pivot.** EVs are measured from the scene luminance that the frame's exposure brings to middle grey

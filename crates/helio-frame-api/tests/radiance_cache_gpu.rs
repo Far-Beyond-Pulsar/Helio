@@ -20,7 +20,7 @@ const KERNEL: &str = r#"//!use frame_ray_stream
 //!use frame_radiance_cache
 //!use frame_surface_stops
 // p: the point and in w the reader's footprint; n: the side and in w the
-// space.
+// space, 1000 more on a leaf.
 struct Query {
     p: vec4<f32>,
     n: vec4<f32>,
@@ -56,14 +56,14 @@ fn keys(@builtin(global_invocation_id) id: vec3<u32>) {
 fn mark_hits(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= count.x { return; }
     let q = queries[id.x];
-    radiance_cache_mark(q.p.xyz, q.n.xyz, u32(q.n.w), q.p.w);
+    radiance_cache_mark(q.p.xyz, q.n.xyz, u32(q.n.w) % 1000u, q.p.w, q.n.w >= 1000.0);
 }
 
 @compute @workgroup_size(64)
 fn read_hits(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= count.x { return; }
     let q = queries[id.x];
-    let e = radiance_cache_read(q.p.xyz, q.n.xyz, u32(q.n.w), q.p.w);
+    let e = radiance_cache_read(q.p.xyz, q.n.xyz, u32(q.n.w) % 1000u, q.p.w, q.n.w >= 1000.0);
     let at = id.x * 12u;
     out[at] = select(0u, 1u, e.found);
     out[at + 1u] = e.level;
@@ -77,7 +77,7 @@ fn read_hits(@builtin(global_invocation_id) id: vec3<u32>) {
 fn read_mark_hits(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= count.x { return; }
     let q = queries[id.x];
-    let e = radiance_cache_read_mark(q.p.xyz, q.n.xyz, u32(q.n.w), q.p.w);
+    let e = radiance_cache_read_mark(q.p.xyz, q.n.xyz, u32(q.n.w) % 1000u, q.p.w, q.n.w >= 1000.0);
     let at = id.x * 12u;
     out[at] = select(0u, 1u, e.found);
     out[at + 1u] = e.level;
@@ -625,6 +625,122 @@ fn marks_claim_cells_and_reads_find_what_a_publisher_wrote() {
     gpu.run(&empty, 1, &floor, groups);
     assert!(gpu.read(&empty.slots).iter().all(|&w| w == 0));
     assert!(gpu.read(&empty.entries).iter().all(|&w| w == 0));
+}
+
+/// 4,000 leaves of every orientation in one cube claim its six directions and
+/// nothing finer, whose light then holds for all of them: the mean of their
+/// reads is the six cells' light by the square of the normals' components
+/// (a third an axis over all orientations). As surfaces they claim hundreds.
+#[test]
+fn a_crown_s_leaves_share_six_cells() {
+    let Some(gpu) = gpu() else { return };
+    let frame = RadianceCacheFrame::new([0.0; 3], [0.0; 3], 0.18, 1 << 12, 5);
+    let leaf = |i: u32| {
+        // In [4, 4.9] m along x, inside the 2 m cell there.
+        let u = |k: u32| h(i * 5 + k);
+        let (z, turn) = (2.0 * u(3) - 1.0, std::f32::consts::TAU * u(4));
+        let r = (1.0 - z * z).sqrt();
+        (
+            [4.1 + 0.8 * u(0), 0.1 + 0.8 * u(1), 0.1 + 0.8 * u(2), 0.0],
+            [r * turn.cos(), r * turn.sin(), z],
+        )
+    };
+    let queries = |space: f32| -> Vec<Query> {
+        (0..4000)
+            .map(|i| {
+                let (p, n) = leaf(i);
+                Query {
+                    p,
+                    n: [n[0], n[1], n[2], space],
+                }
+            })
+            .collect()
+    };
+    let level = frame.level([4.5, 0.5, 0.5]) + radiance_cache::LEAF_LEVELS;
+    let cache = gpu.cache(&frame);
+    let leaves = queries(1001.0);
+    gpu.run(&cache, 1, &leaves, 63);
+    let (slots, mut entries) = occupied(&gpu, &cache, frame.slots());
+    let mut sides: Vec<u32> = slots.iter().map(|&s| entries[s].key.side()).collect();
+    sides.sort_unstable();
+    assert_eq!(sides, (8..14).collect::<Vec<_>>());
+    for &s in &slots {
+        assert_eq!(entries[s].key.level(), level);
+        let side = entries[s].key.side() - radiance_cache::LEAF_SIDE;
+        lit(&mut entries[s], 1.0 + side as f32);
+    }
+    gpu.queue
+        .write_buffer(&cache.entries, 0, bytemuck::cast_slice(&entries));
+    let out = gpu.run(&cache, 4, &leaves, 63);
+    let mut mean = 0.0;
+    for (i, w) in out.chunks(12).take(leaves.len()).enumerate() {
+        assert_eq!((w[0], w[1]), (1, level), "leaf {i}");
+        mean += f32::from_bits(w[2]) / leaves.len() as f32;
+        // Never the light of the direction it turns away from.
+        let side = f32::from_bits(w[2]) as usize - 1;
+        let along = leaves[i].n[side / 2];
+        assert_eq!(side % 2 == 1, along < 0.0, "leaf {i}: side {side}");
+    }
+    // Sides 1 to 6 alike: 3.5, within 4 standard errors (1.708 / sqrt(4000)).
+    assert!((mean - 3.5).abs() < 0.11, "{mean}");
+    let (now, _) = occupied(&gpu, &cache, frame.slots());
+    assert_eq!(now.len(), 6, "reads that mark claim no more");
+
+    let cache = gpu.cache(&frame);
+    gpu.run(&cache, 1, &queries(1.0), 63);
+    let (surfaces, _) = occupied(&gpu, &cache, frame.slots());
+    println!("as surfaces: {} cells before any descent", surfaces.len());
+    assert!(surfaces.len() > 6);
+}
+
+/// The queue's `used` word turns that share of claims away, another draw each
+/// frame, and never a mark of a cell that is there.
+#[test]
+fn a_share_of_the_claims_is_turned_away() {
+    let Some(gpu) = gpu() else { return };
+    let slots = 1u32 << 14;
+    let at = |i: u32| {
+        [
+            (i % 64) as f32 * 2.0 - 64.0,
+            -1.0,
+            (i / 64) as f32 * 2.0 - 64.0,
+            0.0,
+        ]
+    };
+    let hits: Vec<Query> = (0..2048)
+        .map(|i| Query {
+            p: at(i),
+            n: [0.0, 1.0, 0.0, 1.0],
+        })
+        .collect();
+    let frame = RadianceCacheFrame::new([0.0; 3], [0.0; 3], 0.01, slots, 5);
+    let cache = gpu.cache(&frame);
+    let header = u64::from(slots) * RadianceCacheSlot::BYTES;
+    let share = (0.9 * 4_294_967_296.0_f64) as u32;
+    gpu.queue
+        .write_buffer(&cache.slots, header + 4, bytemuck::bytes_of(&share));
+    gpu.run(&cache, 1, &hits, 32);
+    let first = occupied(&gpu, &cache, slots).0.len();
+    // 2048 / 10, 4 standard deviations of 13.6.
+    assert!(first.abs_diff(205) < 55, "{first} let in");
+    gpu.run(&cache, 1, &hits, 32);
+    assert_eq!(
+        occupied(&gpu, &cache, slots).0.len(),
+        first,
+        "one draw a frame"
+    );
+    let next = RadianceCacheFrame::new([0.0; 3], [0.0; 3], 0.01, slots, 6);
+    gpu.queue
+        .write_buffer(&cache.frame, 0, bytemuck::bytes_of(&next));
+    gpu.run(&cache, 1, &hits, 32);
+    let both = occupied(&gpu, &cache, slots).0;
+    assert!(
+        both.len() > first + 100,
+        "{} after the next frame",
+        both.len()
+    );
+    let rows: Vec<RadianceCacheSlot> = bytemuck::cast_slice(&gpu.read(&cache.slots)).to_vec();
+    assert!(both.iter().all(|&s| rows[s].used == 6), "all marked");
 }
 
 /// The slots holding a cell, and their entries.

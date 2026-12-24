@@ -895,6 +895,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "helio-frame-api",
+ "helio-pass-denoise",
  "helio-pass-hiz",
  "helio-pass-light-tree",
  "helio-pass-perf-overlay",
@@ -1056,6 +1057,7 @@ name = "helio-pass-hiz"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "glam",
  "helio-core",
  "helio-frame-api",
  "log",
@@ -2384,7 +2386,7 @@ dependencies = [
 [[package]]
 name = "pulsar_scenedb_derive"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=678e72c2b6926c3414c2a8f43a19768b979e0fde#678e72c2b6926c3414c2a8f43a19768b979e0fde"
+source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=b00b7140ab6dcd11b7a8b6bfb218fdd81d9ca5dd#b00b7140ab6dcd11b7a8b6bfb218fdd81d9ca5dd"
 dependencies = [
  "proc-macro2",
  "pulsar_reflection_codegen",
@@ -2629,10 +2631,12 @@ dependencies = [
 [[package]]
 name = "scenedb_api"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=678e72c2b6926c3414c2a8f43a19768b979e0fde#678e72c2b6926c3414c2a8f43a19768b979e0fde"
+source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=b00b7140ab6dcd11b7a8b6bfb218fdd81d9ca5dd#b00b7140ab6dcd11b7a8b6bfb218fdd81d9ca5dd"
 dependencies = [
  "ahash",
  "inventory",
+ "libc",
+ "memmap2",
  "profiling_api",
  "pulsar_boundary",
  "pulsar_reflection",

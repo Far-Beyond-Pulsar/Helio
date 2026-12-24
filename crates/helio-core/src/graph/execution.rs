@@ -2318,6 +2318,8 @@ impl RenderGraph {
                         });
                         pass.publish(registry);
                     }
+                    self.transient_buffers
+                        .end_pass(pass_index, |name| registry.remove(name));
                     let recorded = execute_start.elapsed();
                     segment_recording += recorded;
                     self.profiler
@@ -2669,6 +2671,8 @@ impl RenderGraph {
 
                     pass.publish(registry);
                 }
+                self.transient_buffers
+                    .end_pass(pass_index, |name| registry.remove(name));
                 let recorded = execute_start.elapsed();
                 segment_recording += recorded;
                 self.profiler

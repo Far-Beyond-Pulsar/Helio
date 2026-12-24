@@ -337,7 +337,9 @@ fn create_device_through_openxr(
     let hal_limits = described
         .as_ref()
         .map_or_else(|| limits.clone(), |descriptor| descriptor.required_limits.clone());
-    let memory_hints = MemoryHints::default();
+    let memory_hints = described
+        .as_ref()
+        .map_or_else(MemoryHints::default, |descriptor| descriptor.memory_hints.clone());
     let hal_device = unsafe {
         hal_adapter.adapter.device_from_raw(
             vk_device,
