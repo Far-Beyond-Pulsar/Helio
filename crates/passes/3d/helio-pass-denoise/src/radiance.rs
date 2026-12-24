@@ -8,8 +8,12 @@
 //! (nothing for a mirror). This is the specular path of ReBLUR and of Lumen's
 //! reflection resolve, over the frame's history alone.
 //!
-//! **Cost** (internal pixels `P`): temporal 9 sample taps and up to 8 history
-//! taps a pixel; spatial 2 x 9 taps where the lobe is wider than a pixel.
+//! **Cost** (internal pixels `P`): temporal 9 samples and up to 8 history
+//! taps a pixel; spatial 2 x 9 taps where the lobe is wider than a pixel. An
+//! 8x8 workgroup loads its samples and pixels, with their guides and the lobes
+//! the samples were drawn from, once into workgroup memory (its own and one
+//! around it: 100 loads where its pixels read 576); a tap past it loads its
+//! own, and a workgroup that filters nothing reads nothing around it.
 //! Memory: three `Rgba16Float` pairs (history, temporal result, the spatial
 //! stage's ping), 48 bytes a pixel a view. Nothing scales with the scene.
 
@@ -204,7 +208,11 @@ impl Kernels {
                     layout: Some(&layout),
                     module: &module,
                     entry_point: Some(name),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        // Every shared texel is loaded before it is read.
+                        zero_initialize_workgroup_memory: false,
+                        ..Default::default()
+                    },
                     cache: None,
                 },
             )

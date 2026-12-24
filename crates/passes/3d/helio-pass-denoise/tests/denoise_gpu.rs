@@ -9,7 +9,7 @@
 mod support;
 
 use glam::{DVec2, DVec3};
-use helio_frame_api::denoise::{self, Signal, TraceBlock};
+use helio_frame_api::denoise::{self, Signal, SignalKind, TraceBlock};
 use helio_frame_api::history;
 use helio_frame_api::sampling::hash;
 use helio_pass_denoise::{DenoisePass, DenoiseSettings};
@@ -1232,6 +1232,9 @@ fn the_stages_cost_at_1080p() {
         irradiance(TraceBlock::Sixteen).with_filtered_history(),
         visibility(TraceBlock::One),
         visibility(TraceBlock::Four),
+        Signal::radiance_lobe("test_cost_lobe", TraceBlock::One).with_confidence(),
+        Signal::radiance("test_cost_rays", TraceBlock::One),
+        Signal::radiance("test_cost_rays", TraceBlock::Four),
     ] {
         let light = signal.angular_radius().is_some();
         let mut f = Fixture::new(
@@ -1243,6 +1246,8 @@ fn the_stages_cost_at_1080p() {
             },
             move |build| denoise::filter(build, &signal).map(|_| ()),
         );
+        // A lobe wider than its pixel, so a radiance's spatial stage works.
+        f.roughness = 0.4;
         // Ground and a wall with a box: disocclusion at its edges, every
         // pixel a surface.
         let scene = Scene::new(vec![
@@ -1289,8 +1294,14 @@ fn the_stages_cost_at_1080p() {
                     .collect()
             })
             .collect();
-        let s1 = vec![[0.0f32, 0.1, 0.3, 1.0]; texels];
-        support::write_half(gpu, &textures[1], &s1);
+        // An irradiance's first band; a radiance's direction, off the ground
+        // away from the eye.
+        let s1 = if matches!(signal.kind, SignalKind::Radiance(_)) {
+            [0.0f32, 0.28, -0.96, 1.0]
+        } else {
+            [0.0f32, 0.1, 0.3, 1.0]
+        };
+        support::write_half(gpu, &textures[1], &vec![s1; texels]);
         let views = textures
             .each_ref()
             .map(|t| t.create_view(&Default::default()));
@@ -1327,7 +1338,7 @@ fn the_stages_cost_at_1080p() {
             ms.sort_by(f64::total_cmp);
             println!(
                 "{} {:?} {name}: median {:.3} ms (p10 {:.3}, p90 {:.3}, {} samples)",
-                if light { "visibility" } else { "irradiance" },
+                signal.name,
                 signal.block,
                 ms[ms.len() / 2],
                 ms[ms.len() / 10],

@@ -2898,7 +2898,10 @@ one signal's); ours is under **Verified**.
   prints are the ones before, but for a visibility traced at every pixel,
   whose reconstruction asks its own record alone whether it is even (a
   penumbra's variance 0.76 for 0.77, 3.66 for 3.69, 18.25 for 18.39).
-  `the_stages_cost_at_1080p` measures visibilities too.
+  The radiance stages (highlights, traced reflections) do the same with
+  their samples, the density of the lobe each was drawn from included, and
+  with the pixels their filter meets: the same numbers to the last digit.
+  `the_stages_cost_at_1080p` measures visibilities and radiances too.
 - **Cost** at 1920x1080 internal, pipelined (two frames in flight), the
   graph's GPU timings, medians of 200 frames after 100, a signal whose noise
   is redrawn every frame (four half-float draws uploaded in turn); the first
