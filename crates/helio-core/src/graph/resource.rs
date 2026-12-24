@@ -478,6 +478,7 @@ impl GraphTexturePool {
             format: desc.format,
             usage: desc.usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = if self.xr_active {
             texture.create_view(&wgpu::TextureViewDescriptor {

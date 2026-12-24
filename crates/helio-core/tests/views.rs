@@ -89,6 +89,7 @@ fn target(device: &wgpu::Device) -> Targets {
             format,
             usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         (texture, view)

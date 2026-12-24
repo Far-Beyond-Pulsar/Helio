@@ -98,6 +98,7 @@ fn passes_join_with_their_content_and_resize_keeps_them() {
                 format: config.surface_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default())
     };

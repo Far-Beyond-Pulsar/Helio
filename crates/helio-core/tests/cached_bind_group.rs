@@ -48,12 +48,12 @@ fn device() -> Option<wgpu::Device> {
     })
 }
 
-fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+fn layout(device: &wgpu::Device, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
         entries: &[wgpu::BindGroupLayoutEntry {
             binding: 0,
-            visibility: wgpu::ShaderStages::COMPUTE,
+            visibility,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
@@ -100,7 +100,7 @@ fn reused_until_a_bound_resource_or_the_layout_changes() {
         eprintln!("no GPU adapter; skipping");
         return;
     };
-    let layout_a = layout(&device);
+    let layout_a = layout(&device, wgpu::ShaderStages::COMPUTE);
     let buffer_a = buffer(&device);
     let mut cache = CachedBindGroup::new();
     assert!(cache.get().is_none());
@@ -126,7 +126,8 @@ fn reused_until_a_bound_resource_or_the_layout_changes() {
     assert!(rebuilt != again, "new buffer: rebuilt");
     assert!(group(&mut cache, &device, &layout_a, &buffer_b) == rebuilt);
 
-    let layout_b = layout(&device);
+    // wgpu gives one layout for equal descriptors, so this one differs.
+    let layout_b = layout(&device, wgpu::ShaderStages::FRAGMENT);
     let relaid = group(&mut cache, &device, &layout_b, &buffer_b);
     assert!(relaid != rebuilt, "new layout: rebuilt");
 

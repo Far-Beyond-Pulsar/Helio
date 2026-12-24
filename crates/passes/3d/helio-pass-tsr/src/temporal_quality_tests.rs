@@ -386,6 +386,7 @@ impl Fixture {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let color_usage = wgpu::TextureUsages::TEXTURE_BINDING
@@ -539,6 +540,7 @@ impl Fixture {
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         self.coverage_view = Some(coverage.create_view(&Default::default()));
         self

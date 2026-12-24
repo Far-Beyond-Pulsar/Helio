@@ -407,6 +407,7 @@ impl Targets {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&Default::default());
             made.borrow_mut().push(texture);
@@ -653,6 +654,7 @@ impl Kernels {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         helio_core::upload::write_texture(
             queue,

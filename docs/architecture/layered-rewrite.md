@@ -46,7 +46,7 @@ TSR, GI, fog, sky (10-14 each). That is the "everything touches everything".
   build from a Helio clone.
 - **Helio arrives as a submodule** (`crates/renderer/helio`, pinned one
   commit behind Helio main today) with every crate path-depended. Both repos
-  now patch wgpu to the same fork branch (`helio/v30.0.1`).
+  now patch wgpu to the same fork branch (`helio/v31.0.1`).
 - **engine_backend depends on 14 pass crates** and downcasts into passes:
   `TsrPass` (history reset), `VolumetricFogPass::set_active`,
   `PostProcessVolumeBlendPass::set_defaults`, `WaterSimPass::sim_texture`,
