@@ -836,6 +836,24 @@ BSDF sample, Russian roulette after a few bounces, accumulated over frames
 while the camera holds still. A technique is judged by its error against the
 reference on fixed poses.
 
+**Media on a stream.** Fog, smoke and clouds are met by the reference's rays
+as surfaces are, each by its own kind's tracer
+(`RegisterRayTracer::medium_tracer`), which answers only streams that ask
+(`Stream::through_media`) and runs after every surface's. It draws one
+distance by its medium's density (delta tracking, `medium_track`) and takes
+the row if that is nearer than what the row holds, with a `SceneMedium` in
+the surface row; an occlusion ray is stopped there. The nearest of
+independent draws is a draw from the media together, so media overlap in any
+number and any order without knowing each other, and no list of them exists:
+`stream::media(env)` only tells a consumer which tracers are media. A path
+scatters at the point by the phase function, is lit there from every side by
+the same samplers, and counts the meeting as one of its depths: what is still
+inside a thick medium after `max_depth` meetings is missing from the image.
+The frame's own passes never cross media this way; they read the media's
+published volumes. Checked in `tests/reference_gpu.rs`: transmittance through
+overlapping boxes in both orders, white media in an even light, and light
+scattered once against its integral.
+
 #### What scales with what
 
 - Rays: 32 bytes a ray, 16 a hit, 32 a surface (80 a nearest ray, written
@@ -877,6 +895,8 @@ lists the snippet):
 | `//!use gbuffer_output` | `gbuffer::OUTPUT_SNIPPET` | adds `gbuffer_output(surface, tag, motion)` and `gbuffer_depth_output(.., depth)` (with `frame_surface`) |
 | `//!use frame_ray_stream` | `rays::stream::SNIPPET` | the rays, hits, packings; `scene_ray_cone(width, spread, mask)` (every space), `scene_cone_in_space(cone, space)`, `scene_ray_space(ray)`, `SCENE_SPACE_ANY`, `scene_space_of_slot`, `scene_ray_sees_space(ray, slot)`; needs nothing else |
 | `//!use frame_ray_surface` | `rays::stream::SURFACE_SNIPPET` | `SceneSurface`, `scene_surface_pack(surface, face)`, `scene_surface_unpack(row)`, `scene_surface_face(row)` (with `frame_ray_stream` and `frame_surface`) |
+| `//!use frame_ray_medium` | `rays::stream::MEDIUM_SNIPPET` | `SceneMedium` (albedo, mean cosine, emission), `scene_medium_pack(m)`, `scene_medium_unpack(row)`, `medium_phase(cosine, g)`, `medium_scatter(dir, g, u)`, `medium_seed(ray, tracer)`, `medium_unit(seed, k)` (with `frame_ray_stream`, `frame_ray_surface` and `frame_hash`) |
+| `//!use frame_ray_medium_track` | `rays::stream::MEDIUM_TRACK_SNIPPET` | `medium_track(ray, from_t, to_t, most, seed)` over the shader's own `medium_extinction(p)` (with `frame_ray_medium`) |
 | `//!use frame_light_samples` | `rays::light_samples::SNIPPET` | the rows, `light_query_point`, `light_query_uniform(q, k)`, `light_query_position_uniforms`, `light_query_space`, `light_query_sees_space`, `light_query_faces`, `light_sample_of`, `light_sample_offer(row, offer, q, sampler)`, `light_sample_found`, `light_sample_dir`, `light_sample_distance`, `light_sample_radiance`, `light_sample_pdf` (with `frame_ray_stream`) |
 
 **Rust**: `SceneRay::new(origin, t_max, dir, cone)`, `SceneRay::cone(width,
