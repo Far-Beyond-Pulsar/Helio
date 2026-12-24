@@ -111,7 +111,6 @@ fn pack(@builtin(global_invocation_id) id: vec3<u32>) {
 struct Kind {
     lights: Vec<Raw>,
     changes: Vec<u32>,
-    set_changed: bool,
     written: bool,
     generation: u64,
 }
@@ -178,7 +177,7 @@ impl RenderPass for TestRecords {
         use wgpu::util::DeviceExt;
         let records = self.records.as_ref().unwrap();
         let changes = self.changes.as_ref().unwrap();
-        let mut words = vec![kind.changes.len() as u32, u32::from(kind.set_changed), 0, 0];
+        let mut words = vec![kind.changes.len() as u32, 0, 0, 0];
         words.extend(&kind.changes);
         ctx.queue
             .write_buffer(changes, 0, bytemuck::cast_slice(&words));
@@ -417,7 +416,6 @@ impl Harness {
         let kind: Shared = Arc::new(Mutex::new(Kind {
             changes: (0..lights.len() as u32).collect(),
             lights,
-            set_changed: true,
             written: true,
             generation: 1,
         }));
@@ -550,14 +548,13 @@ impl Harness {
     }
 
     /// The test kind writes `lights` next frame, with `changes` listed.
-    fn write(&self, lights: Vec<Raw>, changes: Vec<u32>, set_changed: bool) {
+    fn write(&self, lights: Vec<Raw>, changes: Vec<u32>) {
         let mut kind = self.kind.lock().unwrap();
         if lights.len() != kind.lights.len() {
             kind.generation += 1;
         }
         kind.lights = lights;
         kind.changes = changes;
-        kind.set_changed = set_changed;
         kind.written = true;
     }
 }
@@ -879,7 +876,7 @@ fn the_tree_is_built_refitted_and_shifted_as_its_lights_change() {
         set[moved].lo[k] += 40.0;
         set[moved].hi[k] += 40.0;
     }
-    h.write(set.clone(), vec![moved as u32], false);
+    h.write(set.clone(), vec![moved as u32]);
     let refit = h.frame();
     assert_eq!((refit.info.builds, refit.info.refits), (1, 1));
     assert_eq!(refit.leaves, first.leaves);
@@ -906,7 +903,7 @@ fn the_tree_is_built_refitted_and_shifted_as_its_lights_change() {
             }
         }
     }
-    h.write(set.clone(), Vec::new(), false);
+    h.write(set.clone(), Vec::new());
     let shifted = h.frame();
     assert_eq!(
         (
@@ -937,7 +934,7 @@ fn the_tree_is_built_refitted_and_shifted_as_its_lights_change() {
     set[slot].hi = set[slot].lo;
     set[slot].power = 1.0e4;
     set[slot].slot = 0;
-    h.write(set.clone(), vec![slot as u32], true);
+    h.write(set.clone(), vec![slot as u32]);
     let appeared = h.frame();
     assert_eq!(appeared.info.builds, 1);
     assert!(appeared.info.set_changes >= 1);
@@ -968,11 +965,104 @@ fn the_tree_is_built_refitted_and_shifted_as_its_lights_change() {
 
     // More slots: a build that frame.
     set.extend(lights(count + 300).split_off(count as usize));
-    h.write(set.clone(), (count..count + 300).collect(), true);
+    h.write(set.clone(), (count..count + 300).collect());
     let grown = h.frame();
     assert_eq!(grown.info.builds, 3);
     assert_eq!(grown.info.records, count + 300);
     check_sums(&grown, (count + 300) as usize, &points);
+}
+
+/// A light that blinks costs refits, never a build: a light that went out
+/// keeps its place in the tree, a build made while it is out included, and it
+/// is chosen again the frame it is back. One that comes back far from there is
+/// placed anew.
+#[test]
+fn a_light_that_blinks_does_not_rebuild_the_tree() {
+    let Some(gpu) = gpu() else { return };
+    let count = 1_000u32;
+    let mut set = lights(count);
+    let points = points();
+    let mut h = Harness::new(gpu, set.clone(), points.clone(), 1);
+    let near = h.points[0].at;
+    let is_finite = |r: &Raw| r.flags & RECORD_INFINITE == 0;
+    let lamp = set
+        .iter()
+        .position(|r| r.power > 0.0 && is_finite(r))
+        .expect("the set has lights");
+    let sun = set
+        .iter()
+        .position(|r| r.power > 0.0 && !is_finite(r))
+        .expect("the set has directional lights");
+    set[lamp].lo = (near + Vec3::new(2.0, 3.0, 0.0)).to_array();
+    set[lamp].hi = set[lamp].lo;
+    (set[lamp].cos_o, set[lamp].cos_e) = (-1.0, 0.0);
+    set[lamp].range = 20.0;
+    set[lamp].slot = 0;
+    h.write(set.clone(), vec![lamp as u32]);
+    let first = h.frame();
+    let lit = first.probabilities[lamp][0];
+    assert!(lit > 0.0);
+
+    // Out as the lights' join leaves it: the whole row zeroed.
+    let out = |set: &[Raw], slots: &[usize]| {
+        let mut dark = set.to_vec();
+        for &slot in slots {
+            dark[slot].lo = [0.0; 3];
+            dark[slot].hi = [0.0; 3];
+            dark[slot].range = 0.0;
+            dark[slot].power = 0.0;
+            dark[slot].flags &= !RECORD_INFINITE;
+        }
+        dark
+    };
+    let both = [lamp, sun];
+    let listed = || both.iter().map(|&s| s as u32).collect::<Vec<_>>();
+    for _ in 0..6 {
+        h.write(out(&set, &both), listed());
+        let dark = h.frame();
+        assert_eq!(dark.probabilities[lamp][0], 0.0, "no light, no choice");
+        check_sums(&dark, count as usize, &points);
+        h.write(set.clone(), listed());
+        let back = h.frame();
+        assert_eq!(back.probabilities[lamp][0], lit, "chosen as before");
+        assert_eq!((back.info.builds, back.info.set_changes), (1, 0));
+    }
+
+    // A build while they are out (a light appears in a slot never used).
+    h.write(out(&set, &both), listed());
+    h.frame();
+    let slot = set
+        .iter()
+        .position(|r| r.power == 0.0 && is_finite(r))
+        .expect("the set has unused slots");
+    set[slot] = set[lamp];
+    set[slot].local = slot as u32;
+    set[slot].lo[0] += 5.0;
+    set[slot].hi[0] += 5.0;
+    h.write(out(&set, &both), vec![slot as u32]);
+    let mut builds = 1;
+    for _ in 0..8 {
+        builds = h.frame().info.builds;
+    }
+    assert_eq!(
+        builds, 2,
+        "a light in a slot never used is placed by a build"
+    );
+    h.write(set.clone(), listed());
+    let back = h.frame();
+    assert_eq!((back.info.builds, back.info.set_changes), (2, 1));
+    assert!(back.probabilities[lamp][0] > 0.0);
+    check_sums(&back, count as usize, &points);
+
+    // Out, and back a kilometre away: placed anew.
+    h.write(out(&set, &[lamp]), vec![lamp as u32]);
+    h.frame();
+    set[lamp].lo[0] += 1_000.0;
+    set[lamp].hi[0] += 1_000.0;
+    h.write(set.clone(), vec![lamp as u32]);
+    let far = h.frame();
+    assert_eq!(far.info.set_changes, 2);
+    check_sums(&far, count as usize, &points);
 }
 
 /// A heavily skewed light set (one bright light + many faint ones across

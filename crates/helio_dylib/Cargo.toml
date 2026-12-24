@@ -14,7 +14,7 @@ wgpui_dylib = { git = "https://github.com/Far-Beyond-Pulsar/WGPUI" }
 profiling_api = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling" }
 # This library links the UI framework's (for wgpu), so the reflection below it must take wgpu from there too.
 reflection_dylib = { git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Reflection", features = ["gpui"] }
-scenedb_api = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "270fdee7aee256c91a815dda5e77f138d8862060", features = ["gpu"] }
+scenedb_api = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "969fcda84c5ceff51eee6df82b380844076fc593", features = ["gpu"] }
 helio = { path = "../helio" }
 helio-core = { path = "../helio-core" }
 helio-tasks = { path = "../helio-tasks" }

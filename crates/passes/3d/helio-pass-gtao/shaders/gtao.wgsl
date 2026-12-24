@@ -263,6 +263,41 @@ fn search(px: vec2<i32>, source: vec2<i32>) -> Occlusion {
 
 // ── Stage 1: the horizon search, folded into the history ────────────────────
 
+// What the history holds around previous raster position `uv`, for a surface
+// `depth` metres deep there: sums over the bilinear taps within `tolerance` of
+// it, and their weight.
+struct Held {
+    visibility: f32,
+    bent: vec3<f32>,
+    length_: f32,
+    weight: f32,
+}
+
+fn held_at(uv: vec2<f32>, depth: f32, tolerance: f32) -> Held {
+    let at = uv * vec2<f32>(params.half_size) - 0.5;
+    let base = floor(at);
+    let f = at - base;
+    var h = Held(0.0, vec3<f32>(0.0), 0.0, 0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let corner = vec2<i32>(i32(i & 1u), i32(i >> 1u));
+        let q = vec2<i32>(base) + corner;
+        if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.half_size)) {
+            continue;
+        }
+        let hv = textureLoad(hist_in, q, 0);
+        if hv.w <= 0.0 || abs(hv.w - depth) > tolerance {
+            continue;
+        }
+        let shares = select(1.0 - f, f, corner == vec2<i32>(1));
+        let w = shares.x * shares.y;
+        h.weight += w;
+        h.visibility += hv.x * w;
+        h.bent += indirect_occlusion_oct_decode(hv.yz) * w;
+        h.length_ += textureLoad(length_in, q, 0).x * w;
+    }
+    return h;
+}
+
 @compute @workgroup_size(8, 8)
 fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.half_size) {
@@ -285,40 +320,22 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
         let uv = (vec2<f32>(source) + 0.5) / vec2<f32>(params.size);
         let r = history_reproject(reprojection, uv, depth);
         if r.z > 0.0 && r.w > 0.0 {
-            let at = r.xy * vec2<f32>(params.half_size) - 0.5;
-            let base = floor(at);
-            let f = at - base;
-            let bilinear = vec4<f32>(
-                (1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y),
-                (1.0 - f.x) * f.y, f.x * f.y);
             // Half a pixel of the internal grid is a quarter of a texel's
             // width in depth: a texel is two pixels wide.
             let tolerance = r.w * (SAME_SURFACE_DEPTH + SAME_SURFACE_SLOPE * params.pixel_scale * 2.0);
-            var held = 0.0;
-            var hist_vis = 0.0;
-            var hist_bent = vec3<f32>(0.0);
-            var hist_len = 0.0;
-            for (var i = 0u; i < 4u; i++) {
-                let q = vec2<i32>(base) + vec2<i32>(i32(i & 1u), i32(i >> 1u));
-                if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.half_size)) {
-                    continue;
-                }
-                let hv = textureLoad(hist_in, q, 0);
-                if hv.w <= 0.0 || abs(hv.w - r.w) > tolerance {
-                    continue;
-                }
-                let w = bilinear[i];
-                held += w;
-                hist_vis += hv.x * w;
-                hist_bent += indirect_occlusion_oct_decode(hv.yz) * w;
-                hist_len += textureLoad(length_in, q, 0).x * w;
+            // Without the jitter's step (`history_unjittered`); with it where
+            // the texels there held another surface.
+            var h = held_at(history_unjittered(reprojection, r.xy), r.w, tolerance);
+            if h.weight < 0.5 {
+                let seen = held_at(r.xy, r.w, tolerance);
+                if seen.weight > h.weight { h = seen; }
             }
-            if held > 1e-3 {
-                hist_vis /= held;
-                hist_len /= held;
+            if h.weight > 1e-3 {
+                let hist_vis = h.visibility / h.weight;
+                let hist_len = h.length_ / h.weight;
                 let blend = 1.0 / (hist_len + 1.0);
                 visibility = mix(hist_vis, visibility, blend);
-                bent = normalize(mix(normalize(hist_bent), frame_bent, blend));
+                bent = normalize(mix(normalize(h.bent), frame_bent, blend));
                 length_ = min(hist_len + 1.0, params.max_history);
             }
         }

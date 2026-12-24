@@ -225,8 +225,6 @@ struct Content {
     /// blocks in front of it, and stochastic per-frame-sampled lighting
     /// (with a bar: an emissive block in front of the leaf blocks).
     foliage: bool,
-    /// Mark the foliage's stochastic lighting in the pass's stochastic mask.
-    masked: bool,
     /// The bar writes motion vectors (`helio_frame_api::gbuffer::VELOCITY`) for its own motion.
     motion_vectors: bool,
 }
@@ -238,16 +236,11 @@ impl Content {
         bar_width: 0.0,
         pan: 0.0,
         foliage: false,
-        masked: false,
         motion_vectors: false,
     };
     const FOLIAGE: Self = Self {
         foliage: true,
         ..Self::DETAIL
-    };
-    const FOLIAGE_MASKED: Self = Self {
-        masked: true,
-        ..Self::FOLIAGE
     };
 }
 
@@ -330,8 +323,6 @@ struct Fixture {
     output: [u32; 2],
     color: wgpu::Texture,
     color_view: wgpu::TextureView,
-    /// The stochastic mask the fixture publishes (`STOCHASTIC_MASK`).
-    mask_view: wgpu::TextureView,
     /// The transparency coverage it publishes when TSR keeps coverage
     /// (`helio_frame_api::color::REACTIVE_MASK`; [`Fixture::with_transparency_coverage`]).
     coverage_view: Option<wgpu::TextureView>,
@@ -402,7 +393,6 @@ impl Fixture {
             | wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::COPY_SRC;
         let color = texture(internal, wgpu::TextureFormat::Rgba16Float, color_usage);
-        let mask = texture(internal, wgpu::TextureFormat::R8Unorm, color_usage);
         let motion = texture(internal, wgpu::TextureFormat::Rgba16Float, color_usage);
         let reference_motion = texture(output, wgpu::TextureFormat::Rgba16Float, color_usage);
         let reference = texture(output, wgpu::TextureFormat::Rgba16Float, color_usage);
@@ -497,7 +487,6 @@ impl Fixture {
                 quality,
             )
             .with_intermediate_output()
-            .with_stochastic_mask()
             .with_motion_vectors(),
         ));
         graph.lock(internal[0], internal[1]);
@@ -516,7 +505,6 @@ impl Fixture {
             internal,
             output,
             color_view: color.create_view(&Default::default()),
-            mask_view: mask.create_view(&Default::default()),
             coverage_view: None,
             motion_view: motion.create_view(&Default::default()),
             reference_motion_view: reference_motion.create_view(&Default::default()),
@@ -714,40 +702,9 @@ impl Fixture {
         );
 
         let mut registry = helio_core::ResourceRegistry::empty();
-        // The whole of the foliage's lighting is sampled stochastically.
-        let marked = if content.foliage && content.masked {
-            1.0
-        } else {
-            0.0
-        };
-        let mut encoder = self.device().create_command_encoder(&Default::default());
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("TSR fixture stochastic mask"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.mask_view,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: marked,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        self.queue().submit([encoder.finish()]);
         registry.write(
             helio_core::ResourceKey::new(helio_frame_api::color::SCENE_COLOR),
             &self.color_view,
-            "Fixture",
-        );
-        registry.write(
-            helio_core::ResourceKey::new(STOCHASTIC_MASK),
-            &self.mask_view,
             "Fixture",
         );
         registry.write(
@@ -980,6 +937,36 @@ fn light_switch_frames(
     Some((settled, stale))
 }
 
+/// How many frames late a still view shows light that changes by the factor
+/// `step` every frame, once it has settled into the change: the median over
+/// the pixels of the time at which the light was what is shown.
+fn drifting_light_lag(quality: TsrQuality, content: Content, step: f32) -> Option<f32> {
+    const FRAMES: i32 = 48;
+    let mut fixture = Fixture::new(quality, [128, 128])?;
+    for _ in 0..64 {
+        fixture.frame(content);
+    }
+    let mut output = Vec::new();
+    let mut lit = content;
+    for frame in 1..=FRAMES {
+        lit.brightness = content.brightness * step.powi(frame);
+        output = fixture.frame(lit);
+    }
+    let mut settled = Fixture::new(quality, [128, 128])?;
+    let mut truth = Vec::new();
+    for _ in 0..64 {
+        truth = settled.frame(lit);
+    }
+    let mut late: Vec<f32> = output
+        .iter()
+        .zip(&truth)
+        .filter(|(o, t)| **o > 1e-4 && **t > 1e-4)
+        .map(|(o, t)| (t / o).ln() / step.ln())
+        .collect();
+    late.sort_by(f32::total_cmp);
+    Some(late[late.len() / 2])
+}
+
 /// A bar `width` output pixels wide sweeping right at `speed` output pixels
 /// per frame, moved either
 /// by itself (no motion vectors: only the history rectification can drop the
@@ -1126,6 +1113,10 @@ fn emissive_trail_pixels(
 //   light    detail x0.2 / x5    never (7.5 %    4-5 / 1         2-3 / 2
 //   (frames, N and Q)            stale at 64)
 //            foliage x0.2 / x5   -               7 / never       3 / 3
+//   drift    detail x1.03 / /1.03     -          16 / 2          0.3 / 2
+//   (late,   foliage x1.03 / /1.03    -          32 / 35         14 / 12
+//   frames; software Vulkan device; the middle column: the detector that
+//   took a constant distance for noise)
 //   trails   6 px bar, object    96 px           0 px            0 px
 //   camera   6 px bar, error N/Q -               0.0026/0.0034   0.0031/0.0039
 //
@@ -1158,8 +1149,7 @@ fn still_jittered_wires_do_not_flicker() {
 /// per-frame samples, with depth edges and ground at a grazing angle: what
 /// the first rebuild of this resolve shimmered on in voxel_craft (26-55 % of
 /// pixels changing by over 2 % a frame here). It must stay as still as the
-/// still-pixel resolve was, without its blur; the stochastic mask may only
-/// help.
+/// still-pixel resolve was, without its blur.
 #[test]
 fn still_foliage_does_not_shimmer() {
     for quality in [
@@ -1167,58 +1157,80 @@ fn still_foliage_does_not_shimmer() {
         TsrQuality::Quality,
         TsrQuality::Balanced,
     ] {
-        let Some(plain) = still_metrics(quality, Content::FOLIAGE) else {
+        let Some(m) = still_metrics(quality, Content::FOLIAGE) else {
             return;
         };
-        let Some(masked) = still_metrics(quality, Content::FOLIAGE_MASKED) else {
-            return;
-        };
-        for (m, mask) in [(&plain, "unmasked"), (&masked, "masked")] {
-            eprintln!("TSR {quality:?} {mask}: foliage flicker {:.5} (input {:.5}) mean |dL|/frame, display {:.5}, \
-                {:.2} % changing >2 %, error vs truth {:.5}",
-                m.flicker, m.input_flicker, m.display_flicker, m.changing * 100.0, m.error);
-            assert!(
-                m.changing < 0.005,
-                "{quality:?} {mask}: {:.2} % of foliage pixels change by over 2 % a frame",
-                m.changing * 100.0
-            );
-            assert!(
-                m.display_flicker < 0.002,
-                "{quality:?} {mask}: foliage shimmers: {:.5} mean |dT| per frame",
-                m.display_flicker
-            );
-            assert!(
-                m.error < 0.19,
-                "{quality:?} {mask}: foliage strays from ground truth (blur?): {:.5}",
-                m.error
-            );
-        }
+        eprintln!(
+            "TSR {quality:?}: foliage flicker {:.5} (input {:.5}) mean |dL|/frame, display {:.5}, \
+            {:.2} % changing >2 %, error vs truth {:.5}",
+            m.flicker,
+            m.input_flicker,
+            m.display_flicker,
+            m.changing * 100.0,
+            m.error
+        );
         assert!(
-            masked.changing <= plain.changing + 0.0005
-                && masked.display_flicker <= plain.display_flicker * 1.05,
-            "{quality:?}: the stochastic mask made foliage less stable"
+            m.changing < 0.005,
+            "{quality:?}: {:.2} % of foliage pixels change by over 2 % a frame",
+            m.changing * 100.0
+        );
+        assert!(
+            m.display_flicker < 0.002,
+            "{quality:?}: foliage shimmers: {:.5} mean |dT| per frame",
+            m.display_flicker
+        );
+        assert!(
+            m.error < 0.19,
+            "{quality:?}: foliage strays from ground truth (blur?): {:.5}",
+            m.error
         );
     }
 }
 
 #[test]
 fn light_switch_without_motion_does_not_ghost() {
-    for content in [Content::DETAIL, Content::FOLIAGE, Content::FOLIAGE_MASKED] {
+    for content in [Content::DETAIL, Content::FOLIAGE] {
         for quality in [TsrQuality::Native, TsrQuality::Quality] {
             for factor in [0.2, 5.0] {
                 let Some((frames, stale)) = light_switch_frames(quality, content, factor) else {
                     return;
                 };
-                let name = match (content.foliage, content.masked) {
-                    (false, _) => "detail",
-                    (true, false) => "foliage",
-                    (true, true) => "masked foliage",
-                };
+                let name = if content.foliage { "foliage" } else { "detail" };
                 eprintln!("TSR {quality:?} {name}: light x{factor} settles in {frames:?} frames ({:.1} % stale after 64)",
                     stale * 100.0);
                 assert!(frames.is_some_and(|f| f <= 8),
                     "{quality:?} {name}: light x{factor} left stale history for {frames:?} frames ({:.1} % at 64)",
                     stale * 100.0);
+            }
+        }
+    }
+}
+
+/// Light that grows or fades a little every frame over surfaces whose
+/// samples are noisy: each step is far under the noise, so only the mean of
+/// many frames tells. A lamp driving past a still view does this; history
+/// was kept as if the distance it fell behind were noise, and the lamp's
+/// light stayed on the walls it had left.
+#[test]
+fn light_that_drifts_is_followed() {
+    for content in [Content::DETAIL, Content::FOLIAGE] {
+        for quality in [TsrQuality::Native, TsrQuality::Quality] {
+            for step in [1.03f32, 1.0 / 1.03] {
+                let Some(behind) = drifting_light_lag(quality, content, step) else {
+                    return;
+                };
+                let name = if content.foliage { "foliage" } else { "detail" };
+                eprintln!(
+                    "TSR {quality:?} {name}: light x{step:.3} a frame is {behind:.1} frames behind"
+                );
+                // The noisier the samples, the more frames it takes to tell a
+                // drift from them; kept as noise, it was 16 frames late on
+                // the detail and 29 to 35 on the foliage.
+                let most = if content.foliage { 16.0 } else { 4.0 };
+                assert!(
+                    behind <= most,
+                    "{quality:?} {name}: light x{step:.3} a frame is shown {behind:.1} frames late"
+                );
             }
         }
     }

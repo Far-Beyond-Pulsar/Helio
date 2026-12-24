@@ -4,7 +4,7 @@
 //! rendering.md`, section 5).
 //!
 //! A **producer** describes its [`Signal`] (its kind, the block of pixels
-//! one traced sample stands for, whether it writes a confidence), writes its
+//! one traced sample stands for, what it says of light that changes), writes its
 //! inputs each frame under the signal's resource names, and calls
 //! [`filter`] right after the passes that write them. A **denoiser** (a
 //! feature: `helio-pass-denoise`, a vendor's reconstruction later) registers
@@ -24,7 +24,7 @@
 //! | input | format | x | y | z | w |
 //! |---|---|---|---|---|---|
 //! | 0 | `Rgba16Float` | luminance `Y(c)` | chroma `Co(c)` | chroma `Cg(c)` | hit distance (m; past `f16::MAX` or infinite: none) |
-//! | 1 | `Rgba16Float` | `Y(c) w.x` | `Y(c) w.y` | `Y(c) w.z` | confidence in [0, 1] ([`Signal::confidence`]) |
+//! | 1 | `Rgba16Float` | `Y(c) w.x` | `Y(c) w.y` | `Y(c) w.z` | confidence in [0, 1] ([`Signal::confidence`]), or the light's change ([`Signal::change`]) |
 //!
 //! (YCoCg: `Y = (r + 2g + b) / 4`, `Co = (r - b) / 2`, `Cg = (-r + 2g - b)
 //! / 4`.) The denoiser turns a sample into the linear irradiance
@@ -97,30 +97,29 @@
 //! What a later kind adds: a [`SignalKind`] variant with its two tables and
 //! its snippet; [`Signal`], [`filter`] and the registration stay.
 //!
-//! **Visibility** ([`SignalKind::Visibility`]): scalar visibility over a
-//! light cone of half-angle `alpha` (an infinite light's disc), written as
-//! running `(S, U, d, confidence)` where `S` is the sum of visible disc
-//! samples and `U` is the sum of unweighted disc samples (so `S / U` is the
-//! occlusion ratio independent of light brightness), `d` is the blocker
-//! distance (`>= VISIBILITY_MISS` when unoccluded), and `w` is optional
-//! confidence:
+//! **Visibility** ([`SignalKind::Visibility`]): the share of a light that
+//! arrives over its cone of half-angle `alpha` (an infinite light's disc), per
+//! channel: what stands in the way may let some colours through (stained
+//! glass, a leaf). One sample a traced pixel:
 //!
-//! | input | format | x | y | z | w |
-//! |---|---|---|---|---|---|
-//! | 0 | `Rgba16Float` | `S` (visible) | `U` (unweighted; `<= 0`: backface-culled / invalid, excluded from filtering) | blocker distance (m; `VISIBILITY_MISS`: none) | confidence in [0, 1] |
-//! | 1 | `Rgba16Float` | optional `1x1` `2 * tan(alpha)` | override active (> 0) | 0 | 0 |
+//! | input | format | x, y, z | w |
+//! |---|---|---|---|
+//! | 0 | `Rgba16Float` | the share that arrives, per channel | blocker distance (m; `VISIBILITY_MISS`: none; `< 0`: the pixel says nothing, excluded from filtering) |
+//! | 1 | `Rgba16Float` | optional `1x1`: x `2 * tan(alpha)`, y override active (> 0) | 0 |
 //!
-//! The denoiser runs a single-texture pipeline (`A`, `M`, `N`) with spatial
-//! penumbra radius `max(2 * d * tan(alpha), RADIUS_MIN_PIXELS * footprint)`
-//! and no `a + b . n` normal reconstruction. Its single output, at the
-//! internal resolution:
+//! The denoiser runs a single-texture pipeline (`A`, `M`, `N`) that spreads a
+//! short history no farther than the penumbra it is of,
+//! `max(2 * d * tan(alpha), RADIUS_MIN_PIXELS * footprint)` (a settled one
+//! already has its samples' penumbra), `d` a mean over the samples that met a
+//! blocker, the channels by the same weights, and no `a + b . n` normal
+//! reconstruction. It takes no [`Signal::confidence`]. Its single output, at
+//! the internal resolution:
 //!
-//! | output | format | x | y | z | w |
-//! |---|---|---|---|---|---|
-//! | 0 | `Rgba16Float` | `S` | `U` | 1 / blocker distance (harmonic mean) | samples' worth `N` (< 0: none) |
+//! | output | format | x, y, z | w |
+//! |---|---|---|---|
+//! | 0 | `Rgba16Float` | the share that arrives, per channel | 1 / blocker distance (harmonic mean over the samples that met one, 0 where none did; `< 0`: no sample) |
 //!
-//! Read with [`VISIBILITY_SNIPPET`]'s `denoise_visibility_ratio(out0)` (`S / U`
-//! in `[0, 1]`, falling back to `1.0` when `U <= 0`).
+//! Read either with [`VISIBILITY_SNIPPET`]'s `denoise_visibility`.
 
 use std::sync::Arc;
 
@@ -161,8 +160,8 @@ pub const VISIBILITY_FAR: f32 = 256.0;
 /// Marker opting a shader into [`VISIBILITY_SNIPPET`].
 pub const VISIBILITY_MARKER: &str = "//!use frame_denoise_visibility";
 /// The visibility signal's encodings (`shaders/denoise_visibility.wgsl`):
-/// `denoise_visibility_ratio` (`S / U` in `[0, 1]`, `1.0` when `U <= 0`),
-/// `denoise_visibility_samples`, `denoise_visibility_input`.
+/// `denoise_visibility` (the share that arrives, 1 where a pixel holds none)
+/// and `DENOISE_VISIBILITY_NONE`, what such a pixel writes.
 pub const VISIBILITY_SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(VISIBILITY_MARKER, "shaders/denoise_visibility.wgsl");
 
@@ -174,8 +173,8 @@ pub enum SignalKind {
     Irradiance,
     /// The radiance along a sampled direction or lobe estimate (module docs).
     Radiance(RadianceSample),
-    /// Scalar visibility `(S, U, blocker_distance, confidence)` over a cone of
-    /// half-angle `alpha` (module docs).
+    /// The share of a light that arrives, per channel, and its blocker's
+    /// distance, over a cone of half-angle `alpha` (module docs).
     Visibility {
         /// Cone half-angle `alpha` in radians stored via `f32::to_bits`.
         angular_radius_bits: u32,
@@ -286,9 +285,19 @@ pub struct Signal {
     /// The producer writes a confidence (input 1's w) that the signal's
     /// history still describes the light: 1 where nothing it knows of
     /// changed, toward 0 where a revalidated sample or a cache entry it
-    /// read changed. Without one the denoiser keeps history by geometry
-    /// alone.
+    /// read changed. One less it is the share of the light that changed
+    /// this frame, which says how much history is worth keeping
+    /// (`denoise_history_kept`). Without one the denoiser keeps history by
+    /// geometry alone.
     pub confidence: bool,
+    /// An irradiance signal's producer writes, in the confidence's place, by
+    /// how much the luminance `Y(c)` arriving at the pixel changed since the
+    /// last frame (signed, an average over the lights around it). The
+    /// denoiser moves its history by that, so what it keeps is this frame's
+    /// light, and keeps the length `denoise_history_kept` gives the change's
+    /// share: what the producer's average misses is of its own size. Exactly 0
+    /// where no light changed: a still scene keeps its whole history.
+    pub change: bool,
     /// An irradiance signal's next history is the filter's result, not the
     /// pixel's own samples: the filter's work accumulates over frames, so
     /// fewer samples settle, and so does its reach. For light without edges
@@ -312,6 +321,7 @@ impl Signal {
             kind: SignalKind::Irradiance,
             block,
             confidence: false,
+            change: false,
             filtered_history: false,
             inputs: [resource("signal0"), resource("signal1")],
             outputs: [resource("denoised0"), resource("denoised1")],
@@ -364,7 +374,20 @@ impl Signal {
 
     /// The signal with a producer's confidence ([`Self::confidence`]).
     pub fn with_confidence(mut self) -> Self {
+        assert!(!self.change, "{}: writes its light's change", self.name);
         self.confidence = true;
+        self
+    }
+
+    /// The irradiance signal with its producer's word on how much its light
+    /// changed ([`Self::change`]).
+    pub fn with_change(mut self) -> Self {
+        assert!(
+            self.kind == SignalKind::Irradiance && !self.confidence,
+            "{}: input 1's w is an irradiance's change or a confidence, not both",
+            self.name
+        );
+        self.change = true;
         self
     }
 
@@ -572,6 +595,7 @@ mod tests {
         );
         assert_eq!(s.traced_size([1920, 1081]), [480, 271]);
         assert!(!s.confidence && s.with_confidence().confidence);
+        assert!(!s.change && s.with_change().change);
         assert!(!s.filtered_history && s.with_filtered_history().filtered_history);
         assert_eq!(TraceBlock::of_pixels(4), Some(TraceBlock::Four));
         assert_eq!(TraceBlock::of_pixels(3), None);

@@ -469,24 +469,25 @@ pub const ENVIRONMENT_PROBES: &str = "environment_probes";
 pub const ENVIRONMENT_CUBES: &str = "environment_cubes";
 pub const ENVIRONMENT_CUBES_SAMPLER: &str = "environment_cubes_sampler";
 
-/// The sun's visibility at each pixel (full resolution, `Rgba16Float`: `x`
-/// the visibility, `yzw` the sun direction it holds for): occluders' and
-/// media's together. Absent: the occluders' [`DIRECTIONAL_VISIBILITY`],
+/// The sun's visibility at each pixel (full resolution, `Rgba16Float`: `rgb`
+/// the share of its light that arrives, `a` 1 where the frame has a sun, 0:
+/// no term): occluders' and media's together. The sun is the light the sky
+/// frame names ([`sky`]). Absent: the occluders' [`DIRECTIONAL_VISIBILITY`],
 /// else the sun is unoccluded.
 pub const SUN_VISIBILITY: &str = "sun_visibility";
 /// The occluders' part of the budgeted infinite lights' visibility
 /// (`texture_2d_array<f32>`, `Rgba16Float`, internal/full resolution): layer
-/// `i` holds `x` = filtered visibility ratio (`S / U` in `[0, 1]`),
-/// `yzw` = unit direction toward light `i`. Layers are ordered by
-/// irradiance bound descending (layer `0` is the brightest), and paired
-/// with [`DIRECTIONAL_VISIBILITY_LIGHTS`].
+/// `i` holds `rgb` = the share of the light that arrives, per channel (what
+/// stands in the way may be coloured glass), `a` = 1 (0: no term, the light
+/// counts as unoccluded). Layers are ordered by irradiance bound descending
+/// (layer `0` is the brightest), and which light each is for is
+/// [`DIRECTIONAL_VISIBILITY_LIGHTS`]'s to say.
 pub const DIRECTIONAL_VISIBILITY: &str = "directional_visibility";
 /// Light IDs parallel to [`DIRECTIONAL_VISIBILITY`]'s layers: a storage
 /// buffer `[count, 0, 0, 0, id_0, id_1, ...]` (`u32` words; header word `0`
 /// is the active layer count, followed by 3 padding words, then one
 /// `LightSample::light` ID per active layer). Consumers match their light's
-/// ID (`id != 0 && light_id_local(id) == row`) instead of direction
-/// dot-products.
+/// ID (`id != 0 && light_id_local(id) == row`).
 pub const DIRECTIONAL_VISIBILITY_LIGHTS: &str = "directional_visibility_lights";
 /// Maximum number of layers in [`DIRECTIONAL_VISIBILITY`] and IDs in
 /// [`DIRECTIONAL_VISIBILITY_LIGHTS`].

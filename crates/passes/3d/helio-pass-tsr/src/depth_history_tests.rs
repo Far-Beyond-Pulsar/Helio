@@ -133,7 +133,6 @@ fn run_depth_history_fixture(translated_origin: bool) {
                 &current_view,
                 &depth_view,
                 &coverage_view,
-                &pass.reactivity_fallback_view,
                 &pass.motion_fallback_view,
                 &pass.nearest,
                 &pass.linear_sampler,

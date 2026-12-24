@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use scenedb_inspector_agent::ring::RingView;
-use shared_memory::ShmemConf;
+use scenedb_inspector_agent::shm::SharedMemory;
 
 fn main() {
     env_logger::try_init().ok();
@@ -25,7 +25,7 @@ fn main() {
     // and calls maybe_start/start, so poll for it rather than failing on
     // the first attempt.
     let shmem = loop {
-        match ShmemConf::new().os_id(&name).open() {
+        match SharedMemory::open(&name) {
             Ok(s) => break s,
             Err(e) => {
                 log::info!("waiting for shared memory '{name}' ({e}) ...");

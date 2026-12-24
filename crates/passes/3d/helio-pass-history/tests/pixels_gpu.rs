@@ -1,5 +1,7 @@
-//! "Where a pixel was" against positions computed in f64 on the CPU: a still
-//! camera (its jitter moving), a moving camera, an object that moves by
+//! "Where a pixel's history is" against positions computed in f64 on the CPU
+//! (the surface's previous position less the jitter's step between the
+//! frames; with it where only the texels around that held the surface): a
+//! still camera (its jitter moving), a moving camera, an object that moves by
 //! itself, and a frame-origin change. Skipped without a GPU.
 //!
 //! The bound: a previous position is stored as an offset in a half float,
@@ -84,14 +86,24 @@ fn check(
                 && previous.y < f64::from(SIZE[1]) - 1.0;
             if inside {
                 worst = worst.max(got.distance(previous));
+                // The taps the position leans on: one it weighs by its
+                // rounding alone may say either.
+                let f = got - 0.5 - (got - 0.5).floor();
+                let leans = (0..4u32)
+                    .filter(|i| {
+                        let corner = DVec2::new(f64::from(i & 1), f64::from(i >> 1));
+                        let w = DVec2::ONE - (corner - f).abs();
+                        w.x * w.y > 1e-3
+                    })
+                    .fold(0, |bits, i| bits | 1 << i);
                 let want = match all_taps {
-                    Some(true) => Some(0xf),
+                    Some(true) => Some(leans),
                     Some(false) => Some(0),
                     None => None,
                 };
                 if let Some(want) = want {
                     assert_eq!(
-                        t[2] as u32,
+                        t[2] as u32 & leans,
                         want,
                         "pixel {x},{y} (quad {}, previous {previous}, gpu {got}): taps {}; {}",
                         hit.quad,
@@ -134,6 +146,54 @@ fn interior(previous: &View, p: DVec2, hit: &support::Hit, scene: &Scene) -> Opt
     Some(true)
 }
 
+/// The previous frame's jitter minus this frame's, on the raster (pixels, y
+/// down).
+fn jitter_step(previous: &View, now: &View) -> DVec2 {
+    (previous.jitter - now.jitter) * DVec2::new(1.0, -1.0)
+}
+
+/// Where a pixel whose surface was at `seen` reads its history: without the
+/// jitter's `step`. A pixel the GPU read at `seen` itself has a tap there that
+/// held the surface and none at its own place that did as much.
+fn history_place(
+    seen: DVec2,
+    step: DVec2,
+    got: DVec2,
+    hit: &support::Hit,
+    previous: &View,
+    scene: &Scene,
+) -> DVec2 {
+    let own = seen - step;
+    if got.distance(seen) > BOUND || got.distance(own) < BOUND {
+        return own;
+    }
+    let share = |at: DVec2| -> f64 {
+        let base = (at - 0.5).floor();
+        let f = at - 0.5 - base;
+        (0..4u32)
+            .filter_map(|i| {
+                let corner = DVec2::new(f64::from(i & 1), f64::from(i >> 1));
+                let t = base + corner;
+                let size = DVec2::new(f64::from(SIZE[0]), f64::from(SIZE[1]));
+                if t.min_element() < 0.0 || t.cmpge(size).any() {
+                    return None;
+                }
+                let dir = support::ray(previous, SIZE, [t.x as u32, t.y as u32]);
+                (scene.cast(previous.eye, dir)?.quad == hit.quad).then(|| {
+                    let w = DVec2::ONE - (corner - f).abs();
+                    w.x * w.y
+                })
+            })
+            .sum()
+    };
+    let (at_own, at_seen) = (share(own), share(seen));
+    assert!(
+        at_seen > at_own,
+        "read at {seen} (share {at_seen}) and not at its own {own} ({at_own})"
+    );
+    seen
+}
+
 /// What the previous frame held around `got` and at the pixel's
 /// neighbours: each tap's quad and view depth along the previous camera,
 /// the pixel's own previous depth and its neighbours' quads (a failure's
@@ -169,8 +229,9 @@ fn explain(f: &Fixture, previous: &View, scene: &Scene, px: [u32; 2], got: DVec2
     out
 }
 
+/// A still camera's pixel reads itself, whatever its jitter did.
 #[test]
-fn a_still_camera_finds_each_pixel_where_its_jitter_left_it() {
+fn a_still_camera_s_pixels_read_themselves() {
     let Some(gpu) = support::gpu() else { return };
     let mut f = fixture(gpu);
     let scene = scene();
@@ -184,8 +245,18 @@ fn a_still_camera_finds_each_pixel_where_its_jitter_left_it() {
     f.run(&[]);
     let worst = check(
         &f,
-        |_, hit, got| {
-            let (p, _) = support::project(&previous, SIZE, hit.point);
+        |px, hit, got| {
+            let (seen, _) = support::project(&previous, SIZE, hit.point);
+            let p = history_place(
+                seen,
+                jitter_step(&previous, &now),
+                got,
+                hit,
+                &previous,
+                &scene,
+            );
+            let own = DVec2::new(f64::from(px[0]), f64::from(px[1])) + 0.5;
+            assert!(p == seen || p.distance(own) < 1e-6, "{px:?}: {p}");
             (p, interior(&previous, got, hit, &scene), false)
         },
         |px, got| explain(&f, &previous, &scene, px, got),
@@ -209,7 +280,15 @@ fn a_moving_camera_finds_each_pixel_by_its_depth() {
     let worst = check(
         &f,
         |_, hit, got| {
-            let (p, _) = support::project(&before, SIZE, hit.point);
+            let (seen, _) = support::project(&before, SIZE, hit.point);
+            let p = history_place(
+                seen,
+                jitter_step(&before, &after),
+                got,
+                hit,
+                &before,
+                &scene,
+            );
             (p, interior(&before, got, hit, &scene), false)
         },
         |px, got| explain(&f, &before, &scene, px, got),
@@ -307,16 +386,21 @@ fn a_frame_origin_change_moves_no_pixel() {
     f.draw(&scene, &camera(eye, jitters[0]), origin);
     f.run(&[]);
     let previous = camera(eye, jitters[0]);
-    f.draw(
-        &scene,
-        &camera(eye, jitters[1]),
-        origin + DVec3::new(1024.0, 0.0, -2048.0),
-    );
+    let now = camera(eye, jitters[1]);
+    f.draw(&scene, &now, origin + DVec3::new(1024.0, 0.0, -2048.0));
     f.run(&[]);
     let worst = check(
         &f,
         |_, hit, got| {
-            let (p, _) = support::project(&previous, SIZE, hit.point);
+            let (seen, _) = support::project(&previous, SIZE, hit.point);
+            let p = history_place(
+                seen,
+                jitter_step(&previous, &now),
+                got,
+                hit,
+                &previous,
+                &scene,
+            );
             (p, interior(&previous, got, hit, &scene), false)
         },
         |px, got| explain(&f, &previous, &scene, px, got),
@@ -339,5 +423,76 @@ fn a_first_frame_has_no_history() {
     for t in pixels(&f) {
         assert_eq!(t[2], 0.0);
         assert_eq!(t[3] as u32 & pixel_flags::HAS_PREVIOUS, 0);
+    }
+}
+
+/// The roughness a filter of reflected light keeps apart by is the sharpest
+/// lobe's: a clear coat's where one lies over the base (here over the left
+/// half of the image), the base's elsewhere and where no surface extension is
+/// drawn. A sheen's spread, in the same fields, is no sharp lobe.
+#[test]
+fn a_clear_coat_s_roughness_guides_the_filters() {
+    let Some(gpu) = support::gpu() else { return };
+    let target = |texel: &dyn Fn(u32) -> [f32; 4]| {
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("surface extension"),
+            size: wgpu::Extent3d {
+                width: SIZE[0],
+                height: SIZE[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let texels: Vec<[f32; 4]> = (0..SIZE[0] * SIZE[1]).map(|i| texel(i % SIZE[0])).collect();
+        gpu.queue.write_texture(
+            texture.as_image_copy(),
+            bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(SIZE[0] * 16),
+                rows_per_image: None,
+            },
+            texture.size(),
+        );
+        texture.create_view(&Default::default())
+    };
+    // `SURFACE_FLAG_CLEARCOAT` and `SURFACE_FLAG_SHEEN`; strength 1, roughness
+    // 0.125 (the fixture's base is 0.5).
+    let sss = target(&|_| [1.0, 0.0, 0.0, 0.125]);
+    let extra = target(&|x| [0.0, 0.0, 0.0, if x < SIZE[0] / 2 { 32.0 } else { 16.0 }]);
+    for coated in [false, true] {
+        let mut f = fixture(gpu);
+        f.draw(
+            &scene(),
+            &camera(DVec3::new(0.3, 3.0, 2.0), DVec2::ZERO),
+            DVec3::ZERO,
+        );
+        if coated {
+            f.run(&[
+                (helio_frame_api::gbuffer::SSS, &sss),
+                (helio_frame_api::gbuffer::EXTRA, &extra),
+            ]);
+        } else {
+            f.run(&[]);
+        }
+        let pass = f
+            .graph
+            .find_pass::<helio_pass_history::HistoryPixelsPass>()
+            .expect("the graph holds the pixels pass");
+        let guides = support::read(gpu, &pass.normal_texture().expect("a frame ran"));
+        for (i, (texel, guide)) in f.texels.iter().zip(&guides).enumerate() {
+            if texel.hit.is_none() {
+                continue;
+            }
+            let left = (i as u32 % SIZE[0]) < SIZE[0] / 2;
+            let expected = if coated && left { 0.125 } else { 0.5 };
+            assert_eq!(guide[3], expected, "texel {i}, coated {coated}");
+        }
     }
 }

@@ -2,7 +2,7 @@
 name = "helio-pass-light-tree"
 version = "0.1.0"
 edition = "2021"
-description = "Helio pass: the frame's light tree over every light kind's records (built on a set change, refitted where lights moved, shifted on an origin move) and its choice of one light a point"
+description = "Helio pass: the frame's light tree over every light kind's records (built when a light has no place in it, refitted where lights moved or blink, shifted on an origin move) and its choice of one light a point"
 license = "MIT OR Apache-2.0"
 
 [dependencies]

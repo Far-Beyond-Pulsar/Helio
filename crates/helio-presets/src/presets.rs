@@ -202,8 +202,6 @@ impl Preset {
         nodes.phase(Phase::Overlay);
         nodes.slot(Slot::Media);
         nodes.phase(Phase::Transparent);
-        // Features that rotate samples over pixels ask TSR for its
-        // stochastic mask themselves (`helio_pass_tsr::StochasticSamples`).
         match aa {
             Antialiasing::Fxaa => nodes.pass("fxaa"),
             Antialiasing::TemporalOrFxaa | Antialiasing::TemporalOrNone => nodes.with(
