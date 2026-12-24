@@ -71,10 +71,10 @@ fn sky_radiance_eval(from_camera: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
         // in twilight.
         result += exp(mix(mix(a, b, wm), mix(c, e, wm), wr)) * energy;
     }
-    // The clouds round the eye, as low harmonics (`SkyFrame.cloud_sky`).
-    let basis = sky_cloud_basis(d);
+    // The clouds round the eye, as low harmonics (`SkyFrame.cover_sky`).
+    let basis = sky_cover_basis(d);
     for (var k = 0u; k < 9u; k++) {
-        result += sky_frame.cloud_sky[k].rgb * basis[k];
+        result += sky_frame.cover_sky[k].rgb * basis[k];
     }
     return max(result, vec3<f32>(0.0));
 }

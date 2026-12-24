@@ -666,10 +666,10 @@ fn main() {
     assert!(wgsl_c.contains("test_s0_buf_alt: array<vec4<f32>>"));
 }
 
-/// The sky's cloud capture writes `SkyFrame.cloud_sky` at the offset the
+/// The sky's cloud capture writes `SkyFrame.cover_sky` at the offset the
 /// contract names.
 #[test]
-fn the_cloud_harmonics_sit_where_the_capture_writes_them() {
+fn the_cover_harmonics_sit_where_the_capture_writes_them() {
     let source = helio_core::shader::resolve_with(
         "//!use frame_sky\n@group(0) @binding(0) var<storage, read> sky_frame: SkyFrame;\n",
         &[SKY_SNIPPET],
@@ -679,13 +679,13 @@ fn the_cloud_harmonics_sit_where_the_capture_writes_them() {
         naga::TypeInner::Struct { members, .. } if ty.name.as_deref() == Some("SkyFrame") => {
             members
                 .iter()
-                .find(|m| m.name.as_deref() == Some("cloud_sky"))
+                .find(|m| m.name.as_deref() == Some("cover_sky"))
                 .map(|m| u64::from(m.offset))
         }
         _ => None,
     });
     assert_eq!(
         offset,
-        Some(helio_frame_api::lighting::sky::SKY_FRAME_CLOUD_OFFSET)
+        Some(helio_frame_api::lighting::sky::SKY_FRAME_COVER_OFFSET)
     );
 }

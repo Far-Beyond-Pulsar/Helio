@@ -23,12 +23,12 @@ fn sky_table_eval(from_camera: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     if sky_frame.planet.w < 0.5 { return vec3<f32>(0.0); }
     // The clouds' share, cosine-convolved and divided by pi (bands 1, 2/3,
     // 1/4). Read through the binding by index: the frame is never copied.
-    let basis = sky_cloud_basis(n);
-    var cloud = sky_frame.cloud_sky[0].rgb * basis[0];
+    let basis = sky_cover_basis(n);
+    var cover = sky_frame.cover_sky[0].rgb * basis[0];
     for (var k = 1u; k < 9u; k++) {
-        cloud += sky_frame.cloud_sky[k].rgb * basis[k] * select(0.25, 2.0 / 3.0, k < 4u);
+        cover += sky_frame.cover_sky[k].rgb * basis[k] * select(0.25, 2.0 / 3.0, k < 4u);
     }
-    return max(sky_table_eval_clear(from_camera, n) + cloud, vec3<f32>(0.0));
+    return max(sky_table_eval_clear(from_camera, n) + cover, vec3<f32>(0.0));
 }
 
 // `sky_table_eval` without the clouds: what lights the clouds themselves.

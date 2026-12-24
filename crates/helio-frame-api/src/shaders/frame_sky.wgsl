@@ -61,11 +61,11 @@ struct SkyFrame {
     // tables above hold the clear sky; `sky_table_eval` and
     // `sky_radiance_eval` add this. Zero without clouds, and where the sky's
     // cloud capture is off.
-    cloud_sky: array<vec4<f32>, 9>,
+    cover_sky: array<vec4<f32>, 9>,
 }
 
-// The nine L2 harmonics of unit `d` (the order of `SkyFrame.cloud_sky`).
-fn sky_cloud_basis(d: vec3<f32>) -> array<f32, 9> {
+// The nine L2 harmonics of unit `d` (the order of `SkyFrame.cover_sky`).
+fn sky_cover_basis(d: vec3<f32>) -> array<f32, 9> {
     return array<f32, 9>(
         0.282095,
         0.488603 * d.y,

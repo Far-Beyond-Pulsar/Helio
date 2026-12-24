@@ -562,9 +562,9 @@ pub mod sky {
     /// as storage: consumers already at the per-stage storage-buffer limit
     /// (the deferred lighting pass) bind it as a uniform.
     pub const SKY_FRAME_BYTES: u64 = 2016;
-    /// Byte offset of `SkyFrame.cloud_sky`, which the sky's cloud capture
+    /// Byte offset of `SkyFrame.cover_sky`, which the sky's cloud capture
     /// writes (nine `vec4<f32>`).
-    pub const SKY_FRAME_CLOUD_OFFSET: u64 = 1872;
+    pub const SKY_FRAME_COVER_OFFSET: u64 = 1872;
     /// Graph key of the sky's irradiance table (`SKY_TABLE_*` in
     /// `frame_sky.wgsl`): the sky over a surface anywhere in the air, by its
     /// altitude and sun angle, as low-order harmonics of irradiance. Usable
