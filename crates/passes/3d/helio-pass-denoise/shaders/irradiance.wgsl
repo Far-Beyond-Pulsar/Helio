@@ -86,11 +86,9 @@ struct DenoiseParams {
     proj_zw: vec4<f32>,
     size: vec2<u32>,
     traced: vec2<u32>,
-    side: u32,
     frame: u32,
-    // Bit 0: the signal has a confidence; bit 1: the frame's history is
-    // bound; bit 3: input 1's w is the light's change (`Signal::change`).
-    flags: u32,
+    // Whether the view holds the last frame's history.
+    primed: u32,
     max_history: f32,
     // A pixel's width a metre of view depth.
     pixel_scale: f32,
@@ -98,8 +96,15 @@ struct DenoiseParams {
     penumbra_scale: f32,
     // Of a radiance signal alone (radiance.wgsl).
     roughest: f32,
-    _pad: vec3<u32>,
+    _pad: vec2<f32>,
 }
+
+// What the signal is (`Signal`), known when its pipelines are made
+// (lib.rs, `signal_constants`): the side of a traced block in pixels, and
+// whether input 1's w is the producer's confidence or the light's change.
+override DENOISE_SIDE: u32 = 1u;
+override DENOISE_CONFIDENCE: bool = false;
+override DENOISE_CHANGE: bool = false;
 
 // `true` when filtering a single-texture `SignalKind::Visibility` signal
 // (rgb the share of the light that arrives, w 1 / blocker distance, -1 where
@@ -251,7 +256,7 @@ fn guide(p: vec2<i32>) -> Guide {
 
 // The representative pixel of block `b` (its centre, inside the image).
 fn representative(b: vec2<i32>) -> vec2<i32> {
-    let side = i32(params.side);
+    let side = i32(DENOISE_SIDE);
     return min(b * side + side / 2, vec2<i32>(params.size) - 1);
 }
 
@@ -329,13 +334,13 @@ var<private> shared_wide: i32;
 
 // The first of the 2x2 blocks nearest pixel `p`.
 fn nearest_blocks(p: vec2<i32>) -> vec2<i32> {
-    return vec2<i32>(floor((vec2<f32>(p) + 0.5) / f32(params.side) - 0.5));
+    return vec2<i32>(floor((vec2<f32>(p) + 0.5) / f32(DENOISE_SIDE) - 0.5));
 }
 
 // The pixel stages' window of group `group`.
 fn share_blocks(group: vec2<u32>) {
     shared_from = nearest_blocks(vec2<i32>(group) * GROUP);
-    shared_wide = select(GROUP / i32(params.side) + 2, 0, params.side == 1u);
+    shared_wide = select(GROUP / i32(DENOISE_SIDE) + 2, 0, DENOISE_SIDE == 1u);
 }
 
 // Block `q`'s place in the window (-1: outside it, or nothing is shared).
@@ -350,7 +355,7 @@ fn shared_at(q: vec2<i32>) -> i32 {
 // How many of the 2x2 blocks nearest a pixel weigh anything in its tent: its
 // own alone where every pixel is a block.
 fn near_count() -> i32 {
-    return select(4, 1, params.side == 1u);
+    return select(4, 1, DENOISE_SIDE == 1u);
 }
 
 fn inverse_hit(hit: f32) -> f32 {
@@ -453,7 +458,7 @@ fn held_around(p: vec2<u32>, n: vec3<f32>) -> f32 {
     var sum = 0.0;
     var count = 0.0;
     for (var j = 0; j < 25; j++) {
-        let q = was + vec2<i32>(j % 5 - 2, j / 5 - 2) * i32(params.side);
+        let q = was + vec2<i32>(j % 5 - 2, j / 5 - 2) * i32(DENOISE_SIDE);
         if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.size)) || textureLoad(hist_m_in, q, 0).x <= 0.0 {
             continue;
         }
@@ -476,7 +481,7 @@ fn resampled_kept(g: Guide, at: vec2<f32>, inverse_hit: f32) -> f32 {
     }
     let f = fract(at);
     let spread = max(f.x * (1.0 - f.x), f.y * (1.0 - f.y));
-    let edge = max(record_radius(g, inverse_hit) / footprint(g), RADIUS_MIN_PIXELS * f32(params.side));
+    let edge = max(record_radius(g, inverse_hit) / footprint(g), RADIUS_MIN_PIXELS * f32(DENOISE_SIDE));
     return edge * edge / (12.0 * max(spread, 1e-6));
 }
 
@@ -494,7 +499,7 @@ var<workgroup> group_traced: array<Traced, BLOCKS_WIDE * BLOCKS_WIDE>;
 
 // A traced pixel's share of pixel `p` within its block: a tent of the block.
 fn tent_weight(p: vec2<i32>, traced: vec2<i32>) -> f32 {
-    let tent = saturate(1.0 - abs(vec2<f32>(p - traced)) / f32(params.side));
+    let tent = saturate(1.0 - abs(vec2<f32>(p - traced)) / f32(DENOISE_SIDE));
     return tent.x * tent.y;
 }
 
@@ -507,7 +512,7 @@ fn load_traced(block: vec2<i32>, p: vec2<i32>, own: Guide, every: bool) -> Trace
     if any(block < vec2<i32>(0)) || any(block >= vec2<i32>(params.traced)) {
         return t;
     }
-    t.at = vec2<i32>(denoise_traced_pixel(vec2<u32>(block), params.frame, params.side, params.size));
+    t.at = vec2<i32>(denoise_traced_pixel(vec2<u32>(block), params.frame, DENOISE_SIDE, params.size));
     if !every && tent_weight(p, t.at) <= 0.0 {
         return t;
     }
@@ -600,7 +605,7 @@ fn temporal_pixel(id: vec2<u32>) {
         confidence = 1.0;
         weight = 1.0;
     }
-    for (var i = select(0, 4, even.w >= 0.0); i < near_count(); i++) {
+    for (var i = 0; i < near_count() && even.w < 0.0; i++) {
         // Blocks past the image's edge hold no sample (their share of the
         // tent is lost: an edge pixel's sample counts a little less).
         let traced = traced_at(first + vec2<i32>(i & 1, i >> 1u), p, g);
@@ -641,8 +646,8 @@ fn temporal_pixel(id: vec2<u32>) {
             // times the luminance it scales.
             let chroma = clamp(s0.yz / max(s0.x, 1e-12), vec2<f32>(-CHROMA_LIMIT), vec2<f32>(CHROMA_LIMIT));
             fresh = state_add(fresh, State(vec4<f32>(l.x, chroma * max(y, 0.0), inverse_hit(s0.w)) * w, l.yzw * w));
-            confidence += w * select(1.0, saturate(s1.w), (params.flags & 1u) != 0u);
-            change += w * select(0.0, s1.w, (params.flags & 8u) != 0u);
+            confidence += w * select(1.0, saturate(s1.w), DENOISE_CONFIDENCE);
+            change += w * select(0.0, s1.w, DENOISE_CHANGE);
             weight += w;
         }
     }
@@ -650,7 +655,7 @@ fn temporal_pixel(id: vec2<u32>) {
     var history: State;
     var length = 0.0;
     var moved_by = vec2<f32>(0.0);
-    if (params.flags & 2u) != 0u {
+    if params.primed != 0u {
         let hp = history_pixel(textureLoad(history_pixels, p, 0), id);
         moved_by = hp.previous - 0.5;
         let taps = history_taps(hp);
@@ -699,8 +704,8 @@ fn temporal_pixel(id: vec2<u32>) {
     // while snapping genuine shadow step changes within 1-2 frames.
     // A history that this frame's own samples agree with has nothing to snap to.
     let agrees = even.w >= 0.0 && same_visibility(history.a, even);
-    if DENOISE_VISIBILITY && (params.flags & 2u) != 0u && length > 0.0 && !agrees {
-        let side = params.side;
+    if DENOISE_VISIBILITY && params.primed != 0u && length > 0.0 && !agrees {
+        let side = DENOISE_SIDE;
         let center_block = p / vec2<i32>(i32(side));
         let hist_r = saturate(history.a.rgb);
         // The range below is never narrower than 3 / 25 to either side of the
@@ -916,7 +921,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let disc = iteration.x == 0u && young;
     // Visibility pools blocker `1/d` wider so pixels just outside a far
     // blocker's edge still pick up its penumbra radius.
-    let pool_step = select(1, max(1, 8 / i32(params.side)), DENOISE_VISIBILITY && iteration.x == 0u);
+    let pool_step = select(1, max(1, 8 / i32(DENOISE_SIDE)), DENOISE_VISIBILITY && iteration.x == 0u);
     // A settled record among records alike: whatever the taps weigh, their
     // mean is its own.
     if DENOISE_VISIBILITY && DENOISE_EVEN && !young && even_records(b, pool_step) {
@@ -965,7 +970,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     // one needs no reach past the light's own scale, and more would soften
     // local lights' cutoffs. A shadow is never spread over more than its own
     // penumbra: a contact stays sharp however young.
-    let block_fp = max(footprint(g) * f32(params.side), 1e-6);
+    let block_fp = max(footprint(g) * f32(DENOISE_SIDE), 1e-6);
     if young && !DENOISE_VISIBILITY {
         radius = max(radius, reach * block_fp);
     }
@@ -1070,34 +1075,91 @@ struct Record {
 
 var<workgroup> group_records: array<Record, BLOCKS_WIDE * BLOCKS_WIDE>;
 
-// Block `q`'s record, for pixel `p`, whose guides are `own` (a group's window
-// is loaded for no pixel: `p` -1).
-fn load_record(q: vec2<i32>, p: vec2<i32>, own: Guide) -> Record {
+// Block `q`'s record, for pixel `p` alone or (`every`) any pixel: one that
+// weighs nothing at `p` (`record_share`, `far`) is not loaded, and at `p`
+// itself its guides are `own`.
+fn load_record(q: vec2<i32>, p: vec2<i32>, own: Guide, far: bool, every: bool) -> Record {
     var r: Record;
     r.g.sky = true;
     if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.traced)) {
         return r;
     }
     r.at = representative(q);
-    if all(r.at == p) {
+    if !every && record_share(p, r.at, far) <= 0.0 {
+        return r;
+    }
+    r.a = textureLoad(rec_a, q, 0);
+    if r.a.w < 0.0 {
+        return r;
+    }
+    if !every && all(r.at == p) {
         r.g = own;
     } else {
         r.g = guide(r.at);
     }
-    r.a = textureLoad(rec_a, q, 0);
     if !DENOISE_VISIBILITY {
         r.b = textureLoad(rec_b, q, 0);
     }
-    r.samples = textureLoad(rec_n, q, 0).y;
+    if every {
+        r.samples = textureLoad(rec_n, q, 0).y;
+    }
     return r;
 }
 
-fn record_at(q: vec2<i32>, p: vec2<i32>, own: Guide) -> Record {
+fn record_at(q: vec2<i32>, p: vec2<i32>, own: Guide, far: bool) -> Record {
     let i = shared_at(q);
     if i >= 0 {
         return group_records[i];
     }
-    return load_record(q, p, own);
+    return load_record(q, p, own, far, false);
+}
+
+// The share of pixel `p` that the record standing at pixel `r` may take before
+// its surface is asked: a tent of the block where that reaches (the nearest
+// 2x2), all of it past them (`far`).
+fn record_share(p: vec2<i32>, r: vec2<i32>, far: bool) -> f32 {
+    return select(tent_weight(p, r), 1.0, far);
+}
+
+// The records a pixel gathered: sums weighted by how well each serves it.
+struct Gathered {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    luma: f32,
+    spread: f32,
+    total: f32,
+}
+
+// Adds block `q`'s record to `sum`, as pixel `p` (guides `g`, drawn face
+// `face`) sees it.
+fn gather_record(sum: ptr<function, Gathered>, q: vec2<i32>, p: vec2<i32>, g: Guide, face: vec3<f32>, far: bool) {
+    let record = record_at(q, p, g, far);
+    if record.g.sky {
+        return;
+    }
+    var w = record_share(p, record.at, far);
+    if w <= 0.0 {
+        return;
+    }
+    let inv_hit = select(record.b.w, record.a.w, DENOISE_VISIBILITY);
+    w *= geometry_weight(g, face, record.g, record_radius(record.g, inv_hit));
+    if w <= 0.0 || !seen(p, record.at, g, record.g) {
+        return;
+    }
+    if DENOISE_VISIBILITY {
+        (*sum).a += w * record.a;
+    } else {
+        let y = luma_at(record.a.x, record.b.xyz, g.n);
+        (*sum).a += w * vec4<f32>(record.a.x, record.a.yz * y, 0.0);
+        (*sum).b += w * record.b;
+        (*sum).luma += w * y;
+    }
+    var samples = record.samples;
+    if shared_at(q) < 0 {
+        samples = textureLoad(rec_n, q, 0).y;
+    }
+    (*sum).spread += w * w / max(samples, 1e-6);
+    (*sum).total += w;
 }
 
 // Whether the records of the 2x2 blocks from `first` hold visibility `own`.
@@ -1121,7 +1183,7 @@ fn reconstruct(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocatio
         let wide = shared_wide;
         if i32(lane) < wide * wide {
             var none: Guide;
-            group_records[lane] = load_record(shared_from + vec2<i32>(i32(lane) % wide, i32(lane) / wide), vec2<i32>(-1), none);
+            group_records[lane] = load_record(shared_from + vec2<i32>(i32(lane) % wide, i32(lane) / wide), vec2<i32>(0), none, false, true);
         }
         workgroupBarrier();
     }
@@ -1168,62 +1230,29 @@ fn reconstruct_pixel(p: vec2<i32>) {
     }
     // The filtered records of the nearest 2x2 blocks (a wider 4x4 where
     // none of them holds this surface: a feature narrower than a block).
-    let side = f32(params.side);
-    var sa = vec4<f32>(0.0);
-    var sb = vec4<f32>(0.0);
-    var luma = 0.0;
-    var spread = 0.0;
-    var total = 0.0;
-    for (var ring = 0; ring < 2 && total <= 0.0; ring++) {
-        let span = 2 + 2 * ring;
-        for (var j = 0; j < select(near_count(), span * span, ring == 1); j++) {
-            let o = vec2<i32>(j % span, j / span) - ring;
-            if ring == 1 && all(o >= vec2<i32>(0)) && all(o <= vec2<i32>(1)) {
-                continue;
+    var near: Gathered;
+    for (var i = 0; i < near_count(); i++) {
+        gather_record(&near, first + vec2<i32>(i & 1, i >> 1u), p, g, face, false);
+    }
+    if near.total <= 0.0 {
+        for (var i = 0; i < 16; i++) {
+            let o = vec2<i32>(i % 4, i / 4) - 1;
+            if any(o < vec2<i32>(0)) || any(o > vec2<i32>(1)) {
+                gather_record(&near, first + o, p, g, face, true);
             }
-            let record = record_at(first + o, p, g);
-            let r = record.at;
-            let ra = record.a;
-            let rb = record.b;
-            let gq = record.g;
-            if gq.sky || ra.w < 0.0 {
-                continue;
-            }
-            // A tent of the block where it reaches (the 2x2), the geometry
-            // alone past it.
-            let tent = saturate(1.0 - abs(vec2<f32>(p - r)) / side);
-            var w = select(tent.x * tent.y, 1.0, ring == 1);
-            if w <= 0.0 {
-                continue;
-            }
-            let inv_hit = select(rb.w, ra.w, DENOISE_VISIBILITY);
-            w *= geometry_weight(g, face, gq, record_radius(gq, inv_hit));
-            if w <= 0.0 || !seen(p, r, g, gq) {
-                continue;
-            }
-            if DENOISE_VISIBILITY {
-                sa += w * ra;
-            } else {
-                let y = luma_at(ra.x, rb.xyz, g.n);
-                sa += w * vec4<f32>(ra.x, ra.yz * y, 0.0);
-                luma += w * y;
-                sb += w * rb;
-            }
-            spread += w * w / max(record.samples, 1e-6);
-            total += w;
         }
     }
+    let total = near.total;
     var a = oa;
     var b = ob;
     if total > 0.0 {
-        let n_s = min(total, 1.0) * total * total / spread;
+        let n_s = min(total, 1.0) * total * total / near.spread;
+        let sa = near.a / total;
+        let sb = near.b / total;
         if DENOISE_VISIBILITY {
-            sa /= total;
             a = select(mix(oa, sa, n_s / (n_s + max(m.x, 1e-6))), sa, oa.w < 0.0);
         } else {
-            let chroma_s = chroma_ratio(sa.yz, luma);
-            sa /= total;
-            sb /= total;
+            let chroma_s = chroma_ratio(near.a.yz, near.luma);
             if oa.w < 0.0 {
                 a = vec4<f32>(sa.x, chroma_s, n_s);
                 b = sb;

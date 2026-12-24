@@ -2920,6 +2920,12 @@ one signal's); ours is under **Verified**.
   prints are the ones before, but for a visibility traced at every pixel,
   whose reconstruction asks its own record alone whether it is even (a
   penumbra's variance 0.76 for 0.77, 3.66 for 3.69, 18.25 for 18.39).
+- **What a signal says is a constant of its pipelines** (`signal_constants`):
+  the block's side, whether it carries a confidence or a change, and whether a
+  radiance sample estimates the whole lobe were read from the frame's uniforms,
+  so every pipeline held the loops and branches of every signal. A record is
+  loaded only where its tent reaches the pixel and it holds a sample, its guides
+  after that, and the wider ring of records is a branch of its own.
 - **Cost** at 1920x1080 internal, pipelined (two frames in flight), the
   graph's GPU timings, medians of 200 frames after 100, a signal whose noise
   is redrawn every frame (four half-float draws uploaded in turn); the first

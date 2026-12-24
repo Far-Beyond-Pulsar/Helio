@@ -138,6 +138,10 @@
 //! quarter of an 8-bit display's step, the stage writes that value and takes
 //! no geometry weight (`even_samples`, `even_records`, `even_around`). The full cost is paid
 //! along penumbrae and where the light changes.
+//!
+//! What a signal says (its block, its confidence, what its samples are) is a
+//! constant of its pipelines (`signal_constants`): a loop over the nearest
+//! blocks has its length and a branch for another signal is gone.
 //! Nothing scales with the scene.
 
 pub mod radiance;
@@ -298,14 +302,23 @@ struct Params {
     proj_zw: [f32; 4],
     size: [u32; 2],
     traced: [u32; 2],
-    side: u32,
     frame: u32,
-    flags: u32,
+    primed: u32,
     max_history: f32,
     pixel_scale: f32,
     penumbra_scale: f32,
     roughest: f32,
-    _pad: [u32; 5],
+    _pad: [f32; 2],
+}
+
+/// The pipeline constants both shaders take from `signal`: what it says never
+/// changes from frame to frame, so the compiler drops the branches and the
+/// loops it does not need.
+fn signal_constants(signal: &Signal) -> [(&'static str, f64); 2] {
+    [
+        ("DENOISE_SIDE", f64::from(signal.block.side())),
+        ("DENOISE_CONFIDENCE", f64::from(u8::from(signal.confidence))),
+    ]
 }
 
 const PARAMS_BYTES: u64 = std::mem::size_of::<Params>() as u64;
@@ -349,12 +362,8 @@ impl Params {
             proj_zw: [p[10], p[11], p[14], p[15]],
             size,
             traced: signal.traced_size(size),
-            side: signal.block.side(),
             frame: ctx.frame_num as u32,
-            flags: u32::from(signal.confidence)
-                | (u32::from(primed) << 1)
-                | (u32::from(lobe_estimate) << 2)
-                | (u32::from(signal.change) << 3),
+            primed: u32::from(primed),
             max_history: settings.max_history,
             // A pixel's width a metre of view depth (the projection's
             // vertical scale: 2 / (P[1][1] h)).
@@ -365,7 +374,7 @@ impl Params {
             } else {
                 settings.reflection_roughness
             },
-            _pad: [0; 5],
+            _pad: [0.0; 2],
         }
     }
 }
@@ -527,10 +536,11 @@ impl Kernels {
     fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        visibility: bool,
+        signal: &Signal,
         shortcuts: bool,
         tiles: bool,
     ) -> Self {
+        let visibility = matches!(signal.kind, SignalKind::Visibility { .. });
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -654,7 +664,11 @@ impl Kernels {
             helio_core::include_wgsl!("../shaders/irradiance.wgsl"),
             &SNIPPETS,
         );
+        let [side, confidence] = signal_constants(signal);
         let constants = [
+            side,
+            confidence,
+            ("DENOISE_CHANGE", f64::from(u8::from(signal.change))),
             ("DENOISE_VISIBILITY", f64::from(u8::from(visibility))),
             ("DENOISE_EVEN", f64::from(u8::from(shortcuts))),
             ("DENOISE_TILES", f64::from(u8::from(tiles))),
@@ -812,7 +826,7 @@ impl DenoisePass {
             signal,
             visibility,
             settings,
-            kernels: Kernels::new(device, queue, visibility, shortcuts, tiles),
+            kernels: Kernels::new(device, queue, &signal, shortcuts, tiles),
             views: Mutex::new(Vec::new()),
             active: None,
             cache: helio_core::gpu_cache::GpuCache::new(),

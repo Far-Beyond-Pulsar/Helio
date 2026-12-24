@@ -1221,6 +1221,9 @@ fn light_does_not_creep_past_its_own_edge() {
     }
 }
 
+/// The visibility of [`the_stages_cost_at_1080p`] that is even but for an edge.
+const COST_SHADOW: &str = "test_cost_shadow";
+
 /// The stages' GPU cost at 1920x1080 internal, pipelined (two frames in
 /// flight, as a renderer runs), from the graph's GPU timings: the history's
 /// pixels pass and each denoiser stage, medians over 200 frames after 100.
@@ -1233,12 +1236,15 @@ fn the_stages_cost_at_1080p() {
     let size = [1920u32, 1080];
     let irradiance = |block| Signal::irradiance("test_cost", block);
     let visibility = |block| Signal::visibility("test_cost_vis", block, 0.0047);
+    let shadow = |block| Signal::visibility(COST_SHADOW, block, 0.0047);
     for signal in [
         irradiance(TraceBlock::One),
         irradiance(TraceBlock::Four),
         irradiance(TraceBlock::Sixteen).with_filtered_history(),
         visibility(TraceBlock::One),
         visibility(TraceBlock::Four),
+        shadow(TraceBlock::One),
+        shadow(TraceBlock::Four),
         Signal::radiance_lobe("test_cost_lobe", TraceBlock::One).with_confidence(),
         Signal::radiance("test_cost_rays", TraceBlock::One),
         Signal::radiance("test_cost_rays", TraceBlock::Four),
@@ -1285,14 +1291,23 @@ fn the_stages_cost_at_1080p() {
         });
         // A noisy signal, a new draw of its noise each frame (four, cycled):
         // the stages see a pixel's variance, as under a real producer. Of a
-        // visibility, the most work: every pixel in a penumbra.
+        // visibility, the most work: every pixel in a penumbra; and a frame's
+        // usual: lit and shadowed halves, an eighth of the image between them
+        // in the penumbra.
+        let half_lit = signal.name == COST_SHADOW;
         let draws: Vec<Vec<u16>> = (0..4u32)
             .map(|k| {
                 (0..texels)
                     .flat_map(|i| {
                         let noise = random(i as u32, k) as f32;
                         if light {
-                            let open = f32::from(noise < 0.5);
+                            let across = (i as u32 % traced[0]) as f32 / traced[0] as f32;
+                            let share = if half_lit {
+                                (4.5 - 8.0 * across).clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            let open = f32::from(noise < share);
                             [open, open, open, 5.0]
                         } else {
                             [0.5 + noise, 0.05, 0.02, 2.0]

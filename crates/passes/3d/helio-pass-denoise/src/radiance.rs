@@ -21,11 +21,12 @@
 use std::sync::Mutex;
 
 use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
-use helio_frame_api::denoise::{self, Signal};
+use helio_frame_api::denoise::{self, RadianceSample, Signal, SignalKind};
 use helio_frame_api::history;
 
 use crate::{
-    buffer_entry, texture_entry, DenoiseSettings, Params, HALF, IDLE_VIEW_FRAMES, PARAMS_BYTES,
+    buffer_entry, signal_constants, texture_entry, DenoiseSettings, Params, HALF, IDLE_VIEW_FRAMES,
+    PARAMS_BYTES,
 };
 
 /// The snippets `radiance.wgsl` is built with.
@@ -111,7 +112,7 @@ struct Kernels {
 }
 
 impl Kernels {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, signal: &Signal) -> Self {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -197,6 +198,13 @@ impl Kernels {
             helio_core::include_wgsl!("../shaders/radiance.wgsl"),
             &SNIPPETS,
         );
+        let [side, confidence] = signal_constants(signal);
+        let lobe = signal.kind == SignalKind::Radiance(RadianceSample::Lobe);
+        let constants = [
+            side,
+            confidence,
+            ("DENOISE_LOBE", f64::from(u8::from(lobe))),
+        ];
         let pipeline = |name: &str, stage: &wgpu::BindGroupLayout| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(name),
@@ -211,9 +219,9 @@ impl Kernels {
                     module: &module,
                     entry_point: Some(name),
                     compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &constants,
                         // All of it is written before it is read.
                         zero_initialize_workgroup_memory: false,
-                        ..Default::default()
                     },
                     cache: None,
                 },
@@ -284,7 +292,7 @@ impl RadianceDenoisePass {
         Self {
             signal,
             settings,
-            kernels: Kernels::new(device, queue),
+            kernels: Kernels::new(device, queue, &signal),
             views: Mutex::new(Vec::new()),
             active: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
