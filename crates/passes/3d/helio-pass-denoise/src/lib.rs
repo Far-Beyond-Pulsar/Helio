@@ -41,8 +41,8 @@
 //!    every estimate rests on a settled estimate's worth, 16 frames, where
 //!    the geometry lets it: the history fix). The disc is turned a quarter
 //!    from block to block, so the 3x3 after it joins 48 taps: a sparse 3x3
-//!    of that reach left a pattern of dots around each bright record. Each
-//!    tap weighted by geometry alone (below). Each record also
+//!    of that reach left a pattern of dots around each bright record. A
+//!    visibility's disc is no wider than its penumbra. Each tap weighted by geometry alone (below). Each record also
 //!    carries how many samples' worth it holds: a weighted mean of
 //!    estimates of `n_q` samples holds `(sum w)^2 / sum (w^2 / n_q)`.
 //! 4. **Reconstruction** (a pixel): the filtered records of the pixel's

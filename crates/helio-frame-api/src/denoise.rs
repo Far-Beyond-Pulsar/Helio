@@ -107,15 +107,17 @@
 //! | 0 | `Rgba16Float` | the share that arrives, per channel | blocker distance (m; `VISIBILITY_MISS`: none; `< 0`: the pixel says nothing, excluded from filtering) |
 //! | 1 | `Rgba16Float` | optional `1x1`: x `2 * tan(alpha)`, y override active (> 0) | 0 |
 //!
-//! The denoiser runs a single-texture pipeline (`A`, `M`, `N`) with spatial
-//! penumbra radius `max(2 * d * tan(alpha), RADIUS_MIN_PIXELS * footprint)`,
-//! the channels by the same weights, and no `a + b . n` normal
+//! The denoiser runs a single-texture pipeline (`A`, `M`, `N`) that spreads a
+//! short history no farther than the penumbra it is of,
+//! `max(2 * d * tan(alpha), RADIUS_MIN_PIXELS * footprint)` (a settled one
+//! already has its samples' penumbra), `d` a mean over the samples that met a
+//! blocker, the channels by the same weights, and no `a + b . n` normal
 //! reconstruction. It takes no [`Signal::confidence`]. Its single output, at
 //! the internal resolution:
 //!
 //! | output | format | x, y, z | w |
 //! |---|---|---|---|
-//! | 0 | `Rgba16Float` | the share that arrives, per channel | 1 / blocker distance (harmonic mean; `< 0`: none) |
+//! | 0 | `Rgba16Float` | the share that arrives, per channel | 1 / blocker distance (harmonic mean over the samples that met one, 0 where none did; `< 0`: no sample) |
 //!
 //! Read either with [`VISIBILITY_SNIPPET`]'s `denoise_visibility`.
 

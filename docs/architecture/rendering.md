@@ -10017,7 +10017,8 @@ irradiance kind's (temporal through the frame's history, records, the
 a-trous spatial steps sized by history length, reconstruction), with the
 same weights independent of the light (the mean is kept), the record radius
 the penumbra's (twice `d tan(alpha)`, at least a footprint; `alpha` the
-light's angular radius, a per-signal parameter) and no normal
+light's angular radius, a per-signal parameter; a bound since "A shadow is as
+wide as it is drawn", not the filter's width) and no normal
 reconstruction: one shader of `helio-pass-denoise` specialised by kind, not
 a copy. One signal a budgeted infinite light.
 
@@ -11900,9 +11901,33 @@ lamps alone (0.164), the camera alone and nothing moving as before (0.131,
 clear coat, written into every evaluation, took "Direct: temporal" from 0.35 to
 0.90 ms and "Direct: combine" from 0.29 to 0.32 (`lights_many_1k`, 1440p, a
 laptop's RTX card) in scenes where no surface has either: a shader holds the
-registers of all its branches. `bsdf_prepare_base`, `bsdf_eval_base` and
-`bsdf_layers_lobe` let a stage of many lights evaluate the base first, and the
-layers after it where a surface has any.
+registers of all its branches, and more. `bsdf_prepare_base`, `bsdf_eval_base`
+and `bsdf_layers_lobe` let a stage of many lights evaluate the base first, and
+the layers after it where a surface has any. That alone won back half at most
+(0.65 ms; 0.96 of 1.16 in `lights_many_sun`, 0.43 before the layers), so the two
+stages are built twice (`DIRECT_LAYERS`): without the layers for every tile, and
+with them for the tiles that hold a surface that has some. The candidates stage
+says which those are, and writes the second build's indirect dispatch, which is
+of no groups in a frame without any. A receiver whose spatial neighbour has
+layers is combined by the second build too, since it weighs the light at that
+neighbour. *(Unreal's Substrate sorts its tiles by how many closures they hold
+for the same reason.)*
+
+**A shadow is as wide as it is drawn.** The visibility filter spread every
+shadow over a disc of its penumbra's whole width, settled or not, on top of the
+penumbra its samples already draw: NRD's SIGMA sizes its blur so because it
+filters a frame's samples with little history. Behind 32 frames of it the
+far blocker of `sun_penumbra` lost its umbra, and a dark ring stood where the
+disc's reach ended. Now visibility takes the disc as irradiance does, only while
+its history is short and only as wide as that needs, and never wider than the
+penumbra. The blocker's distance is a mean over the samples that met one: over
+all of them, a place where a tenth of the light is stopped took its blocker for
+ten times as far, and a penumbra ten times as wide. Mean error of that shadow
+against the path tracer, in percent of the lit ground, at 480x320: 3.17 to 0.42
+settled, 1.30 to 0.93 in its first frame; the near pillar's 1.59 to 1.10; with
+one ray for 2x2 pixels 3.74 to 1.13. Flicker as before (0.05). Tests:
+`a_settled_shadow_is_as_wide_as_it_is_drawn` (the old filter lit columns 7
+pixels outside a shadow by 0.95), `a_young_shadow_is_filled_in_over_its_own_penumbra`.
 
 **TSR follows light that drifts.** With the camera still and the lamps moving,
 a lamp's light stayed on the walls it had left, in patches. TSR's fine change
