@@ -157,6 +157,11 @@ pub struct DenoiseSettings {
     /// that draws no sample past a roughness loses, at that limit, what a
     /// neighbour past it lent; a lobe estimate is filtered everywhere.
     pub reflection_roughness: f32,
+    /// Keep a traced shadow's record as it is where every tap of the filter
+    /// holds the same light, without reading the taps' surfaces. The result
+    /// differs from the full filter by about 1/128 where surfaces' weights
+    /// would have told.
+    pub skip_even_shadows: bool,
 }
 
 impl Default for DenoiseSettings {
@@ -165,6 +170,7 @@ impl Default for DenoiseSettings {
             max_history: 32.0,
             visibility_passes: SPATIAL_ITERATIONS as u32,
             reflection_roughness: 1.0,
+            skip_even_shadows: false,
         }
     }
 }
@@ -177,6 +183,7 @@ impl DenoiseSettings {
             max_history: settings.number("max_history") as f32,
             visibility_passes: settings.number("visibility_passes") as u32,
             reflection_roughness: settings.number("reflection_roughness") as f32,
+            skip_even_shadows: settings.bool("skip_even_shadows"),
         }
     }
 
@@ -185,6 +192,7 @@ impl DenoiseSettings {
             max_history: self.max_history.clamp(MIN_HISTORY, 1024.0),
             visibility_passes: self.visibility_passes.clamp(1, SPATIAL_ITERATIONS as u32),
             reflection_roughness: self.reflection_roughness.clamp(0.1, 1.0),
+            skip_even_shadows: self.skip_even_shadows,
         }
     }
 }
@@ -501,7 +509,13 @@ struct Kernels {
 }
 
 impl Kernels {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, visibility: bool, tiles: bool) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        visibility: bool,
+        tiles: bool,
+        even: bool,
+    ) -> Self {
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -612,6 +626,7 @@ impl Kernels {
         let constants = [
             ("DENOISE_VISIBILITY", f64::from(u8::from(visibility))),
             ("DENOISE_TILES", f64::from(u8::from(tiles))),
+            ("DENOISE_EVEN", f64::from(u8::from(even))),
         ];
         let pipeline = |entry: &str, stage: &wgpu::BindGroupLayout| {
             helio_core::shader::create_compute_pipeline(
@@ -759,7 +774,13 @@ impl DenoisePass {
             signal,
             visibility,
             settings,
-            kernels: Kernels::new(device, queue, visibility, tiles),
+            kernels: Kernels::new(
+                device,
+                queue,
+                visibility,
+                tiles,
+                visibility && settings.skip_even_shadows,
+            ),
             views: Mutex::new(Vec::new()),
             active: None,
             cache: helio_core::gpu_cache::GpuCache::new(),

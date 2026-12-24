@@ -1786,6 +1786,49 @@ fn radiance_lobe_form_filters_neighbours_and_honors_confidence() {
     );
 }
 
+/// `denoise.skip_even_shadows`: all lit beside a band of random penumbra
+/// ends as with the full filter, within the bound the setting states.
+#[test]
+fn skipping_even_shadows_stays_close_to_the_full_filter() {
+    let Some(gpu) = support::gpu() else { return };
+    let (scene, view) = (wall_scene(), front_view());
+    let signal = Signal::visibility("test_vis_even", TraceBlock::One, 0.05);
+    let run = |skip_even_shadows| {
+        let settings = DenoiseSettings {
+            skip_even_shadows,
+            ..Default::default()
+        };
+        let mut f = fixture_set(gpu, signal, settings);
+        let (tex0, view0) = make_half_tex(gpu, SIZE, signal.inputs[0]);
+        for _ in 0..4 {
+            f.draw(&scene, &view, DVec3::ZERO);
+            let data: Vec<[f32; 4]> = (0..SIZE[0] * SIZE[1])
+                .map(|i| {
+                    let band = i % SIZE[0] > SIZE[0] / 2;
+                    match band && random(i, f.frame as u32) < 0.5 {
+                        true => grey(0.0, 8.0),
+                        false => grey(1.0, denoise::VISIBILITY_MISS),
+                    }
+                })
+                .collect();
+            support::write_half(gpu, &tex0, &data);
+            f.run(&[(signal.inputs[0], &view0)]);
+        }
+        let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
+        support::read(gpu, &out[0])
+            .iter()
+            .map(|t| visibility(*t)[0])
+            .collect::<Vec<_>>()
+    };
+    let (full, skipped) = (run(false), run(true));
+    let worst = full
+        .iter()
+        .zip(&skipped)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(worst <= 10.0 / 1024.0, "differs by {worst}");
+}
+
 /// `denoise.visibility_passes` at 1: a penumbra of random samples keeps its
 /// mean, what is all light or all shadow stays that, and the second pass is
 /// what takes the rest of the grain out.

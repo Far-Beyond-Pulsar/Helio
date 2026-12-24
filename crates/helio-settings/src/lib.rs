@@ -772,6 +772,14 @@ pub static DENOISE: Group = Group {
              probes' light. At the Reflection Roughness Limit or above it nothing that shows is \
              lost but the light a neighbour past the limit lent (GPU time: `DenoiseRadiance`)",
         ),
+        toggle(
+            "skip_even_shadows",
+            "Skip Even Shadow Filtering",
+            "Denoiser",
+            false,
+            "Keep a shadow as it is where all the filter's samples agree, instead of filtering it: \
+             less GPU time (the scope `Denoise: spatial`), a picture that differs slightly",
+        ),
     ],
 };
 
