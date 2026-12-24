@@ -136,6 +136,12 @@ const OCCLUDER_RELATIVE: f32 = 0.02;
 const FAST_RATE: f32 = 0.25;
 const SLOW_RATE: f32 = 0.0625;
 const NOISE_RATE: f32 = 0.0625;
+// The deviation of fast - slow over that of a sample from the fast mean before
+// it, for samples that only vary: the difference has variance f / (2 - f) +
+// s / (2 - s) - 2 f s / (f + s - f s) of the samples' and the distance
+// 1 + f / (2 - f), a ratio of 0.247. A quarter more, as a deviation learnt at
+// NOISE_RATE is itself off by an eighth (one deviation).
+const COARSE_NOISE: f32 = 0.309;
 const LEARN_SIGMAS: f32 = 2.0;
 // The input's temporal variance learns from deviations within this many box
 // sizes.
@@ -758,7 +764,7 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     let coarse_deviation = moments.y;
     let coarse_tolerance = CHANGE_SIGMAS * coarse_deviation + CHANGE_RELATIVE;
     let coarse_unchanged = saturate(2.0 - abs(fast - slow) / coarse_tolerance);
-    let coarse_learnt = clamp(fast - slow, -LEARN_SIGMAS * coarse_deviation - CHANGE_RELATIVE,
+    let coarse_learnt = clamp((coarse - means.y) * COARSE_NOISE, -LEARN_SIGMAS * coarse_deviation - CHANGE_RELATIVE,
         LEARN_SIGMAS * coarse_deviation + CHANGE_RELATIVE);
     let learnt_coarse_deviation = sqrt(mix(coarse_deviation * coarse_deviation, coarse_learnt * coarse_learnt,
         NOISE_RATE));

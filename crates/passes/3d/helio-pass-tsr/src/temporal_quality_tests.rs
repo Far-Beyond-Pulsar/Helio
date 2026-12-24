@@ -935,6 +935,39 @@ fn light_switch_frames(
     Some((settled, stale))
 }
 
+/// The shares of the detail scene's pixels that show over a quarter more, and
+/// less, light than the same pass does that had this light all along, 64 frames
+/// after a still view's light fell from `factor` times as much: it had been so
+/// for `before` frames and fell over the next `fall`. A pixel that kept the old
+/// light is a bright dot, which a mean over the image (`light_switch_frames`)
+/// does not see.
+fn dots_left(quality: TsrQuality, factor: f32, before: u32, fall: u32) -> Option<(f32, f32)> {
+    let mut always = Fixture::new(quality, [128, 128])?;
+    let mut fixture = Fixture::new(quality, [128, 128])?;
+    let (mut reference, mut output) = (Vec::new(), Vec::new());
+    for frame in 0..before + fall + 64 {
+        let fallen = (frame + 1).saturating_sub(before).min(fall) as f32 / fall.max(1) as f32;
+        let left = if frame < before { 1.0 } else { 1.0 - fallen };
+        reference = always.frame(Content::DETAIL);
+        output = fixture.frame(Content {
+            brightness: if frame >= before + fall {
+                1.0
+            } else {
+                factor.powf(left)
+            },
+            ..Content::DETAIL
+        });
+    }
+    let share = |off: fn(f32, f32) -> bool| {
+        let dots = output.iter().zip(&reference).filter(|(o, r)| off(**o, **r));
+        dots.count() as f32 / output.len() as f32
+    };
+    Some((
+        share(|o, r| o > 1.25 * r + 1e-4),
+        share(|o, r| o < r / 1.25 - 1e-4),
+    ))
+}
+
 /// How many frames late a still view shows light that changes by the factor
 /// `step` every frame, once it has settled into the change: the median over
 /// the pixels of the time at which the light was what is shown.
@@ -1200,6 +1233,28 @@ fn light_switch_without_motion_does_not_ghost() {
                     "{quality:?} {name}: light x{factor} left stale history for {frames:?} frames ({:.1} % at 64)",
                     stale * 100.0);
             }
+        }
+    }
+}
+
+/// The first frames of a view, before its bounced light has arrived, and any
+/// lamp that dims: the old light is gone from every pixel, thin features and
+/// silhouettes too. A gradual fall was learnt as noise, and a wire's lock kept
+/// what was left of the old light: 3% to 9% of the pixels were dots.
+#[test]
+fn light_that_fell_leaves_no_dots() {
+    for quality in [TsrQuality::Quality, TsrQuality::Performance] {
+        for (factor, before, fall) in [(8.0, 8, 0), (3.0, 8, 16), (8.0, 8, 32), (8.0, 64, 32)] {
+            let Some((bright, dark)) = dots_left(quality, factor, before, fall) else {
+                return;
+            };
+            eprintln!(
+                "TSR {quality:?}: light x{factor} of {before} frames that fell over {fall}: {:.2} % \
+                 of the pixels too bright, {:.2} % too dark",
+                100.0 * bright,
+                100.0 * dark
+            );
+            assert!(bright < 0.005, "{quality:?}: {:.2} % dots", 100.0 * bright);
         }
     }
 }

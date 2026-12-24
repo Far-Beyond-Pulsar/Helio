@@ -12030,3 +12030,61 @@ moving from 0.079 to 0.069.
 `a_still_view_s_jitter_does_not_blur_its_history`: an edge on a wall under the
 engine's jitter, 2.41 pixels wide with the history read at the jittered
 position (the sum above says 2.40), within its own pixel now.
+
+## As built: What a moving camera showed
+
+Walking through a colonnade (`interior_walk`: the cathedral, or a model of your
+own) and comparing each moving frame with the settled picture of the same place
+found what standing pictures had not.
+
+**A rough surface reflects a blurred sky, and only the sky it can see.** Where no
+capture covers a surface, its environment was `sky_radiance_eval(R)`: the sky in
+the one direction a mirror would show, for every roughness, with no regard for a
+roof. Indoors every bump of a normal map turned from sky blue to ground brown as
+the view moved. `surface_environment` (`//!use surface_environment`) is the one
+answer now, for the opaque and the transparent surfaces and for the clear coat:
+
+- `specular_lobe_bands(roughness)` is what the lobe keeps of each band of
+  spherical harmonics (a spherical Gaussian of the GGX lobe's sharpness), and
+  `sky_lobe_eval` the sky through it: the sky table's bands 0 to 2 at the lobe's
+  shares, plus what the radiance table holds beyond them at the share of band 3.
+  A mirror's is `sky_radiance_eval` itself and the widest is `sky_table_eval`.
+- The sky it can see is the bounced light's to say, which knows it: the share of
+  the open sky's ambient that arrives at the surface, never more than all.
+
+`a_rough_surface_reflects_the_sky_as_wide_as_its_lobe` compares it with the sky
+gathered through the lobe: 0.4% to 4% of the sky's mean off under a sun at 60
+degrees, where the unfiltered sky was up to 21% off.
+
+**A moving shadow is as sharp as a still one.** The denoiser reads a visibility's
+history between texels wherever the surface moves on the screen, and 32 frames of
+such reads are a blur of several pixels. A visibility's history is as long as
+that blur stays within its own penumbra (`resampled_kept`:
+`a_moving_view_keeps_a_shadow_as_sharp_as_its_penumbra`). Nothing blurs where the
+samples and the history agree, and there it keeps its length.
+
+**A filter over values alike is its value.** Most of a frame's visibility is lit
+or shadowed through and through, so each stage of the denoiser first asks whether
+its inputs differ by an 8-bit display's step, and takes no geometry weight where
+they do not.
+
+**The prior is as occluded as what it stands in for.** A pixel whose history is
+short leans on the probes' irradiance, which has met none of the occluders finer
+than a probe's cell: gaps and creases glowed while the view moved. It is
+multiplied by the near field's own visibility there, as the gathered light is.
+
+**Automatic upscaling is one scale.** `render.tsr_quality = auto` is Quality
+(75%) for every scene and every size. The editor used to turn TSR on by itself
+for voxel worlds alone, and drew every other level at 75% with no temporal
+resolve.
+
+**TSR follows light that falls over many frames.** The detector of a shading
+change learnt its noise from the very difference it tests, a fast mean less a slow
+one, so light that fell steadily (a view's first second, before its bounced light
+has arrived; a lamp that dims) taught it that such differences are noise. What was
+left of the old light then stayed under the locks of thin features: cream dots
+along Sponza's silhouettes. It learns from each frame's distance to the mean before
+it now, as the fine detector does. In `light_that_fell_leaves_no_dots`, 64 frames
+after the light has fallen to an eighth over 32 frames, 0.0% to 0.2% of the pixels
+are over a quarter too bright, from 5% to 9%; light that drifts across foliage is
+shown 4 to 6 frames late, from 8 to 11; a still view is as calm as it was.
