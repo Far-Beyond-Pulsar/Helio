@@ -854,6 +854,8 @@ renderer, the cameras and the editor only through its component.
   added answers once its first world lands; `is_world_ready`).
 - **Queries are component methods**: `ground_altitude`, `ground_up_x/_y/_z`,
   `ground_lift`, `clip_near`, `clip_far` (world methods, script-callable).
+  A camera asks `eye_altitude`: near enough for its distance, and never
+  waiting for ground to be made.
   Hosts know no terrain: `engine_backend::camera_ground::GroundQueries`
   calls these methods by name on any component that has them, the way
   scripts call them (`pulsar_world_registry::components_with_method`); the
