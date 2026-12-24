@@ -127,6 +127,7 @@ pub(crate) struct PipelineBuild {
 }
 
 impl PipelineBuild {
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
     pub(crate) fn kind(&self) -> BuildKind {
         self.kind
     }

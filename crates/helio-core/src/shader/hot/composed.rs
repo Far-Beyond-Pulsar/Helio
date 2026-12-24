@@ -397,14 +397,17 @@ impl ComposedShader {
     }
 }
 
+/// A composed shader's label and the crate that builds it.
+pub(super) type Key = (String, Option<String>);
+
 /// Every composed shader built so far.
 #[derive(Default)]
 pub(super) struct Composed {
-    shaders: HashMap<(String, Option<String>), ComposedShader>,
+    shaders: HashMap<Key, ComposedShader>,
     kept_bytes: usize,
     /// Texts no one has looked for files in yet: done off the thread that
     /// builds the pipeline.
-    waiting: Vec<((String, Option<String>), Arc<str>)>,
+    waiting: Vec<(Key, Arc<str>)>,
 }
 
 impl Composed {
@@ -455,11 +458,11 @@ impl Composed {
     }
 
     /// The texts to look for files in; hand what was found to [`found`](Self::found).
-    pub fn take_waiting(&mut self) -> Vec<((String, Option<String>), Arc<str>)> {
+    pub fn take_waiting(&mut self) -> Vec<(Key, Arc<str>)> {
         std::mem::take(&mut self.waiting)
     }
 
-    pub fn found(&mut self, key: &(String, Option<String>), parts: BTreeSet<PathBuf>) {
+    pub fn found(&mut self, key: &Key, parts: BTreeSet<PathBuf>) {
         if let Some(shader) = self.shaders.get_mut(key) {
             shader.parts.extend(parts);
         }
