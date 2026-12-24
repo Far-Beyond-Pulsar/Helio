@@ -35,9 +35,7 @@ pub const GRAPH_TARGETS: &str = "Helio/graph targets";
 /// one. Owner names are few (node kinds, derivations), so the set stays small.
 pub fn intern(name: &str) -> &'static str {
     static NAMES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    let mut names = NAMES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut names = NAMES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let names = names.get_or_insert_with(HashSet::new);
     if let Some(known) = names.get(name) {
         return known;

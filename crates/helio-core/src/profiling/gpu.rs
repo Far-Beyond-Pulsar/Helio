@@ -510,17 +510,18 @@ impl GpuProfiler {
                 Vec::new()
             };
             spans.clear();
-            spans.extend(self.readback_slots[index].queries.iter().filter_map(
-                |&(name, begin, end)| {
-                    Some(GpuSpanTicks {
-                        name,
-                        begin: *timestamps.get(begin as usize)?,
-                        end: *timestamps.get(end as usize)?,
-                    })
-                    // A scope that never ended has no span.
-                    .filter(|_| end != 0)
-                },
-            ));
+            spans
+                .extend(self.readback_slots[index].queries.iter().filter_map(
+                    |&(name, begin, end)| {
+                        Some(GpuSpanTicks {
+                            name,
+                            begin: *timestamps.get(begin as usize)?,
+                            end: *timestamps.get(end as usize)?,
+                        })
+                        // A scope that never ended has no span.
+                        .filter(|_| end != 0)
+                    },
+                ));
             self.completed
                 .push_back(CompletedGpuFrame { frame_index, spans });
             let samples = self.readback_slots[index].queries.iter().filter_map(

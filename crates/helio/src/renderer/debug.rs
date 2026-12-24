@@ -1239,11 +1239,10 @@ impl RenderPass for DebugDrawPass {
                 }
                 self.editor_last_volume_gen = Some((volume_gen, layers_gen));
             }
-            let tris =
-                (rebuilt || self.editor_origin != Some(origin)).then(|| -> Vec<DebugVertex> {
-                    let layers = state.editor_triangle_layers.values();
-                    layers.flatten().map(|v| v.in_frame(origin)).collect()
-                });
+            let tris = (rebuilt || self.editor_origin != Some(origin)).then(|| -> Vec<DebugVertex> {
+                let layers = state.editor_triangle_layers.values();
+                layers.flatten().map(|v| v.in_frame(origin)).collect()
+            });
             drop(state);
             if let Some(tris) = tris.filter(|tris| !tris.is_empty() || self.cached_tri_gen != 0) {
                 self.cached_tri_gen = u64::from(!tris.is_empty());
@@ -1587,18 +1586,9 @@ mod layer_tests {
     fn a_layer_keeps_whole_shapes_and_shares_the_room() {
         let some = |n: usize| vec![WorldVertex::new(glam::DVec3::ZERO, [1.0; 4]); n];
         let mut layers = std::collections::BTreeMap::new();
-        assert!(set_layer(
-            &mut layers,
-            "a",
-            some(MAX_EDITOR_LAYER_VERTS - 5),
-            1
-        ));
+        assert!(set_layer(&mut layers, "a", some(MAX_EDITOR_LAYER_VERTS - 5), 1));
         assert!(set_layer(&mut layers, "b", some(9), 3));
-        assert_eq!(
-            layers["b"].len(),
-            3,
-            "one whole triangle fits in the five left"
-        );
+        assert_eq!(layers["b"].len(), 3, "one whole triangle fits in the five left");
         assert!(!set_layer(&mut layers, "b", some(9), 3), "nothing changed");
         assert!(set_layer(&mut layers, "a", Vec::new(), 1));
         assert!(!layers.contains_key("a"));

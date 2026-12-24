@@ -431,10 +431,7 @@ mod publication_alias_tests {
             builder(&[("fogged", "ray_fogged")]),
             builder(&[("pre_aa", "fogged"), ("ray_fogged", "pre_aa")]),
         ];
-        assert_eq!(
-            published_names("pre_aa", &builders),
-            ["pre_aa", "fogged", "ray_fogged"]
-        );
+        assert_eq!(published_names("pre_aa", &builders), ["pre_aa", "fogged", "ray_fogged"]);
         assert_eq!(published_names("other", &builders), ["other"]);
     }
 

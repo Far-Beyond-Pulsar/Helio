@@ -659,17 +659,9 @@ fn layout_matches(expected: ReflectedLayout, actual: wgpu::BindingType) -> bool 
             (d, arrayed, view),
             (naga::ImageDimension::D1, false, TextureViewDimension::D1)
                 | (naga::ImageDimension::D2, false, TextureViewDimension::D2)
-                | (
-                    naga::ImageDimension::D2,
-                    true,
-                    TextureViewDimension::D2Array
-                )
+                | (naga::ImageDimension::D2, true, TextureViewDimension::D2Array)
                 | (naga::ImageDimension::D3, _, TextureViewDimension::D3)
-                | (
-                    naga::ImageDimension::Cube,
-                    false,
-                    TextureViewDimension::Cube
-                )
+                | (naga::ImageDimension::Cube, false, TextureViewDimension::Cube)
                 | (
                     naga::ImageDimension::Cube,
                     true,
@@ -698,7 +690,9 @@ fn layout_matches(expected: ReflectedLayout, actual: wgpu::BindingType) -> bool 
         ) => true,
         (
             ReflectedLayout::Sampler { comparison: false },
-            BindingType::Sampler(SamplerBindingType::Filtering | SamplerBindingType::NonFiltering),
+            BindingType::Sampler(
+                SamplerBindingType::Filtering | SamplerBindingType::NonFiltering,
+            ),
         ) => true,
         (
             ReflectedLayout::SampledTexture {
