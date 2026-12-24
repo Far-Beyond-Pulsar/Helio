@@ -45,20 +45,22 @@ fn media_seen(surface: vec3<f32>, medium: vec4<f32>) -> vec3<f32> {
 /// The medium between the eye and a point of pixel `pixel`, `view_depth` deep
 /// and `distance` away along its ray, as `media_seen` takes it.
 ///
-/// Behind every layer of the pixel (`front`, `reach`:
-/// `helio_frame_api::media::MediaFront`) it is the layers' own picture and the
-/// soft medium behind them; before the first, the soft medium alone. Between
-/// two layers only `grid`, which holds them all in froxels, tells them apart.
+/// Behind the first layer of the pixel, or behind every one (`front`, `reach`:
+/// `helio_frame_api::media::MediaFront`), it is the layers' own picture and the
+/// soft medium behind them; before the first, the soft medium alone. Where more
+/// layers stand between the first and the last, only `grid`, which holds them
+/// all in froxels, tells those apart.
 fn media_before(
     grid: texture_3d<f32>, soft: texture_3d<f32>, grid_sampler: sampler, far: f32,
-    front: texture_2d<f32>, reach: texture_2d<f32>,
+    front: texture_2d_array<f32>, reach: texture_2d<f32>,
     pixel: vec2<i32>, uv: vec2<f32>, view_depth: f32, distance: f32,
 ) -> vec4<f32> {
     let slices = textureDimensions(grid).z;
     let w = media_grid_w(view_depth, far, slices);
     let p = min(pixel, vec2<i32>(textureDimensions(reach)) - 1);
     let layers = textureLoad(reach, p, 0).xy;
-    if layers.y <= 0.0 || (distance >= layers.x && distance < layers.y) {
+    let past_all = distance >= abs(layers.y);
+    if layers.x <= 0.0 || (layers.y < 0.0 && distance >= layers.x && !past_all) {
         return textureSampleLevel(grid, grid_sampler, vec3<f32>(uv, w), 0.0);
     }
     let has_soft = textureDimensions(soft).z > 1u;
@@ -67,10 +69,11 @@ fn media_before(
     if distance < layers.x { return here; }
     var last = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if has_soft {
-        let last_w = media_grid_w(layers.y * view_depth / max(distance, 1e-4), far, slices);
+        let stands = select(layers.x, abs(layers.y), past_all);
+        let last_w = media_grid_w(stands * view_depth / max(distance, 1e-4), far, slices);
         last = textureSampleLevel(soft, grid_sampler, vec3<f32>(uv, last_w), 0.0);
     }
-    let seen = textureLoad(front, p, 0);
+    let seen = textureLoad(front, p, select(0, 1, past_all), 0);
     return vec4<f32>(
         seen.rgb + seen.a * max(here.rgb - last.rgb, vec3<f32>(0.0)),
         seen.a * here.a,
