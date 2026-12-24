@@ -626,7 +626,8 @@ As built (2026-11-02): layer violations 9 → 0.
   since r1 a ray-stream tracer; foliage ground, water's provider), it does
   not publish one.
 - The voxel scene-material reader moved into the voxel crate
-  (`chunks::scene::helio_scene_materials`).
+  (`chunks::scene`; since 2026-12-23 each volume brings its own faces,
+  `VolumeFrame::textures`).
 - `voxel_flight` and `water_world` moved to `crates/examples` (hosts):
   `cargo run -p examples --release --bin voxel_flight`. They were 36 of the
   106 preset partners in the October co-change.

@@ -951,6 +951,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "helio-pass-air-light"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "helio-core",
+ "helio-feature-api",
+ "helio-frame-api",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "helio-pass-buffer-view"
 version = "0.1.0"
 dependencies = [
@@ -1197,6 +1210,7 @@ dependencies = [
  "helio-feature-api",
  "helio-frame-api",
  "helio-graph-asset",
+ "helio-pass-air-light",
  "helio-pass-buffer-view",
  "helio-pass-debug-overlay",
  "helio-pass-denoise",
@@ -2370,7 +2384,7 @@ dependencies = [
 [[package]]
 name = "pulsar_scenedb_derive"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=969fcda84c5ceff51eee6df82b380844076fc593#969fcda84c5ceff51eee6df82b380844076fc593"
+source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=678e72c2b6926c3414c2a8f43a19768b979e0fde#678e72c2b6926c3414c2a8f43a19768b979e0fde"
 dependencies = [
  "proc-macro2",
  "pulsar_reflection_codegen",
@@ -2615,7 +2629,7 @@ dependencies = [
 [[package]]
 name = "scenedb_api"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=969fcda84c5ceff51eee6df82b380844076fc593#969fcda84c5ceff51eee6df82b380844076fc593"
+source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=678e72c2b6926c3414c2a8f43a19768b979e0fde#678e72c2b6926c3414c2a8f43a19768b979e0fde"
 dependencies = [
  "ahash",
  "inventory",
