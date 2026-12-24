@@ -94,8 +94,8 @@ impl BuildSlot {
 }
 
 /// What a build off the frame thread makes.
-#[derive(Clone, Copy)]
-enum BuildKind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildKind {
     /// A pipeline [`Renderer::set_pipeline`] assigned. `inherit`: it already
     /// renders under this id, so the new graph takes its passes' persistent
     /// state.
@@ -103,6 +103,10 @@ enum BuildKind {
     /// The renderer's own pipeline again from its changed configuration
     /// ([`Renderer::request_graph_rebuild`], a quality or resolution change).
     Rebuild,
+    /// The renderer's own pipeline again from edited shaders
+    /// (`shader_reload`, which decides what of it is used).
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    ShaderReload,
 }
 
 /// A pipeline being built off the frame thread.
@@ -110,6 +114,10 @@ pub(crate) struct PipelineBuild {
     id: String,
     kind: BuildKind,
     slot: Arc<BuildSlot>,
+    /// The graph of a build that ended, while the pipelines its passes need to
+    /// draw what is on the screen compile (`RenderGraph::prewarm`).
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    warming: Option<RenderGraph>,
     /// Set when the build is dropped unfinished (replaced, superseded): the
     /// job stops at its next node and compiles nothing more.
     cancel: Arc<AtomicBool>,
@@ -120,6 +128,13 @@ pub(crate) struct PipelineBuild {
     /// The size the build was made for: a resize while it ran is applied to
     /// its graph when it is installed (a graph resizes in place).
     built_for: (u32, u32, f32),
+}
+
+impl PipelineBuild {
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    pub(crate) fn kind(&self) -> BuildKind {
+        self.kind
+    }
 }
 
 impl Drop for PipelineBuild {
@@ -286,7 +301,7 @@ impl Renderer {
                 helio_core::shader::set_build_cancel(Some(cancel));
                 // Its pipelines compile side by side when the build ends.
                 let built = guard_build(&device, || {
-                    Some(helio_core::shader::batched(|| {
+                    Some(built_in_batch(Default::default(), || {
                         pipeline.into_graph(inputs.context())
                     }))
                 });
@@ -311,6 +326,8 @@ impl Renderer {
             id,
             kind: BuildKind::Pipeline { inherit },
             slot,
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            warming: None,
             cancel,
             again,
             started,
@@ -325,6 +342,11 @@ impl Renderer {
     /// rebuilder, and waits for a build already running (its configuration was
     /// taken when it started).
     pub(crate) fn begin_rebuild(&mut self) {
+        self.begin_build_again(BuildKind::Rebuild);
+    }
+
+    /// [`Self::begin_rebuild`], for `kind`'s reason.
+    pub(crate) fn begin_build_again(&mut self, kind: BuildKind) {
         if self.pipeline_build.is_some() {
             self.pending_rebuild = true;
             return;
@@ -345,6 +367,13 @@ impl Renderer {
         let slot = Arc::new(BuildSlot::default());
         let cancel = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
+        #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+        let keep = match kind {
+            BuildKind::ShaderReload => self.pipelines_to_keep(),
+            _ => Default::default(),
+        };
+        #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
+        let keep = ();
         let job = {
             let slot = Arc::clone(&slot);
             let cancel = Arc::clone(&cancel);
@@ -352,7 +381,7 @@ impl Renderer {
                 let device = Arc::clone(&inputs.device);
                 helio_core::shader::set_build_cancel(Some(cancel));
                 let built = guard_build(&device, || {
-                    Some(helio_core::shader::batched(|| {
+                    Some(built_in_batch(keep, || {
                         rebuilder(
                             &inputs.device,
                             &inputs.queue,
@@ -377,8 +406,10 @@ impl Renderer {
         );
         self.pipeline_build = Some(PipelineBuild {
             id,
-            kind: BuildKind::Rebuild,
+            kind,
             slot,
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            warming: None,
             cancel,
             again: None,
             started,
@@ -430,6 +461,13 @@ impl Renderer {
                 self.begin_rebuild();
                 true
             }
+            // The rebuild reads the edited shaders as well.
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            BuildKind::ShaderReload => {
+                self.pipeline_build = None;
+                self.begin_rebuild();
+                true
+            }
         }
     }
 
@@ -457,6 +495,10 @@ impl Renderer {
 
     /// Installs the pipeline build that has ended (waiting for it when `wait`).
     pub(crate) fn finish_pipeline_build(&mut self, wait: bool) {
+        #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+        if !self.warm_shader_reload(wait) {
+            return;
+        }
         let result = match &self.pipeline_build {
             None => return,
             Some(build) if wait => build.slot.wait(),
@@ -495,22 +537,73 @@ impl Renderer {
             // shader broke): say so on the output instead of keeping a graph
             // that is not what was asked for.
             (BuildKind::Rebuild, Err(failure)) => self.fail_current_pipeline(failure),
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            (BuildKind::ShaderReload, result) => {
+                self.finish_shader_reload(result, build.started, build.built_for);
+            }
         }
+    }
+
+    /// Whether the build in flight may be installed as far as edited shaders
+    /// are concerned: the graph built with them stays back until its passes
+    /// can draw what the ones on the screen draw, and is refused when a
+    /// pipeline they need does not build.
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    fn warm_shader_reload(&mut self, wait: bool) -> bool {
+        let Some(build) = &mut self.pipeline_build else {
+            return true;
+        };
+        if build.kind != BuildKind::ShaderReload {
+            return true;
+        }
+        let (slot, warming) = (Arc::clone(&build.slot), build.warming.take());
+        let graph = match warming {
+            Some(graph) => graph,
+            None => {
+                let ended = if wait { Some(slot.wait()) } else { slot.take() };
+                match ended {
+                    None => return false,
+                    Some(Err(failure)) => {
+                        slot.set(Err(failure));
+                        return true;
+                    }
+                    Some(Ok(mut graph)) => {
+                        self.prewarm_shader_reload(&mut graph);
+                        graph
+                    }
+                }
+            }
+        };
+        match graph.prewarmed(wait) {
+            Ok(false) => {
+                if let Some(build) = &mut self.pipeline_build {
+                    build.warming = Some(graph);
+                }
+                return false;
+            }
+            Ok(true) => slot.set(Ok(graph)),
+            Err(reason) => slot.set(Err(PipelineFailure::new(reason))),
+        }
+        true
     }
 
     /// Resized while a build ran: the graph sizes its textures in place.
     fn resize_to_current(&mut self, built_for: (u32, u32, f32)) {
+        if let Some(size) = self.size_since(built_for) {
+            self.graph.resize(size);
+        }
+    }
+
+    /// The size to give a graph built for `built_for`, if it is another now.
+    pub(crate) fn size_since(&self, built_for: (u32, u32, f32)) -> Option<RenderSize> {
         let now = (self.output_width, self.output_height, self.render_scale);
-        if now != built_for {
+        (now != built_for).then(|| {
             let internal = [
                 ((self.output_width as f32 * self.render_scale).ceil() as u32).max(1),
                 ((self.output_height as f32 * self.render_scale).ceil() as u32).max(1),
             ];
-            self.graph.resize(RenderSize::new(
-                internal,
-                [self.output_width, self.output_height],
-            ));
-        }
+            RenderSize::new(internal, [self.output_width, self.output_height])
+        })
     }
 
     /// The current pipeline failed to rebuild: its status is invalid.
@@ -594,6 +687,40 @@ impl Renderer {
         self.enable_jitter = false;
         self.clear_target_next_frame = true;
         self.pipeline_status = status;
+    }
+}
+
+/// What a build takes over from the graph it replaces: its pipelines, and the
+/// crates whose shaders changed ([`Renderer::pipelines_to_keep`]).
+#[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+type Keep = (
+    Option<Arc<helio_core::shader::reuse::BuiltPipelines>>,
+    Vec<String>,
+);
+#[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
+type Keep = ();
+
+/// Runs `build` with its pipelines compiled side by side when it ends, all
+/// but those `keep` has.
+fn built_in_batch(
+    keep: Keep,
+    build: impl FnOnce() -> Result<RenderGraph, PipelineFailure>,
+) -> Result<RenderGraph, PipelineFailure> {
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    {
+        let (from, changed) = keep;
+        let (graph, built) = helio_core::shader::reuse::recorded(from, changed, || {
+            helio_core::shader::batched(build)
+        });
+        graph.map(|mut graph| {
+            graph.set_built_pipelines(built);
+            graph
+        })
+    }
+    #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
+    {
+        let () = keep;
+        helio_core::shader::batched(build)
     }
 }
 
