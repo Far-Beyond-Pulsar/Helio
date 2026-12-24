@@ -12147,16 +12147,19 @@ are over a quarter too bright, from 5% to 14%; light that drifts across foliage 
 shown 4 to 6 frames late, from 8 to 14; a still view is as calm as it was.
 
 **TSR relights history instead of dropping it.** After a turn of the camera Sponza's
-vaults showed patches with hard edges for a few seconds, gone with TSR off. Bounced
-light settles over tens of frames; where it had moved past what noise explains the
-history was dropped at once, and the pixel beside it, a little under, kept the old
-light. Where history shows this surface alone it is scaled now by what the running
+vaults showed patches with hard edges for seconds, gone with TSR off. Bounced light
+settles over tens of frames; where it had moved past what noise explains the history
+was dropped at once, and the pixel beside it, a little under, kept the old light.
+Where history shows this surface alone it is scaled now by what the running
 difference exceeds its noise by, and its weight falls with the square of that excess,
-as it does outside the variance box: pixels on two sides of the threshold end alike.
-At an outline, behind an object and on FSR 2's decisive change it is dropped as before.
-In `settling_light_leaves_no_contours` (a plain wall whose light flattens over 30
-frames, with a slow ripple of 10%) the worst thousandth of the pixels differ from
-their neighbours by 2.5% to 2.9%, from 5.0%; the light's own slope takes 2% of it. The
+as it does outside the variance box. FSR 2's decisive change grows there too, from
+nothing at its threshold to a full drop half as much past it. So pixels on two sides
+of a threshold end alike. At an outline and behind an object history is dropped as
+before. In `settling_light_leaves_no_contours` (a plain wall whose light flattens
+while a slow ripple of 10%, 30% and 50% drifts over it) the worst thousandth of the
+pixels differ from their neighbours by 2.5% to 3.5%, 7% to 8% and 14% to 15%, from 4%
+to 5%, 11% to 14% and 20% to 23%. Over 120 frames of Sponza after a turn, the rules
+run on the recorded input leave a quarter smaller steps and a fifth less flicker. The
 drift, dot, flicker, trail and uncovering tests measure as they did.
 
 **TSR keeps in motion what this frame's samples missed.** Below the output's

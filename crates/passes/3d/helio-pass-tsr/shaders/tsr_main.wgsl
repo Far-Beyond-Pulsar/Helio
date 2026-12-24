@@ -59,8 +59,9 @@
 //      it does outside the box (step 6, 1/k^2), so that neighbours on two
 //      sides of the threshold end alike. Dropping the weight instead left
 //      new light and old side by side, in patches, wherever light settled
-//      over many frames. Elsewhere, and on a decisive change, the weight
-//      goes and the detectors restart from this frame.
+//      over many frames. A decisive change there grows from nothing at its
+//      threshold to a full restart, for the same reason. Elsewhere the
+//      weight goes and the detectors restart from this frame.
 //   6. Rectify: clip history toward the neighbourhood mean (YCoCg,
 //      tonemapped), against a box that is the larger of:
 //      - mean +/- one standard deviation of the 3x3 (Salvi's variance clip);
@@ -779,12 +780,6 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     let deviation = previous.w;
     let slack = CHANGE_RELATIVE * max(n.mean.x, CHANGE_FLOOR);
     let excess = max(abs(mean_residual) / (CHANGE_SIGMAS * deviation + FAST_RATE * slack), 1.0);
-    // Where history shows this surface alone, it is relit by what of the
-    // difference no noise explains.
-    let same_surface = inside && !uncovered;
-    let relight = select(0.0, max(mean_residual * (1.0 - 1.0 / excess), -shown.x), same_surface);
-    let relit = 1.0 + relight / max(shown.x, MIN_BOX_EXTENT);
-    let difference = n.mean - shown * relit;
     let innovation = (residual - previous.z) * sqrt(0.5 * FAST_RATE);
     let learnt = clamp(innovation, -LEARN_SIGMAS * deviation - slack, LEARN_SIGMAS * deviation + slack);
     let learnt_deviation = sqrt(mix(deviation * deviation, learnt * learnt, NOISE_RATE));
@@ -805,8 +800,20 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     let reference = moments.w;
     let change = shading_change(reference, fast);
     // Within the coarse luma's own noise, even 10 % is not evidence.
-    let shading_changed = change > SHADING_CHANGE && abs(fast - reference) > coarse_tolerance;
-    let unchanged = select(min(saturate(2.0 - excess), coarse_unchanged), 0.0, shading_changed);
+    let decisive = min(change / SHADING_CHANGE, abs(fast - reference) / coarse_tolerance);
+    // Where history shows this surface alone, what a change is worth grows
+    // from nothing at its threshold to all of it half as much past it, so
+    // that neighbours on two sides of the threshold end alike.
+    let same_surface = inside && !uncovered;
+    let shading_changed = select(f32(decisive > 1.0), saturate(2.0 * (decisive - 1.0)), same_surface);
+    let unchanged = min(saturate(2.0 - excess), coarse_unchanged) * (1.0 - shading_changed);
+
+    // There history is relit: by what of the difference no noise explains,
+    // and by all of it on a decisive change.
+    let unexplained = mean_residual * (1.0 - 1.0 / excess);
+    let relight = select(0.0, max(mix(unexplained, residual, shading_changed), -shown.x), same_surface);
+    let relit = 1.0 + relight / max(shown.x, MIN_BOX_EXTENT);
+    let difference = n.mean - shown * relit;
 
     // What a change drops restarts from this frame: weight, the detectors'
     // means (acted on, a change is not detected again) and what the pixel
@@ -814,14 +821,13 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // describe the place. History that was relit keeps its running mean
     // difference, less what the relighting took of it.
     let k = max(excess, coarse_excess);
-    let kept = select(unchanged, 1.0 / (k * k), same_surface && !shading_changed);
-    history_weight *= kept;
+    history_weight *= select(unchanged, (1.0 - shading_changed) / (k * k), same_surface);
     let kept_weight = history_weight;
-    let new_mean_residual = select(mix(mean_residual, residual, 1.0 - unchanged), mean_residual - relight,
-        same_surface && !shading_changed);
+    let new_mean_residual = select(mix(mean_residual, residual, 1.0 - unchanged),
+        (mean_residual - unexplained) * (1.0 - shading_changed), same_surface);
     // The coarse means restart only for what the coarse detectors acted on,
     // so a partial drop by the fine one does not use up their evidence.
-    let restart = select(1.0 - coarse_unchanged, 1.0, shading_changed);
+    let restart = max(1.0 - coarse_unchanged, shading_changed);
     let new_slow = mix(mix(slow, coarse, SLOW_RATE), coarse, restart);
     let new_fast = mix(fast, coarse, restart);
     let new_reference = select(mix(reference, coarse, REFERENCE_RATE), coarse, restart >= 1.0);

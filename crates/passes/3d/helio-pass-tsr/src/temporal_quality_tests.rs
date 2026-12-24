@@ -1014,12 +1014,14 @@ fn dots_left(quality: TsrQuality, factor: f32, before: u32, fall: u32) -> Option
 }
 
 /// The steps left in the light a still view shows of a wall whose bounced
-/// light settles from a slope over `fade` frames: how much more it differs
-/// from the settled light between neighbouring pixels than it should
+/// light loses its slope, at once or over `fade` frames: how much more it
+/// differs from the settled light between neighbouring pixels than it should
 /// (a smooth light has none), the worst thousandth of the pixels, over the
-/// frames in which it settles.
+/// frames from `AFTER` on.
 fn light_contours(quality: TsrQuality, fade: f32, ripple: f32) -> Option<f32> {
     const WIDTH: usize = 128;
+    const BEFORE: u32 = 32;
+    const AFTER: u32 = 8;
     let lit = |slope, ripple| Content {
         brightness: 0.1,
         plaster: Some([slope, ripple]),
@@ -1028,11 +1030,12 @@ fn light_contours(quality: TsrQuality, fade: f32, ripple: f32) -> Option<f32> {
     let mut settled = Fixture::new(quality, [WIDTH as u32; 2])?;
     let mut fixture = Fixture::new(quality, [WIDTH as u32; 2])?;
     let mut steps = Vec::new();
-    for frame in 0..120 {
+    for frame in 0..BEFORE + 96 {
         let truth = settled.frame(lit(0.0, 0.0));
-        let slope = (-(frame as f32) / fade).exp();
+        let since = frame.saturating_sub(BEFORE - 1);
+        let slope = (-(since as f32) / fade.max(1e-3)).exp();
         let output = fixture.frame(lit(slope, ripple));
-        if frame < 16 || frame % 8 != 0 {
+        if since < AFTER || since % 8 != 0 {
             continue;
         }
         let off: Vec<f32> = output
@@ -1369,13 +1372,20 @@ fn light_that_drifts_is_followed() {
     }
 }
 
-/// Light that settles over a wall leaves no edges on it. History was dropped
-/// where the light had moved past what noise explains and kept beside it, so
-/// the wall showed new light and old in patches.
+/// Light that settles over a wall, with what is left of its noise drifting
+/// over it, leaves no edges. History was dropped where the light had moved
+/// past what noise explains and kept beside it, so the wall showed new light
+/// and old in patches: steps of 4 %, 11 % and 20 % where the ripple's own
+/// slope is 1 %, 4 % and 7 %.
 #[test]
 fn settling_light_leaves_no_contours() {
     for quality in [TsrQuality::Native, TsrQuality::Quality] {
-        for (fade, ripple) in [(10.0, 0.0), (30.0, 0.0), (30.0, 0.05), (30.0, 0.1)] {
+        for (fade, ripple, most) in [
+            (30.0, 0.0, 0.03),
+            (10.0, 0.1, 0.04),
+            (30.0, 0.3, 0.09),
+            (0.0, 0.5, 0.17),
+        ] {
             let Some(step) = light_contours(quality, fade, ripple) else {
                 return;
             };
@@ -1383,8 +1393,7 @@ fn settling_light_leaves_no_contours() {
                 "TSR {quality:?}: light that settles over {fade} frames, ripple {ripple}: steps of {:.1} %",
                 100.0 * step
             );
-            // The light's own slope and ripple take 1 to 2 % a pixel.
-            assert!(step < 0.035, "{quality:?}: steps of {:.1} %", 100.0 * step);
+            assert!(step < most, "{quality:?}: steps of {:.1} %", 100.0 * step);
         }
     }
 }
