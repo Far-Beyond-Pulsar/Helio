@@ -60,10 +60,10 @@
 //! * Shaders with no entry point (fragments concatenated by Rust code) cannot
 //!   be validated alone, so they are accepted unvalidated; the host's GPU
 //!   error scope is the safety net for those.
-//! * A file Rust rewrites inside before joining it (a token replaced in its
-//!   middle) is found only when the site reads it through
-//!   [`source_text`](super::source_text) first. WGSL written in a Rust string
-//!   has no file and is not reloadable.
+//! * An edit of lines Rust rewrites before the shader is built (a hook's
+//!   marker, a constant it fills in) has no place in the text that comes out,
+//!   and needs a build. WGSL written in a Rust string has no file and is not
+//!   reloadable.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -425,7 +425,7 @@ impl State {
         let Some(tree) = &self.tree else {
             return text;
         };
-        let (text, taken) = apply_edits(tree, &self.overrides, text);
+        let (text, taken) = tree.with_edits(text, &self.overrides);
         self.reached.extend(taken);
         text
     }
@@ -665,29 +665,6 @@ impl Attribution {
                 .push(format!("shader `{}` has no known crate", shader.label)),
         }
     }
-}
-
-/// `text` with the parts of it that are edited files (`edits`) reading their
-/// edits, and which files those were.
-fn apply_edits<'a>(
-    tree: &SourceTree,
-    edits: &HashMap<PathBuf, String>,
-    mut text: Cow<'a, str>,
-) -> (Cow<'a, str>, Vec<PathBuf>) {
-    let mut taken = Vec::new();
-    for (path, new) in edits {
-        let Some(file) = tree.file(path) else {
-            continue;
-        };
-        match file.replace_in(text, new) {
-            Cow::Owned(edited) => {
-                taken.push(path.clone());
-                text = Cow::Owned(edited);
-            }
-            unchanged => text = unchanged,
-        }
-    }
-    (text, taken)
 }
 
 /// A frozen copy of the override table, used to expand and validate a
@@ -1064,11 +1041,10 @@ struct Affected {
     composed: Option<InComposed>,
 }
 
-/// Where the changed file is in a composed shader.
+/// What is needed to judge a changed file in a composed shader.
 struct InComposed {
-    /// What its first line there is counted from: a line of `text` minus this
-    /// is a line of the file.
-    line_offset: usize,
+    /// The file with the change, to name the line of an error in it.
+    file: String,
     /// The shader without the change. A text the CPU check refuses as it
     /// stands says nothing about the change.
     before: String,
@@ -1099,8 +1075,10 @@ impl Affected {
         Err(ShaderError {
             line: error
                 .line
-                .and_then(|line| (line as usize).checked_sub(composed.line_offset))
-                .filter(|line| *line > 0)
+                .and_then(|line| {
+                    let line = line as usize + offset;
+                    composed::line_in_file(&composed.file, &resolved, line)
+                })
                 .map(|line| line as u32),
             message: error.message,
         })
@@ -1144,19 +1122,15 @@ impl State {
                 continue;
             }
             let kept = shader.text.as_deref().unwrap_or("");
-            let (candidate, _) = apply_edits(tree, &snapshot.overrides, Cow::Borrowed(kept));
-            let (before, _) = apply_edits(tree, &self.overrides, Cow::Borrowed(kept));
-            let line = part
-                .then(|| composed::line_of(&candidate, text))
-                .flatten()
-                .unwrap_or(usize::MAX);
+            let (candidate, _) = tree.with_edits(Cow::Borrowed(kept), &snapshot.overrides);
+            let (before, _) = tree.with_edits(Cow::Borrowed(kept), &self.overrides);
             affected.push(Affected {
                 path: path.to_path_buf(),
                 label: shader.label.clone(),
                 snippets: shader.snippets.clone(),
                 validate: true,
                 composed: Some(InComposed {
-                    line_offset: line.saturating_sub(1 + composed::leading_lines(text)),
+                    file: text.to_owned(),
                     before: before.into_owned(),
                 }),
                 text: candidate.into_owned(),
@@ -1789,7 +1763,7 @@ mod tests {
         assert_eq!(error.line, Some(3), "{}", error.message);
 
         // The check cannot read this shader even unedited: the GPU judges.
-        let odd = format!("{DRAWER}\nnot wgsl");
+        let odd = format!("{DRAWER}\nnot wgsl\n");
         let state = composed_registry(&[LIB], &odd);
         assert!(check(&LIB.1.replace("1.0", "2.0 +"), &state).is_ok());
     }
