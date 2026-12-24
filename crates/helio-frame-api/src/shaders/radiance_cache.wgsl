@@ -790,7 +790,9 @@ fn radiance_cache_unpack_point(e: RadianceCacheEntry, point: u32, fine: u32) -> 
 // RADIANCE_CACHE_NONE where the publisher's share of claims turned away, two
 // full buckets or a full queue keep it out (a read then finds nothing); in y,
 // RADIANCE_CACHE_CLAIMED where this mark claimed it, RADIANCE_CACHE_FIRST where
-// it is the frame's first of the cell.
+// it is the frame's first of the cell. A claim's draw takes the key in: one point
+// in many cells (coordinate spaces, sides) draws apart for each, or they would
+// all be let in or all be turned away and the publisher could not steer by it.
 fn radiance_cache_mark_key(key: RadianceCacheKey, p: vec3<f32>, n: vec3<f32>) -> vec2<u32> {
     let base = radiance_cache_bucket(key);
     let check = radiance_cache_checksum(key);
@@ -817,7 +819,7 @@ fn radiance_cache_mark_key(key: RadianceCacheKey, p: vec3<f32>, n: vec3<f32>) ->
         if state == 0u {
             if place == RADIANCE_CACHE_NONE {
                 let away = atomicLoad(&radiance_cache_slots[slots].used);
-                if radiance_cache_mix(radiance_cache_draw(p) ^ (frame * 0x9e3779b9u)) < away { return vec2<u32>(RADIANCE_CACHE_NONE, 0u); }
+                if radiance_cache_mix(radiance_cache_draw(p) ^ check ^ (frame * 0x9e3779b9u)) < away { return vec2<u32>(RADIANCE_CACHE_NONE, 0u); }
                 let queued = slots / RADIANCE_CACHE_QUEUE_SHARE;
                 if atomicLoad(&radiance_cache_slots[slots].state) >= queued { return vec2<u32>(RADIANCE_CACHE_NONE, 0u); }
                 let q = atomicAdd(&radiance_cache_slots[slots].state, 1u);
