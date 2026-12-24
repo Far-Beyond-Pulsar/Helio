@@ -12157,9 +12157,11 @@ error of the clusters the copy was cut from, 0 for an exact one), and a ray pass
 it meets from behind whose triangle's plane is within that distance of its origin, nearer
 than 32 of them (`mesh_ray_own_copy`). From behind alone: a ray from the foot of a wall is
 that near the floor's plane too, and one that passed the floor brought the light under the
-building in, a bright line along every wall of Sponza's arcades. What is drawn is a cut too, off the mesh by up to
-`RAY_DRAWN_ERROR` pixels, so a pixel's ray is allowed that many of its footprints more.
-A ray stopped at its own surface's copy starts again just past it, three times at most
+building in, a bright line along every wall of Sponza's arcades. A cut-out or a sheet of
+glass is thin and left from either side, so its copy is passed both ways; an opaque
+two-sided sheet (a curtain's back) keeps its copy in the way there. What is drawn is a
+cut too, off the mesh by up to `RAY_DRAWN_ERROR` pixels, so a pixel's ray is allowed that
+many of its footprints more. A ray stopped at its own surface's copy starts again just past it, three times at most
 (`a_ray_does_not_meet_the_copy_of_the_surface_it_leaves`,
 `a_pixel_s_ray_does_not_meet_the_mesh_its_cut_was_drawn_from`). Unreal's answer to the
 same offset between Nanite and its fallback is a fixed distance (Lumen skips back faces
