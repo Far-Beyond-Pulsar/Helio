@@ -1224,8 +1224,16 @@ fn light_does_not_creep_past_its_own_edge() {
 fn the_stages_cost_at_1080p() {
     let Some(gpu) = support::gpu() else { return };
     let size = [1920u32, 1080];
-    for block in [TraceBlock::One, TraceBlock::Four, TraceBlock::Sixteen] {
-        let signal = Signal::irradiance("test_cost", block);
+    let irradiance = |block| Signal::irradiance("test_cost", block);
+    let visibility = |block| Signal::visibility("test_cost_vis", block, 0.0047);
+    for signal in [
+        irradiance(TraceBlock::One),
+        irradiance(TraceBlock::Four),
+        irradiance(TraceBlock::Sixteen).with_filtered_history(),
+        visibility(TraceBlock::One),
+        visibility(TraceBlock::Four),
+    ] {
+        let light = signal.angular_radius().is_some();
         let mut f = Fixture::new(
             gpu,
             size,
@@ -1263,11 +1271,20 @@ fn the_stages_cost_at_1080p() {
             })
         });
         // A noisy signal, a new draw of its noise each frame (four, cycled):
-        // the stages see a pixel's variance, as under a real producer.
+        // the stages see a pixel's variance, as under a real producer. Of a
+        // visibility, the most work: every pixel in a penumbra.
         let draws: Vec<Vec<u16>> = (0..4u32)
             .map(|k| {
                 (0..texels)
-                    .flat_map(|i| [0.5 + random(i as u32, k) as f32, 0.05, 0.02, 2.0])
+                    .flat_map(|i| {
+                        let noise = random(i as u32, k) as f32;
+                        if light {
+                            let open = f32::from(noise < 0.5);
+                            [open, open, open, 5.0]
+                        } else {
+                            [0.5 + noise, 0.05, 0.02, 2.0]
+                        }
+                    })
                     .map(support::f32_to_f16)
                     .collect()
             })
@@ -1309,7 +1326,9 @@ fn the_stages_cost_at_1080p() {
         for (name, mut ms) in samples {
             ms.sort_by(f64::total_cmp);
             println!(
-                "{block:?} {name}: median {:.3} ms (p10 {:.3}, p90 {:.3}, {} samples)",
+                "{} {:?} {name}: median {:.3} ms (p10 {:.3}, p90 {:.3}, {} samples)",
+                if light { "visibility" } else { "irradiance" },
+                signal.block,
                 ms[ms.len() / 2],
                 ms[ms.len() / 10],
                 ms[ms.len() * 9 / 10],

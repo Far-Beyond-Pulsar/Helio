@@ -2889,6 +2889,16 @@ one signal's); ours is under **Verified**.
   tests, with the history now publishing this frame's guides) passes.
 - **TSR**: its suite (14 tests, the reprojection and origin cases driven
   through the history's pass) passes; its image on real frames: below.
+- **A workgroup shares what it reads** (after the table below): every stage
+  read its neighbours' texels, positions and normals for each pixel or
+  record on its own, sixteen texels of the four nearest samples and up to
+  fifty of nine records. An 8x8 workgroup now loads its window (the blocks
+  nearest its pixels; the records' 10x10) once into workgroup memory, and a
+  group whose records are all even loads no guides. The numbers the suite
+  prints are the ones before, but for a visibility traced at every pixel,
+  whose reconstruction asks its own record alone whether it is even (a
+  penumbra's variance 0.76 for 0.77, 3.66 for 3.69, 18.25 for 18.39).
+  `the_stages_cost_at_1080p` measures visibilities too.
 - **Cost** at 1920x1080 internal, pipelined (two frames in flight), the
   graph's GPU timings, medians of 200 frames after 100, a signal whose noise
   is redrawn every frame (four half-float draws uploaded in turn); the first

@@ -117,12 +117,20 @@
 //! copied: 56 bytes a pixel (40);
 //! records 24 bytes a block in two or three sets.
 //!
+//! Pixels side by side read the same few blocks, and records each other, so
+//! an 8x8 workgroup loads its window once into workgroup memory (the blocks
+//! nearest any of its pixels: 36 for blocks of 4, 16 for blocks of 16; the
+//! records' 10x10) and its pixels read that: for blocks of 4 a pixel loads
+//! about half a block's texels and guides, not four blocks'. A disc's taps
+//! reach past the window and load their own.
+//!
 //! A visibility is one value over most of a frame (lit, or in shadow), and
 //! a normalised filter over values alike returns the value whatever its
 //! weights: where the samples, the records or both are the same to an 8-bit
 //! display's step, the stage writes that value and takes no geometry weight
 //! (`even_samples`, `even_records`, `even_around`). The full cost is paid
-//! along penumbrae and where the light changes.
+//! along penumbrae and where the light changes; a workgroup all of whose
+//! records are even loads no guides.
 //! Nothing scales with the scene.
 
 pub mod radiance;
@@ -592,7 +600,8 @@ impl Kernels {
                     entry_point: Some(entry),
                     compilation_options: wgpu::PipelineCompilationOptions {
                         constants: &constants,
-                        ..Default::default()
+                        // Every shared texel is loaded before it is read.
+                        zero_initialize_workgroup_memory: false,
                     },
                     cache: None,
                 },
