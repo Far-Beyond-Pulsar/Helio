@@ -3747,8 +3747,10 @@ one copy for the probes', the cache's and the pixels' rays.
      capped at `M_CAP` (8); balance-heuristic weights over both receivers'
      target functions (luminance times the geometry term). The previous
      sample was traced from this surface point: no visibility ray, its
-     validity over time the re-trace's (as ReSTIR GI). Only these
-     reservoirs carry over.
+     validity over time the re-trace's (as ReSTIR GI). A result that brings
+     over 20 times its 8x8 group's mean is limited to that and left one
+     sample's worth (`reservoir_boil_limit`). Only these reservoirs carry
+     over.
    - *spatial*: combined with up to 4 neighbours' (a disc of
      `SPATIAL_RADIUS` = 3 texels turned each frame; the same stops, and no
      surface the depth buffer shows nearer the eye than the straight line
@@ -11975,6 +11977,18 @@ settled, 1.30 to 0.93 in its first frame; the near pillar's 1.59 to 1.10; with
 one ray for 2x2 pixels 3.74 to 1.13. Flicker as before (0.05). Tests:
 `a_settled_shadow_is_as_wide_as_it_is_drawn` (the old filter lit columns 7
 pixels outside a shadow by 0.95), `a_young_shadow_is_filled_in_over_its_own_penumbra`.
+
+**A reservoir that boils is limited in both reuses.** The gather kept a ray
+that had found a lamp's bright spot on a wall for as long as reuse hands a
+sample on, and gave it to its neighbours: pale blotches on the cathedral's floor
+and walls, each lasting tens of frames. The denoiser's limit
+(`denoise_outlier_share`) judges one sample against its history, not a run of
+the same one. The direct pass's limit is the frame's now
+(`reservoir_boil_limit`, `frame_reservoir`), and the gather's temporal stage
+takes it too. In `indoor_cathedral_gi` (320x180, 12 frames 16 apart from frame
+480, 24-pixel boxes against the path tracer's sums) the bounced light moves by
+4.6% over time instead of 8.6%, a frame is 14.5% off instead of 16.4%, and the
+whole reads 0.99 of the reference (0.97 before): the limit costs no light there.
 
 **TSR follows light that drifts.** With the camera still and the lamps moving,
 a lamp's light stayed on the walls it had left, in patches. TSR's fine change
