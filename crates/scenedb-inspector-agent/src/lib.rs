@@ -37,6 +37,8 @@
 /// file instead of depending on this crate (see its own docs for why) but
 /// should stay byte-for-byte compatible with it.
 pub mod ring;
+/// The named segment the ring lives in. Public for the same readers.
+pub mod shm;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +48,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use pulsar_scenedb::WorldSnapshot;
+
+use shm::SharedMemory;
 
 /// Environment variable the inspector's launcher sets on the child process
 /// it spawns, naming the shared-memory segment to publish into. Absent in
@@ -57,9 +61,7 @@ pub const SHM_ENV_VAR: &str = "SCENEDB_INSPECTOR_SHM";
 /// `shm_name` names, and initialize the ring-buffer header in it. Used by
 /// both the threaded ([`start`]) and inline ([`InlineAgent::maybe_start`])
 /// publishers.
-fn create_ring(shm_name: &str) -> Option<(shared_memory::Shmem, ring::RingView)> {
-    use shared_memory::ShmemConf;
-
+fn create_ring(shm_name: &str) -> Option<(SharedMemory, ring::RingView)> {
     let slot_count = ring::DEFAULT_SLOT_COUNT;
     let slot_capacity = ring::DEFAULT_SLOT_CAPACITY;
     let size = ring::region_size(slot_count, slot_capacity);
@@ -70,7 +72,7 @@ fn create_ring(shm_name: &str) -> Option<(shared_memory::Shmem, ring::RingView)>
     // reopen-on-collision only matters for the pathological case of two
     // agents racing the same name, which `create` failing is the right
     // signal for regardless.
-    let shmem = match ShmemConf::new().os_id(shm_name).size(size).create() {
+    let shmem = match SharedMemory::create(shm_name, size) {
         Ok(s) => s,
         Err(e) => {
             log::error!(
@@ -124,7 +126,8 @@ fn publish_bytes(view: &ring::RingView, next_slot: &mut u32, bytes: &[u8]) {
 /// for other reasons, or that wants snapshots to keep flowing even while
 /// its own main loop is blocked on something else.
 pub struct InlineAgent {
-    shmem: shared_memory::Shmem,
+    /// Holds the mapping `view` points into.
+    _shmem: SharedMemory,
     view: ring::RingView,
     next_slot: u32,
 }
@@ -137,7 +140,7 @@ impl InlineAgent {
         let shm_name = std::env::var(SHM_ENV_VAR).ok()?;
         let (shmem, view) = create_ring(&shm_name)?;
         Some(Self {
-            shmem,
+            _shmem: shmem,
             view,
             next_slot: 0,
         })
@@ -150,14 +153,6 @@ impl InlineAgent {
     /// starve by calling this less often.
     pub fn publish(&mut self, snapshot: &WorldSnapshot) {
         publish_snapshot(&self.view, &mut self.next_slot, snapshot);
-    }
-}
-
-impl Drop for InlineAgent {
-    fn drop(&mut self) {
-        // `self.shmem`'s Drop unmaps/destroys the OS-level segment; nothing
-        // else to clean up for the inline (no background thread) path.
-        let _ = &self.shmem;
     }
 }
 

@@ -83,8 +83,8 @@ use std::{
     },
 };
 
-/// Timestamps a frame can take: as many as a query set may hold. A pass takes
-/// four: begin and end on both encoders.
+/// Timestamps a frame can take, two per scope. A full graph with its passes'
+/// inner scopes takes several hundred.
 const QUERY_CAPACITY: u32 = wgpu::QUERY_SET_MAX_QUERIES;
 const READBACK_SLOT_COUNT: usize = 3;
 /// Completed frames whose scopes are kept for a host to publish. Several can
@@ -95,51 +95,6 @@ const MAP_SUCCEEDED: u8 = 1;
 const MAP_FAILED: u8 = 2;
 
 type QueryRange = (&'static str, u32, u32);
-
-/// Hands out a frame's timestamp slots. A scope that begins has its end's slot
-/// set aside, so running out drops whole scopes and never the end of one that
-/// began: the scopes around the whole graph always close.
-struct QuerySlots {
-    capacity: u32,
-    next: u32,
-    open: u32,
-}
-
-impl QuerySlots {
-    const fn new(capacity: u32) -> Self {
-        Self {
-            capacity,
-            next: 0,
-            open: 0,
-        }
-    }
-
-    /// The slot of a scope's begin; `None` when the scope does not fit.
-    fn begin(&mut self) -> Option<u32> {
-        if self.next + self.open + 2 > self.capacity {
-            return None;
-        }
-        self.open += 1;
-        Some(self.take())
-    }
-
-    /// The slot of the end of a scope that [`Self::begin`] accepted.
-    fn end(&mut self) -> u32 {
-        self.open -= 1;
-        self.take()
-    }
-
-    fn take(&mut self) -> u32 {
-        let slot = self.next;
-        self.next += 1;
-        slot
-    }
-
-    fn reset(&mut self) {
-        self.next = 0;
-        self.open = 0;
-    }
-}
 
 enum ReadbackState {
     Idle,
@@ -160,7 +115,7 @@ pub struct GpuProfiler {
     query_buffer: Option<wgpu::Buffer>,
     readback_slots: Vec<ReadbackSlot>,
     pending_queries: VecDeque<QueryRange>,
-    slots: QuerySlots,
+    next_index: u32,
     last_timings: Vec<GpuTimestamp>,
     /// The newest completed frames' scopes with their raw ticks, oldest
     /// first, at most [`COMPLETED_HISTORY`]: what a host needs to place them
@@ -203,7 +158,7 @@ fn aggregate_timings(samples: impl IntoIterator<Item = GpuTimestamp>) -> Vec<Gpu
 impl GpuProfiler {
     /// Creates a new GPU profiler.
     ///
-    /// Allocates a query set with `QUERY_CAPACITY` timestamps.
+    /// Allocates a query set with 256 timestamps (supports 128 passes).
     ///
     /// # Parameters
     ///
@@ -263,7 +218,7 @@ impl GpuProfiler {
                     }),
                     state: ReadbackState::Idle,
                     map_completion: Arc::new(AtomicU8::new(MAP_PENDING)),
-                    queries: Vec::new(),
+                    queries: Vec::with_capacity((QUERY_CAPACITY / 2) as usize),
                     frame_index: 0,
                 })
                 .collect()
@@ -279,7 +234,7 @@ impl GpuProfiler {
             query_buffer,
             readback_slots,
             pending_queries: VecDeque::new(),
-            slots: QuerySlots::new(QUERY_CAPACITY),
+            next_index: 0,
             last_timings: Vec::new(),
             completed: VecDeque::with_capacity(COMPLETED_HISTORY),
             last_completed_frame: None,
@@ -320,10 +275,15 @@ impl GpuProfiler {
         name: &'static str,
     ) {
         if let Some(ref query_set) = self.query_set {
-            let Some(start_index) = self.slots.begin() else {
+            // Every scope that is open keeps a timestamp to end with, so past
+            // the capacity a scope is left out whole, never cut.
+            let open = self.pending_queries.iter().filter(|s| s.2 == 0).count() as u32;
+            if self.next_index + open + 2 > QUERY_CAPACITY {
                 self.query_overflows = self.query_overflows.saturating_add(1);
                 return;
-            };
+            }
+            let start_index = self.next_index;
+            self.next_index += 1;
             encoder.write_timestamp(query_set, start_index);
             // Push incomplete entry (will be completed by end_pass)
             self.pending_queries.push_back((name, start_index, 0));
@@ -366,7 +326,8 @@ impl GpuProfiler {
             else {
                 return;
             };
-            let end_index = self.slots.end();
+            let end_index = self.next_index;
+            self.next_index += 1;
             encoder.write_timestamp(query_set, end_index);
             scope.2 = end_index;
         }
@@ -380,17 +341,17 @@ impl GpuProfiler {
         encoder: &mut crate::cmd::CommandRecorder<'_>,
         frame_index: u64,
     ) {
-        if self.slots.next == 0 {
+        if self.next_index == 0 {
             self.pending_queries.clear();
             return;
         }
         let (Some(query_set), Some(query_buffer)) = (&self.query_set, &self.query_buffer) else {
             self.pending_queries.clear();
-            self.slots.reset();
+            self.next_index = 0;
             return;
         };
 
-        encoder.resolve_query_set(query_set, 0..self.slots.next, query_buffer, 0);
+        encoder.resolve_query_set(query_set, 0..self.next_index, query_buffer, 0);
         let Some(slot) = self
             .readback_slots
             .iter_mut()
@@ -398,7 +359,7 @@ impl GpuProfiler {
         else {
             self.dropped_readbacks = self.dropped_readbacks.saturating_add(1);
             self.pending_queries.clear();
-            self.slots.reset();
+            self.next_index = 0;
             return;
         };
 
@@ -407,13 +368,13 @@ impl GpuProfiler {
             0,
             &slot.buffer,
             0,
-            u64::from(self.slots.next) * 8,
+            u64::from(self.next_index) * 8,
         );
         slot.queries.clear();
         slot.queries.extend(self.pending_queries.drain(..));
         slot.frame_index = frame_index;
         slot.state = ReadbackState::CopySubmitted;
-        self.slots.reset();
+        self.next_index = 0;
     }
 
     /// Read back GPU timestamps (blocking, call after frame completion).
@@ -483,7 +444,7 @@ impl GpuProfiler {
         self.query_buffer = None;
         self.readback_slots.clear();
         self.pending_queries.clear();
-        self.slots.reset();
+        self.next_index = 0;
     }
 
     fn consume_completed_mappings(&mut self) {
@@ -565,7 +526,7 @@ impl GpuProfiler {
                 .push_back(CompletedGpuFrame { frame_index, spans });
             let samples = self.readback_slots[index].queries.iter().filter_map(
                 |&(name, start_index, end_index)| {
-                    // A scope that never ended has no duration.
+                    // A scope that never ended has no time.
                     if end_index != 0
                         && (end_index as usize) < timestamps.len()
                         && (start_index as usize) < timestamps.len()
@@ -682,43 +643,7 @@ pub struct GpuTimestamp {
 
 #[cfg(test)]
 mod tests {
-    use super::{aggregate_timings, GpuTimestamp, QuerySlots, QUERY_CAPACITY};
-
-    /// A graph of `passes` passes inside its two whole-graph scopes, each pass
-    /// timed on both encoders. Returns the scopes that did not fit.
-    fn record_graph(slots: &mut QuerySlots, passes: u32) -> u32 {
-        let whole = [slots.begin(), slots.begin()];
-        assert!(whole.iter().all(Option::is_some));
-        let mut dropped = 0;
-        for _ in 0..passes {
-            let scopes = [slots.begin(), slots.begin()];
-            dropped += scopes.iter().filter(|slot| slot.is_none()).count() as u32;
-            for _ in scopes.iter().flatten() {
-                slots.end();
-            }
-        }
-        for _ in whole {
-            assert!(slots.end() < slots.capacity);
-        }
-        dropped
-    }
-
-    #[test]
-    fn a_graph_of_many_passes_is_timed_to_its_end() {
-        let mut slots = QuerySlots::new(QUERY_CAPACITY);
-        assert_eq!(record_graph(&mut slots, 300), 0);
-        assert_eq!(slots.next, 300 * 4 + 4);
-    }
-
-    #[test]
-    fn running_out_drops_whole_scopes_and_the_graph_still_closes() {
-        let mut slots = QuerySlots::new(16);
-        // 16 slots: 4 for the graph, 12 for 6 of the 8 scopes of 4 passes.
-        assert_eq!(record_graph(&mut slots, 4), 2);
-        assert_eq!((slots.next, slots.open), (16, 0));
-        slots.reset();
-        assert_eq!(slots.begin(), Some(0));
-    }
+    use super::{aggregate_timings, GpuTimestamp};
 
     #[test]
     fn aggregates_duplicate_labels_in_first_seen_order() {

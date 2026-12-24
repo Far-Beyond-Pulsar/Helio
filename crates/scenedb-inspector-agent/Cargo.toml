@@ -8,9 +8,14 @@ description = "Opt-in in-process debug agent: streams a live pulsar_scenedb::Wor
 pulsar_scenedb = { workspace = true, features = ["telemetry"] }
 pulsar_reflection = { workspace = true }
 wgpu = { workspace = true }
-shared_memory = "0.12"
 serde_json = { workspace = true }
 log = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 env_logger = { workspace = true }
