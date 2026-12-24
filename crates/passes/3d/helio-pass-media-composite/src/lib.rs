@@ -544,7 +544,8 @@ impl RenderPass for MediaCompositePass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let registry = ctx.registry;
-        let view = |name| registry.get::<&wgpu::TextureView>(ResourceKey::new(name));
+        // Typed or a plain binding: the sky publishes its clouds as the latter.
+        let view = |name| registry.texture_view(ResourceKey::new(name));
         let target = view(self.target).ok_or_else(|| {
             helio_core::Error::InvalidPassConfig(format!(
                 "MediaComposite requires the scene colour `{}`",
@@ -585,10 +586,7 @@ impl RenderPass for MediaCompositePass {
             return Ok(());
         }
         let surface = self.media.surface.and_then(|s| view(s.depth));
-        let opening = self
-            .media
-            .opening
-            .and_then(|name| registry.texture_view(ResourceKey::new(name)));
+        let opening = self.media.opening.and_then(view);
         ctx.queue
             .write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
 

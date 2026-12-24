@@ -305,6 +305,8 @@ impl SceneInput for Scene {
 struct Sources {
     colour: [f32; 3],
     views: Vec<(&'static str, wgpu::TextureView)>,
+    /// The layers' images.
+    layers: Vec<(&'static str, wgpu::TextureView)>,
     parameters: wgpu::Buffer,
     fog: bool,
 }
@@ -315,7 +317,7 @@ impl RenderPass for Sources {
     }
     fn writes(&self) -> &'static [&'static str] {
         let mut names = vec![SCENE_COLOR, "test_parameters"];
-        names.extend(self.views.iter().map(|(name, _)| *name));
+        names.extend(self.views.iter().chain(&self.layers).map(|(name, _)| *name));
         helio_frame_api::static_names(&names)
     }
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
@@ -352,6 +354,10 @@ impl RenderPass for Sources {
             let view =
                 unsafe { std::mem::transmute::<&wgpu::TextureView, &'a wgpu::TextureView>(view) };
             frame.write_texture_view(ResourceKey::new(name), view, "Sources");
+        }
+        // As the sky publishes its clouds: bindings, not typed views.
+        for (name, view) in &self.layers {
+            frame.write_texture_binding(*name, view, "Sources");
         }
         if self.fog {
             let parameters =
@@ -499,13 +505,14 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
             vec![info; count as usize],
         )
     };
-    let mut views = Vec::new();
+    let mut layers = Vec::new();
     for ((colour, info), layer) in LAYERS.iter().zip(&setup.layers) {
         let (size, texels, distances) = layer_texels(layer);
-        views.push((*colour, filled(gpu, size, FORMAT, &texels)));
+        layers.push((*colour, filled(gpu, size, FORMAT, &texels)));
         let format = wgpu::TextureFormat::Rgba32Float;
-        views.push((*info, filled(gpu, size, format, &distances)));
+        layers.push((*info, filled(gpu, size, format, &distances)));
     }
+    let mut views = Vec::new();
     if setup.fog {
         let texels: Vec<[u16; 4]> = (0..SLICES)
             .flat_map(|z| {
@@ -611,6 +618,7 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
     graph.add_pass(Box::new(Sources {
         colour: setup.colour,
         views,
+        layers,
         parameters: buffer(bytemuck::bytes_of(&parameters), wgpu::BufferUsages::UNIFORM),
         fog: setup.fog,
     }));
