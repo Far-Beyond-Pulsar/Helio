@@ -28,7 +28,7 @@ Measured on Helio `main` c5c35846 and Pulsar-Native `main` 61f26b106.
 |---|---|
 | Baseline hybrid: raster G-buffer, ray queries, visibility rays, temporal denoise | There, with ray queries off by default in the editor |
 | Shipping: ReSTIR direct and indirect, AS compaction and refit, material LOD by ray class, radiance cache, shared denoiser | Missing |
-| RTX: shader execution reordering, opacity micromaps, ray reconstruction | Not reachable through wgpu |
+| RTX: shader execution reordering, opacity micromaps, ray reconstruction | Opacity micromaps on Vulkan (r8, through our wgpu fork); the others not reachable through wgpu |
 | Clustered geometry, partitioned TLAS | Not reachable; NVIDIA-only on Vulkan, cross-vendor only in the DX12 preview |
 
 The gaps were structural:
@@ -391,6 +391,9 @@ instance lists. Helio pins the wgpu fork branch `helio/as-refit`: refit
   next TLAS build rewrites only the slots whose handle changed, and the
   built structure stays alive while earlier TLAS builds hold it. A change
   of static geometry is a new structure (a compacted one cannot be built).
+- **Cut-out geometry** (`BlasManager::build_with_opacity`): a static,
+  non-opaque segment may carry `OpacityMicromaps`, so the hardware tests its
+  alpha (r8, "As built: cut-outs in opacity micromaps").
 - **Deforming geometry** (`Movability::Dynamic`): `PREFER_FAST_BUILD |
   ALLOW_UPDATE`, `PreferUpdate`. `BlasGeometry::positions_revision`
   (positions written in place) refits; `topology_revision`, counts, index
@@ -11558,6 +11561,44 @@ the light itself, which no guide (depth, normal, hit distance) shows.
   after a cut 1k 1.127 to 0.131. Direct light at street level flickers 17%
   more in motion (0.0138 to 0.0161): the lobe blur also hid grain. Highlights
   on a smooth floor break up in motion before and after. 9.4 MB more memory.
+
+## As built: Cut-outs in opacity micromaps
+
+The first half of r8. A leaf card is mostly holes, and every hole a ray meets
+returns to the shader for one texture read. An opacity micromap divides a
+triangle into small parts and says of each whether it is solid, a hole, or
+holds an edge; only the edges still return.
+
+```text
+materials    cut_out_opacity     an alpha image and the triangles' coordinates in, each part's state out
+meshes       cut_out_micromaps   what a mesh's micromaps are made of, made on a loader thread, kept as derived data
+             ray_scene           the BLAS built first without them, then again with them
+helio-core   build_with_opacity  static, non-opaque segments; the device's feature
+wgpu fork    create_blas_with_opacity
+```
+
+- **Never wrong about a part it decides.** A part is solid or a hole only if
+  every texel of the finest mip a test could read in it agrees, with a margin
+  for block compression; every other part stays unknown and the shader tests
+  it as before. A wide ray's test reads a coarser mip and lets it through at
+  random by the average alpha there (`ray_cut_out.wgsl`); a decided part answers
+  with the leaf itself, which is what that average stands for, so far leaves
+  keep their mean coverage and lose some grain.
+- **One owner of the test.** `helio_mats::CutOutTest` is the CPU form of
+  `vg_alpha.wgsl`'s: the same row, coordinates and cutoff.
+- **Nothing waits.** The mesh is traced without micromaps until they are made
+  and its base colour's full image is there. A changed material or texture makes
+  them again; a repeated mesh shares one BLAS and one set of micromaps
+  whatever its number of instances.
+- **What does not have them**: textures held as tiles, deforming and skinned
+  meshes, and the standalone hosts' projection. Rays test every part there.
+- `ray_tracing.cut_out_micromaps` turns them off;
+  `meshes.ray_micromaps` counts the BLASes that hold them.
+
+A micromap covers a triangle with at most 4^level parts. How fine to go is the
+trade: more parts decide more of a leaf, and cost memory and build time once a
+mesh. In the engine's own trees 76 to 88% of the leaf area is decided at level
+4, for 0.6 to 7.4 MB a tree.
 
 ## As built: What the review of r1 to r6 found, first part
 
