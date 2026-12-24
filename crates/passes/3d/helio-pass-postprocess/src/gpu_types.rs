@@ -87,7 +87,8 @@ pub enum VignetteModel {
 pub enum LocalExposurePivot {
     /// What the frame's whole exposure brings to middle grey.
     Exposure = 0,
-    /// Auto exposure's metered average, without compensation.
+    /// Auto exposure's metered average, held within its limits, without
+    /// compensation.
     MeteredAverage = 1,
 }
 

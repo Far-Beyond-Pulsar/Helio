@@ -306,9 +306,13 @@ fn local_exposure_active() -> bool {
 // log2 of the scene luminance the tone curve receives as middle grey.
 fn local_exposure_pivot() -> f32 {
     var scale = exposure_scale();
-    // The metered average exists only under automatic exposure.
+    // The metered average exists only under automatic exposure. It is the one
+    // the exposure holds: a scene brighter or darker than the limits allow is
+    // exposed, and measured, at the limit.
     if postprocess.local_exposure_pivot == 1u && postprocess.exposure_mode == 1u {
-        return avg_luminance[1];
+        let grey = log2(0.18);
+        return grey - clamp(grey - avg_luminance[1],
+            postprocess.exposure_min, postprocess.exposure_max);
     }
     if postprocess.tonemap_operator != 5u {
         scale *= postprocess.tonemap_exposure / postprocess.tonemap_white_point;

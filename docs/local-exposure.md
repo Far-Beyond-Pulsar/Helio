@@ -27,7 +27,7 @@ like lens flare's: a volume placed for grading or fog does not replace the camer
 
 `local_exposure_pivot` picks what regions are measured against. `Exposure` (the default) is the
 luminance the frame's whole exposure brings to middle grey, compensation included. `MeteredAverage` is
-auto exposure's metered average without compensation, so a compensated picture still has its contrast
+auto exposure's metered average, held within its limits, without compensation, so a compensated picture still has its contrast
 pulled toward the scene's own average; with manual exposure it is the same as `Exposure`.
 
 ## Film settings
