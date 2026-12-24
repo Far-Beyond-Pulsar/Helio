@@ -166,7 +166,7 @@ const CHROMA_LIMIT: f32 = 2.0;
 const VISIBILITY_STEP: f32 = 1.0 / 256.0;
 // The samples' worth the B-spline's 3x3 over records alike holds of each: one
 // over the sum of its weights squared, (3 / 8)^2.
-const B_SPLINE_WORTH: f32 = 64.0 / 9.0;
+const KERNEL_WORTH: f32 = 64.0 / 9.0;
 // A hit distance a half float cannot hold is no hit.
 const NO_HIT: f32 = 65504.0;
 
@@ -704,7 +704,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     if DENOISE_VISIBILITY && !young && even_records(b, pool_step) {
         textureStore(out_a, b, textureLoad(in_a, b, 0));
         let samples = select(length, textureLoad(in_n, b, 0).y, iteration.x > 0u);
-        textureStore(out_n, b, vec4<f32>(length, samples * B_SPLINE_WORTH, 0.0, 0.0));
+        textureStore(out_n, b, vec4<f32>(length, samples * KERNEL_WORTH, 0.0, 0.0));
         return;
     }
     // One radius for every tap: the harmonic mean hit distance of the
