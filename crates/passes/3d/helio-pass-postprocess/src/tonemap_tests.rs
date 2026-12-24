@@ -208,11 +208,7 @@ fn agx_punchy_saturates_and_keeps_grey() {
     let saturation = |c: [f32; 3]| {
         let [r, g, b] = c.map(|v| v.max(0.0).powf(1.0 / 2.2));
         let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-        if max > 0.0 {
-            (max - min) / max
-        } else {
-            0.0
-        }
+        if max > 0.0 { (max - min) / max } else { 0.0 }
     };
     let inputs = [
         [0.05f32; 3],
@@ -306,6 +302,41 @@ fn lottes_keeps_black_black_and_rises() {
     assert!(
         (out[8] - 1.0).abs() < 2e-3 && (out[9] - 1.0).abs() < 2e-3,
         "white: {out:?}"
+    );
+}
+
+/// The wide-gamut film operator at its defaults, against values worked out
+/// from the same formulas apart from the shader: grey stays grey, a dark blue
+/// is not made bluer than a curve per Rec.709 channel would make it.
+#[test]
+#[ignore = "requires a GPU"]
+fn the_wide_gamut_film_follows_its_formula() {
+    let inputs = [
+        [0.0f32, 0.0, 0.0],
+        [0.01, 0.02, 0.04],
+        [0.18, 0.18, 0.18],
+        [0.4, 0.1, 0.05],
+        [0.05, 0.2, 0.05],
+        [2.0, 1.5, 0.8],
+    ];
+    let out = curve(&inputs, "tonemap_film_wide(x, 0.88, 0.55, 0.26, 0.04)");
+    let want = [
+        [0.0f32, 0.0, 0.0],
+        [0.00155, 0.00535, 0.0164],
+        [0.18, 0.18, 0.18],
+        [0.39155, 0.08551, 0.03324],
+        [0.02347, 0.19901, 0.03136],
+        [0.86414, 0.81776, 0.69432],
+    ];
+    for (got, want) in out.iter().zip(want) {
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 2e-3, "{out:?}");
+        }
+    }
+    let narrow = curve(&inputs[1..2], "tonemap_film(x, 0.88, 0.55, 0.26, 0.04)")[0];
+    assert!(
+        out[1][2] / out[1][1] < narrow[2] / narrow[1],
+        "{out:?} {narrow:?}"
     );
 }
 

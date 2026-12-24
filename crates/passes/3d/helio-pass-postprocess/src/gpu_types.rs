@@ -24,6 +24,10 @@ pub enum TonemapOperator {
     /// A film curve per channel whose slope, toe, shoulder and white clip are
     /// settings (`film_*`). Middle grey stays middle grey.
     FilmAdjustable = 8,
+    /// `FilmAdjustable`'s curve in a wide gamut (ACEScg) after white balance and
+    /// grading (saturation, contrast, gamma, gain, offset, in that space), with
+    /// the ACES glow, red and blue light corrections: shade keeps its hue.
+    FilmWideGamut = 9,
 }
 
 /// The adjustable film curve's defaults.

@@ -68,6 +68,14 @@ give. It works on each channel by itself, on the log10 of its light:
 Middle grey stays at 0.18 (at the far corners of the ranges it falls to 0.171 at the lowest). Over the
 whole of the ranges the curve only rises. Volumes blend the four with the other tone map settings.
 
+`FilmWideGamut` takes the same four settings and applies the curve in ACEScg (AP1) primaries: the
+light is white balanced first (daylight from 4000 K up, adapted to D65), graded there in the order
+saturation, contrast around 0.18, gamma, gain and offset, then given the published ACES glow, red
+modifier and blue light artifact correction (0.6 of it, undone after the curve) with a desaturation
+of 0.96 before the curve and 0.93 after. A curve per Rec.709 channel makes a dark colour purer the
+darker it is, so bluish shade turns bluer; in the wide space it keeps its hue. It costs a few matrix
+products a pixel in the same pass.
+
 ## How it works
 
 1. **Pivot.** EVs are measured from the scene luminance that the frame's exposure brings to middle grey

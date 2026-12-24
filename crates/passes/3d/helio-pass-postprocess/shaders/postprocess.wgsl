@@ -661,13 +661,18 @@ fn tonemap_agx(x: vec3<f32>, punchy: bool) -> vec3<f32> {
     return saturate(reference * (dot(mapped, luma) / reference_luma));
 }
 
-// A film curve per channel with adjustable parts, on the log10 of the light: a
+// The film curve per channel with adjustable parts, on the log10 of the light: a
 // straight line of slope `slope`, a sigmoid toe under it and a sigmoid shoulder
 // over it, joined smoothly. `toe` and `shoulder` are the shares of the display's
 // range each takes, `white_clip` how far above white the shoulder aims (the
 // larger, the sooner it reaches white). Middle grey stays at 0.18 while the toe
 // reaches it. Kept rising over the ranges clamped to here.
 fn tonemap_film(x: vec3<f32>, slope: f32, toe: f32, shoulder: f32, white_clip: f32) -> vec3<f32> {
+    return saturate(film_curve(x, slope, toe, shoulder, white_clip));
+}
+
+// `tonemap_film` before its clamp to the display's range: up to 1 + white_clip.
+fn film_curve(x: vec3<f32>, slope: f32, toe: f32, shoulder: f32, white_clip: f32) -> vec3<f32> {
     let grey = 0.18;
     let k = clamp(slope, 0.4, 1.5);
     let toe_height = 1.0 - clamp(toe, 0.0, 0.8);
@@ -688,7 +693,105 @@ fn tonemap_film(x: vec3<f32>, slope: f32, toe: f32, shoulder: f32, white_clip: f
     var t = saturate((v - toe_at) / select(min(span, -1e-4), max(span, 1e-4), span >= 0.0));
     if span < 0.0 { t = 1.0 - t; }
     t = t * t * (3.0 - 2.0 * t);
-    return saturate(mix(toe_part, shoulder_part, t));
+    return mix(toe_part, shoulder_part, t);
+}
+
+// ── Wide-gamut film (tone map operator 9) ──────────────────────────────────────
+// The film curve applied in ACEScg (AP1) primaries with the published ACES
+// reference transform's glow and red adjustments and its blue light artifact
+// correction, and graded in that space (`color_grade_wide`). A curve per
+// Rec.709 channel makes a dark colour purer the darker it is: bluish shade turns
+// bluer. Matrices: linear Rec.709 (D65) <-> AP1 (D60) by Bradford, AP1 <-> AP0.
+
+const AP1_LUMA: vec3<f32> = vec3<f32>(0.2722287, 0.6740818, 0.0536895);
+
+fn ap1_from_rec709(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(vec3<f32>(0.6131949, 0.3395153, 0.0473681), c),
+        dot(vec3<f32>(0.0702050, 0.9163328, 0.0134492), c),
+        dot(vec3<f32>(0.0206189, 0.1095672, 0.8696059), c));
+}
+
+fn rec709_from_ap1(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(vec3<f32>(1.7047800, -0.6216933, -0.0832457), c),
+        dot(vec3<f32>(-0.1302596, 1.1408311, -0.0105485), c),
+        dot(vec3<f32>(-0.0240091, -0.1289999, 1.1532490), c));
+}
+
+// The ACES glow (a lift of dark saturated colours) and red modifier, in AP0.
+fn aces_sweeteners(ap1: vec3<f32>) -> vec3<f32> {
+    var c = vec3<f32>(
+        dot(vec3<f32>(0.6954522, 0.1406787, 0.1638691), ap1),
+        dot(vec3<f32>(0.0447946, 0.8596711, 0.0955343), ap1),
+        dot(vec3<f32>(-0.0055259, 0.0040252, 1.0015007), ap1));
+    let high = max(c.r, max(c.g, c.b));
+    let low = min(c.r, min(c.g, c.b));
+    let saturation = (max(high, 1e-10) - max(low, 1e-10)) / max(high, 1e-2);
+    let chroma = sqrt(max(c.b * (c.b - c.g) + c.g * (c.g - c.r) + c.r * (c.r - c.b), 0.0));
+    let yc = (c.b + c.g + c.r + 1.75 * chroma) / 3.0;
+    let s = (saturation - 0.4) / 0.2;
+    let t = max(1.0 - abs(s / 2.0), 0.0);
+    let gain = 0.05 * (1.0 + sign(s) * (1.0 - t * t)) / 2.0;
+    let mid = 0.08;
+    var glow = 0.0;
+    if yc <= mid * 2.0 / 3.0 {
+        glow = gain;
+    } else if yc < mid * 2.0 {
+        glow = gain * (mid / yc - 0.5);
+    }
+    c *= 1.0 + glow;
+    var hue = 0.0;
+    if !(c.r == c.g && c.g == c.b) {
+        hue = atan2(sqrt(3.0) * (c.g - c.b), 2.0 * c.r - c.g - c.b) * (180.0 / 3.14159265);
+    }
+    // The hue is already within +-180 degrees of red.
+    let near_red = smoothstep(0.0, 1.0, 1.0 - abs(2.0 * hue / 135.0));
+    c.r += near_red * near_red * saturation * (0.03 - c.r) * (1.0 - 0.82);
+    return max(vec3<f32>(
+        dot(vec3<f32>(1.4514393, -0.2365107, -0.2149286), c),
+        dot(vec3<f32>(-0.0765538, 1.1762297, -0.0996759), c),
+        dot(vec3<f32>(0.0083161, -0.0060324, 0.9977163), c)), vec3<f32>(0.0));
+}
+
+// The curve's share of the blue correction (the source of the constant 0.6 is
+// the engines this operator is meant to match: part of the correction, not all).
+const BLUE_CORRECTION: f32 = 0.6;
+
+fn tonemap_film_wide(x: vec3<f32>, slope: f32, toe: f32, shoulder: f32, white_clip: f32) -> vec3<f32> {
+    var c = ap1_from_rec709(x);
+    // Blue light artifact correction (the ACES look transform), undone after the
+    // curve so that white stays white.
+    let corrected = vec3<f32>(
+        dot(vec3<f32>(0.9386394, 0.0, 0.0613606), c),
+        dot(vec3<f32>(0.0, 0.8307941, 0.1692059), c),
+        c.b);
+    c = mix(c, corrected, BLUE_CORRECTION);
+    var w = aces_sweeteners(c);
+    w = mix(vec3<f32>(dot(w, AP1_LUMA)), w, 0.96);
+    var t = film_curve(w, slope, toe, shoulder, white_clip);
+    t = max(mix(vec3<f32>(dot(t, AP1_LUMA)), t, 0.93), vec3<f32>(0.0));
+    let restored = vec3<f32>(
+        dot(vec3<f32>(1.0653749, 0.0, -0.0653710), t),
+        dot(vec3<f32>(0.0, 1.2036635, -0.2036677), t),
+        t.b);
+    t = mix(t, restored, BLUE_CORRECTION);
+    return saturate(rec709_from_ap1(t));
+}
+
+// The wide-gamut operator's grade, in AP1 and in the order saturation, contrast
+// (around 0.18), gamma, gain, offset.
+fn color_grade_wide(color: vec3<f32>) -> vec3<f32> {
+    if postprocess.lut_platform > 0u { return color; }
+    var c = ap1_from_rec709(color);
+    let luma = dot(c, AP1_LUMA);
+    let range_gain = tonal_gain(luma, postprocess.shadows_gain, postprocess.midtones_gain,
+        postprocess.highlights_gain, postprocess.shadows_max, postprocess.highlights_min);
+    c = max(mix(vec3<f32>(luma), c, postprocess.color_saturation), vec3<f32>(0.0));
+    c = 0.18 * pow(c / 0.18, postprocess.color_contrast);
+    c = pow(c, postprocess.color_gamma);
+    c = c * postprocess.color_gain * range_gain + postprocess.color_offset;
+    return rec709_from_ap1(c);
 }
 
 fn apply_tonemap(color: vec3<f32>) -> vec3<f32> {
@@ -705,6 +808,9 @@ fn apply_tonemap(color: vec3<f32>) -> vec3<f32> {
     if op == 7u { return tonemap_agx(c, true); }
     if op == 8u {
         return tonemap_film(c, postprocess.film_slope, postprocess.film_toe, postprocess.film_shoulder, postprocess.film_white_clip);
+    }
+    if op == 9u {
+        return tonemap_film_wide(c, postprocess.film_slope, postprocess.film_toe, postprocess.film_shoulder, postprocess.film_white_clip);
     }
     return c; // fallback: pass through
 }
@@ -829,7 +935,9 @@ fn planckian_xy(t_in: f32) -> vec2<f32> {
 
 // White balance: the light of `white_temp` K (tint along green-magenta)
 // adapted to the 6500 K white by Bradford's transform, in linear Rec.709:
-// a scene lit at 3200 K reads neutral at 3200; 6500 K changes nothing.
+// a scene lit at 3200 K reads neutral at 3200; 6500 K changes nothing. The
+// wide-gamut operator takes daylight (the CIE D series) from 4000 K up and
+// adapts to D65, as the engines it matches define a white temperature.
 fn white_balance(color: vec3<f32>) -> vec3<f32> {
     if postprocess.white_balance_enabled == 0u { return color; }
     // Rows of the matrices.
@@ -849,8 +957,18 @@ fn white_balance(color: vec3<f32>) -> vec3<f32> {
         vec3<f32>(3.2406, -1.5372, -0.4986),
         vec3<f32>(-0.9689, 1.8758, 0.0415),
         vec3<f32>(0.0557, -0.2040, 1.0570)));
-    let source = planckian_xy(postprocess.white_temp) + vec2<f32>(0.0, postprocess.white_tint * 0.02);
-    let white = planckian_xy(6500.0);
+    var source = planckian_xy(postprocess.white_temp);
+    var white = planckian_xy(6500.0);
+    if postprocess.tonemap_operator == 9u {
+        white = vec2<f32>(0.31270, 0.32900);
+        let t = clamp(postprocess.white_temp, 1667.0, 25000.0);
+        if t >= 4000.0 {
+            var x = 0.244063 + 0.09911e3 / t + 2.9678e6 / (t * t) - 4.6070e9 / (t * t * t);
+            if t > 7000.0 { x = 0.237040 + 0.24748e3 / t + 1.9018e6 / (t * t) - 2.0064e9 / (t * t * t); }
+            source = vec2<f32>(x, -3.0 * x * x + 2.87 * x - 0.275);
+        }
+    }
+    source += vec2<f32>(0.0, postprocess.white_tint * 0.02);
     let gain = (bradford * xy_to_xyz(white)) / (bradford * xy_to_xyz(source));
     return max(to_rgb * (bradford_inverse * (gain * (bradford * (to_xyz * color)))), vec3<f32>(0.0));
 }
@@ -1034,11 +1152,13 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
         color *= vignette_natural(cameras[0].proj, uv, postprocess.vignette_natural_strength);
     }
 
-    // 3. Color grading
-    color = color_grade(color);
-
-    // 4. White balance
-    color = white_balance(color);
+    // 3./4. Color grading and white balance. The wide-gamut operator balances
+    // the light first and grades in its own space.
+    if postprocess.tonemap_operator == 9u {
+        color = color_grade_wide(white_balance(color));
+    } else {
+        color = white_balance(color_grade(color));
+    }
 
     // 5. Tonemapping
     color = apply_tonemap(color);
