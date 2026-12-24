@@ -157,10 +157,9 @@ const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// One frame's resolve, read back by the next: accumulated linear HDR colour
 /// (alpha: transparency coverage), view depths for disocclusion (dilated and
 /// the pixel's own), accumulation state (weight, thin-feature lock, the fine
-/// change detector's fast mean and spread), the learnt deviations (the
-/// input's about history, the coarse detector's) with the fine detector's
-/// slow mean and the shading-change reference, and the coarse detector's
-/// mean log luminances, which share a target with the depths.
+/// change detector's mean distance and its spread), the learnt deviations
+/// (the input's about history, the coarse detector's) with the
+/// shading-change reference, and the coarse detector's mean log luminances, which share a target with the depths.
 /// `shaders/tsr_main.wgsl` documents each channel. Four targets at 32 bytes a
 /// pixel. Half precision depth (0.05 %) is well inside the disocclusion
 /// tolerance (0.4 %). The views keep the textures alive; the handles are for
