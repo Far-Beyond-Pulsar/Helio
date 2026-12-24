@@ -205,6 +205,7 @@ fn texture(
         format,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -635,6 +636,7 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
                 format: FORMAT,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default()),
         no_front: filled(gpu, [1; 3], FORMAT, &[[0_u16; 4]]),

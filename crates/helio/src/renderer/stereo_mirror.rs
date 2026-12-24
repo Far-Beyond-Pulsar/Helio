@@ -48,6 +48,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         for (layer, colour) in [[255, 0, 0, 255], [0, 0, 255, 255]].into_iter().enumerate() {
             queue.write_texture(
@@ -95,6 +96,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         mirror.draw(
             &device,
@@ -268,6 +270,7 @@ impl StereoMirror {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let overlay_view = overlay_texture.create_view(&Default::default());
         let overlay_params = device.create_buffer(&wgpu::BufferDescriptor {

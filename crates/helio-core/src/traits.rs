@@ -357,6 +357,19 @@ pub trait RenderPass: AsAny + MaybeSend + MaybeSync {
         false
     }
 
+    /// Starts building, off the frame, what this pass builds when a frame
+    /// first asks for it (`compile::Variants`) and `drawing`, the same pass of
+    /// the graph this one's is about to replace, draws with now. The graph is
+    /// installed once [`Self::prewarmed`], so content does not leave the frame
+    /// while its pipelines compile.
+    fn prewarm(&mut self, _device: &wgpu::Device, _drawing: &dyn RenderPass) {}
+
+    /// Whether what [`Self::prewarm`] started is built, waiting for it with
+    /// `wait`; why, if it does not build.
+    fn prewarmed(&self, _wait: bool) -> std::result::Result<bool, String> {
+        Ok(true)
+    }
+
     /// Whether this pass needs a current scene acceleration structure.
     fn requires_ray_tracing(&self) -> bool {
         false

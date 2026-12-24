@@ -183,7 +183,8 @@ impl SwapPolicy {
     }
 }
 
-/// Matches the replacement graph's passes to the live graph's, in order.
+/// Matches the replacement graph's passes to the live graph's, in build order
+/// (`RenderGraph::pass_identities`).
 ///
 /// Returns, per replacement pass, the index of the live pass of the same type
 /// and name, plus the live passes that have no counterpart. A live pass may lack
@@ -225,7 +226,7 @@ pub fn align_pass_sequences(
 /// Which passes to move from a replacement graph into the live one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwapPlan {
-    /// `(live index, replacement index)` per pass to swap.
+    /// `(live index, replacement index)` per pass to swap, in build order.
     pub picks: Vec<(usize, usize)>,
     /// Names of the passes being swapped, in graph order, without repeats.
     pub pass_names: Vec<&'static str>,

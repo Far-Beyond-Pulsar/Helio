@@ -20,6 +20,7 @@ fn texture(device: &wgpu::Device, w: u32, h: u32, usage: wgpu::TextureUsages) ->
         format: wgpu::TextureFormat::R32Float,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 

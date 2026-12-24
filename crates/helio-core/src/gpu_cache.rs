@@ -26,7 +26,11 @@
 //!
 //! Screen-sized targets need no owner's help: what replaces them (a graph or
 //! renderer resize) calls [`release_replaced`], which drops the entries over
-//! them in every cache of the process at once.
+//! them in every cache of the process at once. Neither do buffers that grow
+//! (a scene pool): the host calls [`release_replaced_buffer`] with each one a
+//! growth replaced, and no cache or slot keeps it, drawing or idle. So a pass
+//! holds a bind group over a scene buffer in one of these, not in a field of
+//! its own.
 //!
 //! [`BindGroupSlot`]: the one bind group of a binding site whose resources are
 //! replaced over time, for groups too large to keep old ones of (a texture
@@ -71,7 +75,7 @@ enum Bound {
 }
 
 #[derive(PartialEq, Eq, Hash)]
-struct GroupKey {
+pub(crate) struct GroupKey {
     layout: wgpu::BindGroupLayout,
     entries: Vec<(u32, Bound)>,
 }
@@ -162,6 +166,44 @@ pub fn release_replaced(replaced: &[wgpu::Texture], old_sizes: &[[u32; 2]]) {
         .collect();
     for cache in caches {
         lock(&cache).release(&replaced, old_sizes);
+    }
+}
+
+/// `buffer` was replaced by a larger or smaller one and will not be bound
+/// again: drops every bind group over it, in every [`GpuCache`] and
+/// [`BindGroupSlot`] of the process. An owner that draws nothing for a while
+/// would keep it otherwise, a whole scene pool for each such pass and growth.
+///
+/// Work recorded with it is not touched: wgpu keeps the buffer until the GPU is
+/// done.
+pub fn release_replaced_buffer(buffer: &wgpu::Buffer) {
+    let shared = crate::runtime::shared();
+    let caches: Vec<_> = lock(&shared.gpu_caches)
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    for cache in caches {
+        lock(&cache).groups.retain(|key, _| !key.binds(buffer));
+    }
+    let slots: Vec<_> = lock(&shared.bind_group_slots)
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    for slot in slots {
+        let mut held = lock(&slot);
+        if held.as_ref().is_some_and(|(key, _)| key.binds(buffer)) {
+            *held = None;
+        }
+    }
+}
+
+impl GroupKey {
+    fn binds(&self, buffer: &wgpu::Buffer) -> bool {
+        self.entries.iter().any(|(_, bound)| match bound {
+            Bound::Buffer(binding) => binding.buffer == *buffer,
+            Bound::Buffers(bindings) => bindings.iter().any(|b| b.buffer == *buffer),
+            _ => false,
+        })
     }
 }
 
@@ -262,11 +304,29 @@ fn group_key(desc: &wgpu::BindGroupDescriptor<'_>) -> Option<GroupKey> {
     })
 }
 
+/// What a [`BindGroupSlot`] holds: the bind group and what it binds.
+pub(crate) type HeldGroup = (GroupKey, wgpu::BindGroup);
+
 /// One binding site's bind group: made when what it binds changes, the one it
-/// replaces dropped at once (so it goes as soon as the GPU is done with it).
-#[derive(Default)]
+/// replaces dropped at once (so it goes as soon as the GPU is done with it), and
+/// dropped without being asked for when a buffer it binds is replaced
+/// ([`release_replaced_buffer`]).
 pub struct BindGroupSlot {
-    held: Mutex<Option<(GroupKey, wgpu::BindGroup)>>,
+    held: Arc<Mutex<Option<HeldGroup>>>,
+    created: std::sync::atomic::AtomicU64,
+}
+
+impl Default for BindGroupSlot {
+    fn default() -> Self {
+        let held = Arc::default();
+        let mut all = lock(&crate::runtime::shared().bind_group_slots);
+        all.retain(|slot| slot.strong_count() > 0);
+        all.push(Arc::downgrade(&held));
+        Self {
+            held,
+            created: Default::default(),
+        }
+    }
 }
 
 impl BindGroupSlot {
@@ -279,17 +339,51 @@ impl BindGroupSlot {
         let Some(key) = group_key(desc) else {
             return device.create_bind_group(desc);
         };
-        let mut held = self
-            .held
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut held = lock(&self.held);
         if let Some((_, group)) = held.as_ref().filter(|(bound, _)| *bound == key) {
             return group.clone();
         }
         *held = None;
         let group = device.create_bind_group(desc);
+        self.created
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *held = Some((key, group.clone()));
         group
+    }
+
+    /// [`Self::get`] for whole buffers, `buffers[i]` at binding `i`.
+    pub fn buffers(
+        &self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        label: &str,
+        buffers: &[&wgpu::Buffer],
+    ) -> wgpu::BindGroup {
+        let entries: Vec<_> = (0..)
+            .zip(buffers)
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            })
+            .collect();
+        self.get(
+            device,
+            &wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout,
+                entries: &entries,
+            },
+        )
+    }
+
+    /// Bind groups made so far.
+    pub fn created(&self) -> u64 {
+        self.created.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether it holds one now.
+    pub fn is_empty(&self) -> bool {
+        lock(&self.held).is_none()
     }
 }
 
@@ -650,6 +744,43 @@ mod tests {
         assert_ne!(get(&a), first, "the replaced group was not kept");
     }
 
+    /// Growth of what idle owners bound: every cache and slot lets go of the old
+    /// buffer at once, and keeps the rest.
+    #[test]
+    fn a_replaced_buffer_is_released_by_owners_that_draw_nothing() {
+        let Some((device, _queue)) = gpu() else {
+            return;
+        };
+        let Some(before) = allocated(&device) else {
+            return;
+        };
+        let layout = layout(&device);
+        let (cache, slot, other) = (
+            GpuCache::new(),
+            BindGroupSlot::default(),
+            BindGroupSlot::default(),
+        );
+        let small = storage(&device, 64);
+        let kept = other.buffers(&device, &layout, "kept", &[&small]);
+        group(&cache, &device, &layout, &small);
+        let mut pool = storage(&device, 32 << 20);
+        for _ in 0..4 {
+            group(&cache, &device, &layout, &pool);
+            slot.buffers(&device, &layout, "pool", &[&pool]);
+            let old = std::mem::replace(&mut pool, storage(&device, 32 << 20));
+            release_replaced_buffer(&old);
+        }
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(slot.is_empty());
+        assert_eq!(cache.len(), 1, "the entry over the small buffer stays");
+        assert_eq!(other.buffers(&device, &layout, "kept", &[&small]), kept);
+        assert_eq!((slot.created(), other.created()), (4, 1));
+        assert!(
+            allocated(&device).unwrap() < before + (33 << 20),
+            "one pool is left"
+        );
+    }
+
     /// A resource its owner dropped is released a few frames later.
     #[test]
     fn replaced_resources_are_released_after_a_few_frames() {
@@ -704,6 +835,9 @@ mod tests {
     #[test]
     fn caches_go_with_their_owners_and_devices() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        // Held by each device's lost callback, so it goes when the device does,
+        // and a device goes only after every resource made from it.
+        let mut live = Vec::new();
         for _ in 0..4 {
             let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
             else {
@@ -714,6 +848,9 @@ mod tests {
             else {
                 return;
             };
+            let alive = std::sync::Arc::new(());
+            live.push(std::sync::Arc::downgrade(&alive));
+            device.set_device_lost_callback(move |_, _| _ = &alive);
             let cache = GpuCache::new();
             let layout = layout(&device);
             let buffer = storage(&device, 16 << 20);
@@ -730,6 +867,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             for _ in 0..8 {
                 group(&cache, &device, &layout, &buffer);
@@ -738,18 +876,7 @@ mod tests {
             }
             // Cache, resources and device dropped, in no particular order.
         }
-        let Some(report) = instance.generate_report() else {
-            return;
-        };
-        let hub = &report.hub;
-        let live = [
-            ("buffers", hub.buffers.num_allocated),
-            ("textures", hub.textures.num_allocated),
-            ("texture views", hub.texture_views.num_allocated),
-            ("bind groups", hub.bind_groups.num_allocated),
-            ("devices", hub.devices.num_allocated),
-        ];
-        assert!(live.iter().all(|(_, n)| *n == 0), "still alive: {live:?}");
+        assert_eq!(live.iter().filter(|device| device.strong_count() > 0).count(), 0);
     }
 
     fn target(device: &wgpu::Device, size: u32, usage: wgpu::TextureUsages) -> wgpu::Texture {
@@ -766,6 +893,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     }
 

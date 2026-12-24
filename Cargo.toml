@@ -11,7 +11,7 @@ resolver = "2"
 [workspace.dependencies]
 # DX12 compiles shaders with DXC, linked statically: wgpu's fallback, FXC,
 # takes minutes on the renderer's pipelines (and is unmaintained).
-wgpu = { version = "30.0.0", default-features = true, features = ["vulkan", "vulkan-portability", "metal", "dx12", "static-dxc", "gles", "webgpu", "wgsl"] }
+wgpu = { version = "31", default-features = true, features = ["vulkan", "vulkan-portability", "metal", "dx12", "static-dxc", "gles", "webgpu", "wgsl"] }
 blade-graphics = { git = "https://github.com/tristanpoland/blade", rev = "d85bd14a78ed7729abc298906e87332257674a02" }
 blade-macros =   { git = "https://github.com/tristanpoland/blade", rev = "d85bd14a78ed7729abc298906e87332257674a02" }
 bytemuck = { version = "1", features = ["derive"] }
@@ -26,9 +26,6 @@ winit = { version = "0.30.12", default-features = false, features = ["rwh_06", "
 # `reflection_dylib`, so there is one copy (one `PROFILER`). Pulsar-Native patches
 # that source onto its submodule of the repository.
 profiling = { package = "profiling_api", git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling" }
-egui = "0.36.1"
-egui-wgpu = { version = "0.36.1", default-features = false }
-egui-winit = { version = "0.36.1", default-features = false }
 env_logger = "0.11"
 log = "0.4"
 # Shader hot reload file watcher (helio-core `shader-hot-reload`). Same version
@@ -58,8 +55,8 @@ helio-core = { path = "crates/helio-core" }
 helio-scene-join = { path = "crates/helio-scene-join" }
 helio-settings = { path = "crates/helio-settings" }
 helio-tasks = { path = "crates/helio-tasks" }
-pulsar_scenedb = { package = "scenedb_api", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "bffaf219c236e2203a3d8eb2da23dd8c0235e54c", features = ["gpu"] }
-pulsar_scenedb_derive = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "bffaf219c236e2203a3d8eb2da23dd8c0235e54c" }
+pulsar_scenedb = { package = "scenedb_api", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "403779c93082a8c3ccbc7f43e3e98320476b6177", features = ["gpu"] }
+pulsar_scenedb_derive = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "403779c93082a8c3ccbc7f43e3e98320476b6177" }
 # Must stay pinned to the exact rev pulsar_scenedb's own Cargo.toml pins --
 # a different rev is a different SourceId and thus a second,
 # type-incompatible copy of this crate in the build (see helio-wasm's
@@ -82,29 +79,31 @@ helio-pass-fxaa = { path = "crates/passes/3d/helio-pass-fxaa" }
 helio-pass-buffer-view = { path = "crates/passes/3d/helio-pass-buffer-view" }
 helio-pass-hiz = { path = "crates/passes/3d/helio-pass-hiz" }
 helio-pass-gtao = { path = "crates/passes/3d/helio-pass-gtao" }
+helio-pass-air-light = { path = "crates/passes/3d/helio-pass-air-light" }
 helio-pass-media-composite = { path = "crates/passes/3d/helio-pass-media-composite" }
 helio-controls = { path = "crates/helio-controls" }
 helio-capture = { path = "crates/helio-capture" }
 microfont = "3.7.8"
 
-# wgpu 30.0.1: the upstream v30.0.1 tag plus Helio's patches, on
-# Far-Beyond-Pulsar/wgpu branch helio/v30.0.1: texture tracker start states
-# (which put HiZ mips in the wrong Vulkan layout), handles compared by
-# instance and id, acceleration-structure refit (PreferUpdate,
-# request_rebuild), compaction safe against present, and AS sizes for memory
-# accounting. Every crate of the wgpu workspace is patched together so naga
+# wgpu 31.0.1: the upstream v31.0.1 tag plus Helio's patches, on
+# Far-Beyond-Pulsar/wgpu branch helio/v31.0.1: acceleration-structure refit
+# (PreferUpdate, request_rebuild), compaction safe against present, AS sizes
+# for memory accounting, overlapping compute dispatches, allocation owners,
+# the encoder pool trim and pipeline constants by name. Every crate of the wgpu workspace is patched together so naga
 # and wgpu-types stay one version. Pulsar-Native's root manifest carries the
 # same section.
 [patch.crates-io]
-naga = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v30.0.1" }
-wgpu = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v30.0.1" }
-wgpu-core = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v30.0.1" }
-wgpu-core-deps-apple = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v30.0.1" }
-wgpu-core-deps-emscripten = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v30.0.1" }
-wgpu-core-deps-windows-linux-android = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v30.0.1" }
-wgpu-hal = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v30.0.1" }
-wgpu-naga-bridge = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v30.0.1" }
-wgpu-types = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v30.0.1" }
+naga = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v31.0.1" }
+wgpu = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v31.0.1" }
+wgpu-core = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v31.0.1" }
+wgpu-core-deps-apple = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v31.0.1" }
+wgpu-core-deps-emscripten = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v31.0.1" }
+wgpu-core-deps-linux-android-bsd = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v31.0.1" }
+wgpu-core-deps-windows = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v31.0.1" }
+wgpu-hal = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v31.0.1" }
+wgpu-naga-bridge = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v31.0.1" }
+wgpu-sync = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v31.0.1" }
+wgpu-types = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", branch = "helio/v31.0.1" }
 
 # The vg_stress build script decompresses and converts ~570 MB of scans; build
 # scripts default to opt-level 0 even in release, which would be glacial.

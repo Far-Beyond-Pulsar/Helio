@@ -76,6 +76,8 @@ pub struct UpscaleOptions {
     pub moving_history_frames: f32,
     /// TSR's reconstruction filter sigma in output pixels.
     pub filter_sigma: f32,
+    /// Share of TSR's sharpening applied, 0 to 1.
+    pub sharpening: f32,
 }
 
 impl Default for UpscaleOptions {
@@ -85,6 +87,7 @@ impl Default for UpscaleOptions {
             history_frames: 64.0,
             moving_history_frames: 4.0,
             filter_sigma: 0.4,
+            sharpening: 1.0,
         }
     }
 }
@@ -842,7 +845,18 @@ impl Renderer {
     /// Whether a pass needs more frames to finish what it shows: a host
     /// that renders on demand keeps rendering while this holds.
     pub fn needs_frame(&self) -> bool {
-        self.graph.needs_frame() || self.pending_rebuild || self.pipeline_build.is_some()
+        self.graph.needs_frame()
+            || self.pending_rebuild
+            || self.pipeline_build.is_some()
+            || self.has_shader_edits()
+    }
+
+    /// Whether an edited shader waits for a frame to take it.
+    fn has_shader_edits(&self) -> bool {
+        #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+        return self.shader_reload.has_edits();
+        #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
+        false
     }
 
     /// The passes' diagnostics lines, for a host's log.

@@ -140,7 +140,8 @@ struct TsrUniform {
     history_frames: f32,
     moving_history_frames: f32,
     filter_sigma: f32,
-    _pad: [f32; 3],
+    sharpening: f32,
+    _pad: [f32; 2],
 }
 
 /// The snippets `tsr_main.wgsl` is built with.
@@ -232,6 +233,7 @@ fn output_texture(
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -283,8 +285,9 @@ pub struct TsrPass {
     bind_group_key: Option<ResolveKey>,
     _reactivity_fallback: wgpu::Texture,
     reactivity_fallback_view: wgpu::TextureView,
-    /// [`Self::set_tuning`]: history frames still and moving, filter sigma.
-    tuning: [f32; 3],
+    /// [`Self::set_tuning`]: history frames still and moving, filter sigma,
+    /// sharpening.
+    tuning: [f32; 4],
     /// Read the G-buffer's motion vectors (`helio_frame_api::gbuffer::VELOCITY`) (none when off: the camera's motion).
     motion_vectors: bool,
     /// The uniform's flags as `prepare` set them; `execute` adds bit 2 when
@@ -444,6 +447,7 @@ impl TsrPass {
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let reactivity_fallback_view = reactivity_fallback.create_view(&Default::default());
         // Zero: no texel has a motion vector (w = 0), all move with the camera.
@@ -460,6 +464,7 @@ impl TsrPass {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let motion_fallback_view = motion_fallback.create_view(&Default::default());
 
@@ -497,14 +502,18 @@ impl TsrPass {
         });
         let sharpen_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("TSR Sharpen BGL"),
-            entries: &[tex_entry(
-                10,
-                wgpu::TextureSampleType::Float { filterable: true },
-            )],
+            entries: &[
+                tex_entry(10, wgpu::TextureSampleType::Float { filterable: true }),
+                // tsr (the sharpening's share), read by the draw.
+                wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ..uniform_entry(6)
+                },
+            ],
         });
         let sharpen_bind_groups = histories
             .each_ref()
-            .map(|history| make_sharpen_bg(device, &sharpen_bgl, history));
+            .map(|history| make_sharpen_bg(device, &sharpen_bgl, history, &uniform_buf));
 
         // ── Blit BGL ──────────────────────────────────────────────────────────
         let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -660,7 +669,7 @@ impl TsrPass {
             previous_jitter_uv: [0.0; 2],
             previous_view_id: None,
             reactivity: 0.0,
-            tuning: [64.0, 4.0, 0.4],
+            tuning: [64.0, 4.0, 0.4, 1.0],
             quality,
             surface_format: format,
         };
@@ -724,11 +733,16 @@ impl TsrPass {
     /// can have different TSR responsiveness.
     /// History length in frames while still and at speed, and the
     /// reconstruction filter's sigma in output pixels.
-    pub fn set_tuning(&mut self, history: f32, moving: f32, sigma: f32) {
+    pub fn set_tuning(&mut self, history: f32, moving: f32, sigma: f32, sharpening: f32) {
         let history = history.clamp(2.0, 256.0);
-        self.tuning = [history, moving.clamp(1.0, history), sigma.clamp(0.2, 1.0)];
+        self.tuning = [
+            history,
+            moving.clamp(1.0, history),
+            sigma.clamp(0.2, 1.0),
+            sharpening.clamp(0.0, 1.0),
+        ];
         if let Some(right) = &mut self.xr_right {
-            right.set_tuning(history, moving, sigma);
+            right.set_tuning(history, moving, sigma, sharpening);
         }
     }
 
@@ -855,14 +869,21 @@ fn make_sharpen_bg(
     device: &wgpu::Device,
     bgl: &wgpu::BindGroupLayout,
     history: &History,
+    uniform: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("TSR Sharpen BG"),
         layout: bgl,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 10,
-            resource: wgpu::BindingResource::TextureView(&history.color_view),
-        }],
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::TextureView(&history.color_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: uniform.as_entire_binding(),
+            },
+        ],
     })
 }
 
@@ -1155,7 +1176,7 @@ impl RenderPass for TsrPass {
         self.sharpen_bind_groups = self
             .histories
             .each_ref()
-            .map(|history| make_sharpen_bg(device, &self.sharpen_bgl, history));
+            .map(|history| make_sharpen_bg(device, &self.sharpen_bgl, history, &self.uniform_buf));
         self.blit_bind_group = make_blit_bg(
             device,
             &self.blit_bgl,
@@ -1228,7 +1249,8 @@ impl RenderPass for TsrPass {
             history_frames: self.tuning[0],
             moving_history_frames: self.tuning[1],
             filter_sigma: self.tuning[2],
-            _pad: [0.0; 3],
+            sharpening: self.tuning[3],
+            _pad: [0.0; 2],
         };
 
         ctx.queue

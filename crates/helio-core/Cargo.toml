@@ -13,7 +13,7 @@ glam.workspace = true
 thiserror = { workspace = true }
 smallvec = "1.15.1"
 pulsar_scenedb = { workspace = true }
-naga = { version = "30.0.0", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }
 # Its threads and background compiles run on the host's task system.
 helio-tasks = { workspace = true }
 # A compile job's failure (`compile`) is logged.
@@ -40,6 +40,7 @@ helio-scene-join = { workspace = true }
 helio-pass-postprocess = { workspace = true }
 helio-pass-perf-overlay = { path = "../passes/3d/helio-pass-perf-overlay" }
 helio-pass-light-tree = { path = "../passes/3d/helio-pass-light-tree" }
+helio-pass-denoise = { path = "../passes/3d/helio-pass-denoise" }
 
 [features]
 default = ["profiling", "shader-hot-reload"]
