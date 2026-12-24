@@ -11,7 +11,9 @@
 //!
 //!  Phase 2 — Mip chain  (hiz_build.wgsl, ~log2(max_dim) dispatches)
 //!    Downsamples so each texel stores the farthest depth in its 2x2
-//!    footprint — "conservative Hi-Z". Under the engine's reversed depth
+//!    footprint — "conservative Hi-Z" — the last texel of an odd-sized level
+//!    also that of the row or column left over, so every pixel is under a
+//!    texel at every level. Under the engine's reversed depth
 //!    (`helio_core::depth`) farthest is the *smallest* value; the shader
 //!    names its reductions by meaning, not by min/max.
 //!
@@ -47,6 +49,13 @@ pub const HIZ: &str = include_str!("../shaders/hiz_trace.wgsl");
 /// via [`HIZ_MARKER`] — `helio-core` itself never names this snippet.
 pub const HIZ_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!(HIZ_MARKER, "../shaders/hiz_trace.wgsl");
+
+/// The reduction of one pyramid level into the next (`main_farthest`, `main_nearest`), for a pass
+/// that builds a pyramid of a depth of its own at its own point of the frame. Group 0: 0 the
+/// uniform `{src_size, dst_size}` (`vec2<u32>` each), 1 the source level, 2 the destination.
+/// Needs the prelude it opts into (`helio_core::shader::module`).
+pub const HIZ_REDUCE: &str = include_str!("../shaders/hiz_build.wgsl");
+
 const WORKGROUP_SIZE: u32 = 8;
 const MAX_MIP_LEVELS: u32 = 12;
 
