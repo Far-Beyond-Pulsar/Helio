@@ -87,6 +87,8 @@ impl Overlay {
             .collect();
         let shader = "../../passes/3d/helio-pass-debug-overlay/shaders/debug_overlay.wgsl";
         let path = hot::resolve_in(&bases, file!(), shader).expect("the overlay's shader");
+        // Allowed: the shader in this checkout, on the disk of whoever runs the test.
+        #[allow(clippy::disallowed_methods)]
         let text = std::fs::read_to_string(&path).expect("the overlay's shader");
         Self { path, text }
     }
