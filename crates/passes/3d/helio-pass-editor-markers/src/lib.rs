@@ -295,7 +295,7 @@ impl EditorMarkersPass {
             rows: Vec::new(),
             eye: [0.0; 3],
             uploaded_params: GpuParams::default(),
-            encode: !target_format.is_srgb(),
+            encode: !target_format.has_srgb_suffix(),
             output,
         }
     }

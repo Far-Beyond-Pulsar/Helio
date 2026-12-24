@@ -127,6 +127,7 @@ fn graphics_compute_reads_current_frame_with_previous_frame_negative_control() {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&Default::default());
             let output = device.create_buffer(&wgpu::BufferDescriptor {

@@ -251,6 +251,7 @@ fn frame_views(device: &wgpu::Device, size: [u32; 2]) -> (wgpu::TextureView, wgp
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&wgpu::TextureViewDescriptor::default())
     };

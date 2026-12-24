@@ -285,6 +285,7 @@ fn run(setup: Setup) -> Option<(Vec<String>, [[f32; 3]; 4])> {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default())
     };
@@ -392,6 +393,7 @@ fn known(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
                 format: FORMAT,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             bytemuck::cast_slice(&texels),

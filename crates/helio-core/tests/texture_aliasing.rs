@@ -55,6 +55,7 @@ fn smaller_alias_has_requested_attachment_extent() {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let depth_view = depth.create_view(&Default::default());

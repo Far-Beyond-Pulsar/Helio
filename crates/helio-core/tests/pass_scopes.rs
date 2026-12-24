@@ -43,6 +43,7 @@ fn a_frame_profile_names_a_passes_work_only_while_recording() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = target.create_view(&Default::default());
     let mut graph = RenderGraph::new(&device, &queue);
