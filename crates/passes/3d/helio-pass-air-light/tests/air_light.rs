@@ -7,14 +7,17 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3};
 use helio_core::{
     BufferHandle, BufferKey, FrameStats, GpuCameraUniforms, PassContext, RenderGraph, RenderPass,
-    ResourceRegistry, SceneBufferProjection, SceneInput,
+    ResourceKey, ResourceRegistry, SceneBufferProjection, SceneInput,
 };
 use helio_feature_api::{BuildEnv, FeatureSet, FrameDesc, NodeBuild, NodeRegistry};
 use helio_frame_api::air_light::{self, FORMAT, SIZE, VOLUME};
+use helio_frame_api::lighting::sky;
 use helio_frame_api::media;
 use helio_pass_air_light::AirLightFeature;
 
 const AMBIENT: [f32; 3] = [0.5, 1.0, 2.0];
+/// The sky's mean radiance over all directions, where there is one.
+const SKY: [f32; 3] = [0.25, 0.5, 1.5];
 /// The scene buffers of two media: only the smoke's holds a row.
 const FOG: &str = "air_light_test_fog";
 const SMOKE: &str = "air_light_test_smoke";
@@ -136,6 +139,7 @@ impl RenderPass for Read {
 struct Setup {
     published: bool,
     source: bool,
+    sky: bool,
     /// Whether the smoke is in the scene.
     smoke: bool,
 }
@@ -263,6 +267,8 @@ fn run(setup: Setup) -> Option<(Vec<String>, [[f32; 3]; 4])> {
         projection: SceneBufferProjection::from_handles(rows),
         frame: 0,
     };
+    let [sky_frame, sky_table] =
+        sky().map(|words| buffer(bytemuck::cast_slice(&words), wgpu::BufferUsages::UNIFORM));
     let target = |format| {
         device
             .create_texture(&wgpu::TextureDescriptor {
@@ -297,6 +303,11 @@ fn run(setup: Setup) -> Option<(Vec<String>, [[f32; 3]; 4])> {
             },
             "test",
         );
+        if setup.sky {
+            // As the sky's pass publishes them.
+            resources.write_buffer(ResourceKey::new(sky::SKY_FRAME), &sky_frame, "test");
+            resources.write_buffer(ResourceKey::new(sky::SKY_TABLE), &sky_table, "test");
+        }
         graph
             .execute_with_registry(&scene, &colour, &depth, &mut resources)
             .unwrap();
@@ -321,6 +332,28 @@ fn run(setup: Setup) -> Option<(Vec<String>, [[f32; 3]; 4])> {
         names,
         std::array::from_fn(|i| [read[i][0], read[i][1], read[i][2]]),
     ))
+}
+
+/// A planet's sky as the frame publishes it (`SkyFrame`, `sky_table`): the
+/// same everywhere, twice as bright facing up as its mean ([`SKY`]) and dark
+/// facing down.
+fn sky() -> [Vec<f32>; 2] {
+    let mut frame = vec![0.0f32; sky::SKY_FRAME_BYTES as usize / 4];
+    // The planet's centre from the camera, km, and that there is one.
+    frame[..4].copy_from_slice(&[0.0, -6361.0, 0.0, 1.0]);
+    // `SkyMedium`'s bottom and top radius.
+    frame[40..42].copy_from_slice(&[6360.0, 6460.0]);
+    // One sun: its direction and its light; how many there are.
+    frame[80..83].copy_from_slice(&[0.6, 0.8, 0.0]);
+    frame[84..87].copy_from_slice(&[1.0; 3]);
+    frame[464] = f32::from_bits(1);
+    let [r, g, b] = SKY;
+    let mut entry = [[0.0f32; 4]; 6];
+    // The harmonics' constant and their one along up.
+    entry[0] = [r, g, b, 0.0].map(|c| c / 0.282_095);
+    entry[1] = [r, g, b, 0.0].map(|c| c / 0.488_603);
+    let table = entry.repeat(sky::SKY_TABLE_ENTRIES as usize);
+    [frame, table.into_flattened()]
 }
 
 /// The source's volume: [`KNOWN_LIGHT`] on the left half of the screen.
@@ -383,6 +416,7 @@ fn without_a_sky_the_air_holds_the_ambient_light() {
     let Some((passes, read)) = run(Setup {
         published: true,
         source: false,
+        sky: false,
         smoke: true,
     }) else {
         return;
@@ -393,6 +427,23 @@ fn without_a_sky_the_air_holds_the_ambient_light() {
     }
 }
 
+/// Under a sky the air takes its light from all sides, and none of the
+/// ambient light.
+#[test]
+fn under_a_sky_the_air_holds_its_light() {
+    let Some((_, read)) = run(Setup {
+        published: true,
+        source: false,
+        sky: true,
+        smoke: true,
+    }) else {
+        return;
+    };
+    for (i, seen) in read.into_iter().enumerate() {
+        close(seen, SKY, &format!("point {i}"));
+    }
+}
+
 /// Where a source answers for a share of the light, the volume is mixed
 /// towards it by that share.
 #[test]
@@ -400,6 +451,7 @@ fn a_source_takes_its_share() {
     let Some((passes, read)) = run(Setup {
         published: true,
         source: true,
+        sky: false,
         smoke: true,
     }) else {
         return;
@@ -421,6 +473,7 @@ fn no_medium_or_no_publisher_costs_nothing() {
         let setup = Setup {
             published,
             source: false,
+            sky: false,
             smoke,
         };
         let Some((passes, read)) = run(setup) else {

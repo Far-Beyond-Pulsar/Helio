@@ -187,7 +187,7 @@ impl RenderPass for AirLightPass {
             );
             self.written = Some(ambient);
         }
-        let buffer = |name| registry.buffer_binding(name);
+        let buffer = |name| registry.buffer(ResourceKey::new(name));
         let (sky_frame, sky_table) = buffer(sky::SKY_FRAME)
             .zip(buffer(sky::SKY_TABLE))
             .unwrap_or((&self.no_sky, &self.no_table));
