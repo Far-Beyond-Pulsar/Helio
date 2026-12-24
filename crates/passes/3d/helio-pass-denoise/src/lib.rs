@@ -1243,12 +1243,13 @@ mod tests {
     /// one (a headset's eye) and an orthographic view.
     #[test]
     fn a_view_point_is_the_inverse_projection_s() {
+        use glam::dcamera::rh::proj::directx;
         let jitter = glam::DMat4::from_translation(glam::DVec3::new(3.1e-4, -2.2e-4, 0.0));
         let projections = [
-            jitter * glam::DMat4::perspective_infinite_reverse_rh(1.0, 16.0 / 9.0, 0.05),
-            jitter * glam::DMat4::perspective_rh(0.6, 2.1, 500.0, 0.1),
-            glam::DMat4::frustum_rh(-0.12, 0.07, -0.06, 0.09, 0.1, 400.0),
-            jitter * glam::DMat4::orthographic_rh(-30.0, 26.0, -11.0, 17.0, 200.0, 0.1),
+            jitter * directx::perspective_infinite_reverse(1.0, 16.0 / 9.0, 0.05),
+            jitter * directx::perspective(0.6, 2.1, 500.0, 0.1),
+            directx::frustum(-0.12, 0.07, -0.06, 0.09, 0.1, 400.0),
+            jitter * directx::orthographic(-30.0, 26.0, -11.0, 17.0, 200.0, 0.1),
         ];
         for proj in projections {
             let [kx, ky] =
