@@ -55,7 +55,8 @@ pub const RAY_TRANSMISSION_SNIPPET: helio_core::shader::ShaderSnippet =
 /// One frame's ray-traced scene ([`SCENE_RAYS`]).
 #[derive(Clone)]
 pub struct SceneRays {
-    pub tlas: wgpu::Tlas,
+    /// The frame's TLAS ([`helio_core::acceleration::TlasManager::shared`]).
+    pub tlas: std::sync::Arc<wgpu::Tlas>,
     /// Buffers indexed by the TLAS's instance order (or addressed by its
     /// geometry), each published under its graph key for the frame:
     /// [`RAY_TRANSMISSION`], and whatever a kind's readers take by its own
@@ -64,9 +65,9 @@ pub struct SceneRays {
 }
 
 impl SceneRays {
-    pub fn new(tlas: wgpu::Tlas) -> Self {
+    pub fn new(tlas: impl Into<std::sync::Arc<wgpu::Tlas>>) -> Self {
         Self {
-            tlas,
+            tlas: tlas.into(),
             buffers: Vec::new(),
         }
     }
