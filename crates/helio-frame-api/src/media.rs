@@ -26,11 +26,12 @@
 //!   distance; 0.5 or less means the grid holds no medium this frame.
 //!
 //! A surface at depth `d` and colour `c` is seen as `c * a + rgb`, sampled
-//! at `d`.
+//! at `d`. What covers many pixels and shows its detail (glass) also reads
+//! [`front`]: the layers in front of it at the picture's own resolution.
 //!
 //! The grid's depth mapping and that composite are [`SNIPPET`]'s WGSL
 //! (`MEDIA_NEAR`, `media_slice_from_view_depth`, `media_view_depth_from_slice`,
-//! `media_grid_w`, `media_seen`): the publisher writes slices by it and every
+//! `media_grid_w`, `media_seen`, `media_before`): the publisher writes slices by it and every
 //! reader samples by it, so none keeps its own copy.
 //!
 //! What hides the media without being in the scene's depth is published too:
@@ -80,6 +81,31 @@ pub struct MediaLayer {
     pub rows: &'static [&'static str],
 }
 
+/// The composited media in front of each pixel, at the picture's resolution
+/// ([`publish_front`]). The grid a composite publishes holds the layers too,
+/// but in froxels: smoke read from it is a blur. With this a surface sees the
+/// layers in front of it as sharp as the picture around it does
+/// ([`SNIPPET`]'s `media_before`).
+///
+/// Its textures are there in the frames a layer is; bind a 1x1 stand-in of
+/// zeros in the others, and `media_before` reads the grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaFront {
+    /// `rgb` the light of everything up to the last layer, `a` what the
+    /// layers together let through.
+    pub light: &'static str,
+    /// `x` the nearest layer's distance along the ray, `y` the last one's,
+    /// metres ([`FRONT_EMPTY`] in both: no layer at this pixel).
+    pub reach: &'static str,
+    /// The soft media's grid without the layers, with the composited grid's
+    /// parameters. `None` (or a stand-in of one slice): no soft medium.
+    pub soft: Option<&'static str>,
+}
+
+/// The distance in [`MediaFront::reach`] where a pixel holds no layer: a half
+/// float's largest value, past any surface.
+pub const FRONT_EMPTY: f32 = 65_504.0;
+
 /// The distance from which a layer's surface counts as the sky, metres
 /// (below a half float's largest value).
 pub const LAYER_FAR: f32 = 60_000.0;
@@ -101,6 +127,7 @@ pub struct MediaSurface {
 #[derive(Default)]
 struct Published {
     medium: Option<MediaResources>,
+    front: Option<MediaFront>,
     layers: Vec<MediaLayer>,
     surface: Option<MediaSurface>,
     opening: Option<&'static str>,
@@ -120,6 +147,18 @@ pub fn publish(env: &mut BuildEnv<'_>, media: MediaResources) {
 /// The integrated medium nodes built so far published, if any.
 pub fn current(env: &mut BuildEnv<'_>) -> Option<MediaResources> {
     published(env).medium
+}
+
+/// Publishes the composited media in front of each pixel, for the nodes built
+/// after this one. [`current`] is then the grid they were composited with.
+pub fn publish_front(env: &mut BuildEnv<'_>, front: MediaFront) {
+    published(env).front = Some(front);
+}
+
+/// The composited media in front of each pixel, if a node built so far
+/// published them.
+pub fn front(env: &mut BuildEnv<'_>) -> Option<MediaFront> {
+    published(env).front
 }
 
 /// Adds a layer to the frame's media. An error once they are composited, or

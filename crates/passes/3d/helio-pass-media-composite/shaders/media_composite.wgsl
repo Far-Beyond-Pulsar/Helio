@@ -14,8 +14,10 @@
 // the mean of its light's.
 //
 // `fs_media` blends that over the scene colour in place (`dst * alpha + src`).
-// `cs_grid` writes the same sum for every slice of the grid, for what draws
-// at its own depth later (glass, particles).
+// `fs_media_front` also keeps, per pixel, the sum up to the last layer and
+// where the layers stand (`helio_frame_api::media::MediaFront`), and `cs_grid`
+// writes the sum for every slice of the grid: both for what draws at its own
+// depth later (glass, particles).
 
 const MAX_LAYERS: u32 = 4u;
 // How far the grid with the layers reaches when no soft medium sets it, metres.
@@ -273,8 +275,19 @@ fn distance_of(raw: f32, stretch: f32) -> f32 {
     return helio_view_depth(cameras[0].proj, raw) * stretch;
 }
 
-@fragment
-fn fs_media(in: VOut) -> @location(0) vec4<f32> {
+struct Composited {
+    // Light to add, and what dims the scene colour.
+    @location(0) colour: vec4<f32>,
+    // The media up to the last layer: light, and what the layers let through.
+    @location(1) front: vec4<f32>,
+    // The first layer's distance and the last one's.
+    @location(2) reach: vec2<f32>,
+}
+
+// `helio_frame_api::media::FRONT_EMPTY`.
+const FRONT_EMPTY: f32 = 65504.0;
+
+fn composite_media(in: VOut) -> Composited {
     let pixel = vec2<i32>(in.pos.xy);
     let stretch = metres_per_depth(in.uv);
     let scene_raw = textureLoad(scene_depth, pixel, 0);
@@ -298,9 +311,14 @@ fn fs_media(in: VOut) -> @location(0) vec4<f32> {
     var held = vec3<f32>(0.0);
     var held_through = 1.0;
     var shown = vec3<f32>(0.0);
+    var out: Composited;
+    out.reach = vec2<f32>(FRONT_EMPTY);
     for (var k = 0u; k < placed_count; k++) {
         let layer = placed[k];
         if layer.distance >= end { break; }
+        // At least a millimetre: 0 is a frame without layers.
+        let at = clamp(layer.distance, 0.001, FRONT_EMPTY);
+        out.reach = vec2<f32>(select(out.reach.x, at, k == 0u), at);
         walk = walk_past(walk, layer, medium_at(uv, layer.distance / stretch));
         if layer.in_scene_colour && !drawn {
             held += held_through * layer.light;
@@ -310,6 +328,7 @@ fn fs_media(in: VOut) -> @location(0) vec4<f32> {
         }
         shown[min(k, 2u)] = 1.0 / (1.0 + layer.distance * 0.01);
     }
+    out.front = vec4<f32>(walk.light, walk.through);
     let grid = medium_at(uv, helio_view_depth(cameras[0].proj, raw));
     kept *= clamp(grid.a, 0.0, 1.0);
     // A layer the colour already holds comes out of it at the surface and goes
@@ -317,11 +336,22 @@ fn fs_media(in: VOut) -> @location(0) vec4<f32> {
     // the eye and the layer dims it more than everything up to the surface.
     let light = max(walk_light(walk, grid) - held * kept, vec3<f32>(0.0));
     switch params.debug_view {
-        case 1u: { return vec4<f32>(walk_light(walk, grid), 0.0); }
-        case 2u: { return vec4<f32>(vec3<f32>(walk.through * grid.a), 0.0); }
-        case 3u: { return vec4<f32>(shown, 0.0); }
-        default: { return vec4<f32>(light, kept); }
+        case 1u: { out.colour = vec4<f32>(walk_light(walk, grid), 0.0); }
+        case 2u: { out.colour = vec4<f32>(vec3<f32>(walk.through * grid.a), 0.0); }
+        case 3u: { out.colour = vec4<f32>(shown, 0.0); }
+        default: { out.colour = vec4<f32>(light, kept); }
     }
+    return out;
+}
+
+@fragment
+fn fs_media(in: VOut) -> @location(0) vec4<f32> {
+    return composite_media(in).colour;
+}
+
+@fragment
+fn fs_media_front(in: VOut) -> Composited {
+    return composite_media(in);
 }
 
 // ── Into the grid ─────────────────────────────────────────────────────────────
