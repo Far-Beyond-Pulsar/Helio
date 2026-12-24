@@ -105,9 +105,13 @@ a shader permutation.
 
 A **ray stream** is a frame contract (`helio_frame_api::rays::stream`):
 
-- A consumer declares a `Stream` (a name, a class, a capacity), owns its
-  buffers (`StreamBuffers`) and writes rays into them: `SceneRay`, 32 bytes,
-  frame space.
+- A consumer declares a `Stream` (a name, a class, a capacity), takes its
+  buffers for the frame (`StreamBuffers::of_frame`; the header is its own)
+  and writes rays into them: `SceneRay`, 32 bytes, frame space. The rows are
+  shared: `PassContext::lease_buffer` holds a buffer until the last scheduled
+  pass that declares its name, then the next stage takes it over and the name
+  leaves the registry. A pass that reads a stream therefore declares it, and
+  a writer clears or writes every row that is read.
 - Each kind registers one `Tracer`. For a stream, the tracer's pass reads
   the rays and writes, into each ray's `SceneHit` (16 bytes), the nearer of
   what is there and its own hit. For a nearest-hit stream the tracer that
@@ -2786,6 +2790,9 @@ bytes a record in two sets (three for blocks of 4 and 16; 20 before the
 records carried their samples' worth): 232 MB at
 1920x1080 traced at every pixel, 170 MB at a quarter, 142 MB at a
 sixteenth (216, 164 and 140 at 20 bytes) (the first version: 166 MB at any block).
+`denoise.visibility_passes` (2) at 1 leaves a visibility as its first spatial
+iteration has it, with the disc's grain; `denoise.reflection_roughness` (1)
+is the roughest surface whose drawn radiance is filtered.
 
 **What the per-block design replaced, and what it loses.** The first version
 ran a 5x5 fix and four 3x3 a-trous iterations at steps of 1, 2, 4 and 8
@@ -3675,6 +3682,31 @@ layer gate, `one_owner`, clippy and `cargo fmt -p` on the touched packages.
   near the eye.
 - **The VG wall's leak** (0.50%, the classic wall 0.09% with the bound to the
   face's plane), before the plane bound can land.
+
+#### The radiance cache among leaves
+
+In a gorge of 2,000 plants the cache did no work: 131,072 cells in use (its
+load), 45,774 new and 44,130 evicted a frame, 8,183 lit, 3 settled; 57% of
+the pixels' hits found light. A cell needs 16 updates and lived about three
+frames, and most went before their first light. Two causes, two rules, both
+the contract's (`radiance_cache.wgsl`), no more memory and no more rays:
+
+- *Leaves were surfaces.* Each blocked the others' cell (the surface stops)
+  and claimed up to three finer ones. A hit light passes through now keys a
+  volume: a cube one level wider, on one of the six axis directions, drawn by
+  the square of the normal's component. Six directions at the surface's own
+  level lit 76% of a modelled gorge's hits, one key for all directions 97%,
+  but that mixes a curtain's two faces; six a level wider light 93%.
+- *Claims had no bound.* The publisher turns a share of them away, so that
+  what comes in can be lit and, at the load, stays long enough to settle
+  (512 a frame by default). Alone it lights 77% there and settles 64% of the
+  cells in the long run; the leaves' cells alone (modelled with one key for all directions) 96%,
+  but settles 14%.
+
+The shares are a CPU model's (keys, stops, eviction and need as the shaders
+have them; leaves and rock with their hits' concentration fitted until the
+model gave the gorge's own statistics), over 200 to 400 frames, not a
+measurement of the renderer.
 
 #### Indirect diffuse at a pixel
 
@@ -11732,14 +11764,14 @@ measured depth along the view axis, where the readers pick a cascade by
 distance from the eye: in the corners of a wide view the shadows stopped short.
 Both ends are distances now.
 
-**The farthest pyramid follows the pipelines.** `HiZBuildPass` reuses the
-farthest pyramid while the camera, the scene and the draw segments are the ones
-its depth was drawn from. A draw whose pipeline is still compiling leaves no
-depth and changes none of these, so with the camera and the scene at rest the
-pyramid built from those empty frames was kept for good: nothing was culled by
-occlusion, and the cascades had no far end to measure. Compiles finished
-(`helio_core::compile::finished`) are now one of its inputs, and a bundle is
-ready before it is counted.
+**The farthest pyramid is built every frame.** `HiZBuildPass` used to keep it
+while the camera, the scene and the draw segments were the ones its depth was
+drawn from. Much that reaches depth is none of these: a pipeline that finishes
+compiling, virtual geometry whose pages arrive, a plant in the wind, an
+impostor. With the camera at rest the pyramid of whichever frame came last was
+kept for good: what stood behind a surface that had since gone stayed hidden,
+and a decal pass that took it for the scene's depth left whole cliffs black
+until a setting changed. A camera that moves pays for the build anyway.
 
 **Layers belong to the surface's BSDF.** A sheen and a clear coat were lobes of
 the deferred lighting alone. The direct pass's signals knew nothing of them, so

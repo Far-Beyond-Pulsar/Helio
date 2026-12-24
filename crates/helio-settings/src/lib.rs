@@ -161,7 +161,7 @@ pub struct Group {
 /// Helio's own groups, in the order a UI lists them. Features of object
 /// kinds Helio does not know describe their own (a voxel world's
 /// residency), and the engines that load them list them too.
-pub static GROUPS: &[&Group] = &[&RENDERER, &AMBIENT_OCCLUSION];
+pub static GROUPS: &[&Group] = &[&RENDERER, &AMBIENT_OCCLUSION, &DENOISE];
 
 impl Group {
     pub fn setting(&self, key: &str) -> Option<&'static Setting> {
@@ -542,6 +542,15 @@ pub static RENDERER: Group = Group {
             "How wide, in display pixels, each drawn sample is spread over the picture. Narrower is \
              sharper and shows more jagged edges, wider is softer. No cost either way",
         )))),
+        advanced(only_when("tsr_quality", UPSCALING, live(number(
+            "upscale_sharpening",
+            "Upscaling Sharpening",
+            "Upscaling",
+            (0.0, 1.0, 0.05),
+            1.0,
+            "How much the resolved picture is sharpened: 1 the full amount, 0 none. No cost either \
+             way",
+        )))),
         live(number(
             "camera_fov_y_degrees",
             "Viewport Field of View",
@@ -735,6 +744,46 @@ pub static AMBIENT_OCCLUSION: Group = Group {
     ],
 };
 
+/// The frame's denoiser (`helio-pass-denoise`): the sun's visibility, the
+/// indirect diffuse and the traced reflections go through it.
+pub static DENOISE: Group = Group {
+    key: "denoise",
+    title: "Denoiser",
+    description: "The frame's denoiser: temporal accumulation through the frame's history, a wide \
+                  reconstruction where history is short, a spatial stage stopped by geometry",
+    settings: &[
+        number(
+            "max_history",
+            "Denoiser History",
+            "Denoiser",
+            (4.0, 128.0, 1.0),
+            32.0,
+            "The most frames of history a pixel keeps: more is less noise, and more lag where the \
+             light changes without its producer saying so",
+        ),
+        integer(
+            "visibility_passes",
+            "Shadow Filter Passes",
+            "Denoiser",
+            (1, 2),
+            2,
+            "How often a traced shadow's penumbra is filtered across the screen a frame: 1 saves \
+             the second pass and leaves more grain in soft shadows (GPU time: the scope `Denoise: \
+             spatial`)",
+        ),
+        number(
+            "reflection_roughness",
+            "Reflection Filter Roughness Limit",
+            "Denoiser",
+            (0.1, 1.0, 0.05),
+            1.0,
+            "The roughest surface whose traced reflection is filtered; rougher ones show the GI \
+             probes' light. At the Reflection Roughness Limit or above it nothing that shows is \
+             lost but the light a neighbour past the limit lent (GPU time: `DenoiseRadiance`)",
+        ),
+    ],
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,6 +857,15 @@ mod tests {
         assert_eq!(r.number("render_scale"), 1.0);
         assert_eq!(r.text("render_mode"), "deferred");
         assert!(r.bool("planar_reflections"));
+    }
+
+    /// The upscaling's sharpening is all of it unless turned down, and turns
+    /// down to none.
+    #[test]
+    fn the_upscaling_sharpening_defaults_to_all_and_reaches_none() {
+        assert_eq!(RENDERER.defaults().number("upscale_sharpening"), 1.0);
+        let off = RENDERER.resolve(|key| (key == "upscale_sharpening").then_some(Value::Number(-1.0)));
+        assert_eq!(off.number("upscale_sharpening"), 0.0);
     }
 
     #[test]

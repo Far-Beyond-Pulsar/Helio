@@ -394,9 +394,9 @@ fn the_radiance_cache_rows_have_their_contract_sizes() {
          fn main(@builtin(global_invocation_id) id: vec3<u32>) {
              let p = vec3<f32>(f32(id.x), 1.0, 2.0);
              let n = vec3<f32>(0.0, 1.0, 0.0);
-             let e = radiance_cache_read(p, n, SCENE_SPACE_ANY, 0.0);
-             radiance_cache_mark(p, n, SCENE_SPACE_ANY, 0.0);
-             let m = radiance_cache_read_mark(p, n, SCENE_SPACE_ANY, 1.0);
+             let e = radiance_cache_read(p, n, SCENE_SPACE_ANY, 0.0, false);
+             radiance_cache_mark(p, n, SCENE_SPACE_ANY, 0.0, false);
+             let m = radiance_cache_read_mark(p, n, SCENE_SPACE_ANY, 1.0, true);
              let at = radiance_cache_entry_point(radiance_cache_entries[id.x]);
              out[id.x] = vec4<f32>(e.direct + e.indirect + m.direct + at, select(0.0, 1.0, e.found) + f32(e.level) * radiance_cache_size(e.level));
          }
@@ -665,4 +665,28 @@ fn main() {
     assert_ne!(wgsl_a, wgsl_c);
     assert!(wgsl_b.contains("test_s0_buf[0].x * 2.0"));
     assert!(wgsl_c.contains("test_s0_buf_alt: array<vec4<f32>>"));
+}
+
+/// The sky's cloud capture writes `SkyFrame.cover_sky` at the offset the
+/// contract names.
+#[test]
+fn the_cover_harmonics_sit_where_the_capture_writes_them() {
+    let source = helio_core::shader::resolve_with(
+        "//!use frame_sky\n@group(0) @binding(0) var<storage, read> sky_frame: SkyFrame;\n",
+        &[SKY_SNIPPET],
+    );
+    let module = naga::front::wgsl::parse_str(&source).expect("frame_sky parses");
+    let offset = module.types.iter().find_map(|(_, ty)| match &ty.inner {
+        naga::TypeInner::Struct { members, .. } if ty.name.as_deref() == Some("SkyFrame") => {
+            members
+                .iter()
+                .find(|m| m.name.as_deref() == Some("cover_sky"))
+                .map(|m| u64::from(m.offset))
+        }
+        _ => None,
+    });
+    assert_eq!(
+        offset,
+        Some(helio_frame_api::lighting::sky::SKY_FRAME_COVER_OFFSET)
+    );
 }

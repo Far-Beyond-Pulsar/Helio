@@ -76,6 +76,8 @@ pub struct UpscaleOptions {
     pub moving_history_frames: f32,
     /// TSR's reconstruction filter sigma in output pixels.
     pub filter_sigma: f32,
+    /// Share of TSR's sharpening applied, 0 to 1.
+    pub sharpening: f32,
 }
 
 impl Default for UpscaleOptions {
@@ -85,6 +87,7 @@ impl Default for UpscaleOptions {
             history_frames: 64.0,
             moving_history_frames: 2.0,
             filter_sigma: 0.4,
+            sharpening: 1.0,
         }
     }
 }

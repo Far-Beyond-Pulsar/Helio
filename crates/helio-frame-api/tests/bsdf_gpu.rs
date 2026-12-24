@@ -59,7 +59,7 @@ use helio_frame_api::sampling::HASH_SNIPPET;
 const THREADS: u32 = 64 * 64;
 const SAMPLES: u32 = 512;
 /// Configurations (`config` in the kernel) and view angles.
-const CONFIGS: u32 = 28;
+const CONFIGS: u32 = 31;
 const VIEWS: u32 = 5;
 /// Per thread, configuration and view: sum and sum of squares of the
 /// evaluated estimate (luminance), of the sampled weight, the pdf's
@@ -106,7 +106,8 @@ fn ggx_reflection_pdf(wo: vec3<f32>, wi: vec3<f32>, a: vec2<f32>) -> f32 {
 // alpha / sqrt 2 and alpha sqrt 2, at most `BSDF_MAX_ALPHA`, turned 0.7);
 // 20 a white Lambertian surface (F0 0); 21 a glossy dielectric; 22 a thin two-sided leaf; 23 and
 // 24 white dielectrics of F0 2% at roughness 0.3 and 0.45; 25 a white
-// subsurface surface.
+// subsurface surface; 28 to 30 thin surfaces that pass on all they do not
+// reflect, along the light's way: a leaf, a leaf half so, a crown.
 fn surface(config: u32) -> SurfaceData {
     let n = vec3<f32>(0.0, 0.0, 1.0);
     if config < 20u {
@@ -157,6 +158,12 @@ fn surface(config: u32) -> SurfaceData {
             s.aniso_rotation = 0.4;
             return s;
         }
+        case 28u, 29u, 30u: {
+            let plain = surface_data(vec3<f32>(0.4), n, 0.4, 0.0, vec3<f32>(0.0));
+            let s = surface_with_directional_transmission(surface_with_transmission(plain, vec3<f32>(1.0)), select(1.0, 0.5, config == 29u));
+            if config == 30u { return surface_as_crown(s); }
+            return s;
+        }
         default: {
             // Extreme anisotropy (20:1 dielectric, rotated).
             var s = surface_data(vec3<f32>(1.0), n, 0.5, 0.0, vec3<f32>(0.0));
@@ -171,7 +178,7 @@ fn surface(config: u32) -> SurfaceData {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    for (var config = 0u; config < 28u; config++) {
+    for (var config = 0u; config < 31u; config++) {
         let s = surface(config);
         for (var view = 0u; view < 5u; view++) {
             let c = array<f32, 5>(1.0, 0.5, 0.2, 0.05, 0.02)[view];
@@ -180,7 +187,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             // The surface's specular lobe alone: no albedo to scatter.
             var specular_only = s;
             specular_only.albedo = vec4<f32>(0.0, 0.0, 0.0, s.albedo.a);
-            specular_only.subsurface_color = vec3<f32>(0.0);
+            // A directional share comes through on the front too, and is not
+            // the diffuse lobe's.
+            if config < 28u { specular_only.subsurface_color = vec3<f32>(0.0); }
             let alpha = bsdf_alphas(s);
             let frame = bsdf_frame(s);
             let lo = bsdf_local_view(frame, wo);
@@ -188,7 +197,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             stats[10] = bsdf_albedo_dir(lo, alpha).x;
             stats[11] = select(BSDF_ALBEDO_FIT_ERROR, BSDF_ALBEDO_ANISO_FIT_ERROR, alpha.x != alpha.y);
             for (var k = 0u; k < 512u; k++) {
-                let r = ((id.x * 512u + k) * 28u + config) * 5u + view;
+                let r = ((id.x * 512u + k) * 31u + config) * 5u + view;
                 // Half the directions uniform over the sphere, half reflected
                 // about a GGX normal: `tan theta_h = sqrt(u / (1 - u))`,
                 // stretched by the widths.
@@ -219,7 +228,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 stats[6] += density * density;
                 stats[5] = max(stats[5], max(sample.weight.r, max(sample.weight.g, sample.weight.b)));
             }
-            let at = ((id.x * 28u + config) * 5u + view) * 12u;
+            let at = ((id.x * 31u + config) * 5u + view) * 12u;
             for (var j = 0u; j < 12u; j++) { out[at + j] = stats[j]; }
         }
     }
@@ -775,7 +784,8 @@ fn anywhere(r: u32) -> vec3<f32> {
 }
 
 // A plain surface, a leaf, a subsurface one, a crown, a leaf black to light
-// from the front, an anisotropic one, a black one, a lacquered one, a cloth.
+// from the front, an anisotropic one, a black one, a lacquered one, a cloth,
+// a leaf and a crown with a directional share.
 fn surface(config: u32) -> SurfaceData {
     var s = surface_data(vec3<f32>(0.6, 0.3, 0.1), vec3<f32>(0.0, 0.0, 1.0), 0.45, 0.0, vec3<f32>(0.0));
     s.subsurface_color = vec3<f32>(0.2, 0.5, 0.0);
@@ -795,18 +805,24 @@ fn surface(config: u32) -> SurfaceData {
         }
         case 6u: { s.flags = 0u; s.albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
         case 7u: { s.flags = SURFACE_FLAG_CLEARCOAT; s.subsurface_radius = 0.2; }
-        default: { s.flags = SURFACE_FLAG_SHEEN; s.subsurface_radius = 0.4; }
+        case 8u: { s.flags = SURFACE_FLAG_SHEEN; s.subsurface_radius = 0.4; }
+        case 9u: { s.flags = SURFACE_FLAG_TWO_SIDED; s.roughness_aniso_x = 0.8; }
+        default: {
+            s.flags = SURFACE_FLAG_TWO_SIDED | SURFACE_FLAG_BROAD_TRANSMISSION;
+            s.subsurface_radius = 0.6;
+            s.roughness_aniso_x = 1.0;
+        }
     }
     return s;
 }
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    for (var config = 0u; config < 9u; config++) {
+    for (var config = 0u; config < 11u; config++) {
         var worst = 0.0;
         var least = 1e9;
         for (var k = 0u; k < 16u; k++) {
-            let r = ((id.x * 16u + k) * 8u + config) * 4u;
+            let r = ((id.x * 16u + k) * 11u + config) * 4u;
             var wo = anywhere(r);
             wo.z = max(abs(wo.z), 0.02);
             let wi = anywhere(r + 2u);
@@ -819,8 +835,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             worst = max(worst, max(error.r, max(error.g, error.b)));
             if wi.z > 0.1 { least = min(least, min(light.r, min(light.g, light.b))); }
         }
-        out[(id.x * 9u + config) * 2u] = worst;
-        out[(id.x * 9u + config) * 2u + 1u] = least;
+        out[(id.x * 11u + config) * 2u] = worst;
+        out[(id.x * 11u + config) * 2u + 1u] = least;
     }
 }
 "#;
@@ -835,11 +851,11 @@ fn the_body_and_its_light_are_the_bsdf_less_its_specular_lobe() {
         eprintln!("no GPU: skipped");
         return;
     };
-    let values = dispatch(&device, &queue, BODY_KERNEL, u64::from(THREADS) * 18);
-    for config in 0..9 {
+    let values = dispatch(&device, &queue, BODY_KERNEL, u64::from(THREADS) * 22);
+    for config in 0..11 {
         let at = || {
             values
-                .chunks(18)
+                .chunks(22)
                 .map(move |t| (t[2 * config], t[2 * config + 1]))
         };
         let worst = at().map(|t| t.0).fold(0.0, f32::max);

@@ -236,6 +236,17 @@ pub trait TaskHost: Send + Sync {
     fn spawn_service(&self, spec: ServiceSpec, work: ServiceWork) -> io::Result<Service>;
     fn submit(&self, spec: JobSpec, work: JobWork);
 
+    /// Runs `job` on the compute pool without waiting for it: for short pieces
+    /// of a job that is already listed (one pipeline of a build), too many and
+    /// too fine to be jobs of their own. The job must not wait for another.
+    /// The default is a job ([`submit`](Self::submit)).
+    fn compute(&self, job: Box<dyn FnOnce() + Send>) {
+        self.submit(
+            JobSpec::new("Compile queued pipelines").owner("helio"),
+            Box::new(move |_| job()),
+        );
+    }
+
     /// Threads the host can run at once for compute: the width a fan-out
     /// ([`parallel`](Self::parallel)) is sized from. The default is the
     /// machine's parallelism.
@@ -333,6 +344,12 @@ static HOST: OnceLock<Arc<dyn TaskHost>> = OnceLock::new();
 /// it was given.
 pub fn install(host: Arc<dyn TaskHost>) -> Result<(), Arc<dyn TaskHost>> {
     HOST.set(host)
+}
+
+/// Runs `job` on the host's compute pool without waiting
+/// ([`TaskHost::compute`]).
+pub fn compute(job: impl FnOnce() + Send + 'static) {
+    host().compute(Box::new(job));
 }
 
 /// Threads the host can run at once for compute ([`TaskHost::parallelism`]).
