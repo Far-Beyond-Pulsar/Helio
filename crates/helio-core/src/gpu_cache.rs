@@ -876,7 +876,12 @@ mod tests {
             }
             // Cache, resources and device dropped, in no particular order.
         }
-        assert_eq!(live.iter().filter(|device| device.strong_count() > 0).count(), 0);
+        assert_eq!(
+            live.iter()
+                .filter(|device| device.strong_count() > 0)
+                .count(),
+            0
+        );
     }
 
     fn target(device: &wgpu::Device, size: u32, usage: wgpu::TextureUsages) -> wgpu::Texture {

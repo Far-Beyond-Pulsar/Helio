@@ -105,7 +105,9 @@ pub fn required_wgpu_features_with(
     {
         if hardware_ray_queries && adapter_features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
         {
-            optional |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+            // Micromaps let the hardware decide cut-out leaves by itself.
+            optional |= wgpu::Features::EXPERIMENTAL_RAY_QUERY
+                | wgpu::Features::EXPERIMENTAL_OPACITY_MICROMAP;
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -147,8 +149,9 @@ pub fn required_experimental_features_with(
     if requested.intersects(wgpu::Features::all_experimental_mask()) {
         // SAFETY: wgpu asks callers to acknowledge that experimental features may
         // contain soundness bugs reachable from otherwise-safe code, and to report
-        // any found. The only experimental feature requested here is
-        // EXPERIMENTAL_RAY_QUERY, and only when the adapter reports support for it.
+        // any found. The only experimental features requested here are
+        // EXPERIMENTAL_RAY_QUERY and EXPERIMENTAL_OPACITY_MICROMAP, and only when
+        // the adapter reports support for them.
         unsafe { wgpu::ExperimentalFeatures::enabled() }
     } else {
         wgpu::ExperimentalFeatures::disabled()

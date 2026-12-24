@@ -125,7 +125,9 @@ fn helio_holds_no_process_state_outside_its_shared_runtime() {
     }
     for path in allowed.keys() {
         if !found.contains_key(path) {
-            problems.push(format!("{path}: listed, but it has no statics now: remove the line"));
+            problems.push(format!(
+                "{path}: listed, but it has no statics now: remove the line"
+            ));
         }
     }
     assert!(problems.is_empty(), "\n{}\n", problems.join("\n"));
