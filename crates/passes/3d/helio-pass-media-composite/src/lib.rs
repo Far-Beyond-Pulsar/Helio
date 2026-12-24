@@ -32,10 +32,8 @@ pub const MEDIA_GRID_PARAMETERS: &str = "media_grid_parameters";
 /// the layers stand.
 pub const MEDIA_FRONT: &str = "media_front";
 pub const MEDIA_FRONT_REACH: &str = "media_front_reach";
-const FRONT_FORMATS: [wgpu::TextureFormat; 2] = [
-    wgpu::TextureFormat::Rgba16Float,
-    wgpu::TextureFormat::Rg16Float,
-];
+const FRONT_LIGHT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const FRONT_REACH: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 /// Where the composite sits in the media slot: after everything that publishes a medium.
 pub const MEDIA_COMPOSITE_ORDER: i32 = 100;
 
@@ -98,10 +96,12 @@ struct Grid {
     view: wgpu::TextureView,
 }
 
-/// The textures of [`MediaFront`], 12 bytes a pixel.
+/// The textures of [`MediaFront`], 20 bytes a pixel.
 struct Front {
     size: [u32; 2],
     light: wgpu::TextureView,
+    /// The slices of `light`: up to the first layer, and up to the last.
+    slices: [wgpu::TextureView; 2],
     reach: wgpu::TextureView,
 }
 
@@ -273,8 +273,11 @@ impl MediaCompositePass {
                 },
             )
         };
-        let [light, reach] = FRONT_FORMATS.map(|format| Some(format.into()));
-        let composite_front = composite("fs_media_front", &[Some(colour.clone()), light, reach]);
+        let [light, reach] = [FRONT_LIGHT, FRONT_REACH].map(|format| Some(format.into()));
+        let composite_front = composite(
+            "fs_media_front",
+            &[Some(colour.clone()), light.clone(), light, reach],
+        );
         let composite = composite("fs_media", &[Some(colour)]);
         let layered = helio_core::shader::create_compute_pipeline(
             device,
@@ -417,27 +420,38 @@ impl MediaCompositePass {
         if self.front.as_ref().is_some_and(|front| front.size == size) {
             return;
         }
-        let [light, reach] = FRONT_FORMATS.map(|format| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("Media Front"),
-                    size: wgpu::Extent3d {
-                        width: size[0],
-                        height: size[1],
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
+        let texture = |format, slices| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Media Front"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: slices,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let light = texture(FRONT_LIGHT, 2);
+        self.front = Some(Front {
+            size,
+            light: light.create_view(&Default::default()),
+            slices: [0, 1].map(|slice| {
+                light.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: slice,
+                    array_layer_count: Some(1),
+                    ..Default::default()
                 })
-                .create_view(&Default::default())
+            }),
+            reach: texture(FRONT_REACH, 1).create_view(&Default::default()),
         });
-        self.front = Some(Front { size, light, reach });
     }
 }
 
@@ -680,8 +694,10 @@ impl RenderPass for MediaCompositePass {
             let front = self.front.as_ref().filter(|_| layered);
             if let Some(front) = front {
                 let every_pixel = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
-                attachments.push(attachment(&front.light, every_pixel));
-                attachments.push(attachment(&front.reach, every_pixel));
+                let [first, last] = &front.slices;
+                for view in [first, last, &front.reach] {
+                    attachments.push(attachment(view, every_pixel));
+                }
             }
             let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Media Composite"),
