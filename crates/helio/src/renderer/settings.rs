@@ -1,48 +1,30 @@
 //! The renderer's host settings ([`helio_settings::RENDERER`]) read into a
 //! [`RendererConfig`].
 
+use helio_pass_tsr::TsrQuality;
 use helio_settings::Resolved;
 
 use super::{PerfOverlayMode, RenderMode, RendererConfig};
 
-/// The temporal super resolution a host asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TsrSetting {
-    /// The scene's preference (a voxel world's preset), off without one.
-    Auto,
-    Off,
-    Preset(helio_pass_tsr::TsrQuality),
-}
-
-impl TsrSetting {
-    pub fn from_settings(settings: &Resolved) -> Self {
-        use helio_pass_tsr::TsrQuality;
-        match settings.text("tsr_quality") {
-            "off" => Self::Off,
-            "performance" => Self::Preset(TsrQuality::Performance),
-            "balanced" => Self::Preset(TsrQuality::Balanced),
-            "quality" => Self::Preset(TsrQuality::Quality),
-            "native" => Self::Preset(TsrQuality::Native),
-            _ => Self::Auto,
-        }
-    }
-
-    /// The preset to render with, given the scene's preference.
-    pub fn resolve(
-        self,
-        scene: Option<helio_pass_tsr::TsrQuality>,
-    ) -> Option<helio_pass_tsr::TsrQuality> {
-        match self {
-            Self::Auto => scene,
-            Self::Off => None,
-            Self::Preset(quality) => Some(quality),
-        }
+/// The temporal super resolution a host's settings ask for: `None` when off.
+///
+/// "Automatic" is a preset like the others, on any scene and at any size: every
+/// frame's light is sampled and its geometry is one sample a pixel, whatever it
+/// draws, so there is none a resolve does not serve
+/// ([`helio_settings::upscale::AUTOMATIC`]).
+pub fn tsr_quality(settings: &Resolved) -> Option<TsrQuality> {
+    match settings.text("tsr_quality") {
+        "off" => None,
+        "performance" => Some(TsrQuality::Performance),
+        "balanced" => Some(TsrQuality::Balanced),
+        "native" => Some(TsrQuality::Native),
+        _ => Some(TsrQuality::Quality),
     }
 }
 
 impl RendererConfig {
     /// The config with a host's [`helio_settings::RENDERER`] values. The
-    /// temporal preset is the host's to resolve ([`TsrSetting`]): this sets
+    /// temporal preset is the host's to apply ([`tsr_quality`]): this sets
     /// the render scale it uses while TSR is off.
     pub fn with_settings(mut self, settings: &Resolved) -> Self {
         debug_assert!(std::ptr::eq(settings.group(), &helio_settings::RENDERER));
@@ -90,10 +72,6 @@ mod tests {
         let config = || RendererConfig::new(640, 360, wgpu::TextureFormat::Rgba8Unorm);
         let configured = config().with_settings(&helio_settings::RENDERER.defaults());
         assert_eq!(format!("{configured:?}"), format!("{:?}", config()));
-        assert_eq!(
-            TsrSetting::from_settings(&helio_settings::RENDERER.defaults()),
-            TsrSetting::Auto
-        );
     }
 
     #[test]
@@ -114,11 +92,27 @@ mod tests {
                 let is_default =
                     setting.default == helio_settings::Value::Text(option.value.into());
                 let unchanged = format!("{configured:?}") == format!("{default:?}");
-                // `tsr_quality` is resolved by the host, not the config.
+                // `tsr_quality` is applied by the host, not the config.
                 if setting.key != "tsr_quality" {
                     assert_eq!(unchanged, is_default, "{} = {}", setting.key, option.value);
                 }
             }
+        }
+    }
+
+    /// Every choice of the upscaling setting renders at the share of the
+    /// display the settings say it does.
+    #[test]
+    fn a_preset_renders_at_the_scale_its_setting_says() {
+        for choice in ["auto", "off", "performance", "balanced", "quality", "native"] {
+            let settings = helio_settings::RENDERER.resolve(|key| {
+                (key == "tsr_quality").then(|| helio_settings::Value::Text(choice.into()))
+            });
+            let scale = tsr_quality(&settings).map_or(
+                settings.number("render_scale") as f32,
+                TsrQuality::render_scale,
+            );
+            assert_eq!(scale, helio_settings::upscale::render_scale(&settings), "{choice}");
         }
     }
 }

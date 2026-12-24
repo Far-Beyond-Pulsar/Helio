@@ -308,8 +308,14 @@ mod tests {
     fn a_size_in_render_pixels_becomes_display_pixels_once() {
         for (rendering, wanted) in [
             (vec![("rendering", "tsr_quality", text("performance"))], 400.0),
-            (vec![("rendering", "render_scale", Value::Number(1.0))], 200.0),
-            // No scale stored: the default one.
+            (
+                vec![
+                    ("rendering", "tsr_quality", text("off")),
+                    ("rendering", "render_scale", Value::Number(1.0)),
+                ],
+                200.0,
+            ),
+            // Neither stored: "Automatic".
             (vec![], 266.67),
         ] {
             let mut values = stored(&rendering);

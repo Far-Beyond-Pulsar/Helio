@@ -31,13 +31,13 @@ pub use helio_pass_tsr::TsrQuality;
 pub use helio_settings;
 pub use quark_commands::{register_helio_commands, HelioAction, HelioCommandBridge};
 pub use renderer::{
-    ray_queries_usable, recommended_instance_flags, required_experimental_features,
+    ray_queries_usable, tsr_quality, recommended_instance_flags, required_experimental_features,
     required_experimental_features_with, required_wgpu_features, required_wgpu_features_with,
     required_wgpu_limits, usable_adapter_features, CpuOptions, UpscaleOptions, DebugBatch, DebugCameraUniform, DebugDrawPass,
     DebugDrawState, DebugVertex, GraphRebuilder, IntoGraph, NamedPipeline, PassBuildContext,
     PassGraphBuilderFn, PerfOverlayMode, PipelineFactory, PipelineFailure, PipelineInfo,
     PipelineStatus, RenderMode, RenderPipelineRegistry, Renderer, RendererBuilder, RendererConfig,
-    SceneDbHandle, StereoMirror, TsrSetting, WorldPoint, WorldVertex, XrMirrorStats,
+    SceneDbHandle, StereoMirror, WorldPoint, WorldVertex, XrMirrorStats,
     UNNAMED_PIPELINE,
 };
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]

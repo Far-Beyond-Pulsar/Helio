@@ -30,7 +30,7 @@ pub use debug::{
 pub use pipeline::{IntoGraph, PipelineFactory, PipelineInfo, RenderPipelineRegistry};
 pub use pipeline_status::{NamedPipeline, PipelineFailure, PipelineStatus, UNNAMED_PIPELINE};
 pub use renderer_impl::{CpuOptions, GraphRebuilder, Renderer, UpscaleOptions};
-pub use settings::TsrSetting;
+pub use settings::tsr_quality;
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
 pub use shader_reload::{ReloadMode, ShaderReloadStatus};
 pub use stereo_mirror::{StereoMirror, XrMirrorStats};

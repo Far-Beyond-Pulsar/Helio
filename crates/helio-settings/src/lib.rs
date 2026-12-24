@@ -467,7 +467,7 @@ pub const fn replaces(key: &'static str, unit: WasUnit, mut setting: Setting) ->
     setting
 }
 
-/// The choices of `tsr_quality` under which the upscaler runs (`auto`: it may).
+/// The choices of `tsr_quality` under which the upscaler runs.
 const UPSCALING: &str = "auto|performance|balanced|quality|native";
 
 /// The renderer: its graph (`helio::RendererConfig`) and its quality.
@@ -491,11 +491,11 @@ pub static RENDERER: Group = Group {
             "auto",
             "Draw each frame smaller than the display and rebuild the full picture from the last \
              frames. A lower percentage is much faster, and softer while things move. Native draws \
-             every pixel and only smooths edges. Off uses Render Scale instead; Automatic lets the \
-             level decide and is off where it does not. Sizes given in display pixels stay the same \
+             every pixel and only smooths edges. Automatic is Quality. Off uses Render Scale \
+             instead, with noisier light. Sizes given in display pixels stay the same \
              on screen at every choice",
         )),
-        only_when("tsr_quality", "auto|off", live_then_rebuild(number(
+        only_when("tsr_quality", "off", live_then_rebuild(number(
             "render_scale",
             "Render Scale",
             "Quality",
