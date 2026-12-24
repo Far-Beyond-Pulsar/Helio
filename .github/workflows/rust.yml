@@ -25,5 +25,8 @@ jobs:
     # Tests, benches and examples may.
     - name: No direct file access
       run: cargo clippy --workspace --lib --bins -- -A clippy::all -D clippy::disallowed_methods
+    # A software Vulkan driver: the tests that draw need an adapter.
+    - name: Install a graphics driver
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
     - name: Run tests
       run: cargo test --verbose
