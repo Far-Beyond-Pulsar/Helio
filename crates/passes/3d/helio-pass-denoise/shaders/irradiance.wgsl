@@ -162,6 +162,11 @@ fn young_reach(length: f32) -> f32 {
 // Chroma ratios of real colours: Co / Y and Cg / Y stay within +-2 (pure
 // red: Co / Y = 2).
 const CHROMA_LIMIT: f32 = 2.0;
+// The step of an 8-bit display: visibilities closer than this are the same.
+const VISIBILITY_STEP: f32 = 1.0 / 256.0;
+// The samples' worth the B-spline's 3x3 over records alike holds of each: one
+// over the sum of its weights squared, (3 / 8)^2.
+const B_SPLINE_WORTH: f32 = 64.0 / 9.0;
 // A hit distance a half float cannot hold is no hit.
 const NO_HIT: f32 = 65504.0;
 
@@ -308,6 +313,11 @@ fn blocker_mean(near: f32, blocked: f32) -> f32 {
     return select(0.0, near / blocked, blocked > 0.0);
 }
 
+// Whether two visibilities would be the same on a display.
+fn same_visibility(a: vec4<f32>, b: vec4<f32>) -> bool {
+    return all(abs(a.rgb - b.rgb) <= vec3<f32>(VISIBILITY_STEP));
+}
+
 fn state_scaled(s: State, w: f32) -> State {
     return State(s.a * w, s.b * w);
 }
@@ -362,6 +372,49 @@ fn held_around(p: vec2<u32>, n: vec3<f32>) -> f32 {
     return sum / max(count, 1.0);
 }
 
+// The frames of a visibility's history worth keeping at `g`, read `at` texels
+// into the previous raster, with a blocker `1 / inverse_hit` away. A bilinear
+// read at a fraction f spreads what it reads with variance f (1 - f) texels^2
+// an axis, and a running mean of N frames has been read N - 1 times on
+// average: kept for longer than here, an edge that moves on the screen blurs
+// past its own penumbra, a ramp whose variance is its width squared over 12.
+fn resampled_kept(g: Guide, at: vec2<f32>, inverse_hit: f32) -> f32 {
+    if inverse_hit <= 0.0 {
+        return params.max_history;
+    }
+    let f = fract(at);
+    let spread = max(f.x * (1.0 - f.x), f.y * (1.0 - f.y));
+    let edge = max(record_radius(g, inverse_hit) / footprint(g), RADIUS_MIN_PIXELS * f32(params.side));
+    return edge * edge / (12.0 * max(spread, 1e-6));
+}
+
+// This frame's visibility where the samples of the 2x2 blocks from `first`
+// are one and the same, whose mean no weight changes (w the mean 1 / blocker
+// distance); w -1 where they differ, or one of the blocks holds none (or
+// the signal is no visibility).
+fn even_samples(first: vec2<i32>) -> vec4<f32> {
+    let none = vec4<f32>(-1.0);
+    if !DENOISE_VISIBILITY || any(first < vec2<i32>(0)) || any(first + 1 >= vec2<i32>(params.traced)) {
+        return none;
+    }
+    let s = textureLoad(signal0, first, 0);
+    if s.w < 0.0 {
+        return none;
+    }
+    var near = inverse_hit(s.w);
+    var blocked = f32(near > 0.0);
+    for (var i = 1; i < 4; i++) {
+        let t = textureLoad(signal0, first + vec2<i32>(i & 1, i >> 1u), 0);
+        if t.w < 0.0 || any(t.rgb != s.rgb) {
+            return none;
+        }
+        let one = inverse_hit(t.w);
+        near += one;
+        blocked += f32(one > 0.0);
+    }
+    return vec4<f32>(finite4(s).rgb, blocker_mean(near, blocked));
+}
+
 @compute @workgroup_size(8, 8)
 fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = vec2<i32>(id.xy);
@@ -384,7 +437,14 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     var confidence = 0.0;
     var change = 0.0;
     var blocked = 0.0;
-    for (var i = 0u; i < 4u; i++) {
+    let even = even_samples(first);
+    if even.w >= 0.0 {
+        fresh = State(even, vec3<f32>(0.0));
+        blocked = select(0.0, 1.0, even.w > 0.0);
+        confidence = 1.0;
+        weight = 1.0;
+    }
+    for (var i = select(0u, 4u, even.w >= 0.0); i < 4u; i++) {
         // Blocks past the image's edge hold no sample (their share of the
         // tent is lost: an edge pixel's sample counts a little less).
         let block = first + vec2<i32>(i32(i & 1u), i32(i >> 1u));
@@ -437,8 +497,10 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     // The history where the pixel was.
     var history: State;
     var length = 0.0;
+    var moved_by = vec2<f32>(0.0);
     if (params.flags & 2u) != 0u {
         let hp = history_pixel(textureLoad(history_pixels, p, 0), id.xy);
+        moved_by = hp.previous - 0.5;
         let taps = history_taps(hp);
         let footprint = history_taps_weight(taps);
         if footprint > 1e-3 {
@@ -483,7 +545,9 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     // binary soft penumbrae and isolated distant ridge pixels keep accumulating
     // cleanly, and softly shorten history via `smoothstep` over `[v_pad, 2*v_pad]`
     // while snapping genuine shadow step changes within 1-2 frames.
-    if DENOISE_VISIBILITY && (params.flags & 2u) != 0u && length > 0.0 {
+    // A history that this frame's own samples agree with has nothing to snap to.
+    let agrees = even.w >= 0.0 && same_visibility(history.a, even);
+    if DENOISE_VISIBILITY && (params.flags & 2u) != 0u && length > 0.0 && !agrees {
         let center_block = p / vec2<i32>(i32(side));
         let depth_tol = max(0.05 * g.depth, footprint(g) * 4.0);
         var v_sum = vec3<f32>(0.0);
@@ -552,6 +616,9 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             still = min(was, now) / max(max(was, now), 1e-20);
         }
         length = denoise_history_kept(length, still);
+        if DENOISE_VISIBILITY && !agrees {
+            length = min(length, resampled_kept(g, moved_by, history.a.w));
+        }
         if !DENOISE_VISIBILITY && length >= DENOISE_SETTLED_SAMPLES {
             let y = luma_at(fresh.a.x, fresh.b, g.n);
             let own = luma_at(history.a.x, history.b, g.n);
@@ -591,6 +658,23 @@ fn b1(k: i32) -> f32 {
     return select(0.25, 0.5, k == 0);
 }
 
+// Whether block `b` and the eight `step` blocks from it hold the same
+// visibility.
+fn even_records(b: vec2<i32>, step: i32) -> bool {
+    let own = textureLoad(in_a, b, 0);
+    if own.w < 0.0 {
+        return false;
+    }
+    for (var j = 0; j < 9; j++) {
+        let q = clamp(b + vec2<i32>(j % 3 - 1, j / 3 - 1) * step, vec2<i32>(0), vec2<i32>(params.traced) - 1);
+        let tap = textureLoad(in_a, q, 0);
+        if tap.w >= 0.0 && !same_visibility(tap, own) {
+            return false;
+        }
+    }
+    return true;
+}
+
 @compute @workgroup_size(8, 8)
 fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.traced) {
@@ -608,7 +692,6 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(out_n, b, vec4<f32>(length, 0.0, 0.0, 0.0));
         return;
     }
-    let face = face_at(rb);
     // Whether this record is young enough for the disc to reach past the 3x3.
     let reach = young_reach(length);
     let young = reach > 2.0;
@@ -616,10 +699,19 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     // Visibility pools blocker `1/d` wider so pixels just outside a far
     // blocker's edge still pick up its penumbra radius.
     let pool_step = select(1, max(1, 8 / i32(params.side)), DENOISE_VISIBILITY && iteration.x == 0u);
+    // A settled record among records alike: whatever the taps weigh, their
+    // mean is its own.
+    if DENOISE_VISIBILITY && !young && even_records(b, pool_step) {
+        textureStore(out_a, b, textureLoad(in_a, b, 0));
+        let samples = select(length, textureLoad(in_n, b, 0).y, iteration.x > 0u);
+        textureStore(out_n, b, vec4<f32>(length, samples * B_SPLINE_WORTH, 0.0, 0.0));
+        return;
+    }
     // One radius for every tap: the harmonic mean hit distance of the
     // footprint's records, each counted alike (a record's own ray lengths
     // go with its light, so a radius of its own would weigh it by its
     // light; pooled over the footprint, one record moves it by a ninth).
+    let face = face_at(rb);
     var pooled = 0.0;
     var blocker_count = 0.0;
     var counted = 0.0;
@@ -747,6 +839,20 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(out_n, b, vec4<f32>(length, samples, 0.0, 0.0));
 }
 
+// Whether the records of the 2x2 blocks from `first` hold visibility `own`.
+fn even_around(own: vec4<f32>, first: vec2<i32>) -> bool {
+    if own.w < 0.0 {
+        return false;
+    }
+    for (var i = 0; i < 4; i++) {
+        let q = clamp(first + vec2<i32>(i & 1, i >> 1u), vec2<i32>(0), vec2<i32>(params.traced) - 1);
+        if !same_visibility(textureLoad(rec_a, q, 0), own) {
+            return false;
+        }
+    }
+    return true;
+}
+
 @compute @workgroup_size(8, 8)
 fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = vec2<i32>(id.xy);
@@ -764,8 +870,13 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         return;
     }
-    let face = face_at(p);
     let oa = textureLoad(own_a, p, 0);
+    let first = vec2<i32>(floor((vec2<f32>(p) + 0.5) / f32(params.side) - 0.5));
+    if DENOISE_VISIBILITY && even_around(oa, first) {
+        textureStore(out_a_final, p, oa);
+        return;
+    }
+    let face = face_at(p);
     var ob = vec4<f32>(0.0);
     if !DENOISE_VISIBILITY {
         ob = textureLoad(own_b, p, 0);
@@ -773,7 +884,6 @@ fn reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
     // The filtered records of the nearest 2x2 blocks (a wider 4x4 where
     // none of them holds this surface: a feature narrower than a block).
     let side = f32(params.side);
-    let first = vec2<i32>(floor((vec2<f32>(p) + 0.5) / side - 0.5));
     var sa = vec4<f32>(0.0);
     var sb = vec4<f32>(0.0);
     var luma = 0.0;

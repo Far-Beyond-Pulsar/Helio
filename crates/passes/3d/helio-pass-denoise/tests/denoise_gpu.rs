@@ -1588,6 +1588,75 @@ fn a_settled_shadow_is_as_wide_as_it_is_drawn() {
     }
 }
 
+/// A shadow's edge stays as sharp as its penumbra while the view moves. Each
+/// frame reads its history between pixels, and a bilinear read a fraction f
+/// between two spreads what it reads by f (1 - f) pixel^2: over a full history
+/// (N frames: N - 1 times that) an edge would be several pixels wide however
+/// near its blocker. A history is kept while that spread is within the
+/// penumbra's own, a ramp's: its width squared over 12.
+///
+/// The view moves 0.37 pixel a frame past an edge whose penumbra is `width`
+/// pixels, drawn as the samples of its share. The bound, on the edge's
+/// variance along the rows: the penumbra's own, the history's (the same again;
+/// a ramp never counts as narrower than a pixel's diagonal), the two 3x3 of
+/// the spatial stage (1/2 pixel^2 each) and the pixel's own width (1/12).
+#[test]
+fn a_moving_view_keeps_a_shadow_as_sharp_as_its_penumbra() {
+    const STEP: f64 = 0.37;
+    let Some(gpu) = support::gpu() else { return };
+    let scene = wall_scene();
+    for width in [1.0f64, 4.0, 12.0] {
+        let signal = Signal::visibility("test_vis_moving", TraceBlock::One, 0.05);
+        let mut f = vis_fixture(gpu, signal);
+        let traced = signal.traced_size(SIZE);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        let frames = MAX_HISTORY as usize * 2;
+        let mut pixel = 0.0;
+        for k in 0..frames {
+            // The edge (world x = 0) crosses the view's centre at the end.
+            let eye = DVec3::new((k as f64 - frames as f64) * STEP * pixel, 0.0, 0.0);
+            f.draw(&scene, &View::looking(eye, -DVec3::Z), DVec3::ZERO);
+            let x_of = |i: usize| f.texels[i].hit.expect("the wall fills the view").point.x;
+            pixel = x_of(1) - x_of(0);
+            let blocker = (width * pixel / (2.0 * 0.05f64.tan())) as f32;
+            let data: Vec<[f32; 4]> = (0..traced[0] * traced[1])
+                .map(|i| {
+                    let share = (x_of(i as usize) / (width * pixel) + 0.5).clamp(0.0, 1.0);
+                    if random(i, f.frame as u32) < share {
+                        grey(1.0, denoise::VISIBILITY_MISS)
+                    } else {
+                        grey(0.0, blocker)
+                    }
+                })
+                .collect();
+            support::write_half(gpu, &tex0, &data);
+            f.run(&[(signal.inputs[0], &view0)]);
+        }
+        let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
+        let pixels = support::read(gpu, &out[0]);
+        let lit: Vec<f64> = (0..SIZE[0])
+            .map(|x| {
+                (0..SIZE[1])
+                    .map(|y| f64::from(visibility(pixels[(y * SIZE[0] + x) as usize])[0]))
+                    .sum::<f64>()
+                    / f64::from(SIZE[1])
+            })
+            .collect();
+        let (mut first, mut second) = (0.0, 0.0);
+        for (x, w) in lit.windows(2).enumerate() {
+            first += (w[1] - w[0]) * x as f64;
+            second += (w[1] - w[0]) * (x as f64).powi(2);
+        }
+        let variance = second - first * first;
+        let bound = width * width / 12.0 + width.max(2f64.sqrt()).powi(2) / 12.0 + 1.0 + 1.0 / 12.0;
+        println!("a penumbra of {width} pixels: variance {variance:.2} (bound {bound:.2})");
+        assert!(
+            variance <= bound,
+            "a penumbra of {width} pixels is {variance:.2} pixel^2 wide past a moving view (bound {bound:.2})"
+        );
+    }
+}
+
 /// `SignalKind::Visibility`: backface-culled taps (`NO_VISIBILITY`) and
 /// unoccluded miss taps (`d == VISIBILITY_MISS`, `pooled_inv == 0`) must keep
 /// a finite minimum radius and never bleed dark shadow into neighbouring lit

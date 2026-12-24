@@ -30,7 +30,12 @@
 //!    (`denoise_history_kept`: the least sum of what changing light lags and
 //!    what a shorter history leaves of the noise), then grows by this
 //!    frame's weight up to [`DenoiseSettings::max_history`]; the running
-//!    mean blends by weight over length.
+//!    mean blends by weight over length. A visibility is read between
+//!    texels wherever its surface moves on the screen, and each such read
+//!    blurs it a little: its history falls to the frames after which that
+//!    blur would be its penumbra's own width (`resampled_kept`), so a
+//!    shadow stays as sharp in a moving view as in a still one. Where the
+//!    frame's samples and the history agree nothing blurs, and it stays.
 //! 2. **Records** (a block; blocks of 4 and 16): the temporal result at the
 //!    block's representative pixel (its centre). Traced at every pixel, the
 //!    pixels are the records.
@@ -111,6 +116,13 @@
 //! and its length 2 x 4 (f32), last frame's and this one's, swapped, never
 //! copied: 56 bytes a pixel (40);
 //! records 24 bytes a block in two or three sets.
+//!
+//! A visibility is one value over most of a frame (lit, or in shadow), and
+//! a normalised filter over values alike returns the value whatever its
+//! weights: where the samples, the records or both are the same to an 8-bit
+//! display's step, the stage writes that value and takes no geometry weight
+//! (`even_samples`, `even_records`, `even_around`). The full cost is paid
+//! along penumbrae and where the light changes.
 //! Nothing scales with the scene.
 
 pub mod radiance;
