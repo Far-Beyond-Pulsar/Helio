@@ -111,8 +111,8 @@ impl RenderGraph {
             // output becomes pre_aa; a quiet pass publishes its input as its
             // output). Reusing that allocation before the logical consumers
             // finish creates read/write aliasing on GPU. Any pass may declare
-            // such a publication, and they chain (`pre_aa` as `fogged_hdr` as
-            // `ray_fogged_hdr`), so follow them to every name the view can have.
+            // such a publication, and they chain (one quiet pass's
+            // output is the next one's input), so follow them to every name the view can have.
             let names = published_names(&w.name, builders);
             for (j, builder) in builders.iter().enumerate() {
                 for d in builder.declarations() {

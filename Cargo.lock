@@ -1065,6 +1065,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "helio-pass-media-composite"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "helio-core",
+ "helio-feature-api",
+ "helio-frame-api",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "helio-pass-perf-overlay"
 version = "0.1.0"
 dependencies = [
@@ -1193,6 +1206,7 @@ dependencies = [
  "helio-pass-gtao",
  "helio-pass-hiz",
  "helio-pass-light-tree",
+ "helio-pass-media-composite",
  "helio-pass-perf-overlay",
  "helio-pass-planar-reflection",
  "helio-pass-postprocess",

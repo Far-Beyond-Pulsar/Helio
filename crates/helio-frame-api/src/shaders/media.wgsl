@@ -13,6 +13,10 @@
 /// read at.
 const MEDIA_NEAR: f32 = 0.5;
 
+/// The distance from which a layer's surface is the sky, metres
+/// (`helio_frame_api::media::LAYER_FAR`).
+const MEDIA_LAYER_FAR: f32 = 60000.0;
+
 /// View depth (not radial distance) to the grid's normalized depth in
 /// [0, 1], for a grid reaching `far`.
 fn media_slice_from_view_depth(view_depth: f32, far: f32) -> f32 {
