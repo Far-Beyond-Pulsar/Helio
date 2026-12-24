@@ -3873,7 +3873,10 @@ not reliably fail with the rejection off: the sway carries few blocks' history
 across the wall within the far side's band, so one run of two stayed under the
 bound; a sharper case (an occluder that moves across a lit receiver) is open. A temporal sample
 needs no visibility ray once the reprojection rejects a different surface
-point (ReSTIR GI's rule); a spatial one does. Everything after the
+point (ReSTIR GI's rule); a spatial one does. A texel that keeps its own sample
+has that ray to spare: it asks a neighbour whether it sees the sample, and
+takes back the share that neighbour kept where it does not ("What a moving
+camera showed"). Everything after the
 denoiser moves more and is the denoiser's (below).
 
 **Against the others** (section 5, "How others do it"):
@@ -4180,7 +4183,9 @@ world's size: an Earth costs what a room does.
   so the pixels' rays leave from behind or inside the proxy's face. The
   gather reads and marks only where its rule allows (a cell no wider than
   the ray is long); what remains is the cache's thin-wall item and the
-  proxy's offset from its surface.
+  proxy's offset from its surface. (The offset is closed since: a pixel's
+  ray passes the back of its own surface's proxy, "What a moving camera
+  showed"; the thin wall is not.)
 - **The visibility rays on terrain** cost as much as a second set of
   pixels' rays (their sky samples walk the shell's height): the terrain
   walk's footprint, above.
@@ -12085,6 +12090,40 @@ samples and the history agree, and there it keeps its length.
 or shadowed through and through, so each stage of the denoiser first asks whether
 its inputs differ by an 8-bit display's step, and takes no geometry weight where
 they do not.
+
+**A ray passes the stand-in of the surface it leaves.** Rays trace a simplified copy
+of a mesh drawn as virtual geometry (its fallback, or a proxy: up to 1% of the mesh's
+radius off, for Sponza's one mesh up to 14 cm). Where the copy's face lies in front of
+the drawn one, a pixel's ray started behind it and met its back at once: up to eight in
+ten of the rays of a vault's arch, and the light they would have brought was lost, for
+the bounced light, the shadows and the reflections alike. A traced instance's row says
+how far its triangles may lie from what is drawn (`RayInstance::error`, the largest
+error of the clusters the copy was cut from, 0 for a mesh traced as it is drawn), and a
+ray that says it leaves a drawn surface (`SCENE_ORIGIN_SURFACE`) passes the back of a
+single-sided face whose plane is no farther than that from its origin
+(`mesh_ray_leaves`). From outside a solid a back is met only past its front, so nothing
+else is passed. A front, a two-sided surface (it has no back to tell its own copy by)
+and every other ray stop as before. The hardware's first or nearest hit still answers
+most rays; one it stops at the copy is traced again with every candidate tested
+(`a_ray_passes_the_stand_in_of_the_surface_it_leaves`). Unreal's answer to the same
+offset between Nanite and its fallback is a fixed distance (Lumen skips back faces
+within 5 cm); here it is the mesh's own.
+
+**Neighbours that cannot see a sample leave its share.** The gather's spatial step
+weighs a texel's own sample against what each neighbour could have found
+(pairwise MIS), and took a neighbour at its word by its geometry alone: past an arch's
+edge half of them do not see the light the texel found, their own samples are thrown
+away by the visibility ray, and the share they kept was lost. A texel that keeps its own
+sample has that ray to spare: it goes from one of those neighbours, drawn by the share
+it kept, to the sample, and where it is stopped the sample takes back what the
+neighbours kept. The mean is what a visibility ray in every weight would give, at no
+ray more (`reuse_keeps_the_light_only_some_neighbours_see`: 1.01 of one plain ray a
+pixel, 0.97 before).
+
+With both, Sponza's arches from the nave under a low sun (view 23 against the path
+tracer's 63, 240 frames each) hold 0.98 of its bounced light, from 0.57; the vault
+beside the camera 0.82, from 0.10. Deep shade beside a bright arch is still up to half
+again too bright: the denoiser's filter carries the arch's light a few blocks in.
 
 **The prior is as occluded as what it stands in for.** A pixel whose history is
 short leans on the probes' irradiance, which has met none of the occluders finer

@@ -362,7 +362,10 @@ impl SceneHit {
     /// standing for steps) has that geometry's self-shadowing in its normal,
     /// so the tracer answers the ray for everything but that geometry,
     /// judged at the footprint the ray carries (the one the surface was
-    /// shaded at). A ray naming no surface is answered against everything.
+    /// shaded at). A tracer that traces a simplified copy of what is drawn
+    /// passes the copy of the drawn surface this word's ray leaves, as far as
+    /// the copy may be off. A ray naming no surface is answered against
+    /// everything.
     pub const ORIGIN_SURFACE: u32 = 1;
 
     /// `SCENE_OCCLUSION_FAR` ([`Self::b`]'s bit 30 of an occlusion row): a
