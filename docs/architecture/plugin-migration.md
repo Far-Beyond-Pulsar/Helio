@@ -1315,8 +1315,9 @@ outside its test host. Phase B is done.
     the engine's material rows and the tint is the voxel's. Emission follows
     the voxel's variation (the row's emissive scaled by the voxel's albedo
     over the row's colour), so a glowing voxel's pigment shows in its glow as
-    before. The appearance JSON (levels' `appearance_parameters`, voxel
-    world crate, GPU-free) is unchanged and converted to rows on upload.
+    before. The appearance is a list on the terrain since 2026-12-23
+    (`VoxelTerrainComponent::materials`; the levels' `appearance_parameters`
+    JSON migrates into it), still GPU-free and converted to rows on upload.
   - The foliage class (`MATERIAL_CLASS_FOLIAGE` = 5, custom templates start
     at `FIRST_CUSTOM_MATERIAL_CLASS` = 6) has a template for meshes
     (two-sided flag, transmitted colour): a voxel's leaves and a mesh's leaf
@@ -2373,9 +2374,9 @@ the 60-minute limit on p16); the CPU tests of the same crates still run.
   instance rows into the mesh component, and every guarded mesh write
   re-dispatches the mesh's geometry and draw rows (about 1.3 ms a mesh at 2k
   meshes, superlinear), which stalled a 50k-mesh scene for minutes. Voxel faces
-  that show scene materials (`VoxelMaterialMap`) index the same rows; the
-  voxel palette (per-voxel colour, patches, flecks) stays the voxel's own
-  appearance data. How others do it: another engine keeps one uniform buffer per
+  that show scene materials (`VolumeFrame::textures`, from the terrain's
+  material list) index the same rows; the voxel palette (per-voxel colour,
+  patches) stays the voxel's own appearance data. How others do it: another engine keeps one uniform buffer per
   material proxy that components reference; Bevy prepares one bind group per
   material asset handle. Ours is Bevy's sharing with SceneDB entities as the
   handles, so drawers index one table by entity row, the table is written
