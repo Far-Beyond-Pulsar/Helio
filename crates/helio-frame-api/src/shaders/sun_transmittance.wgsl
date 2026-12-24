@@ -1,58 +1,108 @@
-// The sun's transmittance through the media above the scene, at any point
+// The sun's transmittance through the scene's media, at any point
 // (`helio_frame_api::lighting::sun_transmittance`): orthographic maps along
 // the sun round the camera, each texel what the media on its line towards
-// the sun take from the light, as a Beer shadow map (Hillaire): where the
-// medium begins along the light, its mean extinction, its whole optical
-// depth, and an optical depth taken whatever the depth (a thin layer above
-// everything). Two cascades side by side in one texture: the near one and
-// the far one, out to the horizon. Bind `sun_transmittance_frame` (a
-// `SunTransmittanceFrame` uniform) and `sun_transmittance_map`
-// (texture_2d<f32>, Rgba16Float) as the publisher named them.
+// the sun take from the light, as a Beer shadow map (Hillaire). Two parts of
+// one texture, the media above the scene (high) and those in it (low), each
+// with a near cascade and a far one to its right. Bind
+// `sun_transmittance_frame` (a `SunTransmittanceFrame` uniform) and
+// `sun_transmittance_map` (texture_2d<f32>, Rgba16Float).
+//
+// A high texel: where the medium begins along the light, its mean
+// extinction, its whole optical depth, and an optical depth taken whatever
+// the depth (a thin layer above everything). A low texel, drawn by its
+// casters: minus where the media begin, where they end, nothing, and their
+// whole optical depth, spread evenly in between.
 
-struct SunTransmittanceFrame {
-    // The maps' axes: right (w: 1 when the map is published, 0: no medium),
-    // up and the light's direction (from the sun; w: each cascade's side in
-    // texels).
+// One part's maps.
+struct SunMaps {
+    // Their axes: right (w: 1 when the part is on, 0: no medium), up (w: the
+    // part's first row in the texture) and the light's direction (from the
+    // sun; w: each cascade's side in texels).
     right: vec4<f32>,
     up: vec4<f32>,
     forward: vec4<f32>,
     // The near and the far cascade: centre relative to the camera (km), w
-    // half the extent (km). The far one is the texture's right half.
+    // half the extent (km).
     near: vec4<f32>,
     far: vec4<f32>,
 }
 
+struct SunTransmittanceFrame {
+    high: SunMaps,
+    low: SunMaps,
+}
+
+// The share a texel lets through to depth `z` along the light (km).
+fn sun_transmittance_texel(m: vec4<f32>, z: f32, low: bool) -> f32 {
+    if low {
+        // Its media end after they begin wherever there are any.
+        return exp(-m.w * clamp((z + m.x) / max(m.y + m.x, 1e-6), 0.0, 1.0));
+    }
+    return exp(-clamp((z - m.x) * m.y, 0.0, m.z) - m.w);
+}
+
 // One cascade's light at `d` (km, relative to the camera), its texels from
-// column `column`: x the share let through, y how far inside the cascade
-// `d` is (its uv's distance to the edge; not positive outside).
-fn sun_transmittance_cascade(d: vec3<f32>, cascade: vec4<f32>, column: i32) -> vec2<f32> {
-    let side = sun_transmittance_frame.forward.w;
+// `first`: x the share let through, y how far inside the cascade `d` is (its
+// uv's distance to the edge; not positive outside).
+fn sun_transmittance_cascade(maps: SunMaps, d: vec3<f32>, cascade: vec4<f32>, first: vec2<i32>, low: bool) -> vec2<f32> {
+    let side = maps.forward.w;
     let rel = d - cascade.xyz;
-    let uv = vec2<f32>(dot(rel, sun_transmittance_frame.right.xyz), -dot(rel, sun_transmittance_frame.up.xyz)) / cascade.w * 0.5 + 0.5;
+    let uv = vec2<f32>(dot(rel, maps.right.xyz), -dot(rel, maps.up.xyz)) / cascade.w * 0.5 + 0.5;
     let edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
     if edge <= 0.0 { return vec2<f32>(1.0, edge); }
-    let z = dot(rel, sun_transmittance_frame.forward.xyz);
+    let z = dot(rel, maps.forward.xyz);
     let at = uv * side - 0.5;
     let base = vec2<i32>(floor(at));
     let f = at - floor(at);
     var lit = vec4<f32>(1.0);
     for (var k = 0; k < 4; k++) {
         let q = clamp(base + vec2<i32>(k & 1, k >> 1), vec2<i32>(0), vec2<i32>(i32(side) - 1));
-        let m = textureLoad(sun_transmittance_map, q + vec2<i32>(column, 0), 0);
-        lit[k] = exp(-clamp((z - m.x) * m.y, 0.0, m.z) - m.w);
+        lit[k] = sun_transmittance_texel(textureLoad(sun_transmittance_map, q + first, 0), z, low);
     }
     return vec2<f32>(mix(mix(lit.x, lit.y, f.x), mix(lit.z, lit.w, f.x), f.y), edge);
 }
 
-// The share of the sun the media let through to camera-relative point `p`
-// (metres): 1 without a medium or outside the maps (the far one fades out at
-// its edge, the near one into the far).
-fn sun_transmittance_at(p: vec3<f32>) -> f32 {
-    if sun_transmittance_frame.right.w < 0.5 { return 1.0; }
+// One part's light at camera-relative `p` (metres): 1 while the part is off
+// or outside its maps (the far one fades out at its edge, the near one into
+// the far).
+fn sun_transmittance_part(maps: SunMaps, p: vec3<f32>, low: bool) -> f32 {
+    if maps.right.w < 0.5 { return 1.0; }
     let d = p * 0.001;
-    let near = sun_transmittance_cascade(d, sun_transmittance_frame.near, 0);
+    let first = vec2<i32>(0, i32(maps.up.w));
+    let near = sun_transmittance_cascade(maps, d, maps.near, first, low);
     let inside = clamp(near.y * 16.0, 0.0, 1.0);
     if inside >= 1.0 { return near.x; }
-    let far = sun_transmittance_cascade(d, sun_transmittance_frame.far, i32(sun_transmittance_frame.forward.w));
+    let far = sun_transmittance_cascade(maps, d, maps.far, first + vec2<i32>(i32(maps.forward.w), 0), low);
     return mix(mix(1.0, far.x, clamp(far.y * 16.0, 0.0, 1.0)), near.x, inside);
+}
+
+// The share of the sun the media above the scene let through to
+// camera-relative point `p` (metres).
+fn sun_transmittance_high(p: vec3<f32>) -> f32 {
+    return sun_transmittance_part(sun_transmittance_frame.high, p, false);
+}
+
+// The share of the sun the media in the scene let through to `p`.
+fn sun_transmittance_low(p: vec3<f32>) -> f32 {
+    return sun_transmittance_part(sun_transmittance_frame.low, p, true);
+}
+
+// The share of the sun every medium lets through to `p`.
+fn sun_transmittance_at(p: vec3<f32>) -> f32 {
+    return sun_transmittance_high(p) * sun_transmittance_low(p);
+}
+
+// Whether a part's maps are along the light from direction `toward` (unit,
+// to the light): they hold one light, the sun.
+fn sun_transmittance_is_of(maps: SunMaps, toward: vec3<f32>) -> bool {
+    return dot(-maps.forward.xyz, toward) > 0.99999;
+}
+
+// The share of the directional light from `toward` (unit, to the light) the
+// media let through to `p`: 1 for any light but the sun.
+fn sun_transmittance_towards(toward: vec3<f32>, p: vec3<f32>) -> f32 {
+    var share = 1.0;
+    if sun_transmittance_is_of(sun_transmittance_frame.high, toward) { share *= sun_transmittance_high(p); }
+    if sun_transmittance_is_of(sun_transmittance_frame.low, toward) { share *= sun_transmittance_low(p); }
+    return share;
 }
