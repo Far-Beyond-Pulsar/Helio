@@ -696,7 +696,7 @@ pub mod sun_transmittance {
     }
 
     pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-    pub const FRAME_BYTES: u64 = 80;
+    pub const FRAME_BYTES: u64 = 96;
 
     /// Marker opting a shader into [`SNIPPET`].
     pub const MARKER: &str = "//!use sun_transmittance";
