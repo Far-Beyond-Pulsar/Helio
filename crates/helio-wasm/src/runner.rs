@@ -345,6 +345,7 @@ async fn init_wgpu<T: HelioWasmApp>(
             experimental_features: helio::required_experimental_features(adapter.features()),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
+            default_queue: wgpu::QueueDescriptor::default(),
         })
         .await
     {
@@ -369,7 +370,7 @@ async fn init_wgpu<T: HelioWasmApp>(
     let surface_format = caps
         .formats
         .iter()
-        .find(|f| f.is_srgb())
+        .find(|f| f.has_srgb_suffix())
         .copied()
         .unwrap_or(caps.formats[0]);
 

@@ -164,7 +164,7 @@ impl XrRuntime {
         let format = caps
             .formats
             .iter()
-            .find(|format| format.is_srgb())
+            .find(|format| format.has_srgb_suffix())
             .copied()
             .unwrap_or(caps.formats[0]);
         let alpha_mode = caps.alpha_modes[0];

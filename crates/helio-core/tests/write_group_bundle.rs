@@ -216,6 +216,7 @@ fn write_group_delivers_correctly_ordered_views_to_a_downstream_consumer() {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -231,6 +232,7 @@ fn write_group_delivers_correctly_ordered_views_to_a_downstream_consumer() {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 

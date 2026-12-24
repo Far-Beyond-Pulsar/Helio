@@ -79,6 +79,7 @@ fn a_leased_buffer_is_its_readers_then_the_next_stage_s() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = target.create_view(&Default::default());
     let seen = Seen::default();

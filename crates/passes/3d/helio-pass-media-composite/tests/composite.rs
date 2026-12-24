@@ -205,6 +205,7 @@ fn texture(
         format,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -348,10 +349,16 @@ impl RenderPass for Sources {
     }
     fn publish<'a>(&self, frame: &mut ResourceRegistry<'a>) {
         // SAFETY: the pass owns them and outlives the frame's registry.
-        for (name, view) in &self.views {
+        for (i, (name, view)) in self.views.iter().enumerate() {
             let view =
                 unsafe { std::mem::transmute::<&wgpu::TextureView, &'a wgpu::TextureView>(view) };
-            frame.write_texture_view(ResourceKey::new(name), view, "Sources");
+            // A pass may publish a picture as a value or as a graph binding
+            // (clouds are one): either is found.
+            if i % 2 == 0 {
+                frame.write_texture_view(ResourceKey::new(name), view, "Sources");
+            } else {
+                frame.write_texture_binding(*name, view, "Sources");
+            }
         }
         if self.fog {
             let parameters =
@@ -635,6 +642,7 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
                 format: FORMAT,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default()),
         no_front: filled(gpu, [1; 3], FORMAT, &[[0_u16; 4]]),

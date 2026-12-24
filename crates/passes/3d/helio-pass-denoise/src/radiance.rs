@@ -68,6 +68,7 @@ impl Targets {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let pair = |labels: [&str; 2]| labels.map(|l| make(l).create_view(&Default::default()));

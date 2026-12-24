@@ -162,6 +162,7 @@ impl Producer {
                 format: signal.format(i).to_wgpu(),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         });
         let views = textures
@@ -1227,6 +1228,7 @@ fn the_stages_cost_at_1080p() {
                 format: signal.format(i).to_wgpu(),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         });
         // A noisy signal, a new draw of its noise each frame (four, cycled):
@@ -1334,6 +1336,7 @@ fn make_half_tex(
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = tex.create_view(&Default::default());
     (tex, view)

@@ -302,6 +302,7 @@ impl MediaCompositePass {
                     format,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default())
         };
@@ -406,6 +407,7 @@ impl MediaCompositePass {
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         self.grid = Some(Grid { size, view });
@@ -431,6 +433,7 @@ impl MediaCompositePass {
                     usage: wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default())
         });
@@ -544,7 +547,8 @@ impl RenderPass for MediaCompositePass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let registry = ctx.registry;
-        let view = |name| registry.get::<&wgpu::TextureView>(ResourceKey::new(name));
+        // However its pass published it: a typed value or a graph binding.
+        let view = |name| registry.texture_view(ResourceKey::new(name));
         let target = view(self.target).ok_or_else(|| {
             helio_core::Error::InvalidPassConfig(format!(
                 "MediaComposite requires the scene colour `{}`",

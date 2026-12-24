@@ -224,6 +224,7 @@ fn dynamic_attachment_and_pipeline_cache_round_trip() {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -239,6 +240,7 @@ fn dynamic_attachment_and_pipeline_cache_round_trip() {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
