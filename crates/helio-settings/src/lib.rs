@@ -491,7 +491,7 @@ pub static RENDERER: Group = Group {
             "auto",
             "Draw each frame smaller than the display and rebuild the full picture from the last \
              frames. A lower percentage is much faster, and softer while things move. Native draws \
-             every pixel and only smooths edges. Automatic is Quality. Off uses Render Scale \
+             every pixel and only smooths edges. Automatic is Balanced. Off uses Render Scale \
              instead, with noisier light. Sizes given in display pixels stay the same \
              on screen at every choice",
         )),

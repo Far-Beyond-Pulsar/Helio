@@ -12188,10 +12188,11 @@ short leans on the probes' irradiance, which has met none of the occluders finer
 than a probe's cell: gaps and creases glowed while the view moved. It is
 multiplied by the near field's own visibility there, as the gathered light is.
 
-**Automatic upscaling is one scale.** `render.tsr_quality = auto` is Quality
-(75%) for every scene and every size. The editor used to turn TSR on by itself
+**Automatic upscaling is one scale.** `render.tsr_quality = auto` is Balanced
+(67%) for every scene and every size. The editor used to turn TSR on by itself
 for voxel worlds alone, and drew every other level at 75% with no temporal
-resolve.
+resolve. At 75% with one, the resolve and what runs at the display's size after
+it came on top of the same pixels; at 67% there are a fifth fewer of them.
 
 **TSR follows light that falls over many frames.** The detector of a shading
 change learnt its noise from the very difference it tests, a fast mean less a slow

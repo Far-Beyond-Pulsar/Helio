@@ -16,9 +16,9 @@ pub fn tsr_quality(settings: &Resolved) -> Option<TsrQuality> {
     match settings.text("tsr_quality") {
         "off" => None,
         "performance" => Some(TsrQuality::Performance),
-        "balanced" => Some(TsrQuality::Balanced),
+        "quality" => Some(TsrQuality::Quality),
         "native" => Some(TsrQuality::Native),
-        _ => Some(TsrQuality::Quality),
+        _ => Some(TsrQuality::Balanced),
     }
 }
 

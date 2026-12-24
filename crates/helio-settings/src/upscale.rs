@@ -11,9 +11,10 @@ pub const BALANCED: f32 = 0.67;
 pub const QUALITY: f32 = 0.75;
 /// `tsr_quality` = `native`.
 pub const NATIVE: f32 = 1.0;
-/// `tsr_quality` = `auto`: the `quality` preset, which draws as many pixels as
-/// the render scale's default does without a temporal resolve.
-pub const AUTOMATIC: f32 = QUALITY;
+/// `tsr_quality` = `auto`: the `balanced` preset, four fifths of the pixels the
+/// render scale's default draws without a temporal resolve, which pays for the
+/// resolve.
+pub const AUTOMATIC: f32 = BALANCED;
 
 /// What `rendering` (the values of [`RENDERER`](crate::RENDERER)) renders at.
 pub fn render_scale(rendering: &Resolved) -> f32 {
