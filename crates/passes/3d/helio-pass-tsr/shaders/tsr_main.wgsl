@@ -70,7 +70,15 @@
 //   7. Thin features (FSR 2 locks): a ridge seen in the input locks the
 //      pixel for a short lifetime, during which the clip yields to history,
 //      so a sub-pixel wire the jitter missed this frame is not clipped away.
-//      A detected change releases it.
+//      A detected change releases it. The clip also yields where the input
+//      agrees with history, at any speed: a frame below the output's
+//      resolution takes one sample of several pixels, and the box around the
+//      nine nearest often misses a joint between bricks which history has.
+//      The pixel and all history blends must lie on one surface by the
+//      stored depths (at an outline history holds both sides), and the means
+//      over the same 3x3 (step 5) may differ by no more than they have been
+//      seen to. Without it a wall lost half its contrast as soon as the
+//      camera moved, at half resolution.
 //   The widening of step 6 and the locks are what a still view needs
 //   (the jitter's misses, stochastic samples); they fade out over the first
 //   pixel a frame of motion, as the history cap does (step 8): moving,
@@ -548,19 +556,18 @@ fn thin_ridge_polarity(top: vec3<f32>, middle: vec3<f32>, bottom: vec3<f32>) -> 
     return select(-1.0, 1.0, c > high);
 }
 
-// History's mean luma over the input's 3x3 samples (`Neighbourhood::mean`),
+// History's mean over the input's 3x3 samples (`Neighbourhood::mean`),
 // carried back to `history_uv`. Sharing the sampling pattern leaves in the
 // residual only what the scene did, plus zero-mean noise, not where this
 // frame's jitter put the samples.
-fn history_mean_luma(in_pos: vec2<f32>, history_uv: vec2<f32>) -> f32 {
+fn history_mean(in_pos: vec2<f32>, history_uv: vec2<f32>) -> vec3<f32> {
     let in_dims = vec2<f32>(textureDimensions(current_frame));
     let first = floor(in_pos) - 1.0;
-    var sum = 0.0;
+    var sum = vec3<f32>(0.0);
     for (var y = 0; y < 3; y++) {
         for (var x = 0; x < 3; x++) {
             let offset = first + vec2<f32>(f32(x), f32(y)) + 0.5 - in_pos;
-            let q = perceptual(finite_rgb(textureSampleLevel(history_frame, linear_sampler, history_uv + offset / in_dims, 0.0).rgb));
-            sum += q.x;
+            sum += perceptual(finite_rgb(textureSampleLevel(history_frame, linear_sampler, history_uv + offset / in_dims, 0.0).rgb));
         }
     }
     return sum / 9.0;
@@ -716,6 +723,12 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
             || history_depth_matches(expected_own, stored.y, depth_tolerance);
         sky_stored = sky_stored || stored.x == 0.0;
     }
+    // Inside one surface: the pixel's own is the dilated one (whose motion
+    // `history_uv` follows), and so is all that history blends there.
+    let own_before = textureGather(1, history_depth_coarse, linear_sampler, history_uv);
+    let inside = expected_own > 0.0 && all(own_before > vec4<f32>(0.0))
+        && abs(expected_own - history.w) <= depth_tolerance
+        && all(abs(own_before - expected_own) <= vec4<f32>(depth_tolerance));
     let sky_continues = helio_is_sky(n.nearest_depth) && sky_stored;
     if !sky_continues && !matched {
         return fresh;
@@ -747,7 +760,8 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // learnt from how far each residual falls from the mean before it. The
     // residuals' variance V gives such a difference 2 V / (2 - r) and a
     // running mean of rate r r V / (2 - r): r / 2 of it.
-    let residual = n.mean.x - history_mean_luma(in_pos, history_uv);
+    let difference = n.mean - history_mean(in_pos, history_uv);
+    let residual = difference.x;
     let mean_residual = mix(previous.z, residual, FAST_RATE);
     let deviation = previous.w;
     let slack = CHANGE_RELATIVE * max(n.mean.x, CHANGE_FLOOR);
@@ -798,7 +812,13 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // object uncovering the pixel. Full protection for most of the
     // lifetime, fading over its last frames.
     lock = select(max(lock - 1.0 / LOCK_FRAMES, 0.0), 1.0, n.ridge != 0.0) * unchanged * f32(!uncovered);
-    let protection = saturate(lock * 4.0) * still;
+    // History the input agrees with is kept whole at any speed: inside one
+    // surface, as far from this frame's samples as they have been falling
+    // from it (`deviation` is the running mean's, sqrt(r / (2 - r)) of one
+    // frame's; all channels, so that a change of hue counts).
+    let expected = deviation * sqrt((2.0 - FAST_RATE) / FAST_RATE) + slack;
+    let agrees = saturate(2.0 - length(difference) / expected) * unchanged * f32(inside && !uncovered);
+    let protection = max(saturate(lock * 4.0) * still, agrees);
 
     // Rectification (step 6).
     let history_colour = perceptual(sample_history(history_uv));

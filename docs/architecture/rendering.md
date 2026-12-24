@@ -12096,3 +12096,17 @@ it now, as the fine detector does. In `light_that_fell_leaves_no_dots`, 64 frame
 after the light has fallen to an eighth over 32 frames, 0.0% to 0.2% of the pixels
 are over a quarter too bright, from 5% to 14%; light that drifts across foliage is
 shown 4 to 6 frames late, from 8 to 14; a still view is as calm as it was.
+
+**TSR keeps in motion what this frame's samples missed.** Below the output's
+resolution a frame takes one sample of several pixels, and the nine nearest often
+hold no joint of a brick wall. At rest the pixel's learnt variation widens the box
+history is clipped to; from a pixel of motion a frame it does not (it would trail),
+so every such frame clipped the joints away. History is kept whole now at any speed
+where the input agrees with it: the pixel and all that history blends there lie on
+one surface by the stored depths, and the means over the same 3x3 differ by no more
+than they have been seen to. In
+`a_moving_view_keeps_its_bricks_and_draws_what_it_uncovers` (0.7 to 2.7 pixels a
+frame) a brick wall keeps 0.76 to 0.78 of its contrast at Performance, from 0.43 to
+0.53, and 0.81 to 0.85 at Quality, from 0.76 to 0.80; at rest it keeps 0.88. What
+trailed before trails no more than it did (`moving_edges_leave_no_trails`,
+`emissive_object_over_foliage_leaves_no_trail`). Outlines are clipped as before.

@@ -90,8 +90,26 @@ fn on_bar(p: vec2<f32>) -> bool {
     return s.frame_size.w > 0.0 && p.x >= s.params.y && p.x < s.params.y + s.frame_size.w * s.frame_size.z;
 }
 
+// The brick wall: bricks 12 x 6 output pixels, mortar 1.5, half a brick off
+// from row to row, and the pillar in front of it: the bar, 8 degrees off
+// upright so that its sides cross the pixel rows at every phase.
+fn on_pillar(p: vec2<f32>) -> bool {
+    let x = p.x - s.params.y - 0.14 * p.y;
+    return s.frame_size.w > 0.0 && x >= 0.0 && x < s.frame_size.w * s.frame_size.z;
+}
+
+fn wall(p: vec2<f32>) -> vec3<f32> {
+    if on_pillar(p) { return vec3<f32>(0.9); }
+    let q = p / s.frame_size.z;
+    let row = floor(q.y / 6.0);
+    let brick = vec2<f32>(q.x - 6.0 * (row - 2.0 * floor(row / 2.0)), q.y);
+    let at = brick - vec2<f32>(12.0, 6.0) * floor(brick / vec2<f32>(12.0, 6.0));
+    return vec3<f32>(select(0.2, 0.5, any(at < vec2<f32>(1.5))));
+}
+
 fn scene(p: vec2<f32>) -> vec3<f32> {
     let px = s.frame_size.z;
+    if s.params.z > 2.5 { return wall(p) * s.params.x; }
     var c = vec3<f32>(0.05);
     if s.params.z > 1.5 {
         if on_bar(p) { return vec3<f32>(EMISSIVE_BAR); }
@@ -164,7 +182,10 @@ struct Out {
     let ground = select(s.extra.y, mix(s.extra.w, s.extra.y, frag.y / s.frame_size.y), s.params.z > 1.5);
     out.depth = select(ground, s.extra.z, s.params.z > 1.5 && foreground(centre));
     out.motion = vec4<f32>(0.0);
-    if s.params.z > 1.5 && on_bar(centre) {
+    if s.params.z > 2.5 {
+        // The wall 3 m away, the pillar 2 m.
+        out.depth = select(s.extra.y, s.extra.z, on_pillar(centre));
+    } else if s.params.z > 1.5 && on_bar(centre) {
         // Depth is linear in view z (orthographic): the plane 3 m away is at
         // extra.y, the leaf blocks 2 m away at extra.z, the bar 1 m away.
         out.depth = 2.0 * s.extra.z - s.extra.y;
@@ -179,7 +200,9 @@ struct Out {
     }
     if n <= 1 {
         // One sample at the jittered pixel centre, as rasterization takes it.
-        if s.params.z > 1.5 && on_bar(centre) {
+        if s.params.z > 2.5 {
+            out.colour = vec4<f32>(scene(centre), 1.0);
+        } else if s.params.z > 1.5 && on_bar(centre) {
             out.colour = vec4<f32>(vec3<f32>(EMISSIVE_BAR), 1.0);
         } else if s.params.z > 1.5 {
             out.colour = vec4<f32>(stochastic_foliage(frag.xy), 1.0);
@@ -225,6 +248,8 @@ struct Content {
     /// blocks in front of it, and stochastic per-frame-sampled lighting
     /// (with a bar: an emissive block in front of the leaf blocks).
     foliage: bool,
+    /// The brick wall instead, the bar a pillar in front of it.
+    wall: bool,
     /// The bar writes motion vectors (`helio_frame_api::gbuffer::VELOCITY`) for its own motion.
     motion_vectors: bool,
 }
@@ -236,6 +261,7 @@ impl Content {
         bar_width: 0.0,
         pan: 0.0,
         foliage: false,
+        wall: false,
         motion_vectors: false,
     };
     const FOLIAGE: Self = Self {
@@ -580,7 +606,9 @@ impl Fixture {
         size: [u32; 2],
         samples: f32,
     ) {
-        let scene = if content.foliage {
+        let scene = if content.wall {
+            3.0
+        } else if content.foliage {
             2.0
         } else if content.bar.is_some() {
             1.0
@@ -1285,6 +1313,89 @@ fn light_that_drifts_is_followed() {
                     "{quality:?} {name}: light x{step:.3} a frame is shown {behind:.1} frames late"
                 );
             }
+        }
+    }
+}
+
+/// What a camera sees that passes a pillar in front of a brick wall, at
+/// `speed` output pixels a frame on the wall: the pillar, nearer, crosses the
+/// screen at twice that (the orthographic fixture has no parallax of its own,
+/// so the pillar moves in the world by the pan; its history is where the
+/// camera's motion says, and the wall it uncovers has none). Returns, over 16
+/// frames once under way: the contrast of the bricks shown, away from the
+/// pillar, as a share of the truth's (the output's deviation projected on the
+/// truth's), and the mean |L - truth| of what the pillar uncovered in the last
+/// two frames, side included, over the contrast between it and the wall.
+fn passing_a_pillar(quality: TsrQuality, speed: f32) -> Option<(f32, f32)> {
+    let mut fixture = Fixture::new(quality, [128, 128])?;
+    let px = world_per_pixel(fixture.output);
+    const FRAMES: usize = 32;
+    const MEASURED: usize = 16;
+    const WIDTH: f32 = 20.0;
+    let (mut along, mut norm) = (0.0, 0.0);
+    let (mut error, mut uncovered) = (0.0, 0);
+    for frame in 0..FRAMES {
+        let travelled = frame as f32 * speed * px;
+        // On screen the wall moves right by `travelled`, the pillar by twice it.
+        let start = 0.6 - 2.0 * FRAMES as f32 * speed * px;
+        let content = Content {
+            wall: true,
+            bar: Some(start + travelled),
+            bar_width: WIDTH,
+            pan: -travelled,
+            ..Content::DETAIL
+        };
+        let output = fixture.frame(content);
+        if frame < FRAMES - MEASURED {
+            continue;
+        }
+        let truth = fixture.reference(content);
+        let mut wall = Vec::new();
+        for (i, (o, t)) in output.iter().zip(&truth).enumerate() {
+            let y = 1.0 - ((i / 128) as f32 + 0.5) * px;
+            // Output pixels right of the pillar's left side.
+            let x = (i % 128) as f32 + 0.5 - (start + 2.0 * travelled + 0.14 * y + 1.0) / px;
+            if (-2.0 * 2.0 * speed..1.0).contains(&x) {
+                error += (o - t).abs() / 0.6;
+                uncovered += 1;
+            } else if x > WIDTH + 8.0 {
+                wall.push((*o, *t));
+            }
+        }
+        let n = wall.len().max(1) as f32;
+        let mean = wall
+            .iter()
+            .fold((0.0, 0.0), |m, w| (m.0 + w.0 / n, m.1 + w.1 / n));
+        for (o, t) in wall {
+            along += (o - mean.0) * (t - mean.1);
+            norm += (t - mean.1) * (t - mean.1);
+        }
+    }
+    Some((along / norm, error / uncovered as f32))
+}
+
+/// Bricks keep their contrast when the camera moves: a frame below the
+/// output's resolution misses some of the joints, and clipping history to
+/// what it did see halved the contrast at Performance (0.43 to 0.53 at these
+/// speeds, against 0.88 at rest). What the pillar uncovers has no history and
+/// is one jittered sample; holding history must not leave the pillar on it.
+#[test]
+fn a_moving_view_keeps_its_bricks_and_draws_what_it_uncovers() {
+    for quality in [
+        TsrQuality::Native,
+        TsrQuality::Quality,
+        TsrQuality::Performance,
+    ] {
+        for speed in [0.0, 0.7, 1.3, 2.7] {
+            let Some((contrast, error)) = passing_a_pillar(quality, speed) else {
+                return;
+            };
+            eprintln!("TSR {quality:?}: {speed} px a frame: contrast {contrast:.3}, uncovered error {error:.4}");
+            assert!(
+                contrast > 0.7,
+                "{quality:?} at {speed} px a frame: the bricks keep {contrast} of their contrast"
+            );
+            assert!(error < 0.36, "{quality:?} at {speed} px a frame: uncovered pixels are {error} of the pillar's contrast off");
         }
     }
 }
