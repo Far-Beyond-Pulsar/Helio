@@ -11,8 +11,12 @@ use helio_core::{
     ResourceRegistry, SceneBufferProjection, SceneInput,
 };
 use helio_frame_api::color::SCENE_COLOR;
-use helio_frame_api::media::{FrameMedia, MediaLayer, MediaResources, MediaSurface, MAX_LAYERS};
-use helio_pass_media_composite::{MediaCompositePass, MEDIA_GRID, MEDIA_GRID_PARAMETERS};
+use helio_frame_api::media::{
+    self, FrameMedia, MediaLayer, MediaResources, MediaSurface, MAX_LAYERS,
+};
+use helio_pass_media_composite::{
+    MediaCompositePass, MEDIA_FRONT, MEDIA_FRONT_REACH, MEDIA_GRID, MEDIA_GRID_PARAMETERS,
+};
 
 const SIDE: u32 = 8;
 const PIXEL: u32 = 4;
@@ -35,7 +39,7 @@ const LAYERS: [(&str, &str); MAX_LAYERS] = [
     ("test_layer_3", "test_info_3"),
 ];
 
-/// A layer that is the same everywhere.
+/// A layer that is the same everywhere, or everywhere right of an edge.
 #[derive(Clone, Copy)]
 struct Layer {
     /// Light and opacity.
@@ -44,6 +48,8 @@ struct Layer {
     distance: f32,
     in_scene_colour: bool,
     metres: f32,
+    /// Nothing left of the test pixel.
+    edge: bool,
 }
 
 impl Layer {
@@ -53,6 +59,7 @@ impl Layer {
             distance,
             in_scene_colour: false,
             metres: 1.0,
+            edge: false,
         }
     }
     /// The scene colour holds it, with its distances in kilometres.
@@ -354,14 +361,21 @@ impl RenderPass for Sources {
     }
 }
 
-/// Copies the picture, and the grid's column at the test pixel, into a buffer.
+/// Copies the picture, the grid's column at the test pixel, and the medium in
+/// front of every slice there and at the pixel up and left of it, into a buffer.
 struct Read {
     picture: wgpu::ComputePipeline,
     column: wgpu::ComputePipeline,
+    before: wgpu::ComputePipeline,
+    /// What a frame without the soft medium, or without layers, binds.
+    no_soft: wgpu::TextureView,
+    no_front: wgpu::TextureView,
+    sampler: wgpu::Sampler,
     out: wgpu::Buffer,
 }
 
 const READ: &str = r#"
+//!use frame_media
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> out: array<vec4<f32>>;
 @group(0) @binding(2) var grid: texture_3d<f32>;
@@ -373,6 +387,23 @@ fn column(@builtin(local_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(grid);
     out[1] = vec4<f32>(parameters[1].y, vec3<f32>(size));
     out[2u + id.x] = textureLoad(grid, vec3<u32>(size.xy / 2u, id.x), 0);
+}
+@group(0) @binding(4) var soft: texture_3d<f32>;
+@group(0) @binding(5) var front: texture_2d<f32>;
+@group(0) @binding(6) var reach: texture_2d<f32>;
+@group(0) @binding(7) var linear: sampler;
+@compute @workgroup_size(64, 2)
+fn before(@builtin(local_invocation_id) id: vec3<u32>) {
+    let far = parameters[1].y;
+    let pixel = vec2<i32>(4 - i32(id.y));
+    let depth = media_view_depth_from_slice(f32(id.x + 1u) / 64.0, far);
+    // The two pixels lie as far from the middle.
+    let ndc = 0.125 * tan(0.375);
+    let distance = depth * length(vec3<f32>(ndc, ndc, 1.0));
+    out[66u + 64u * id.y + id.x] = media_before(
+        grid, soft, linear, far, front, reach,
+        pixel, (vec2<f32>(pixel) + 0.5) / 8.0, depth, distance,
+    );
 }
 "#;
 
@@ -387,6 +418,8 @@ impl RenderPass for Read {
         builder.read(SCENE_COLOR);
         builder.read_optional(MEDIA_GRID);
         builder.read_optional(MEDIA_GRID_PARAMETERS);
+        builder.read_optional(MEDIA_FRONT);
+        builder.read_optional(MEDIA_FRONT_REACH);
     }
     fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
         let view = |name| {
@@ -413,7 +446,16 @@ impl RenderPass for Read {
         if let (Some(grid), Some(parameters)) = (view(MEDIA_GRID), parameters) {
             let grid = entry(2, wgpu::BindingResource::TextureView(grid));
             let parameters = entry(3, parameters.as_entire_binding());
+            let views = [
+                (4, view("test_grid").unwrap_or(&self.no_soft)),
+                (5, view(MEDIA_FRONT).unwrap_or(&self.no_front)),
+                (6, view(MEDIA_FRONT_REACH).unwrap_or(&self.no_front)),
+            ];
+            let mut entries = vec![out.clone(), grid.clone(), parameters.clone()];
+            entries.extend(views.map(|(b, v)| entry(b, wgpu::BindingResource::TextureView(v))));
+            entries.push(entry(7, wgpu::BindingResource::Sampler(&self.sampler)));
             groups.push((&self.column, group(&self.column, &[out, grid, parameters])));
+            groups.push((&self.before, group(&self.before, &entries)));
         }
         let mut cmds = ctx.graphics_cmds();
         cmds.clear_buffer(&self.out, 0, None);
@@ -434,6 +476,9 @@ struct Answer {
     grid: [f32; 4],
     /// Its values at that pixel, nearest slice first.
     column: Vec<[f32; 4]>,
+    /// `media_before` at each slice's face, and the same at the pixel up and
+    /// left of it.
+    before: [Vec<[f32; 4]>; 2],
 }
 
 fn run(gpu: &Gpu, setup: &Setup) -> Answer {
@@ -443,17 +488,23 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
         } else {
             setup.scene / layer.metres
         };
+        let side = if layer.edge { SIDE } else { 1 };
+        let there = |i: u32| !layer.edge || i % SIDE >= PIXEL;
+        let colour = |i| if there(i) { layer.colour } else { [0.0; 4] }.map(half);
+        let info = [layer.distance / layer.metres, surface, 0.0, 0.0];
+        let count = side * side;
         (
-            [layer.colour.map(half)],
-            [[layer.distance / layer.metres, surface, 0.0, 0.0]],
+            [side, side, 1],
+            (0..count).map(colour).collect::<Vec<_>>(),
+            vec![info; count as usize],
         )
     };
     let mut views = Vec::new();
     for ((colour, info), layer) in LAYERS.iter().zip(&setup.layers) {
-        let (texel, distances) = layer_texels(layer);
-        views.push((*colour, filled(gpu, [1; 3], FORMAT, &texel)));
+        let (size, texels, distances) = layer_texels(layer);
+        views.push((*colour, filled(gpu, size, FORMAT, &texels)));
         let format = wgpu::TextureFormat::Rgba32Float;
-        views.push((*info, filled(gpu, [1; 3], format, &distances)));
+        views.push((*info, filled(gpu, size, format, &distances)));
     }
     if setup.fog {
         let texels: Vec<[u16; 4]> = (0..SLICES)
@@ -544,10 +595,7 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
         projection: SceneBufferProjection::from_handles([(BufferKey::of(ROWS[0]), handle)]),
         frame: 0,
     };
-    let read = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("read"),
-        source: wgpu::ShaderSource::Wgsl(READ.into()),
-    });
+    let read = helio_core::shader::module_with(device, "read", READ, &[media::SNIPPET]);
     let pipeline = |entry| {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: None,
@@ -558,7 +606,7 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
             cache: None,
         })
     };
-    let out = buffer(&vec![0; 16 * 66], wgpu::BufferUsages::STORAGE);
+    let out = buffer(&vec![0; 16 * (66 + 128)], wgpu::BufferUsages::STORAGE);
     let mut graph = helio_core::RenderGraph::new_with_external_device(device, queue);
     graph.add_pass(Box::new(Sources {
         colour: setup.colour,
@@ -576,6 +624,25 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
     graph.add_pass(Box::new(Read {
         picture: pipeline("picture"),
         column: pipeline("column"),
+        before: pipeline("before"),
+        no_soft: device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d::default(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default()),
+        no_front: filled(gpu, [1; 3], FORMAT, &[[0_u16; 4]]),
+        sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        }),
         out: out.clone(),
     }));
     graph.lock(SIDE, SIDE);
@@ -616,7 +683,8 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
     Answer {
         pixel: values[0],
         grid: values[1],
-        column: values[2..].to_vec(),
+        column: values[2..66].to_vec(),
+        before: [66, 130].map(|first| values[first..first + 64].to_vec()),
     }
 }
 
@@ -815,4 +883,61 @@ fn halves_round_trip() {
     for v in [0.0, 1.0, 0.1, 60_000.0, 0.75] {
         assert!((from_half(half(v)) - v).abs() <= v * 0.0005);
     }
+}
+
+/// A surface drawn after the composite sees the sum along the ray up to
+/// itself, wherever it stands among the layers.
+#[test]
+fn what_is_drawn_later_sees_the_media_in_front_of_it() {
+    let gpu = gpu_or_skip!();
+    // Off the slices' faces, where the surfaces stand.
+    let layers = [
+        Layer::new(SMOKE, 1.03 * face(40)),
+        Layer::new([0.05, 0.4, 0.1, 0.3], 1.03 * face(25)),
+    ];
+    for fog in [false, true] {
+        for count in 0..=layers.len() {
+            let setup = Setup {
+                fog,
+                layers: layers[..count].to_vec(),
+                ..Default::default()
+            };
+            if !fog && count == 0 {
+                continue;
+            }
+            let answer = run(&gpu, &setup);
+            let reach = answer.grid[0] / FAR;
+            for (z, seen) in (0..).zip(&answer.before[0]).step_by(3) {
+                // Without fog the composite sets how far the grid reaches.
+                let end = 0.5 * (reach * FAR / 0.5).powf((z + 1) as f32 / 64.0) * stretch();
+                let what = format!("fog {fog}, {count} layers, slice {z}");
+                close(&seen[..3], &along(&setup, end, [0.0; 3]), &what);
+                let through = along(&setup, end, [1.0; 3])[0] - seen[0];
+                close(&seen[3..], &[through], &what);
+            }
+        }
+    }
+}
+
+/// It sees a layer's own edge, which falls within one froxel of the grid.
+#[test]
+fn a_layer_in_front_keeps_its_edge() {
+    let gpu = gpu_or_skip!();
+    let smoke = Layer {
+        edge: true,
+        ..Layer::new(SMOKE, face(20))
+    };
+    let setup = Setup {
+        layers: vec![smoke],
+        ..Default::default()
+    };
+    let answer = run(&gpu, &setup);
+    assert_eq!(answer.grid[1..3], [1.0; 2], "one froxel across the picture");
+    let [smoky, clear] = answer.before.map(|column| column[63]);
+    close(
+        &smoky,
+        &[SMOKE[0], SMOKE[1], SMOKE[2], 1.0 - SMOKE[3]],
+        "right",
+    );
+    close(&clear, &[0.0, 0.0, 0.0, 1.0], "left");
 }
