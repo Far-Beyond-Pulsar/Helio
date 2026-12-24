@@ -377,6 +377,7 @@ struct Read {
     /// What a frame without the soft medium, or without layers, binds.
     no_soft: wgpu::TextureView,
     no_front: wgpu::TextureView,
+    no_reach: wgpu::TextureView,
     sampler: wgpu::Sampler,
     out: wgpu::Buffer,
 }
@@ -396,7 +397,7 @@ fn column(@builtin(local_invocation_id) id: vec3<u32>) {
     out[2u + id.x] = textureLoad(grid, vec3<u32>(size.xy / 2u, id.x), 0);
 }
 @group(0) @binding(4) var soft: texture_3d<f32>;
-@group(0) @binding(5) var front: texture_2d<f32>;
+@group(0) @binding(5) var front: texture_2d_array<f32>;
 @group(0) @binding(6) var reach: texture_2d<f32>;
 @group(0) @binding(7) var linear: sampler;
 @compute @workgroup_size(64, 2)
@@ -456,7 +457,7 @@ impl RenderPass for Read {
             let views = [
                 (4, view("test_grid").unwrap_or(&self.no_soft)),
                 (5, view(MEDIA_FRONT).unwrap_or(&self.no_front)),
-                (6, view(MEDIA_FRONT_REACH).unwrap_or(&self.no_front)),
+                (6, view(MEDIA_FRONT_REACH).unwrap_or(&self.no_reach)),
             ];
             let mut entries = vec![out.clone(), grid.clone(), parameters.clone()];
             entries.extend(views.map(|(b, v)| entry(b, wgpu::BindingResource::TextureView(v))));
@@ -645,7 +646,12 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
                 texture_binding_view_dimension: None,
             })
             .create_view(&Default::default()),
-        no_front: filled(gpu, [1; 3], FORMAT, &[[0_u16; 4]]),
+        no_front: texture(device, [1; 3], FORMAT, wgpu::TextureUsages::TEXTURE_BINDING)
+            .create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            }),
+        no_reach: filled(gpu, [1; 3], FORMAT, &[[0_u16; 4]]),
         sampler: device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -902,6 +908,7 @@ fn what_is_drawn_later_sees_the_media_in_front_of_it() {
     let layers = [
         Layer::new(SMOKE, 1.03 * face(40)),
         Layer::new([0.05, 0.4, 0.1, 0.3], 1.03 * face(25)),
+        Layer::new([0.2, 0.1, 0.1, 0.4], 1.03 * face(33)),
     ];
     for fog in [false, true] {
         for count in 0..=layers.len() {
@@ -927,7 +934,8 @@ fn what_is_drawn_later_sees_the_media_in_front_of_it() {
     }
 }
 
-/// It sees a layer's own edge, which falls within one froxel of the grid.
+/// It sees a layer's own edge, which falls within one froxel of the grid: also
+/// with another medium behind it (a pane between smoke and the clouds).
 #[test]
 fn a_layer_in_front_keeps_its_edge() {
     let gpu = gpu_or_skip!();
@@ -935,17 +943,22 @@ fn a_layer_in_front_keeps_its_edge() {
         edge: true,
         ..Layer::new(SMOKE, face(20))
     };
-    let setup = Setup {
-        layers: vec![smoke],
-        ..Default::default()
-    };
-    let answer = run(&gpu, &setup);
-    assert_eq!(answer.grid[1..3], [1.0; 2], "one froxel across the picture");
-    let [smoky, clear] = answer.before.map(|column| column[63]);
-    close(
-        &smoky,
-        &[SMOKE[0], SMOKE[1], SMOKE[2], 1.0 - SMOKE[3]],
-        "right",
-    );
-    close(&clear, &[0.0, 0.0, 0.0, 1.0], "left");
+    let behind = Layer::new([0.05, 0.4, 0.1, 0.3], face(50));
+    // Slices of a grid that reaches 4096 m: behind both, and between the two.
+    for (layers, slice) in [(vec![smoke], 63), (vec![behind, smoke], 20)] {
+        let what = format!("{} layers", layers.len());
+        let setup = Setup {
+            layers,
+            ..Default::default()
+        };
+        let answer = run(&gpu, &setup);
+        assert_eq!(answer.grid[1..3], [1.0; 2], "one froxel across the picture");
+        let [smoky, clear] = answer.before.map(|column| column[slice]);
+        close(
+            &smoky,
+            &[SMOKE[0], SMOKE[1], SMOKE[2], 1.0 - SMOKE[3]],
+            &format!("{what}, right"),
+        );
+        close(&clear, &[0.0, 0.0, 0.0, 1.0], &format!("{what}, left"));
+    }
 }

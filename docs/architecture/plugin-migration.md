@@ -3735,12 +3735,14 @@ depth, was a special case of the clouds.
 - **What draws later sees every medium.** The pass writes the layers into the
   published grid (or makes one), which is enough for particles. A froxel spans
   many pixels, so smoke read from it is a blur inside the outline of a pane
-  behind it: the pass also keeps, per pixel, the sum up to the last layer and
-  where the layers stand (`MediaFront`, 12 bytes a pixel, written with the
-  composite and only while a layer is outside the scene colour). Glass reads it
-  through the snippet's `media_before`: exact behind all of a pixel's layers and
-  in front of all of them, the grid between two. A device without room for its
-  three textures keeps the grid.
+  behind it: the pass also keeps, per pixel, the sum up to the first layer and
+  up to the last, and where the two stand (`MediaFront`, 20 bytes a pixel,
+  written with the composite and only while a layer is outside the scene
+  colour). Glass reads it through the snippet's `media_before`: exact in front
+  of a pixel's layers, behind the first (smoke before a pane, clouds behind it)
+  and behind all of them; the grid only where more layers stand between the
+  first and the last. A device without room for its three textures keeps the
+  grid.
 - **A layer has one distance a pixel**, so a surface inside it is behind all of
   it or in front of all of it, where that distance falls. Beyond the grid's
   reach (the fog's distance, 4096 m without fog) the layers are not in the grid.
