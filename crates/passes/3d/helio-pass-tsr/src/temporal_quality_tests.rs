@@ -18,14 +18,15 @@ use std::sync::Arc;
 const SCENE_WGSL: &str = r#"
 struct Scene {
     inv_view_proj: mat4x4<f32>,
-    // brightness, bar left edge (world x), scene id (0 detail, 1 bar, 2 foliage), supersampling
+    // brightness, bar left edge (world x), scene id (0 detail, 1 bar, 2 foliage, 3 bricks, 4 plaster), supersampling
     params: vec4<f32>,
     // target size in pixels, world units per output pixel, bar width in output pixels
     frame_size: vec4<f32>,
     // frame index, background depth (near edge), foreground depth, background depth (far edge)
     extra: vec4<f32>,
     prev_view_proj: mat4x4<f32>,
-    // the bar's world x shift since last frame; 1 to write its motion vectors
+    // the bar's world x shift since last frame; 1 to write its motion vectors;
+    // the plaster's light: its slope along x and its slow ripple, both in log
     motion: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> s: Scene;
@@ -107,8 +108,17 @@ fn wall(p: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(select(0.2, 0.5, any(at < vec2<f32>(1.5))));
 }
 
+// Bounced light as a denoiser hands it over: smooth across the wall, and
+// what is left of its noise drifts over it slowly.
+fn wall_light(p: vec2<f32>) -> f32 {
+    let t = s.extra.x;
+    let ripple = sin(9.0 * p.x + 2.0 * p.y + 0.11 * t) * sin(7.0 * p.y - 4.0 * p.x - 0.07 * t);
+    return exp(s.motion.z * p.x + s.motion.w * ripple);
+}
+
 fn scene(p: vec2<f32>) -> vec3<f32> {
     let px = s.frame_size.z;
+    if s.params.z > 3.5 { return vec3<f32>(0.5 * s.params.x * wall_light(p)); }
     if s.params.z > 2.5 { return wall(p) * s.params.x; }
     var c = vec3<f32>(0.05);
     if s.params.z > 1.5 {
@@ -252,6 +262,9 @@ struct Content {
     wall: bool,
     /// The bar writes motion vectors (`helio_frame_api::gbuffer::VELOCITY`) for its own motion.
     motion_vectors: bool,
+    /// A plain plaster wall instead, whose light rises along world x by the
+    /// first of these and ripples by the second (both in log).
+    plaster: Option<[f32; 2]>,
 }
 
 impl Content {
@@ -263,6 +276,7 @@ impl Content {
         foliage: false,
         wall: false,
         motion_vectors: false,
+        plaster: None,
     };
     const FOLIAGE: Self = Self {
         foliage: true,
@@ -606,7 +620,10 @@ impl Fixture {
         size: [u32; 2],
         samples: f32,
     ) {
-        let scene = if content.wall {
+        let [slope, ripple] = content.plaster.unwrap_or_default();
+        let scene = if content.plaster.is_some() {
+            4.0
+        } else if content.wall {
             3.0
         } else if content.foliage {
             2.0
@@ -639,8 +656,8 @@ impl Fixture {
             motion: [
                 bar_shift,
                 if content.motion_vectors { 1.0 } else { 0.0 },
-                0.0,
-                0.0,
+                slope,
+                ripple,
             ],
         };
         self.queue()
@@ -996,6 +1013,41 @@ fn dots_left(quality: TsrQuality, factor: f32, before: u32, fall: u32) -> Option
     ))
 }
 
+/// The steps left in the light a still view shows of a wall whose bounced
+/// light settles from a slope over `fade` frames: how much more it differs
+/// from the settled light between neighbouring pixels than it should
+/// (a smooth light has none), the worst thousandth of the pixels, over the
+/// frames in which it settles.
+fn light_contours(quality: TsrQuality, fade: f32, ripple: f32) -> Option<f32> {
+    const WIDTH: usize = 128;
+    let lit = |slope, ripple| Content {
+        brightness: 0.1,
+        plaster: Some([slope, ripple]),
+        ..Content::DETAIL
+    };
+    let mut settled = Fixture::new(quality, [WIDTH as u32; 2])?;
+    let mut fixture = Fixture::new(quality, [WIDTH as u32; 2])?;
+    let mut steps = Vec::new();
+    for frame in 0..120 {
+        let truth = settled.frame(lit(0.0, 0.0));
+        let slope = (-(frame as f32) / fade).exp();
+        let output = fixture.frame(lit(slope, ripple));
+        if frame < 16 || frame % 8 != 0 {
+            continue;
+        }
+        let off: Vec<f32> = output
+            .iter()
+            .zip(&truth)
+            .map(|(o, t)| (o / t).ln())
+            .collect();
+        for row in off.chunks_exact(WIDTH) {
+            steps.extend(row.windows(2).map(|pair| (pair[1] - pair[0]).abs()));
+        }
+    }
+    steps.sort_by(f32::total_cmp);
+    Some(steps[steps.len() - steps.len() / 1000])
+}
+
 /// How many frames late a still view shows light that changes by the factor
 /// `step` every frame, once it has settled into the change: the median over
 /// the pixels of the time at which the light was what is shown.
@@ -1313,6 +1365,26 @@ fn light_that_drifts_is_followed() {
                     "{quality:?} {name}: light x{step:.3} a frame is shown {behind:.1} frames late"
                 );
             }
+        }
+    }
+}
+
+/// Light that settles over a wall leaves no edges on it. History was dropped
+/// where the light had moved past what noise explains and kept beside it, so
+/// the wall showed new light and old in patches.
+#[test]
+fn settling_light_leaves_no_contours() {
+    for quality in [TsrQuality::Native, TsrQuality::Quality] {
+        for (fade, ripple) in [(10.0, 0.0), (30.0, 0.0), (30.0, 0.05), (30.0, 0.1)] {
+            let Some(step) = light_contours(quality, fade, ripple) else {
+                return;
+            };
+            eprintln!(
+                "TSR {quality:?}: light that settles over {fade} frames, ripple {ripple}: steps of {:.1} %",
+                100.0 * step
+            );
+            // The light's own slope and ripple take 1 to 2 % a pixel.
+            assert!(step < 0.035, "{quality:?}: steps of {:.1} %", 100.0 * step);
         }
     }
 }

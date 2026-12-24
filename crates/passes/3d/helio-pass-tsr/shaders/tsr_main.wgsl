@@ -53,8 +53,14 @@
 //        shading-change luma, which aliasing on wires and fine texture
 //        barely moves, so a light switching there is still seen. A shading
 //        change over FSR 2's 10 % (in luma^(1/6)) is decisive.
-//      A change drops the accumulated weight and what the pixel learnt of
-//      its own variation, and restarts the detectors from this frame.
+//      A change drops what the pixel learnt of its own variation. Where
+//      history shows this surface alone, what the fine difference exceeds
+//      its noise by is light: history is scaled by it, and loses weight as
+//      it does outside the box (step 6, 1/k^2), so that neighbours on two
+//      sides of the threshold end alike. Dropping the weight instead left
+//      new light and old side by side, in patches, wherever light settled
+//      over many frames. Elsewhere, and on a decisive change, the weight
+//      goes and the detectors restart from this frame.
 //   6. Rectify: clip history toward the neighbourhood mean (YCoCg,
 //      tonemapped), against a box that is the larger of:
 //      - mean +/- one standard deviation of the 3x3 (Salvi's variance clip);
@@ -767,12 +773,18 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // learnt from how far each residual falls from the mean before it. The
     // residuals' variance V gives such a difference 2 V / (2 - r) and a
     // running mean of rate r r V / (2 - r): r / 2 of it.
-    let difference = n.mean - history_mean(in_pos, history_uv);
-    let residual = difference.x;
+    let shown = history_mean(in_pos, history_uv);
+    let residual = n.mean.x - shown.x;
     let mean_residual = mix(previous.z, residual, FAST_RATE);
     let deviation = previous.w;
     let slack = CHANGE_RELATIVE * max(n.mean.x, CHANGE_FLOOR);
-    var unchanged = saturate(2.0 - abs(mean_residual) / (CHANGE_SIGMAS * deviation + FAST_RATE * slack));
+    let excess = max(abs(mean_residual) / (CHANGE_SIGMAS * deviation + FAST_RATE * slack), 1.0);
+    // Where history shows this surface alone, it is relit by what of the
+    // difference no noise explains.
+    let same_surface = inside && !uncovered;
+    let relight = select(0.0, max(mean_residual * (1.0 - 1.0 / excess), -shown.x), same_surface);
+    let relit = 1.0 + relight / max(shown.x, MIN_BOX_EXTENT);
+    let difference = n.mean - shown * relit;
     let innovation = (residual - previous.z) * sqrt(0.5 * FAST_RATE);
     let learnt = clamp(innovation, -LEARN_SIGMAS * deviation - slack, LEARN_SIGMAS * deviation + slack);
     let learnt_deviation = sqrt(mix(deviation * deviation, learnt * learnt, NOISE_RATE));
@@ -784,7 +796,8 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     let fast = mix(means.y, coarse, FAST_RATE);
     let coarse_deviation = moments.y;
     let coarse_tolerance = CHANGE_SIGMAS * coarse_deviation + CHANGE_RELATIVE;
-    let coarse_unchanged = saturate(2.0 - abs(fast - slow) / coarse_tolerance);
+    let coarse_excess = max(abs(fast - slow) / coarse_tolerance, 1.0);
+    let coarse_unchanged = saturate(2.0 - coarse_excess);
     let coarse_learnt = clamp((coarse - means.y) * COARSE_NOISE, -LEARN_SIGMAS * coarse_deviation - CHANGE_RELATIVE,
         LEARN_SIGMAS * coarse_deviation + CHANGE_RELATIVE);
     let learnt_coarse_deviation = sqrt(mix(coarse_deviation * coarse_deviation, coarse_learnt * coarse_learnt,
@@ -793,15 +806,19 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     let change = shading_change(reference, fast);
     // Within the coarse luma's own noise, even 10 % is not evidence.
     let shading_changed = change > SHADING_CHANGE && abs(fast - reference) > coarse_tolerance;
-    unchanged = select(min(unchanged, coarse_unchanged), 0.0, shading_changed);
+    let unchanged = select(min(saturate(2.0 - excess), coarse_unchanged), 0.0, shading_changed);
 
     // What a change drops restarts from this frame: weight, the detectors'
     // means (acted on, a change is not detected again) and what the pixel
     // learnt of its own variation. The detectors' learnt spreads stay: they
-    // describe the place.
-    history_weight *= unchanged;
+    // describe the place. History that was relit keeps its running mean
+    // difference, less what the relighting took of it.
+    let k = max(excess, coarse_excess);
+    let kept = select(unchanged, 1.0 / (k * k), same_surface && !shading_changed);
+    history_weight *= kept;
     let kept_weight = history_weight;
-    let new_mean_residual = mix(mean_residual, residual, 1.0 - unchanged);
+    let new_mean_residual = select(mix(mean_residual, residual, 1.0 - unchanged), mean_residual - relight,
+        same_surface && !shading_changed);
     // The coarse means restart only for what the coarse detectors acted on,
     // so a partial drop by the fine one does not use up their evidence.
     let restart = select(1.0 - coarse_unchanged, 1.0, shading_changed);
@@ -824,15 +841,15 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // from it (`deviation` is the running mean's, sqrt(r / (2 - r)) of one
     // frame's; all channels, so that a change of hue counts).
     let expected = deviation * sqrt((2.0 - FAST_RATE) / FAST_RATE) + slack;
-    let agrees = saturate(2.0 - length(difference) / expected) * unchanged * f32(inside && !uncovered);
+    let agrees = saturate(2.0 - length(difference) / expected) * unchanged * f32(same_surface);
     let protection = max(saturate(lock * 4.0) * still, agrees);
 
     // Rectification (step 6).
-    let history_colour = perceptual(sample_history(history_uv));
+    let history_colour = perceptual(sample_history(history_uv)) * relit;
     // A shading change short of decisive weakens the widening, as it does
     // FSR 2's lock protection.
-    let relit = select(1.0 - change, 0.0, change > SHADING_CHANGE);
-    let temporal = TEMPORAL_GAMMA * sqrt(variance) * still * relit;
+    let widened = select(1.0 - change, 0.0, change > SHADING_CHANGE);
+    let temporal = TEMPORAL_GAMMA * sqrt(variance) * still * widened;
     let extent = max(max(VARIANCE_CLIP_GAMMA * n.deviation, vec3<f32>(temporal)), vec3<f32>(MIN_BOX_EXTENT));
     let clip = clip_toward_mean(history_colour, n.mean, extent);
     // History outside the box by k box sizes keeps 1/k^2 of its weight: a

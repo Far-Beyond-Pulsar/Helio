@@ -12117,7 +12117,7 @@ away by the visibility ray, and the share they kept was lost. A texel that keeps
 sample has that ray to spare: it goes from one of those neighbours, drawn by the share
 it kept, to the sample, and where it is stopped the sample takes back what the
 neighbours kept. The mean is what a visibility ray in every weight would give, at no
-ray more (`reuse_keeps_the_light_only_some_neighbours_see`: 1.01 of one plain ray a
+ray more (`reuse_keeps_the_light_only_some_neighbours_see`: 1.00 of one plain ray a
 pixel, 0.97 before).
 
 With both, Sponza's arches from the nave under a low sun (view 23 against the path
@@ -12145,6 +12145,19 @@ it now, as the fine detector does. In `light_that_fell_leaves_no_dots`, 64 frame
 after the light has fallen to an eighth over 32 frames, 0.0% to 0.2% of the pixels
 are over a quarter too bright, from 5% to 14%; light that drifts across foliage is
 shown 4 to 6 frames late, from 8 to 14; a still view is as calm as it was.
+
+**TSR relights history instead of dropping it.** After a turn of the camera Sponza's
+vaults showed patches with hard edges for a few seconds, gone with TSR off. Bounced
+light settles over tens of frames; where it had moved past what noise explains the
+history was dropped at once, and the pixel beside it, a little under, kept the old
+light. Where history shows this surface alone it is scaled now by what the running
+difference exceeds its noise by, and its weight falls with the square of that excess,
+as it does outside the variance box: pixels on two sides of the threshold end alike.
+At an outline, behind an object and on FSR 2's decisive change it is dropped as before.
+In `settling_light_leaves_no_contours` (a plain wall whose light flattens over 30
+frames, with a slow ripple of 10%) the worst thousandth of the pixels differ from
+their neighbours by 2.5% to 2.9%, from 5.0%; the light's own slope takes 2% of it. The
+drift, dot, flicker, trail and uncovering tests measure as they did.
 
 **TSR keeps in motion what this frame's samples missed.** Below the output's
 resolution a frame takes one sample of several pixels, and the nine nearest often
