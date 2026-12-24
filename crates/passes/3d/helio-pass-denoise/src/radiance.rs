@@ -210,7 +210,7 @@ impl Kernels {
                     module: &module,
                     entry_point: Some(name),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        // Every shared texel is loaded before it is read.
+                        // All of it is written before it is read.
                         zero_initialize_workgroup_memory: false,
                         ..Default::default()
                     },

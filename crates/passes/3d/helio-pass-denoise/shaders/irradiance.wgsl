@@ -105,6 +105,9 @@ struct DenoiseParams {
 // (rgb the share of the light that arrives, w 1 / blocker distance, -1 where
 // the pixel holds none) with penumbra-scaled spatial radius.
 override DENOISE_VISIBILITY: bool = false;
+// `true` where a visibility whose samples and records are all alike around a
+// pixel is taken as it is (`even_samples`, `even_records`, `even_around`).
+override DENOISE_EVEN: bool = true;
 // `true` where a visibility signal traced at every pixel skips the tiles whose
 // light the filter cannot change (`tiles`).
 override DENOISE_TILES: bool = false;
@@ -167,9 +170,6 @@ const TILE_DARK: u32 = 2u;
 const TILE_MIXED: u32 = 3u;
 // The records of the tile are read by a tile the filter runs in.
 const TILE_READ: u32 = 4u;
-// A share this near to all or nothing is that: under a fifth of the step an
-// 8-bit image shows, and what a half float's rounding leaves of a 1.
-const TILE_SHARE: f32 = 1.0 / 1024.0;
 // The tiles around one its pixels' light can come from. A visibility's disc
 // reaches at most `young_reach(1)` blocks (less than a tile), its hit distance
 // is pooled 8 pixels around, the second iteration adds one and `reconstruct`
@@ -185,7 +185,7 @@ const RADIUS_MIN_PIXELS: f32 = 1.41421356;
 const DISC_TAU: f32 = 6.2831853;
 const DISC_GOLDEN_ANGLE: f32 = 2.39996323;
 const DISC_TAPS: i32 = 12;
-// Under 3 / 25, the least distance from the samples' mean at which `accumulate`
+// Under 3 / 25, the least distance from the samples' mean at which `temporal`
 // pulls a visibility's history in.
 const VIS_EVEN: f32 = 0.119;
 
@@ -199,8 +199,10 @@ fn young_reach(length: f32) -> f32 {
 // Chroma ratios of real colours: Co / Y and Cg / Y stay within +-2 (pure
 // red: Co / Y = 2).
 const CHROMA_LIMIT: f32 = 2.0;
-// The step of an 8-bit display: visibilities closer than this are the same.
-const VISIBILITY_STEP: f32 = 1.0 / 256.0;
+// Visibilities closer than this are the same, and one this near to all or
+// nothing is that: a quarter of the step an 8-bit image shows, and what a half
+// float's rounding leaves of a 1.
+const VISIBILITY_STEP: f32 = 1.0 / 1024.0;
 // The samples' worth the B-spline's 3x3 over records alike holds of each: one
 // over the sum of its weights squared, (3 / 8)^2.
 const KERNEL_WORTH: f32 = 64.0 / 9.0;
@@ -397,7 +399,7 @@ fn blocker_mean(near: f32, blocked: f32) -> f32 {
     return select(0.0, near / blocked, blocked > 0.0);
 }
 
-// Whether two visibilities would be the same on a display.
+// Whether two visibilities are the same to the eye.
 fn same_visibility(a: vec4<f32>, b: vec4<f32>) -> bool {
     return all(abs(a.rgb - b.rgb) <= vec3<f32>(VISIBILITY_STEP));
 }
@@ -431,8 +433,8 @@ var<private> tile_holds: u32;
 fn store_temp(p: vec2<i32>, s: State, length: f32, n: vec3<f32>) {
     if DENOISE_VISIBILITY {
         if length > 0.0 {
-            tile_holds = select(0u, TILE_LIT, any(s.a.rgb > vec3<f32>(TILE_SHARE)))
-                | select(0u, TILE_DARK, any(s.a.rgb < vec3<f32>(1.0 - TILE_SHARE)));
+            tile_holds = select(0u, TILE_LIT, any(s.a.rgb > vec3<f32>(VISIBILITY_STEP)))
+                | select(0u, TILE_DARK, any(s.a.rgb < vec3<f32>(1.0 - VISIBILITY_STEP)));
         }
         textureStore(temp_a_out, p, half4(select(DENOISE_VISIBILITY_NONE, s.a, length > 0.0), p, 0u));
         textureStore(temp_m_out, p, vec4<f32>(length, 0.0, 0.0, 0.0));
@@ -531,11 +533,11 @@ fn traced_at(block: vec2<i32>, p: vec2<i32>, own: Guide) -> Traced {
 
 // This frame's visibility where the samples of the 2x2 blocks from `first`
 // are one and the same, whose mean no weight changes (w the mean 1 / blocker
-// distance); w -1 where they differ, or one of the blocks holds none (or
+// distance of those that weigh, `near_count`); w -1 where they differ, or one of the blocks holds none (or
 // the signal is no visibility).
 fn even_samples(first: vec2<i32>) -> vec4<f32> {
     let none = vec4<f32>(-1.0);
-    if !DENOISE_VISIBILITY || any(first < vec2<i32>(0)) || any(first + 1 >= vec2<i32>(params.traced)) {
+    if !(DENOISE_VISIBILITY && DENOISE_EVEN) || any(first < vec2<i32>(0)) || any(first + 1 >= vec2<i32>(params.traced)) {
         return none;
     }
     let s = textureLoad(signal0, first, 0);
@@ -548,6 +550,9 @@ fn even_samples(first: vec2<i32>) -> vec4<f32> {
         let t = textureLoad(signal0, first + vec2<i32>(i & 1, i >> 1u), 0);
         if t.w < 0.0 || any(t.rgb != s.rgb) {
             return none;
+        }
+        if i >= near_count() {
+            continue;
         }
         let one = inverse_hit(t.w);
         near += one;
@@ -798,7 +803,9 @@ fn temporal_pixel(id: vec2<u32>) {
     store_temp(p, State(mix(history.a, fresh.a, alpha), mix(history.b, fresh.b, alpha)), total, g.n);
 }
 
-var<workgroup> tile_all: atomic<u32>;
+// What each pixel of the group holds: written by its own invocation, as the
+// memory comes uncleared (`Kernels::new`).
+var<workgroup> tile_pixels: array<u32, 64>;
 
 // `temporal`, and what its tile holds.
 @compute @workgroup_size(8, 8)
@@ -810,10 +817,12 @@ fn temporal_tiles(
     if all(id.xy < params.size) {
         temporal_pixel(id.xy);
     }
-    atomicOr(&tile_all, tile_holds);
+    tile_pixels[index] = tile_holds;
     workgroupBarrier();
     if index == 0u {
-        textureStore(tile_out, tile.xy, vec4<u32>(atomicLoad(&tile_all), 0u, 0u, 0u));
+        var all = 0u;
+        for (var i = 0; i < 64; i++) { all |= tile_pixels[i]; }
+        textureStore(tile_out, tile.xy, vec4<u32>(all, 0u, 0u, 0u));
     }
 }
 
@@ -910,7 +919,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let pool_step = select(1, max(1, 8 / i32(params.side)), DENOISE_VISIBILITY && iteration.x == 0u);
     // A settled record among records alike: whatever the taps weigh, their
     // mean is its own.
-    if DENOISE_VISIBILITY && !young && even_records(b, pool_step) {
+    if DENOISE_VISIBILITY && DENOISE_EVEN && !young && even_records(b, pool_step) {
         textureStore(out_a, b, textureLoad(in_a, b, 0));
         let samples = select(length, textureLoad(in_n, b, 0).y, iteration.x > 0u);
         textureStore(out_n, b, vec4<f32>(length, samples * KERNEL_WORTH, 0.0, 0.0));
@@ -1148,7 +1157,7 @@ fn reconstruct_pixel(p: vec2<i32>) {
     }
     let oa = textureLoad(own_a, p, 0);
     let first = nearest_blocks(p);
-    if DENOISE_VISIBILITY && even_around(oa, first) {
+    if DENOISE_VISIBILITY && DENOISE_EVEN && even_around(oa, first) {
         textureStore(out_a_final, p, oa);
         return;
     }

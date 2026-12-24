@@ -1505,12 +1505,12 @@ fn visibility_no_pixel_holds_reads_as_unoccluded() {
     }
 }
 
-/// The tiles the filter does not run in show what it would have made of them
-/// (`denoiser_without_tiles`): one noisy band between a shadow and full light,
+/// The tiles and the even pixels the filter does not run at show what it would
+/// have made of them (`denoiser_without_shortcuts`): one noisy band between a shadow and full light,
 /// pixels without a sample strewn over all three, the image's size no whole
 /// number of tiles.
 #[test]
-fn visibility_tiles_change_nothing_the_filter_shows() {
+fn visibility_shortcuts_change_nothing_the_filter_shows() {
     const SIZE: [u32; 2] = [444, 204];
     // The band is wide enough that its two sides' tiles are far from one
     // another, and leaves tiles on both sides out of its reach.
@@ -1550,20 +1550,28 @@ fn visibility_tiles_change_nothing_the_filter_shows() {
         (support::read(gpu, &out[0]), lengths(&f), hits(&f))
     };
     let (with, with_lengths, hit) = run(helio_pass_denoise::denoiser());
-    let (without, without_lengths, _) = run(helio_pass_denoise::denoiser_without_tiles());
+    let (without, without_lengths, _) = run(helio_pass_denoise::denoiser_without_shortcuts());
     assert_eq!(with_lengths, without_lengths, "the history changed");
     let mut left_alone = 0;
+    let mut beyond = 0;
     for (i, (a, b)) in with.iter().zip(&without).enumerate() {
         let (x, y) = (i as u32 % SIZE[0], i as u32 / SIZE[0]);
         assert_eq!(a[3] < 0.0, b[3] < 0.0, "a sample at {x}, {y}: {a:?}, {b:?}");
         for (a, b) in visibility(*a).into_iter().zip(visibility(*b)) {
-            assert!((a - b).abs() <= 2.0 / 1024.0, "at {x}, {y}: {a} for {b}");
+            let apart = (a - b).abs();
+            assert!(apart <= 1.0 / 64.0, "at {x}, {y}: {a} for {b}");
+            beyond += usize::from(apart > 2.0 / 1024.0);
         }
         let own = 1.0 / blocker(x, y);
         if hit[i] && x < BAND.start && (a[3] - own).abs() < 1e-3 && (b[3] - own).abs() > 1e-2 {
             left_alone += 1;
         }
     }
+    // The two are pipelines of their own, whose rounding may put a value on
+    // either side of one of the filter's thresholds: two pixels on a software
+    // adapter, the same two with nothing skipped.
+    let pixels = with.len();
+    assert!(beyond <= 3 * pixels / 10_000, "{beyond} of {pixels} pixels");
     // Most of the shadow is out of the band's reach (five tiles and a part).
     let shadow = ((BAND.start - 48) * SIZE[1]) as usize;
     println!("{left_alone} of {shadow} pixels in the dark tiles kept their own");

@@ -134,9 +134,9 @@
 //!
 //! A visibility is one value over most of a frame (lit, or in shadow), and
 //! a normalised filter over values alike returns the value whatever its
-//! weights: where the samples, the records or both are the same to an 8-bit
-//! display's step, the stage writes that value and takes no geometry weight
-//! (`even_samples`, `even_records`, `even_around`). The full cost is paid
+//! weights: where the samples, the records or both are the same to a
+//! quarter of an 8-bit display's step, the stage writes that value and takes
+//! no geometry weight (`even_samples`, `even_records`, `even_around`). The full cost is paid
 //! along penumbrae and where the light changes.
 //! Nothing scales with the scene.
 
@@ -223,10 +223,11 @@ impl Feature for DenoiseFeature {
     }
 }
 
-/// The denoiser with the spatial stage run in every tile (module docs,
-/// "Tiles"): what a test holds [`denoiser`]'s result against.
+/// The denoiser with the filter run at every pixel, also where nothing it reads
+/// differs (module docs, "Tiles" and "Cost"): what a test holds [`denoiser`]'s
+/// result against.
 #[doc(hidden)]
-pub fn denoiser_without_tiles() -> Denoiser {
+pub fn denoiser_without_shortcuts() -> Denoiser {
     Denoiser {
         filter: Arc::new(|build, signal| filter(build, signal, false)),
         ..denoiser()
@@ -255,7 +256,7 @@ fn settings(env: &BuildEnv<'_>) -> DenoiseSettings {
         .clamped()
 }
 
-fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal, tiles: bool) -> Result<(), String> {
+fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal, shortcuts: bool) -> Result<(), String> {
     // The guides, history and where each pixel was are the frame's.
     if !history::request(build, Need::Pixels)? {
         return Err("the denoiser reads the frame's history, which no publisher offers".into());
@@ -263,7 +264,7 @@ fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal, tiles: bool) -> Result
     let (device, queue, settings) = (build.env.device, build.env.queue, settings(build.env));
     match signal.kind {
         SignalKind::Irradiance | SignalKind::Visibility { .. } => build.graph.add_pass(Box::new(
-            DenoisePass::new(device, queue, *signal, settings, tiles),
+            DenoisePass::new(device, queue, *signal, settings, shortcuts),
         )),
         SignalKind::Radiance(_) => build.graph.add_pass(Box::new(RadianceDenoisePass::new(
             device, queue, *signal, settings,
@@ -522,7 +523,13 @@ struct Kernels {
 }
 
 impl Kernels {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, visibility: bool, tiles: bool) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        visibility: bool,
+        shortcuts: bool,
+        tiles: bool,
+    ) -> Self {
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -648,6 +655,7 @@ impl Kernels {
         );
         let constants = [
             ("DENOISE_VISIBILITY", f64::from(u8::from(visibility))),
+            ("DENOISE_EVEN", f64::from(u8::from(shortcuts))),
             ("DENOISE_TILES", f64::from(u8::from(tiles))),
         ];
         let pipeline = |entry: &str, stage: &wgpu::BindGroupLayout| {
@@ -666,7 +674,7 @@ impl Kernels {
                     entry_point: Some(entry),
                     compilation_options: wgpu::PipelineCompilationOptions {
                         constants: &constants,
-                        // Every shared texel is loaded before it is read.
+                        // All of it is written before it is read.
                         zero_initialize_workgroup_memory: false,
                     },
                     cache: None,
@@ -777,11 +785,11 @@ impl DenoisePass {
         queue: &wgpu::Queue,
         signal: Signal,
         settings: DenoiseSettings,
-        tiles: bool,
+        shortcuts: bool,
     ) -> Self {
         let visibility = matches!(signal.kind, SignalKind::Visibility { .. });
         // The records are the pixels, and the history is not what is skipped.
-        let tiles = tiles && visibility && signal.block.side() == 1 && !signal.filtered_history;
+        let tiles = shortcuts && visibility && signal.block.side() == 1 && !signal.filtered_history;
         let mut reads = if visibility {
             vec![signal.inputs[0]]
         } else {
@@ -802,7 +810,7 @@ impl DenoisePass {
             signal,
             visibility,
             settings,
-            kernels: Kernels::new(device, queue, visibility, tiles),
+            kernels: Kernels::new(device, queue, visibility, shortcuts, tiles),
             views: Mutex::new(Vec::new()),
             active: None,
             cache: helio_core::gpu_cache::GpuCache::new(),

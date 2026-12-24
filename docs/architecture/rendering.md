@@ -4230,8 +4230,8 @@ world's size: an Earth costs what a room does.
   gather reads and marks only where its rule allows (a cell no wider than
   the ray is long); what remains is the cache's thin-wall item and the
   proxy's offset from its surface. (The offset is closed since: a pixel's
-  ray passes the back of its own surface's proxy, "What a moving camera
-  showed"; the thin wall is not.)
+  ray passes its own surface's proxy, "What a moving camera showed"; the
+  thin wall is not.)
 - **The visibility rays on terrain** cost as much as a second set of
   pixels' rays (their sky samples walk the shell's height): the terrain
   walk's footprint, above.
@@ -12134,7 +12134,7 @@ samples and the history agree, and there it keeps its length.
 
 **A filter over values alike is its value.** Most of a frame's visibility is lit
 or shadowed through and through, so each stage of the denoiser first asks whether
-its inputs differ by an 8-bit display's step, and takes no geometry weight where
+its inputs differ by a quarter of an 8-bit display's step, and takes no geometry weight where
 they do not.
 
 **A ray passes the stand-in of the surface it leaves.** Rays trace a simplified copy
@@ -12143,16 +12143,15 @@ radius off, for Sponza's one mesh up to 14 cm). Where the copy's face lies in fr
 the drawn one, a pixel's ray started behind it and met its back at once: up to eight in
 ten of the rays of a vault's arch, and the light they would have brought was lost, for
 the bounced light, the shadows and the reflections alike. A traced instance's row says
-how far its triangles may lie from what is drawn (`RayInstance::error`, the largest
-error of the clusters the copy was cut from, 0 for a mesh traced as it is drawn), and a
-ray that says it leaves a drawn surface (`SCENE_ORIGIN_SURFACE`) passes the back of a
-single-sided face whose plane is no farther than that from its origin
-(`mesh_ray_leaves`). From outside a solid a back is met only past its front, so nothing
-else is passed. A front, a two-sided surface (it has no back to tell its own copy by)
-and every other ray stop as before. The hardware's first or nearest hit still answers
-most rays; one it stops at the copy is traced again with every candidate tested
-(`a_ray_passes_the_stand_in_of_the_surface_it_leaves`). Unreal's answer to the same
-offset between Nanite and its fallback is a fixed distance (Lumen skips back faces
+how far its triangles may lie from the mesh (`RayInstance::copy_error`, the largest
+error of the clusters the copy was cut from, 0 for an exact one), and a ray passes a hit
+whose triangle's plane is within that distance of its origin, nearer than 32 of them
+(`mesh_ray_own_copy`). What is drawn is a cut too, off the mesh by up to
+`RAY_DRAWN_ERROR` pixels, so a pixel's ray is allowed that many of its footprints more.
+A ray stopped at its own surface's copy starts again just past it, three times at most
+(`a_ray_does_not_meet_the_copy_of_the_surface_it_leaves`,
+`a_pixel_s_ray_does_not_meet_the_mesh_its_cut_was_drawn_from`). Unreal's answer to the
+same offset between Nanite and its fallback is a fixed distance (Lumen skips back faces
 within 5 cm); here it is the mesh's own.
 
 **Neighbours that cannot see a sample leave its share.** The gather's spatial step
