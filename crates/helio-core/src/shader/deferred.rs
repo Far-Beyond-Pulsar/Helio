@@ -222,7 +222,7 @@ impl Batch {
     fn take_place(&self) -> bool {
         let places = places_while_building();
         self.active
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < places).then_some(n + 1)
             })
             .is_ok()
