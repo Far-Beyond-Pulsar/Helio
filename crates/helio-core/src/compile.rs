@@ -236,6 +236,12 @@ const KEPT_VARIANTS: usize = 64;
 /// scene's frames, and many times the variants the largest one draws.
 const IDLE_ASKS: u64 = 100_000;
 
+/// Asks without a variant's own before nothing draws it any more
+/// ([`Variants::in_use`]): this many for each variant held (a draw asks for its
+/// variant a few times a frame), and at least [`RECENT_ASKS`].
+const RECENT_ASKS_EACH: u64 = 16;
+const RECENT_ASKS: u64 = 1024;
+
 impl<K, T> Default for Variants<K, T> {
     fn default() -> Self {
         Self {
@@ -319,6 +325,38 @@ where
     /// Every variant's compile, in no order.
     pub fn compiles(&self) -> impl Iterator<Item = &Compiling<T>> {
         self.entries.values().map(|variant| &variant.compiling)
+    }
+
+    /// The variants drawn with now: built, and asked for within the last few
+    /// frames' asks. What a pass taking this one's place builds before it does
+    /// ([`crate::RenderPass::prewarm`]).
+    pub fn in_use(&self) -> Vec<K> {
+        let asks = self.asks.load(Ordering::Relaxed);
+        let recent = (self.entries.len() as u64 * RECENT_ASKS_EACH).max(RECENT_ASKS);
+        self.entries
+            .iter()
+            .filter(|(_, variant)| {
+                variant.compiling.ready().is_some()
+                    && asks - variant.asked.load(Ordering::Relaxed) < recent
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Whether every variant asked for is built, waiting for them with `wait`;
+    /// the first failure's reason if one could not be.
+    pub fn settled(&self, wait: bool) -> Result<bool, String> {
+        let mut settled = true;
+        for compiling in self.compiles() {
+            if wait {
+                let _ = compiling.wait();
+            }
+            if let Some(reason) = compiling.failed() {
+                return Err(format!("{}: {reason}", compiling.label()));
+            }
+            settled &= !compiling.is_pending();
+        }
+        Ok(settled)
     }
 
     /// Forgets every variant (the pass's state they were built for changed).
@@ -417,7 +455,10 @@ impl<'a> SideBySide<'a> {
             match job {
                 Some(job) => {
                     if let Err(reason) = job() {
-                        failures.lock().unwrap_or_else(|e| e.into_inner()).push(reason);
+                        failures
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(reason);
                     }
                 }
                 None => break,
@@ -498,6 +539,46 @@ mod variants_tests {
         let kept = edit(&device, drawn, 20, 300);
         assert!((drawn..drawn + 20).contains(&kept), "{kept}");
     }
+
+    #[test]
+    fn a_successor_builds_what_is_drawn_and_waits_for_it() {
+        let Some(device) = device() else { return };
+        let ask = |variants: &mut Variants<u32, u32>, key: u32| {
+            variants.get(
+                &device,
+                &key,
+                || format!("variant {key}"),
+                move |_| match key {
+                    9 => panic!("variant 9 does not build"),
+                    _ => key,
+                },
+            );
+        };
+        let mut drawing = Variants::<u32, u32>::new();
+        for key in [1, 2, 3, 9] {
+            ask(&mut drawing, key);
+            let _ = drawing.wait(&key);
+        }
+        // Edited away long ago: 3. Never built: 9.
+        for _ in 0..RECENT_ASKS {
+            for key in [1, 2, 9] {
+                drawing.ready(&key);
+            }
+        }
+        let mut in_use = drawing.in_use();
+        in_use.sort();
+        assert_eq!(in_use, [1, 2]);
+
+        let mut next = Variants::<u32, u32>::new();
+        assert_eq!(next.settled(false), Ok(true), "nothing asked for");
+        for key in in_use {
+            ask(&mut next, key);
+        }
+        assert_eq!(next.settled(true), Ok(true));
+        assert!(next.ready(&1).is_some() && next.ready(&2).is_some());
+        let refused = drawing.settled(true).unwrap_err();
+        assert!(refused.contains("variant 9 does not build"), "{refused}");
+    }
 }
 
 #[cfg(test)]
@@ -545,7 +626,10 @@ mod side_by_side_tests {
         );
         if helio_tasks::parallelism() >= 2 {
             assert!(most.load(Ordering::SeqCst) >= 2, "side by side");
-            assert!(took.as_millis() < 24 * 20, "{took:?} for 24 builds of 20 ms");
+            assert!(
+                took.as_millis() < 24 * 20,
+                "{took:?} for 24 builds of 20 ms"
+            );
         }
     }
 

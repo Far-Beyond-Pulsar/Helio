@@ -22,7 +22,7 @@ The design and its history are in [`docs/architecture/`](docs/architecture/).
 - The frame: views, draw phases, the G-buffer layout, the scene colour chain and the lighting-input contracts (`helio-frame-api`), and the spine passes no kind owns (`helio-spine`).
 - The render graph: passes, resources, scheduling, render-pass fusion and scene membership (`helio-core`), graphs as data (`helio-graph-asset`) and the presets built from them (`helio-presets`).
 - GPU uploads: a frame's buffer writes staged through one ring and copied in one flush (`helio_core::upload::FrameUploads`), pipeline compiles off the frame (`helio_core::compile::Compiling`) and the threads Helio-layer code starts (`helio-tasks`, run by the host's task system).
-- Shaders: `include_wgsl!`, the shared prelude and the WGSL snippet system (`helio_core::shader`).
+- Shaders: `include_wgsl!`, the shared prelude and the WGSL snippet system (`helio_core::shader`), and editing them while the app runs ([`docs/shader-hot-reload.md`](docs/shader-hot-reload.md)).
 - Profiling: CPU scopes through the `profiling` crate of the public [Pulsar-Profiling](https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling) repository, and GPU timestamps per pass (`RenderTimingSnapshot`).
 - Settings: every setting a host can change, described once (`helio-settings`).
 
