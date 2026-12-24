@@ -104,7 +104,14 @@ mod tests {
     /// display the settings say it does.
     #[test]
     fn a_preset_renders_at_the_scale_its_setting_says() {
-        for choice in ["auto", "off", "performance", "balanced", "quality", "native"] {
+        for choice in [
+            "auto",
+            "off",
+            "performance",
+            "balanced",
+            "quality",
+            "native",
+        ] {
             let settings = helio_settings::RENDERER.resolve(|key| {
                 (key == "tsr_quality").then(|| helio_settings::Value::Text(choice.into()))
             });
@@ -112,7 +119,11 @@ mod tests {
                 settings.number("render_scale") as f32,
                 TsrQuality::render_scale,
             );
-            assert_eq!(scale, helio_settings::upscale::render_scale(&settings), "{choice}");
+            assert_eq!(
+                scale,
+                helio_settings::upscale::render_scale(&settings),
+                "{choice}"
+            );
         }
     }
 }
