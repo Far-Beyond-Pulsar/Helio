@@ -4,9 +4,8 @@
 //! `create_*_pipeline` ran the backend's shader compiler before the next line:
 //! on Direct3D 12 that is DXC and the driver, hundreds of milliseconds for a
 //! long kernel, and a render pipeline of fifty nodes held its build for the
-//! sum of them. Backends have no pipeline cache to make the second build cheap
-//! there (wgpu's `PIPELINE_CACHE` is Vulkan's), so what is left is not
-//! compiling them in a row.
+//! sum of them. The device's pipeline cache makes a later build cheap; the first
+//! one has only not compiling them in a row.
 //!
 //! [`create_compute_pipeline_deferred`] and [`create_render_pipeline_deferred`]
 //! take the same descriptors as the immediate ones and answer a
