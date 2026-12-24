@@ -178,9 +178,10 @@ struct TsrUniform {
     history_frames: f32,
     moving_history_frames: f32,
     filter_sigma: f32,
+    // Share of the sharpening's strength applied: 1 all, 0 none.
+    sharpening: f32,
     _pad0: f32,
     _pad1: f32,
-    _pad2: f32,
 }
 @group(0) @binding(6) var<uniform> tsr: TsrUniform;
 // The frame's reprojection of this view (`helio_frame_api::history`).
@@ -850,7 +851,7 @@ fn fs_sharpen(in: VertexOutput) -> @location(0) vec4<f32> {
     let hit_min = lo / (4.0 * hi + 1.0e-6);
     let hit_max = (1.0 - hi) / (4.0 * lo - 4.0 - 1.0e-6);
     let lobe_rgb = max(-hit_min, hit_max);
-    let lobe = max(-RCAS_LIMIT, min(max3(lobe_rgb), 0.0)) * exp2(-SHARPEN_STOPS);
+    let lobe = max(-RCAS_LIMIT, min(max3(lobe_rgb), 0.0)) * exp2(-SHARPEN_STOPS) * tsr.sharpening;
     let sharpened = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
     // RCAS only keeps the result inside [0, 1], the display range; here 1 is
     // infinitely bright, so also keep it inside the cross's own range: no

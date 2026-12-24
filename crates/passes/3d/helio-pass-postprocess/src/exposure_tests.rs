@@ -1,14 +1,14 @@
-use super::{exposure_groups, PostProcessPass};
+use super::{exposure_groups, GpuPostProcessUniforms, PostProcessPass};
 
 #[test]
 #[ignore = "requires a GPU"]
 fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
     // `cs_exposure`'s bins: half an EV each from -16, 64 of them; the mean
     // log2 of the samples between the 10th and 90th percentiles.
-    fn windowed_mean(logs: &[f64]) -> f32 {
+    fn windowed_mean(logs: &[(f64, f64)]) -> f32 {
         let mut bins = [0.0f64; 64];
-        for l in logs {
-            bins[(((l + 16.0) / 0.5).clamp(0.0, 63.0)) as usize] += 1.0;
+        for (l, weight) in logs {
+            bins[(((l + 16.0) / 0.5).clamp(0.0, 63.0)) as usize] += weight;
         }
         let total: f64 = bins.iter().sum();
         let (low, high) = (total * 0.1, total * 0.9);
@@ -40,6 +40,16 @@ fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Exposure reduction test layout"),
             entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -98,12 +108,61 @@ fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
             })
         };
         let sample = pipeline("cs_exposure");
+        // Draws the ground: depth 0.5 inside the pass's scissor.
+        let ground_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Exposure reduction test ground"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                    return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.5, 1.0);
+                }"
+                .into(),
+            ),
+        });
+        let ground = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Exposure reduction test ground"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &ground_shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: None,
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let reduce = pipeline("cs_exposure_reduce");
 
-        for (width, height) in [(1u32, 1u32), (137, 83), (384, 140)] {
+        // All drawn, then the upper half sky that counts in part, in full and
+        // not at all: brighter than the ground, black space in its left third.
+        for (width, height, sky_weight) in [
+            (1u32, 1u32, None),
+            (137, 83, None),
+            (384, 140, None),
+            (384, 140, Some(0.0f32)),
+            (384, 140, Some(0.5)),
+            (384, 140, Some(1.0)),
+        ] {
+            let horizon = if sky_weight.is_some() { height / 2 } else { 0 };
+            let space = move |x: u32, y: u32| y < horizon && x < width / 3;
             let pixels: Vec<u8> = (0..height)
                 .flat_map(|y| {
                     (0..width).flat_map(move |x| {
+                        if space(x, y) {
+                            return [0, 0, 0, 255];
+                        }
+                        if y < horizon {
+                            return [250, 250, 250, 255];
+                        }
                         [
                             ((x * 13 + y * 5) % 250 + 1) as u8,
                             ((x * 7 + y * 17) % 250 + 1) as u8,
@@ -121,12 +180,17 @@ fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
                         let rgb = [pixels[i] as f64, pixels[i + 1] as f64, pixels[i + 2] as f64];
                         let luminance =
                             (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255.0;
-                        logs.push(luminance.max(0.00001).log2());
+                        let weight = match sky_weight {
+                            Some(_) if space(x, y) => 0.0,
+                            Some(weight) if y < horizon => f64::from(weight),
+                            _ => 1.0,
+                        };
+                        logs.push((luminance.max(0.00001).log2(), weight));
                     }
                 }
                 windowed_mean(&logs)
             };
-            // Geometry everywhere (reversed Z: sky is depth 0).
+            // Geometry under the horizon (reversed Z: sky is depth 0).
             let depth = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Exposure reduction test depth"),
                 size: wgpu::Extent3d {
@@ -186,10 +250,26 @@ fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
+            let settings = GpuPostProcessUniforms {
+                exposure_sky_weight: sky_weight.unwrap_or(0.0),
+                ..Default::default()
+            };
+            let uniforms = wgpu::util::DeviceExt::create_buffer_init(
+                &device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("Exposure reduction test settings"),
+                    contents: bytemuck::bytes_of(&settings),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                },
+            );
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Exposure reduction test bindings"),
                 layout: &layout,
                 entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniforms.as_entire_binding(),
+                    },
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::TextureView(
@@ -211,13 +291,13 @@ fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
                 ],
             });
             let mut encoder = device.create_command_encoder(&Default::default());
-            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut drawn = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.5),
+                        load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -226,6 +306,10 @@ fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            drawn.set_pipeline(&ground);
+            drawn.set_scissor_rect(0, horizon, width, height - horizon);
+            drawn.draw(0..3, 0..1);
+            drop(drawn);
             for (pipeline, x, y) in [(&sample, gx, gy), (&reduce, 1, 1)] {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_pipeline(pipeline);
@@ -244,7 +328,7 @@ fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
             let actual = f32::from_le_bytes(bytes[..4].try_into().unwrap());
             assert!(
                 (actual - expected).abs() < 0.0005,
-                "{width}x{height}: {actual} vs {expected}"
+                "{width}x{height}, sky {sky_weight:?}: {actual} vs {expected}"
             );
             drop(bytes);
             readback.unmap();

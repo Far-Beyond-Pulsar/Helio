@@ -11,9 +11,10 @@
 //! [`create_compute_pipeline_deferred`] and [`create_render_pipeline_deferred`]
 //! take the same descriptors as the immediate ones and answer a
 //! [`Deferred`] at once. Inside [`batched`] (a build's scope) the descriptor is
-//! queued and nothing compiles; the queue compiles side by side on the host's
-//! compute lanes ([`helio_tasks::parallel`]) when the build ends, or at the first
-//! use of a pipeline whose compile was not started yet. Outside a batch the
+//! queued, and the queue compiles side by side on the host's compute pool
+//! ([`helio_tasks::compute`]) from then on, while the build goes on; when the
+//! build ends, or at the first use of a pipeline whose compile was not started
+//! yet, the caller joins it ([`helio_tasks::parallel`]). Outside a batch the
 //! pipeline compiles on the spot, so a caller that is not part of a build
 //! behaves as before. This is the parallel PSO precompile and Unity's
 //! asynchronous shader compilation, with a deterministic end: [`batched`] returns
@@ -29,9 +30,9 @@
 //! result quietly (Pulsar-Native#2351).
 
 use std::cell::RefCell;
-use std::ops::Deref;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 /// Names a pipeline a build used before it was built: that use waited for the
@@ -105,7 +106,11 @@ impl<T: Send + Sync> Queued for Cell<T> {
             let built = if cancelled {
                 Err("the build was abandoned".to_owned())
             } else {
-                job()
+                // A job on the compute pool: a panic is this pipeline's
+                // failure, never the pool's, and nobody waits for a value
+                // that will not come.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    .unwrap_or_else(|_| Err("its compile panicked".to_owned()))
             };
             let _ = self.value.set(built);
             let _guard = self.done.lock().unwrap_or_else(|e| e.into_inner());
@@ -136,7 +141,10 @@ impl<T: Send + Sync> Cell<T> {
             // The first use of a pipeline nobody started compiles everything
             // queued, together; one another thread is compiling is waited for.
             let waited = std::time::Instant::now();
-            let _used = UsedEarly { label: &self.label, since: waited };
+            let _used = UsedEarly {
+                label: &self.label,
+                since: waited,
+            };
             if let Some(batch) = self.batch.upgrade() {
                 batch.flush();
             }
@@ -200,21 +208,15 @@ impl<T: Send + Sync> Deferred<T> {
     }
 }
 
-/// The pipelines queued in one build, compiled by workers while the build
-/// goes on and by every lane when it ends.
+/// The pipelines queued in one build, compiled on the host's compute pool
+/// from the moment each is named.
 struct Batch {
     queue: Mutex<VecDeque<Arc<dyn Queued>>>,
-    more: Condvar,
-    closed: AtomicBool,
-    started_workers: AtomicBool,
+    /// Jobs of [`helio_tasks::compute`] taking from the queue.
+    active: AtomicUsize,
     everything: Mutex<Vec<Arc<dyn Queued>>>,
     cancel: Option<Arc<AtomicBool>>,
 }
-
-/// Workers that compile while a build still names pipelines: a few, since the
-/// build itself and the voxel and other compile jobs share the host's long
-/// tasks; the rest of the lanes join when the build ends ([`Batch::flush`]).
-const EARLY_WORKERS: usize = 3;
 
 impl Batch {
     fn next(&self) -> Option<Arc<dyn Queued>> {
@@ -224,44 +226,42 @@ impl Batch {
             .pop_front()
     }
 
-    /// Starts the early workers, once, on the host's tasks.
-    fn start_workers(self: &Arc<Self>) {
-        if self.started_workers.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        for _ in 0..EARLY_WORKERS {
-            let batch = Arc::clone(self);
-            helio_tasks::submit(
-                helio_tasks::JobSpec::new("Compile queued pipelines").owner("helio"),
-                move |_| batch.worker(),
-            );
-        }
+    fn is_queue_empty(&self) -> bool {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
-    /// An early worker: compiles what the build queues until it ends.
-    fn worker(&self) {
-        loop {
-            let item = {
-                let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if let Some(item) = queue.pop_front() {
-                        break Some(item);
-                    }
-                    if self.closed.load(Ordering::Acquire) {
-                        break None;
-                    }
-                    queue = self
-                        .more
-                        .wait_timeout(queue, std::time::Duration::from_millis(20))
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
-                }
-            };
-            match item {
-                Some(item) => item.run(),
-                None => return,
-            }
+    /// Takes one of the places for a compile job, if one is free.
+    fn take_place(&self) -> bool {
+        let places = places_while_building();
+        self.active
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < places).then_some(n + 1)
+            })
+            .is_ok()
+    }
+
+    /// Starts one more compile job when there is a place for it. A job ends
+    /// when the queue is empty, so none ever waits on a compute thread for
+    /// the build to name more.
+    fn start_job(self: &Arc<Self>) {
+        if !self.take_place() {
+            return;
         }
+        let batch = Arc::clone(self);
+        helio_tasks::compute(move || loop {
+            while let Some(item) = batch.next() {
+                item.run();
+            }
+            batch.active.fetch_sub(1, Ordering::SeqCst);
+            // One queued after the last look, by a caller that found every
+            // place taken, is still this job's.
+            if batch.is_queue_empty() || !batch.take_place() {
+                return;
+            }
+        });
     }
 
     /// Compiles what is queued side by side, the caller one of the lanes.
@@ -284,10 +284,16 @@ impl Batch {
     }
 }
 
-/// The compile lanes a batch uses: most of the host's compute threads, two
-/// kept for the frame and the rest of the editor.
+/// The compile lanes a batch uses when its build ends: most of the host's
+/// compute threads, two kept for the frame and the rest of the editor.
 fn lanes() -> usize {
     helio_tasks::parallelism().saturating_sub(2).clamp(2, 24)
+}
+
+/// The compile jobs while the build still runs: half the compute threads,
+/// which leaves the other half to the build itself and to the level's load.
+fn places_while_building() -> usize {
+    (helio_tasks::parallelism() / 2).clamp(2, 16)
 }
 
 thread_local! {
@@ -319,25 +325,25 @@ pub fn batched<R>(build: impl FnOnce() -> R) -> R {
     let cancel = CANCEL.with(|cell| cell.borrow().clone());
     let batch = Arc::new(Batch {
         queue: Mutex::new(VecDeque::new()),
-        more: Condvar::new(),
-        closed: AtomicBool::new(false),
-        started_workers: AtomicBool::new(false),
+        active: AtomicUsize::new(0),
         everything: Mutex::new(Vec::new()),
         cancel,
     });
     let previous = CURRENT.with(|current| current.borrow_mut().replace(Arc::clone(&batch)));
     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build));
     CURRENT.with(|current| *current.borrow_mut() = previous);
-    // Whatever the build did, nothing may compile after it returns: the
-    // workers stop taking new work once the queue is empty, every lane takes
-    // what is left, and the pipelines a worker still holds are waited for.
+    // Whatever the build did, nothing may compile after it returns: every lane
+    // takes what is left, and the pipelines a job still holds are waited for.
     let started = std::time::Instant::now();
-    let total = batch.everything.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let total = batch
+        .everything
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
     let left = batch.queue.lock().unwrap_or_else(|e| e.into_inner()).len();
-    batch.closed.store(true, Ordering::Release);
-    batch.more.notify_all();
     batch.flush();
-    let everything = std::mem::take(&mut *batch.everything.lock().unwrap_or_else(|e| e.into_inner()));
+    let everything =
+        std::mem::take(&mut *batch.everything.lock().unwrap_or_else(|e| e.into_inner()));
     for item in &everything {
         while !item.finished() {
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -399,13 +405,12 @@ fn defer<T: Send + Sync + 'static>(label: String, job: Job<T>) -> Deferred<T> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back(cell.clone());
-    batch.more.notify_one();
-    batch.start_workers();
     batch
         .everything
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(cell.clone());
+    batch.start_job();
     Deferred { cell }
 }
 
@@ -456,7 +461,9 @@ fn queue_compute(
         Box::new(move || {
             let started = std::time::Instant::now();
             let pipeline = checked(&device, || {
-                owned.with_descriptor(|descriptor| super::compile_compute_pipeline(&device, descriptor))
+                owned.with_descriptor(|descriptor| {
+                    super::compile_compute_pipeline(&device, descriptor)
+                })
             });
             note(owned.label.as_deref(), started.elapsed());
             pipeline
@@ -492,7 +499,9 @@ fn queue_render(
         Box::new(move || {
             let started = std::time::Instant::now();
             let pipeline = checked(&device, || {
-                owned.with_descriptor(|descriptor| super::compile_render_pipeline(&device, descriptor))
+                owned.with_descriptor(|descriptor| {
+                    super::compile_render_pipeline(&device, descriptor)
+                })
             });
             note(owned.label.as_deref(), started.elapsed());
             pipeline
@@ -537,7 +546,10 @@ impl OwnedCompute {
         }
     }
 
-    fn with_descriptor<R>(&self, create: impl FnOnce(wgpu::ComputePipelineDescriptor<'_>) -> R) -> R {
+    fn with_descriptor<R>(
+        &self,
+        create: impl FnOnce(wgpu::ComputePipelineDescriptor<'_>) -> R,
+    ) -> R {
         let constants: Vec<(&str, f64)> = self
             .constants
             .iter()
@@ -623,7 +635,9 @@ impl OwnedRender {
                 module: fragment.module.clone(),
                 entry: fragment.entry_point.map(str::to_owned),
                 constants: owned_constants(fragment.compilation_options.constants),
-                zero_init: fragment.compilation_options.zero_initialize_workgroup_memory,
+                zero_init: fragment
+                    .compilation_options
+                    .zero_initialize_workgroup_memory,
                 targets: fragment.targets.to_vec(),
             }),
             multiview_mask: descriptor.multiview_mask,
@@ -631,7 +645,10 @@ impl OwnedRender {
         }
     }
 
-    fn with_descriptor<R>(&self, create: impl FnOnce(wgpu::RenderPipelineDescriptor<'_>) -> R) -> R {
+    fn with_descriptor<R>(
+        &self,
+        create: impl FnOnce(wgpu::RenderPipelineDescriptor<'_>) -> R,
+    ) -> R {
         let buffers: Vec<Option<wgpu::VertexBufferLayout<'_>>> = self
             .buffers
             .iter()
@@ -733,8 +750,43 @@ mod tests {
         assert!(pipeline(&device, &module).is_ready());
     }
 
-    /// In a batch nothing compiles until the build ends (or a pipeline is
-    /// used): every queued pipeline is built when `batched` returns.
+    /// Queued compiles run while the build goes on, as many as there are
+    /// places: not one queue behind a few workers, where three long kernels
+    /// held every other one until the build ended.
+    #[test]
+    fn queued_compiles_run_side_by_side_while_the_build_goes_on() {
+        let jobs = places_while_building();
+        let started = Arc::new(AtomicUsize::new(0));
+        let met = batched(|| {
+            let made: Vec<Deferred<bool>> = (0..jobs)
+                .map(|_| {
+                    let started = Arc::clone(&started);
+                    defer(
+                        "meets the others".to_owned(),
+                        Box::new(move || {
+                            started.fetch_add(1, Ordering::SeqCst);
+                            let asked = std::time::Instant::now();
+                            while started.load(Ordering::SeqCst) < jobs {
+                                if asked.elapsed().as_secs() >= 30 {
+                                    return Ok(false);
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            Ok(true)
+                        }),
+                    )
+                })
+                .collect();
+            // The build asks for none of them until all have met.
+            while !made.iter().all(Deferred::is_ready) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            made.iter().all(|met| **met)
+        });
+        assert!(met, "{jobs} compiles at once");
+    }
+
+    /// Every queued pipeline is built when `batched` returns.
     #[test]
     fn a_batch_queues_and_builds_every_pipeline_by_its_end() {
         let Some(device) = device() else { return };
@@ -752,7 +804,10 @@ mod tests {
             (made, outcome)
         };
         assert_eq!(outcome, 12);
-        assert!(queued.iter().all(Deferred::is_ready), "all built at the end");
+        assert!(
+            queued.iter().all(Deferred::is_ready),
+            "all built at the end"
+        );
     }
 
     /// Using a queued pipeline before the build ends compiles it (and what
