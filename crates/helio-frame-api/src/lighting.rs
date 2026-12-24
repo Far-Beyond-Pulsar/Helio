@@ -624,6 +624,20 @@ pub mod sky {
     pub const SKY_RADIANCE_SNIPPET: helio_core::shader::ShaderSnippet =
         helio_core::wgsl_snippet!(SKY_RADIANCE_MARKER, "shaders/sky_radiance.wgsl");
 
+    /// Marker opting a shader into [`SURFACE_ENVIRONMENT_SNIPPET`].
+    pub const SURFACE_ENVIRONMENT_MARKER: &str = "//!use surface_environment";
+
+    /// What a surface's specular lobe finds where no traced or captured
+    /// reflection answers (`surface_environment`): the sky through the lobe,
+    /// as far as the bounced light says it reaches the surface. With
+    /// [`SKY_SNIPPET`], [`SKY_TABLE_SNIPPET`], [`SKY_RADIANCE_SNIPPET`],
+    /// [`SURFACE_AMBIENT_SNIPPET`] and their bindings.
+    pub const SURFACE_ENVIRONMENT_SNIPPET: helio_core::shader::ShaderSnippet =
+        helio_core::wgsl_snippet!(
+            SURFACE_ENVIRONMENT_MARKER,
+            "shaders/surface_environment.wgsl"
+        );
+
     /// The sampler `sky_radiance_eval` reads the table with: linear, clamped
     /// (an entry's map ends at the sun's azimuth and its opposite, the
     /// zenith and the nadir).
