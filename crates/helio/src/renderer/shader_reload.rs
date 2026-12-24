@@ -1,7 +1,7 @@
 //! Shader hot reload: the renderer side (feature `shader-hot-reload`).
 //!
-//! `helio_core::shader::hot` watches the `.wgsl` files that passes registered
-//! through `include_wgsl!`, validates edits on the CPU and records accepted
+//! `helio_core::shader::hot` watches the `.wgsl` files the built shaders have in
+//! them, validates edits on the CPU and records accepted
 //! ones. A pass bakes its shader into pipelines in `new()`, so a new shader
 //! text only matters once the pass is built again. This module has a
 //! replacement graph built from the stored [`GraphRebuilder`](super::GraphRebuilder),
@@ -62,7 +62,6 @@ pub enum ReloadMode {
 #[derive(Clone, Debug, Default)]
 pub struct ShaderReloadStatus {
     /// Generation of the shader sources the running graph was built from.
-    /// `0` until the first successful reload.
     pub generation: u64,
     /// Why the most recent edit or rebuild was rejected, if it was: a
     /// rebuild failure, otherwise the watcher's naga diagnostics (with lines
@@ -74,28 +73,61 @@ pub struct ShaderReloadStatus {
     pub last_reload: Option<Instant>,
     /// How the last applied reload was done; `None` before the first.
     pub last_mode: Option<ReloadMode>,
+    /// Edited files of the last applied reload that no shader was built from:
+    /// what draws them is not built with the pipeline, so they show after a
+    /// restart, or when it is next built.
+    pub not_reached: Vec<std::path::PathBuf>,
 }
 
 /// Renderer-owned hot-reload bookkeeping.
-#[derive(Default)]
 pub(crate) struct ShaderReloadState {
     watcher_started: bool,
     warned_no_rebuilder: bool,
+    /// The edits looked at so far, taken or refused.
+    seen: u64,
+    /// The edits the graph draws with.
     generation: u64,
     rebuild_error: Option<String>,
     last_reload: Option<Instant>,
     last_mode: Option<ReloadMode>,
+    not_reached: Vec<std::path::PathBuf>,
     /// The edits the build in flight is for, and their generation.
     building: Option<(hot::ReloadBatch, u64)>,
 }
 
+impl Default for ShaderReloadState {
+    /// For a renderer about to build its first graph, which reads every edit
+    /// accepted so far.
+    fn default() -> Self {
+        let generation = hot::generation();
+        Self {
+            watcher_started: false,
+            warned_no_rebuilder: false,
+            seen: generation,
+            generation,
+            rebuild_error: None,
+            last_reload: None,
+            last_mode: None,
+            not_reached: Vec::new(),
+            building: None,
+        }
+    }
+}
+
 impl ShaderReloadState {
+    /// Whether an edit waits for a frame to take it: a host that only draws
+    /// when something changed asks.
+    pub(crate) fn has_edits(&self) -> bool {
+        self.watcher_started && hot::enabled() && hot::generation() > self.seen
+    }
+
     /// The running graph has the edits of `generation`.
     fn applied(&mut self, generation: u64, mode: ReloadMode) {
         self.generation = generation;
         self.rebuild_error = None;
         self.last_reload = Some(Instant::now());
         self.last_mode = Some(mode);
+        self.not_reached.clear();
     }
 }
 
@@ -124,7 +156,8 @@ impl Renderer {
             .as_ref()
             .map(|build| build.kind() == BuildKind::ShaderReload);
         if reloading != Some(true) {
-            if let Some((_, generation)) = self.shader_reload.building.take() {
+            if let Some((batch, generation)) = self.shader_reload.building.take() {
+                hot::commit_reload(&batch);
                 // A pipeline change took the build's place: it reads the
                 // latest sources, these edits among them.
                 self.shader_reload.applied(
@@ -135,14 +168,15 @@ impl Renderer {
                 );
             }
         }
-        if reloading == Some(false) || !hot::take_dirty() {
+        if reloading == Some(false) || hot::generation() <= self.shader_reload.seen {
             return;
         }
         helio_core::cpu_scope!("Helio: shader hot reload");
         let generation = hot::generation();
-        // Everything accepted so far is this reload's; later edits start the
-        // next batch. Dropping the batch commits it.
-        let mut batch = hot::begin_reload();
+        self.shader_reload.seen = generation;
+        // Everything accepted since what is drawn; a build in flight with
+        // some of it started from older text, and is abandoned below.
+        let batch = hot::begin_reload(self.shader_reload.generation);
 
         // A status screen is a graph of its own, built from its own shader:
         // build it again so it draws with the edit, whatever becomes of the
@@ -153,6 +187,7 @@ impl Renderer {
         if self.pending_rebuild {
             // The pending rebuild builds the graph from the latest sources
             // anyway (the override table is global); don't build twice.
+            hot::commit_reload(&batch);
             self.shader_reload.applied(
                 generation,
                 ReloadMode::Full {
@@ -164,6 +199,7 @@ impl Renderer {
         if self.graph_rebuilder.is_none() {
             if showing_status {
                 // No pipeline to rebuild: the screen is all there is.
+                hot::commit_reload(&batch);
                 self.shader_reload.applied(
                     generation,
                     ReloadMode::Full {
@@ -183,16 +219,13 @@ impl Renderer {
             return;
         }
         if batch.paths.is_empty() {
-            // The edit that set the dirty flag was already folded into an
-            // earlier batch; the graph was built from it.
+            // Another renderer refused the edits, and they were taken back.
             self.shader_reload.generation = generation;
             return;
         }
 
-        if let Some((earlier, _)) = self.shader_reload.building.take() {
-            // The build in flight started from older text: abandon it.
+        if self.shader_reload.building.is_some() {
             self.pipeline_build = None;
-            batch = earlier.and_then(batch);
         }
         self.shader_reload.building = Some((batch, generation));
         self.begin_build_again(BuildKind::ShaderReload);
@@ -247,7 +280,16 @@ impl Renderer {
                  ({reason}) in {elapsed_ms:.1}ms"
             ),
         }
+        hot::commit_reload(&batch);
         self.shader_reload.applied(generation, mode);
+        self.shader_reload.not_reached = hot::not_reached(&batch);
+        for path in &self.shader_reload.not_reached {
+            log::warn!(
+                "[helio-shader] {} was accepted, but nothing the pipeline builds uses it: the \
+                 edit shows once what draws it is built again",
+                path.display()
+            );
+        }
     }
 
     /// Puts `replacement` into service for the shader edits in `changed`:
@@ -353,6 +395,7 @@ impl Renderer {
             last_error,
             last_reload: self.shader_reload.last_reload,
             last_mode: self.shader_reload.last_mode.clone(),
+            not_reached: self.shader_reload.not_reached.clone(),
         }
     }
 }

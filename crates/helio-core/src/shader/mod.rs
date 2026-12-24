@@ -207,6 +207,7 @@ pub const PRELUDE: &str = include_str!("prelude.wgsl");
 pub(crate) const PRELUDE_FILE: ShaderFile = ShaderFile {
     embedded: PRELUDE,
     manifest_dir: env!("CARGO_MANIFEST_DIR"),
+    module: module_path!(),
     file: file!(),
     rel: "prelude.wgsl",
 };
@@ -249,6 +250,7 @@ macro_rules! include_wgsl {
         $crate::shader::ShaderFile {
             embedded: include_str!($rel),
             manifest_dir: env!("CARGO_MANIFEST_DIR"),
+            module: module_path!(),
             file: file!(),
             rel: $rel,
         }
@@ -278,7 +280,7 @@ macro_rules! wgsl_snippet {
 
 /// Shader text handed to [`module`]/[`module_with`].
 ///
-/// Built from a plain `&str` (never hot reloaded) or, with the
+/// Built from a plain `&str` (searched for the files in it) or, with the
 /// `shader-hot-reload` feature, from an [`include_wgsl!`](crate::include_wgsl) value that carries
 /// the file's identity.
 #[derive(Clone, Copy)]
@@ -562,11 +564,12 @@ fn mark_done(text: &str, marker: &str) -> String {
 /// not validated on the CPU (it is not valid WGSL until rewritten); the
 /// host's GPU error scope judges the rebuilt result. With the feature off this
 /// is just the embedded text.
+#[track_caller]
 pub fn source_text<'a>(label: &str, source: impl Into<ShaderSource<'a>>) -> Cow<'a, str> {
     let source = source.into();
     #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
     {
-        hot::current_source(&source, label, &[], false)
+        hot::current_source(&source, label, &[], false, std::panic::Location::caller())
     }
     #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
     {
@@ -578,8 +581,9 @@ pub fn source_text<'a>(label: &str, source: impl Into<ShaderSource<'a>>) -> Cow<
 /// Creates a shader module, expanding only the generic prelude if the source
 /// opts in. Equivalent to `module_with(device, label, source, &[])`.
 ///
-/// `source` is a `&str` or an [`include_wgsl!`](crate::include_wgsl) value; only the latter is
-/// hot reloadable.
+/// `source` is a `&str` or an [`include_wgsl!`](crate::include_wgsl) value; both are hot
+/// reloadable (see [`module_with`]).
+#[track_caller]
 pub fn module<'a>(
     device: &wgpu::Device,
     label: &str,
@@ -593,7 +597,10 @@ pub fn module<'a>(
 ///
 /// With the `shader-hot-reload` feature, an [`include_wgsl!`](crate::include_wgsl) source is
 /// registered with the watcher and compiled from the latest on-disk text once
-/// one has been accepted, instead of the text embedded in the binary.
+/// one has been accepted, instead of the text embedded in the binary. In a
+/// `&str` put together in Rust, every `.wgsl` file that is in it whole reads
+/// its latest text the same way.
+#[track_caller]
 pub fn module_with<'a>(
     device: &wgpu::Device,
     label: &str,
@@ -602,7 +609,13 @@ pub fn module_with<'a>(
 ) -> wgpu::ShaderModule {
     let source = source.into();
     #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
-    let text = hot::current_source(&source, label, snippets, true);
+    let text = hot::current_source(
+        &source,
+        label,
+        snippets,
+        true,
+        std::panic::Location::caller(),
+    );
     #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
     let text = Cow::Borrowed(source.text);
     // The one sanctioned call: every other site goes through here so the

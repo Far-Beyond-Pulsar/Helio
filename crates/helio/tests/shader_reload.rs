@@ -102,8 +102,6 @@ impl Overlay {
 impl Drop for Overlay {
     fn drop(&mut self) {
         hot::set_override(&self.path, self.text.clone());
-        drop(hot::begin_reload());
-        hot::take_dirty();
     }
 }
 
@@ -222,5 +220,27 @@ fn a_host_whose_builds_block_draws_the_edit_in_the_same_frame() {
     draw(&gpu, &mut renderer);
     assert!(!renderer.pipeline_change_pending());
     let corner = settled(&gpu, &mut renderer);
+    assert!(near(corner, RED), "{corner:?}");
+}
+
+#[test]
+fn every_renderer_of_the_process_draws_the_edit() {
+    let _serial = gpu_serial();
+    let gpu = gpu_or_skip!("reload in two renderers");
+    let overlay = Overlay::open();
+    let (mut first, _gate) = renderer(&gpu, false);
+    let (mut second, _gate) = renderer(&gpu, false);
+    settled(&gpu, &mut first);
+    settled(&gpu, &mut second);
+    overlay.fill("vec4f(1.0, 0.0, 0.0, 1.0)");
+    draw(&gpu, &mut first);
+    let corner = settled(&gpu, &mut first);
+    assert!(near(corner, RED), "{corner:?}");
+    assert!(
+        second.needs_frame(),
+        "one that draws on demand is told there is something to draw"
+    );
+    draw(&gpu, &mut second);
+    let corner = settled(&gpu, &mut second);
     assert!(near(corner, RED), "{corner:?}");
 }
