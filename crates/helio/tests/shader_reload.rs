@@ -122,6 +122,7 @@ fn draw(gpu: &Gpu, renderer: &mut Renderer) {
         format: common::FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let camera = Camera::perspective_look_at(Vec3::Z, Vec3::ZERO, Vec3::Y, 1.0, 1.0, 0.1, 10.0);
     renderer
