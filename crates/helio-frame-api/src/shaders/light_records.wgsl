@@ -18,8 +18,9 @@
 // half-angle (low half) and of its emission spread past it (high half), two
 // f16 rounded down (`light_record_cones`). `light`: the sampler's number in
 // bits 28..32 and its stable id below (`light_id`). `info`: flags bits 0..8
-// (`LIGHT_RECORD_*`), the coordinate space slot it was authored in bits
-// 8..16. A record of power 0 is no light. 48 bytes.
+// (`LIGHT_RECORD_*`; 32 is the tree's own, on its copies), the coordinate
+// space slot it was authored in bits 8..16. A record of power 0 is no light
+// and its other words say nothing. 48 bytes.
 struct LightRecord {
     lo: vec3<f32>,
     power: f32,
@@ -74,8 +75,8 @@ struct LightTreeNode {
 // number s's first slot is `bases[s / 4][s % 4]`). `builds`, `refits`,
 // `shifts`: how many times the tree was built, refitted and shifted;
 // `depth`: the deepest internal node of the last build; `set_changes`: how
-// many times a sampler reported a change of its set of lights (the tree is
-// rebuilt after one); `updates`: frames the tree did any work. 112 bytes.
+// many times a light was taken where its slot held no place for it (the tree
+// is rebuilt after one); `updates`: frames the tree did any work. 112 bytes.
 struct LightTreeInfo {
     finite: u32,
     infinite: u32,
