@@ -25,15 +25,15 @@ jobs:
     # Tests, benches and examples may.
     - name: No direct file access
       run: cargo clippy --workspace --lib --bins -- -A clippy::all -D clippy::disallowed_methods
-    # The integration tests run without a graphics driver, and those that draw
-    # return early: they also need scenedb_impl and profiling_impl, which only
-    # Pulsar-Native builds (AGENTS.md).
-    - name: Run the integration tests and doctests
-      run: |
-        cargo test --verbose --test '*' --examples
-        cargo test --verbose --doc
-    # The unit tests that draw need no more than an adapter.
+    # `helio`'s integration tests run without a graphics driver, and those that
+    # draw return early: they also need scenedb_impl and profiling_impl, which
+    # only Pulsar-Native builds (AGENTS.md).
+    - name: Run helio's integration tests
+      run: cargo test --verbose --no-fail-fast -p helio --test '*'
+    # The other tests that draw need no more than an adapter.
     - name: Install a software graphics driver
       run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
-    - name: Run the unit tests
-      run: cargo test --verbose --lib --bins
+    - name: Run the other tests
+      run: |
+        cargo test --verbose --no-fail-fast -p helio --lib --bins --examples
+        cargo test --verbose --no-fail-fast --workspace --exclude helio
