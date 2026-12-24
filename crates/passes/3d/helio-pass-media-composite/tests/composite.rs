@@ -348,10 +348,16 @@ impl RenderPass for Sources {
     }
     fn publish<'a>(&self, frame: &mut ResourceRegistry<'a>) {
         // SAFETY: the pass owns them and outlives the frame's registry.
-        for (name, view) in &self.views {
+        for (i, (name, view)) in self.views.iter().enumerate() {
             let view =
                 unsafe { std::mem::transmute::<&wgpu::TextureView, &'a wgpu::TextureView>(view) };
-            frame.write_texture_view(ResourceKey::new(name), view, "Sources");
+            // A pass may publish a picture as a value or as a graph binding
+            // (clouds are one): either is found.
+            if i % 2 == 0 {
+                frame.write_texture_view(ResourceKey::new(name), view, "Sources");
+            } else {
+                frame.write_texture_binding(*name, view, "Sources");
+            }
         }
         if self.fog {
             let parameters =
