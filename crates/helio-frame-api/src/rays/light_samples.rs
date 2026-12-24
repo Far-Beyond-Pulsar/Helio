@@ -81,8 +81,8 @@
 //! Cost scales with the points asked for times the tree's depth (one choice
 //! a point), plus one evaluation a point by the sampler of the chosen
 //! record; records cost only where they change, and the tree is rebuilt only
-//! when the set of lights changes (refitted where lights moved, shifted on a
-//! frame-origin move).
+//! when a light appears where the tree has no place for it (refitted where
+//! lights moved, went out or came back, shifted on a frame-origin move).
 
 use std::sync::{Arc, Mutex};
 
@@ -183,8 +183,7 @@ pub const RECORD_INSTANCE: u32 = 8;
 pub const RECORD_DIRECT_INFINITE: u32 = 16;
 
 /// Words before a sampler's changed records in its changes buffer
-/// ([`LightRecords::changes`]): how many changed, and whether the set
-/// changed.
+/// ([`LightRecords::changes`]): how many changed, then zeros.
 pub const CHANGES_HEADER_WORDS: u32 = 4;
 
 /// `LightQuery` (see the WGSL), 32 bytes.
@@ -646,9 +645,7 @@ pub struct LightRecords {
     /// [`LightRecord`] rows, `capacity` of them, at its stable ids.
     pub records: &'static str,
     /// `u32` words: [`CHANGES_HEADER_WORDS`] (how many records changed this
-    /// frame, nonzero when the set changed: a record became a light or
-    /// stopped being one, or its flags changed, then two zeros), then the
-    /// changed records' stable ids.
+    /// frame, then zeros), then the changed records' stable ids.
     pub changes: &'static str,
     pub frame: Arc<Mutex<RecordsFrame>>,
     /// The bottom-level trees it asks the frame's tree to build this frame

@@ -8,7 +8,8 @@
 //!
 //! What draws at its own depth afterwards sees the media through the grid.
 //! While a layer is there this pass writes the grid again with the layers in
-//! it ([`MEDIA_GRID`]); otherwise it hands the soft media's grid on.
+//! it ([`MEDIA_GRID`]), and the layers in front of each pixel at the picture's
+//! resolution ([`MEDIA_FRONT`]); otherwise it hands the soft media's grid on.
 //!
 //! A member only while the scene holds a medium the scene colour does not
 //! already hold in full.
@@ -20,13 +21,21 @@ use helio_core::{
     Result as HelioResult,
 };
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
-use helio_frame_api::media::{self, FrameMedia, MediaResources, MAX_LAYERS};
+use helio_frame_api::media::{self, FrameMedia, MediaFront, MediaResources, MAX_LAYERS};
 use helio_frame_api::{color, gbuffer, static_names, FrameNode, Slot};
 
 /// The frame's medium with its layers in it, for what draws at its own depth.
 pub const MEDIA_GRID: &str = "media_grid";
 /// Its parameters.
 pub const MEDIA_GRID_PARAMETERS: &str = "media_grid_parameters";
+/// The media in front of each pixel ([`MediaFront`]): their light, and where
+/// the layers stand.
+pub const MEDIA_FRONT: &str = "media_front";
+pub const MEDIA_FRONT_REACH: &str = "media_front_reach";
+const FRONT_FORMATS: [wgpu::TextureFormat; 2] = [
+    wgpu::TextureFormat::Rgba16Float,
+    wgpu::TextureFormat::Rg16Float,
+];
 /// Where the composite sits in the media slot: after everything that publishes a medium.
 pub const MEDIA_COMPOSITE_ORDER: i32 = 100;
 
@@ -89,12 +98,21 @@ struct Grid {
     view: wgpu::TextureView,
 }
 
+/// The textures of [`MediaFront`], 12 bytes a pixel.
+struct Front {
+    size: [u32; 2],
+    light: wgpu::TextureView,
+    reach: wgpu::TextureView,
+}
+
 pub struct MediaCompositePass {
     target: &'static str,
     alias: Option<&'static str>,
     media: FrameMedia,
 
     composite: wgpu::RenderPipeline,
+    /// The same, writing [`Front`] beside it.
+    composite_front: wgpu::RenderPipeline,
     layered: wgpu::ComputePipeline,
     inputs: wgpu::BindGroupLayout,
     outputs: wgpu::BindGroupLayout,
@@ -109,7 +127,9 @@ pub struct MediaCompositePass {
 
     grid: Option<Grid>,
     grid_parameters: wgpu::Buffer,
-    /// Whether this frame's [`MEDIA_GRID`] is this pass's own.
+    front: Option<Front>,
+    /// Whether this frame's [`MEDIA_GRID`] is this pass's own, and
+    /// [`MEDIA_FRONT`] there.
     grid_written: bool,
     /// Per layer, whether the scene can hold it this frame.
     live: [bool; MAX_LAYERS],
@@ -218,38 +238,44 @@ impl MediaCompositePass {
             dst_factor,
             operation: wgpu::BlendOperation::Add,
         };
-        let composite = helio_core::shader::create_render_pipeline(
-            device,
-            wgpu::RenderPipelineDescriptor {
-                label: Some("Media Composite"),
-                layout: Some(&pipeline_layout(&[Some(&inputs)])),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_fullscreen"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
+        let colour = wgpu::ColorTargetState {
+            format,
+            blend: Some(wgpu::BlendState {
+                color: blend(wgpu::BlendFactor::One, wgpu::BlendFactor::SrcAlpha),
+                alpha: blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One),
+            }),
+            // The colour chain's alpha is the scene's coverage.
+            write_mask: wgpu::ColorWrites::COLOR,
+        };
+        let composite = |entry_point, targets: &[Option<wgpu::ColorTargetState>]| {
+            helio_core::shader::create_render_pipeline(
+                device,
+                wgpu::RenderPipelineDescriptor {
+                    label: Some("Media Composite"),
+                    layout: Some(&pipeline_layout(&[Some(&inputs)])),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_fullscreen"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(entry_point),
+                        compilation_options: Default::default(),
+                        targets,
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
                 },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_media"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState {
-                            color: blend(wgpu::BlendFactor::One, wgpu::BlendFactor::SrcAlpha),
-                            alpha: blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One),
-                        }),
-                        // The colour chain's alpha is the scene's coverage.
-                        write_mask: wgpu::ColorWrites::COLOR,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            },
-        );
+            )
+        };
+        let [light, reach] = FRONT_FORMATS.map(|format| Some(format.into()));
+        let composite_front = composite("fs_media_front", &[Some(colour.clone()), light, reach]);
+        let composite = composite("fs_media", &[Some(colour)]);
         let layered = helio_core::shader::create_compute_pipeline(
             device,
             wgpu::ComputePipelineDescriptor {
@@ -294,6 +320,7 @@ impl MediaCompositePass {
             alias,
             media,
             composite,
+            composite_front,
             layered,
             inputs,
             outputs,
@@ -325,6 +352,7 @@ impl MediaCompositePass {
                 PARAMETERS_BYTES,
                 uniform | wgpu::BufferUsages::STORAGE,
             ),
+            front: None,
             grid_written: false,
             live: [false; MAX_LAYERS],
             debug_mode: 0,
@@ -338,6 +366,15 @@ impl MediaCompositePass {
             grid: MEDIA_GRID,
             parameters: MEDIA_GRID_PARAMETERS,
             rows: &[],
+        }
+    }
+
+    /// The layers in front of each pixel, for what draws after this pass.
+    pub fn front(&self) -> MediaFront {
+        MediaFront {
+            light: MEDIA_FRONT,
+            reach: MEDIA_FRONT_REACH,
+            soft: self.media.medium.map(|medium| medium.grid),
         }
     }
 
@@ -373,6 +410,32 @@ impl MediaCompositePass {
             .create_view(&Default::default());
         self.grid = Some(Grid { size, view });
     }
+
+    fn ensure_front(&mut self, device: &wgpu::Device, size: [u32; 2]) {
+        if self.front.as_ref().is_some_and(|front| front.size == size) {
+            return;
+        }
+        let [light, reach] = FRONT_FORMATS.map(|format| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Media Front"),
+                    size: wgpu::Extent3d {
+                        width: size[0],
+                        height: size[1],
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        });
+        self.front = Some(Front { size, light, reach });
+    }
 }
 
 impl RenderPass for MediaCompositePass {
@@ -395,7 +458,13 @@ impl RenderPass for MediaCompositePass {
     }
 
     fn writes(&self) -> &'static [&'static str] {
-        static_names(&[self.target, MEDIA_GRID, MEDIA_GRID_PARAMETERS])
+        static_names(&[
+            self.target,
+            MEDIA_GRID,
+            MEDIA_GRID_PARAMETERS,
+            MEDIA_FRONT,
+            MEDIA_FRONT_REACH,
+        ])
     }
 
     fn debug_views(&self) -> &'static [DebugViewDescriptor] {
@@ -431,6 +500,7 @@ impl RenderPass for MediaCompositePass {
 
     fn on_leave(&mut self, _device: &wgpu::Device) {
         self.grid = None;
+        self.front = None;
         self.grid_written = false;
         self.cache = GpuCache::new();
     }
@@ -535,6 +605,8 @@ impl RenderPass for MediaCompositePass {
                 ],
             };
             self.ensure_grid(ctx.device, size);
+            let size = target.texture().size();
+            self.ensure_front(ctx.device, [size.width, size.height]);
         }
 
         let (medium, parameters) = soft.unwrap_or((&self.no_medium, &self.no_parameters));
@@ -589,23 +661,36 @@ impl RenderPass for MediaCompositePass {
             pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         }
         {
-            let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Media Composite"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+            let attachment = |view, load| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
-                })],
+                })
+            };
+            let mut attachments = vec![attachment(target, wgpu::LoadOp::Load)];
+            let front = self.front.as_ref().filter(|_| layered);
+            if let Some(front) = front {
+                let every_pixel = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+                attachments.push(attachment(&front.light, every_pixel));
+                attachments.push(attachment(&front.reach, every_pixel));
+            }
+            let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Media Composite"),
+                color_attachments: &attachments,
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.composite);
+            pass.set_pipeline(match front {
+                Some(_) => &self.composite_front,
+                None => &self.composite,
+            });
             pass.set_bind_group(0, &inputs, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -615,16 +700,26 @@ impl RenderPass for MediaCompositePass {
     }
 
     fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+        // SAFETY: this pass owns what it publishes and outlives the frame's
+        // registry, as every pass-owned publication.
+        let own = |view: &wgpu::TextureView| unsafe {
+            std::mem::transmute::<&wgpu::TextureView, &'a wgpu::TextureView>(view)
+        };
         let (grid, parameters) = if self.grid_written {
-            let Some(grid) = &self.grid else { return };
-            // SAFETY: this pass owns both and outlives the frame's registry,
-            // as every pass-owned publication.
-            unsafe {
-                (
-                    std::mem::transmute::<&wgpu::TextureView, &'a wgpu::TextureView>(&grid.view),
-                    std::mem::transmute::<&wgpu::Buffer, &'a wgpu::Buffer>(&self.grid_parameters),
-                )
+            let (Some(grid), Some(front)) = (&self.grid, &self.front) else {
+                return;
+            };
+            for (name, view) in [
+                (MEDIA_FRONT, &front.light),
+                (MEDIA_FRONT_REACH, &front.reach),
+            ] {
+                frame.write_texture_view(ResourceKey::new(name), own(view), "MediaComposite");
             }
+            // SAFETY: as `own`.
+            let parameters = unsafe {
+                std::mem::transmute::<&wgpu::Buffer, &'a wgpu::Buffer>(&self.grid_parameters)
+            };
+            (own(&grid.view), parameters)
         } else {
             let Some(soft) = self.media.medium else {
                 return;
@@ -680,6 +775,7 @@ impl Feature for MediaCompositeFeature {
                         media,
                     );
                     media::publish(build.env, pass.resources());
+                    media::publish_front(build.env, pass.front());
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },

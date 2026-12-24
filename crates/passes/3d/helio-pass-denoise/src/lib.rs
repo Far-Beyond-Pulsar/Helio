@@ -23,8 +23,10 @@
 //!    says where the history is read, not how many samples it rests on: a
 //!    pixel under sub-pixel detail the camera's jitter moves, a canopy's
 //!    leaves, keeps part of its taps every frame, and a length scaled by
-//!    that part each frame never grew past one or two). The length
-//!    falls to the frames the producer's confidence leaves worth keeping
+//!    that part each frame never grew past one or two). Where the producer
+//!    says by how much its light changed (`Signal::change`) the history is
+//!    moved by that first, and so has no lag. The length falls to the frames
+//!    the change's share, or the producer's confidence, leaves worth keeping
 //!    (`denoise_history_kept`: the least sum of what changing light lags and
 //!    what a shorter history leaves of the noise), then grows by this
 //!    frame's weight up to [`DenoiseSettings::max_history`]; the running
@@ -39,8 +41,8 @@
 //!    every estimate rests on a settled estimate's worth, 16 frames, where
 //!    the geometry lets it: the history fix). The disc is turned a quarter
 //!    from block to block, so the 3x3 after it joins 48 taps: a sparse 3x3
-//!    of that reach left a pattern of dots around each bright record. Each
-//!    tap weighted by geometry alone (below). Each record also
+//!    of that reach left a pattern of dots around each bright record. A
+//!    visibility's disc is no wider than its penumbra. Each tap weighted by geometry alone (below). Each record also
 //!    carries how many samples' worth it holds: a weighted mean of
 //!    estimates of `n_q` samples holds `(sum w)^2 / sum (w^2 / n_q)`.
 //! 4. **Reconstruction** (a pixel): the filtered records of the pixel's
@@ -144,9 +146,8 @@ pub const MIN_HISTORY: f32 = 4.0;
 pub struct DenoiseSettings {
     /// The most frames of history a pixel keeps. The running mean's noise
     /// falls as the square root of it (32: a factor of 5.7, NRD's 30 alike);
-    /// light that changes without the producer's confidence saying so lags
-    /// by it (32 frames: half a second at 60 Hz). A producer with a
-    /// confidence may take more.
+    /// light that changes without the producer saying so lags by it (32
+    /// frames: half a second at 60 Hz). A producer that says so may take more.
     pub max_history: f32,
     /// Iterations of a visibility's spatial stage (1 or 2). The second, a 3x3,
     /// joins the four turns of the first one's disc: without it the grain a
@@ -332,7 +333,8 @@ impl Params {
             frame: ctx.frame_num as u32,
             flags: u32::from(signal.confidence)
                 | (u32::from(primed) << 1)
-                | (u32::from(lobe_estimate) << 2),
+                | (u32::from(lobe_estimate) << 2)
+                | (u32::from(signal.change) << 3),
             max_history: settings.max_history,
             // A pixel's width a metre of view depth (the projection's
             // vertical scale: 2 / (P[1][1] h)).

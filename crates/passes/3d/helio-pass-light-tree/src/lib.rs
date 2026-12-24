@@ -19,12 +19,14 @@
 //! **How it is kept** ([`LightTreePass`], once a graph, after the samplers'
 //! records passes):
 //!
-//! - **Built** on the GPU when the set of records changes: the CPU knows it
+//! - **Built** on the GPU when a record has no place in it: the CPU knows it
 //!   when a sampler's slot count or buffer changes (at once), and learns that
-//!   a light appeared in a slot, left it or changed between finite and
-//!   infinite from the tree's own counters, read back without waiting (a few
-//!   frames later: until then the change is a refit, so the light is chosen
-//!   at once, from a leaf placed where its slot sorted at the last build).
+//!   a light appeared in a slot that holds no place for it or changed between
+//!   finite and infinite from the tree's own counters, read back without
+//!   waiting (a few frames later: until then the change is a refit, so the
+//!   light is chosen at once, from a leaf placed where its slot sorted at the
+//!   last build). A light that goes out keeps its last place, through builds
+//!   too, so lights that blink cost refits.
 //!   The build is Karras's linear BVH (HPG 2012): 64-bit keys (a 57-bit
 //!   Morton code of the record's centre and 4 bits of its axis) sorted by
 //!   Helio's radix sort, each internal node's range and split found from the
@@ -602,7 +604,7 @@ pub struct LightTreePass {
     builds: u32,
     /// `set_changes` at the last build a read-back asked for.
     set_changes: u32,
-    /// A set change read back: build on the next frame.
+    /// A light with no place read back: build on the next frame.
     wanted: bool,
     /// The deepest level of the last build, once read back.
     depth: Option<u32>,
@@ -918,7 +920,7 @@ impl LightTreePass {
     }
 
     /// The read-back of the tree's counters: the deepest level once a build
-    /// is read, and a build asked for when a sampler reported a set change.
+    /// is read, and a build asked for when a light was taken with no place.
     fn read_back(&mut self) {
         let Some(pending) = self.pending.as_mut() else {
             return;

@@ -35,6 +35,13 @@
 //   bsdf_prepare_on(s, wo, face)
 //                             the same for a surface whose drawn face is
 //                             known: a clear coat lies on that
+//   bsdf_prepare_base(s, wo), bsdf_eval_base(p, wi)
+//                             both below the layers: for a stage of many
+//                             lights that evaluates `bsdf_layers_lobe` apart,
+//                             where a surface has any. Written into every
+//                             evaluation, layers no surface had took the
+//                             direct light's temporal stage from 0.35 to
+//                             0.90 ms (registers held for both at once)
 //   bsdf_eval_specular(p, wi) `bsdf_eval_prepared`'s specular lobe and layers
 //   bsdf_specular_albedo_of(p)
 //                             what those reflect of light from every direction
@@ -444,10 +451,20 @@ fn bsdf_prepare(s: SurfaceData, wo: vec3<f32>) -> BsdfPrepared {
 }
 
 // `bsdf_prepare` for a surface drawn on a face of normal `face`, which its
-// clear coat follows: a lacquer lies smooth over the base's normal map. A face
-// more than 60 degrees from the shading normal is no answer for this surface
-// (a depth edge's), and the shading normal stands in.
+// clear coat follows (`bsdf_coat_normal`).
 fn bsdf_prepare_on(s: SurfaceData, wo: vec3<f32>, face: vec3<f32>) -> BsdfPrepared {
+    var p = bsdf_prepare_base(s, wo);
+    if bsdf_has_layers(s) {
+        p.coat_n = bsdf_coat_normal(s, face);
+        p.keep = bsdf_layers_keep(s, dot(p.coat_n, wo));
+        p.compensation *= p.keep;
+        p.diffuse *= p.keep;
+    }
+    return p;
+}
+
+// `bsdf_prepare` below the surface's layers.
+fn bsdf_prepare_base(s: SurfaceData, wo: vec3<f32>) -> BsdfPrepared {
     let frame = bsdf_frame(s);
     let lo = bsdf_local_view(frame, wo);
     let alpha = bsdf_alphas(s);
@@ -457,15 +474,22 @@ fn bsdf_prepare_on(s: SurfaceData, wo: vec3<f32>, face: vec3<f32>) -> BsdfPrepar
     if (s.flags & SURFACE_FLAG_SUBSURFACE) == 0u {
         diffuse *= bsdf_diffuse_normalisation(alpha, s.specular_f0);
     }
-    let coat_n = select(s.normal, face, dot(face, s.normal) > 0.5);
-    var keep = 1.0;
-    if (s.flags & BSDF_LAYERS) != 0u {
-        keep = bsdf_layers_keep(s, dot(coat_n, wo));
-    }
-    return BsdfPrepared(s, frame, wo, lo, alpha, bsdf_compensation(e, s.specular_f0) * keep, diffuse * keep, coat_n, keep, bsdf_through_colour(s, reflected));
+    return BsdfPrepared(s, frame, wo, lo, alpha, bsdf_compensation(e, s.specular_f0), diffuse, s.normal, 1.0, bsdf_through_colour(s, reflected));
 }
 
 // ── Layers ───────────────────────────────────────────────────────────────────
+
+fn bsdf_has_layers(s: SurfaceData) -> bool {
+    return (s.flags & BSDF_LAYERS) != 0u;
+}
+
+// The normal a clear coat over a face of normal `face` has: a lacquer lies
+// smooth over the base's normal map. A face more than 60 degrees from the
+// shading normal is no answer for this surface (a depth edge's), and the
+// shading normal stands in.
+fn bsdf_coat_normal(s: SurfaceData, face: vec3<f32>) -> vec3<f32> {
+    return select(s.normal, face, dot(face, s.normal) > 0.5);
+}
 
 // What the surface's layers reflect of light from every direction above, seen
 // from `cos_o`: each its lobe's albedo.
@@ -483,18 +507,22 @@ fn bsdf_layers_albedo(s: SurfaceData, cos_o: f32) -> vec3<f32> {
 // the three colours, the most reflected one's, so a coloured sheen does not
 // tint the base with its complement.
 fn bsdf_layers_keep(s: SurfaceData, cos_o: f32) -> f32 {
-    if (s.flags & BSDF_LAYERS) == 0u { return 1.0; }
+    if !bsdf_has_layers(s) { return 1.0; }
     let taken = bsdf_layers_albedo(s, cos_o);
     return max(1.0 - max(taken.x, max(taken.y, taken.z)), 0.0);
 }
 
 // The layers' lobes times the cosine, for the light toward `wi`.
 fn bsdf_layers(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
-    if (p.s.flags & SURFACE_FLAG_CLEARCOAT) != 0u {
-        return bsdf_coat_lobe(p.s, p.coat_n, p.wo, wi);
+    return bsdf_layers_lobe(p.s, p.coat_n, p.wo, wi);
+}
+
+fn bsdf_layers_lobe(s: SurfaceData, coat_n: vec3<f32>, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
+    if (s.flags & SURFACE_FLAG_CLEARCOAT) != 0u {
+        return bsdf_coat_lobe(s, coat_n, wo, wi);
     }
-    if (p.s.flags & SURFACE_FLAG_SHEEN) != 0u {
-        return p.s.subsurface_color * bsdf_sheen_lobe(p.s.normal, p.wo, wi, p.s.subsurface_radius);
+    if (s.flags & SURFACE_FLAG_SHEEN) != 0u {
+        return s.subsurface_color * bsdf_sheen_lobe(s.normal, wo, wi, s.subsurface_radius);
     }
     return vec3<f32>(0.0);
 }
@@ -574,7 +602,7 @@ fn bsdf_crown_sheen(s: SurfaceData, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
 }
 
 fn bsdf_eval_prepared(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
-    if (p.s.flags & BSDF_LAYERS) != 0u {
+    if bsdf_has_layers(p.s) {
         return bsdf_eval_base(p, wi) + bsdf_layers(p, wi);
     }
     return bsdf_eval_base(p, wi);
@@ -646,7 +674,7 @@ fn bsdf_body_light(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
 // specular light apart from its diffuse light (the lights' direct pass)
 // takes, the body being the rest.
 fn bsdf_eval_specular(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
-    if (p.s.flags & BSDF_LAYERS) != 0u {
+    if bsdf_has_layers(p.s) {
         return bsdf_specular_base(p, wi) + bsdf_layers(p, wi);
     }
     return bsdf_specular_base(p, wi);
@@ -657,7 +685,7 @@ fn bsdf_eval_specular(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
 // it is shown.
 fn bsdf_specular_albedo_of(p: BsdfPrepared) -> vec3<f32> {
     let base = bsdf_reflected(bsdf_albedo_dir(p.lo, p.alpha), p.s.specular_f0);
-    if (p.s.flags & BSDF_LAYERS) == 0u { return base; }
+    if !bsdf_has_layers(p.s) { return base; }
     return base * p.keep + bsdf_layers_albedo(p.s, dot(p.coat_n, p.wo));
 }
 

@@ -1315,8 +1315,9 @@ outside its test host. Phase B is done.
     the engine's material rows and the tint is the voxel's. Emission follows
     the voxel's variation (the row's emissive scaled by the voxel's albedo
     over the row's colour), so a glowing voxel's pigment shows in its glow as
-    before. The appearance JSON (levels' `appearance_parameters`, voxel
-    world crate, GPU-free) is unchanged and converted to rows on upload.
+    before. The appearance is a list on the terrain since 2026-12-23
+    (`VoxelTerrainComponent::materials`; the levels' `appearance_parameters`
+    JSON migrates into it), still GPU-free and converted to rows on upload.
   - The foliage class (`MATERIAL_CLASS_FOLIAGE` = 5, custom templates start
     at `FIRST_CUSTOM_MATERIAL_CLASS` = 6) has a template for meshes
     (two-sided flag, transmitted colour): a voxel's leaves and a mesh's leaf
@@ -2373,9 +2374,9 @@ the 60-minute limit on p16); the CPU tests of the same crates still run.
   instance rows into the mesh component, and every guarded mesh write
   re-dispatches the mesh's geometry and draw rows (about 1.3 ms a mesh at 2k
   meshes, superlinear), which stalled a 50k-mesh scene for minutes. Voxel faces
-  that show scene materials (`VoxelMaterialMap`) index the same rows; the
-  voxel palette (per-voxel colour, patches, flecks) stays the voxel's own
-  appearance data. How others do it: another engine keeps one uniform buffer per
+  that show scene materials (`VolumeFrame::textures`, from the terrain's
+  material list) index the same rows; the voxel palette (per-voxel colour,
+  patches) stays the voxel's own appearance data. How others do it: another engine keeps one uniform buffer per
   material proxy that components reference; Bevy prepares one bind group per
   material asset handle. Ours is Bevy's sharing with SceneDB entities as the
   handles, so drawers index one table by entity row, the table is written
@@ -3731,10 +3732,17 @@ depth, was a special case of the clouds.
   and draws once, in place, into the scene colour. A layer marched at reduced
   size is resized by the distances of the surfaces its texels stopped at.
 - **What draws later sees every medium.** The pass writes the layers into the
-  published grid (or makes one), so transparency, particles and glass need the
-  grid and nothing else. A layer has one distance a pixel, so a surface inside
-  it takes the part before it as if the layer were even. Beyond the grid's reach
-  (the fog's distance, 4096 m without fog) the layers are not in it.
+  published grid (or makes one), which is enough for particles. A froxel spans
+  many pixels, so smoke read from it is a blur inside the outline of a pane
+  behind it: the pass also keeps, per pixel, the sum up to the last layer and
+  where the layers stand (`MediaFront`, 12 bytes a pixel, written with the
+  composite and only while a layer is outside the scene colour). Glass reads it
+  through the snippet's `media_before`: exact behind all of a pixel's layers and
+  in front of all of them, the grid between two. A device without room for its
+  three textures keeps the grid.
+- **A layer has one distance a pixel**, so a surface inside it is behind all of
+  it or in front of all of it, where that distance falls. Beyond the grid's
+  reach (the fog's distance, 4096 m without fog) the layers are not in the grid.
 - **Clouds stay in the sky's composite** (`in_scene_colour`), which knows the
   air between them and the eye. The pass draws only what they cover of a surface
   in front of them, and puts them into the grid.
@@ -3745,3 +3753,33 @@ depth, was a special case of the clouds.
   `fogged_hdr`, `ray_fogged_hdr` and `neural_fluids_hdr` images, and the node
   kind `helio.pass.fog_composite`. A saved custom graph that names that kind
   reports an unknown node: remove it, the media slot fills itself.
+
+## As built: the light the air holds
+
+Fog and smoke were lit by the lights they test one by one. The sky's own light,
+and what the scene bounces, reached surfaces but no medium: fog in the shade of
+a hill was black under a blue sky.
+
+- **Contract** (`helio_frame_api::air_light`). One coarse volume over the view
+  (48 x 27 x 32 cells to 4096 m, on the media grid's depth mapping) holds the
+  mean radiance over all directions. A medium scatters
+  `albedo * extinction * air_light` of it toward the eye whatever its phase
+  function, one filtered fetch (`air_light_at`) a step.
+- **A medium asks** while its graph builds (`request`, naming its row buffers).
+  The first request adds the passes ahead of that medium, the others share
+  them, and they run only in frames where one of the media that asked has a row.
+- **`helio-pass-air-light`** fills it: the frame's sky at each cell's height
+  (`surface_ambient` over the six axis directions, whose mean is exact for the
+  harmonics the sky's table holds), or the environment's ambient
+  light without a sky.
+- **A source** (`air_light_source`) knows the scene around a point better: a
+  volume of the same cells with the share of the point it answers for, towards
+  which the pass mixes. GI offers one from its probes (their first harmonic, by
+  the resolve's own weights), so fog in a cave is dark and fog by a red wall is
+  red. Nothing here names GI, the sky or a medium.
+- **What it is not**: the volume does not know the media themselves. Fog does
+  not dim the light on its way through it, which is exact where the medium
+  absorbs nothing (the white furnace both media are tested with); smoke dims it
+  by what it absorbs, along four cones through its own density.
+- Ray fog takes none of it: it is seen only where the sun crosses it. Clouds
+  light themselves from the sky's table.

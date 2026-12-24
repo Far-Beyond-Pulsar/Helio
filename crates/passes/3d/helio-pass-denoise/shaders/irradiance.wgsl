@@ -15,8 +15,10 @@
 //    distance times the surface and occluder stops) folded into the pixel's history,
 //    read where the frame's history says the pixel was (the bilinear taps
 //    that held the same surface, renormalised, with the samples they hold).
-//    The history's length falls to what the producer's confidence leaves
-//    worth keeping (`denoise_history_kept`), and is capped.
+//    A history whose producer says by how much the light changed
+//    (`Signal::change`) is moved by it first. Its length falls to what that
+//    change's share, or the producer's confidence, leaves worth keeping
+//    (`denoise_history_kept`), and is capped.
 // 2. `records` (a block, for blocks of 4 and 16): the block's record, the
 //    temporal result at its representative pixel (its centre). A signal
 //    traced at every pixel has its pixels as records.
@@ -86,7 +88,8 @@ struct DenoiseParams {
     traced: vec2<u32>,
     side: u32,
     frame: u32,
-    // Bit 0: the signal has a confidence; bit 1: the frame's history is bound.
+    // Bit 0: the signal has a confidence; bit 1: the frame's history is
+    // bound; bit 3: input 1's w is the light's change (`Signal::change`).
     flags: u32,
     max_history: f32,
     // A pixel's width a metre of view depth.
@@ -165,21 +168,21 @@ const TILE_READ: u32 = 4u;
 // A share this near to all or nothing is that: under a fifth of the step an
 // 8-bit image shows, and what a half float's rounding leaves of a 1.
 const TILE_SHARE: f32 = 1.0 / 1024.0;
-// The tiles around one its pixels' light can come from. A pixel's result
-// reaches 27 pixels: the disc's VIS_MAX_RADIUS_PX, one more in the second
-// iteration, two in `reconstruct`.
+// The tiles around one its pixels' light can come from. A visibility's disc
+// reaches at most `young_reach(1)` blocks (less than a tile), its hit distance
+// is pooled 8 pixels around, the second iteration adds one and `reconstruct`
+// two; four tiles hold all of it with room to spare.
 const TILE_REACH: i32 = 4;
 
 // An irradiance record is valid over a radius of its harmonic mean hit
 // distance (Ward 1988: the error of using it at distance d is d / R), never
 // below the diagonal of the pixel that holds it.
 const RADIUS_MIN_PIXELS: f32 = 1.41421356;
-// The spatial stage's disc on iteration 0 (a penumbra's, or a short history's
-// fill): a Vogel spiral, its centre besides.
+// The spatial stage's disc on iteration 0 (a short history's fill): a Vogel
+// spiral, its centre besides.
 const DISC_TAU: f32 = 6.2831853;
 const DISC_GOLDEN_ANGLE: f32 = 2.39996323;
 const DISC_TAPS: i32 = 12;
-const VIS_MAX_RADIUS_PX: f32 = 24.0;
 // Under 3 / 25, the least distance from the samples' mean at which `accumulate`
 // pulls a visibility's history in.
 const VIS_EVEN: f32 = 0.119;
@@ -305,6 +308,15 @@ fn luma_at(a: f32, b: vec3<f32>, n: vec3<f32>) -> f32 {
     return max(a + dot(b, n), 0.0);
 }
 
+// A history whose luminance at the pixel was `was`, at `now`. Light that left
+// takes its share of everything; light that came has no direction the history
+// knows, so it adds the same to every normal, in the history's own colour.
+fn moved(s: State, was: f32, now: f32) -> State {
+    let ratio = select(0.0, now / was, was > 0.0);
+    let left = min(ratio, 1.0);
+    return State(vec4<f32>(s.a.x * left + max(now - was, 0.0), s.a.yz * ratio, s.a.w), s.b * left);
+}
+
 // Chroma ratios from chroma summed times luminance and that luminance's sum
 // (none where no light: its colour does not matter).
 fn chroma_ratio(chroma: vec2<f32>, luma: f32) -> vec2<f32> {
@@ -317,6 +329,13 @@ fn chroma_ratio(chroma: vec2<f32>, luma: f32) -> vec2<f32> {
 struct State {
     a: vec4<f32>,
     b: vec3<f32>,
+}
+
+// A visibility's 1 / blocker distance is a mean over what met a blocker: where
+// a tenth of the light is stopped, one over every sample would put what stops
+// it ten times as far. `near` is a sum over them, `blocked` their weight.
+fn blocker_mean(near: f32, blocked: f32) -> f32 {
+    return select(0.0, near / blocked, blocked > 0.0);
 }
 
 fn state_scaled(s: State, w: f32) -> State {
@@ -398,6 +417,8 @@ fn accumulate(id: vec2<u32>) {
     var fresh: State;
     var weight = 0.0;
     var confidence = 0.0;
+    var change = 0.0;
+    var blocked = 0.0;
     for (var i = 0u; i < 4u; i++) {
         // Blocks past the image's edge hold no sample (their share of the
         // tent is lost: an edge pixel's sample counts a little less).
@@ -433,7 +454,9 @@ fn accumulate(id: vec2<u32>) {
             if s0.w < 0.0 {
                 continue;
             }
-            fresh = state_add(fresh, State(vec4<f32>(s0.rgb, inverse_hit(s0.w)) * w, vec3<f32>(0.0)));
+            let near = inverse_hit(s0.w);
+            fresh = state_add(fresh, State(vec4<f32>(s0.rgb, near) * w, vec3<f32>(0.0)));
+            blocked += select(0.0, w, near > 0.0);
             confidence += w;
             weight += w;
         } else {
@@ -446,6 +469,7 @@ fn accumulate(id: vec2<u32>) {
             let chroma = clamp(s0.yz / max(s0.x, 1e-12), vec2<f32>(-CHROMA_LIMIT), vec2<f32>(CHROMA_LIMIT));
             fresh = state_add(fresh, State(vec4<f32>(l.x, chroma * max(y, 0.0), inverse_hit(s0.w)) * w, l.yzw * w));
             confidence += w * select(1.0, saturate(s1.w), (params.flags & 1u) != 0u);
+            change += w * select(0.0, s1.w, (params.flags & 8u) != 0u);
             weight += w;
         }
     }
@@ -459,6 +483,7 @@ fn accumulate(id: vec2<u32>) {
         if footprint > 1e-3 {
             var held = 0.0;
             var h_weight = 0.0;
+            var h_blocked = 0.0;
             for (var i = 0u; i < 4u; i++) {
                 let w = taps.weights[i];
                 if w > 0.0 {
@@ -469,13 +494,19 @@ fn accumulate(id: vec2<u32>) {
                     if samples <= 0.0 {
                         continue;
                     }
-                    history = state_add(history, state_scaled(load_history(t, g.n), w));
+                    let tap = load_history(t, g.n);
+                    history = state_add(history, state_scaled(tap, w));
+                    h_blocked += select(0.0, w, tap.a.w > 0.0);
                     held += samples * w;
                     h_weight += w;
                 }
             }
             if h_weight > 1e-3 {
+                let h_near = blocker_mean(history.a.w, h_blocked);
                 history = state_scaled(history, 1.0 / h_weight);
+                if DENOISE_VISIBILITY {
+                    history.a.w = h_near;
+                }
                 // The taps that held the surface, renormalised, with the
                 // samples they hold: the share of the footprint that held it
                 // says where the history is read from, not how many samples it
@@ -557,8 +588,21 @@ fn accumulate(id: vec2<u32>) {
         }
     }
     if weight > 0.0 {
+        let near = blocker_mean(fresh.a.w, blocked);
         fresh = state_scaled(fresh, 1.0 / weight);
-        length = denoise_history_kept(length, confidence / weight);
+        if DENOISE_VISIBILITY {
+            // Samples that met nothing say nothing of what the others met.
+            fresh.a.w = select(history.a.w, near, near > 0.0);
+            history.a.w = select(fresh.a.w, history.a.w, history.a.w > 0.0);
+        }
+        var still = confidence / weight;
+        if change != 0.0 && length > 0.0 {
+            let was = luma_at(history.a.x, history.b, g.n);
+            let now = max(was + change / weight, 0.0);
+            history = moved(history, was, now);
+            still = min(was, now) / max(max(was, now), 1e-20);
+        }
+        length = denoise_history_kept(length, still);
         if !DENOISE_VISIBILITY && length >= DENOISE_SETTLED_SAMPLES {
             let y = luma_at(fresh.a.x, fresh.b, g.n);
             let own = luma_at(history.a.x, history.b, g.n);
@@ -669,8 +713,8 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     // Whether this record is young enough for the disc to reach past the 3x3.
     let reach = young_reach(length);
-    let young = !DENOISE_VISIBILITY && reach > 2.0;
-    let disc = iteration.x == 0u && (DENOISE_VISIBILITY || young);
+    let young = reach > 2.0;
+    let disc = iteration.x == 0u && young;
     // Visibility pools blocker `1/d` wider so pixels just outside a far
     // blocker's edge still pick up its penumbra radius.
     let pool_step = select(1, max(1, 8 / i32(params.side)), DENOISE_VISIBILITY && iteration.x == 0u);
@@ -711,16 +755,14 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     var radius = record_radius(g, pooled_inv);
     // A young record is filled in from as far as its disc reaches; a settled
     // one needs no reach past the light's own scale, and more would soften
-    // local lights' cutoffs.
+    // local lights' cutoffs. A shadow is never spread over more than its own
+    // penumbra: a contact stays sharp however young.
     let block_fp = max(footprint(g) * f32(params.side), 1e-6);
-    if young {
+    if young && !DENOISE_VISIBILITY {
         radius = max(radius, reach * block_fp);
     }
-    // The disc's radius in blocks: a penumbra's own (sharp at a contact), a
-    // young record's reach.
-    let min_blocks = RADIUS_MIN_PIXELS / f32(params.side);
-    let max_blocks = max(2.0, VIS_MAX_RADIUS_PX / f32(params.side));
-    let disc_radius = select(reach, clamp(radius / block_fp, min_blocks, max_blocks), DENOISE_VISIBILITY);
+    // The disc's radius in blocks.
+    let disc_radius = min(reach, radius / block_fp);
     // Turned a quarter from block to block in each 2x2, the same every frame:
     // a still image does not shimmer, and the 3x3 after it joins all four.
     let bayer = (u32(b.y) & 1u) * 2u + ((u32(b.x) ^ u32(b.y)) & 1u);
@@ -728,6 +770,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     var sum_a = vec4<f32>(0.0);
     var sum_b = vec4<f32>(0.0);
     var sum_luma = 0.0;
+    var sum_blocked = 0.0;
     var sum_spread = 0.0;
     var total = 0.0;
     for (var j = 0; j < select(9, DISC_TAPS + 1, disc); j++) {
@@ -769,6 +812,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         let nq = select(textureLoad(in_n, q, 0).x, textureLoad(in_n, q, 0).y, iteration.x > 0u);
         if DENOISE_VISIBILITY {
             sum_a += w * fa;
+            sum_blocked += select(0.0, w, fa.w > 0.0);
         } else {
             let fb = textureLoad(in_b, q, 0);
             let y = luma_at(fa.x, fb.xyz, g.n);
@@ -794,7 +838,8 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     // (sum w)^2 / sum (w^2 / n_q) samples' worth.
     let samples = total * total / sum_spread;
     if DENOISE_VISIBILITY {
-        textureStore(out_a, b, half4(sum_a * inv, b, stream));
+        let near = blocker_mean(sum_a.w, sum_blocked);
+        textureStore(out_a, b, half4(vec4<f32>(sum_a.xyz * inv, near), b, stream));
         textureStore(out_n, b, vec4<f32>(length, samples, 0.0, 0.0));
         return;
     }
