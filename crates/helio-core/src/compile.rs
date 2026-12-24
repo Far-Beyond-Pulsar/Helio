@@ -20,6 +20,10 @@
 //! that is built before the frame ends, drawing without it while `in_flight`
 //! reads zero at both ends, so a judged frame also has to leave [`started`]
 //! unchanged.
+//!
+//! [`Compiling::shared`] compiles a bundle once for every renderer of a device
+//! that asks for the same one: a game started in the editor draws with what
+//! the editor's viewport has built, instead of compiling it all again.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -54,6 +58,9 @@ pub fn finished() -> usize {
 pub struct Compiling<T> {
     label: String,
     outcome: Arc<Outcome<T>>,
+    /// Held by any renderer that asks ([`Self::shared`]).
+    #[allow(dead_code)]
+    shared: Option<Shared>,
 }
 
 /// A job's result, and a way to wait for it outside frames.
@@ -126,7 +133,11 @@ impl<T: Send + Sync + 'static> Compiling<T> {
             helio_tasks::JobSpec::new(format!("Compile {label}")).owner("helio"),
             move |_| job(),
         );
-        Self { label, outcome }
+        Self {
+            label,
+            outcome,
+            shared: None,
+        }
     }
 
     /// The bundle once it is built, without waiting.
@@ -175,6 +186,74 @@ impl<T: Send + Sync + 'static> Compiling<T> {
 
     pub fn label(&self) -> &str {
         &self.label
+    }
+}
+
+impl<T: Send + Sync + 'static> Compiling<T> {
+    /// The bundle `key` names on `device`: the one a renderer still holds,
+    /// built or building, or a new one built with `build`
+    /// ([`Self::start`]). `key` must cover all that `build` uses but the
+    /// device: the shader's text, and what picks its layouts and formats
+    /// (equal layouts made apart are one to wgpu). It goes with the last
+    /// renderer that holds it.
+    pub fn shared(
+        device: &wgpu::Device,
+        key: impl std::hash::Hash,
+        label: impl Into<String>,
+        build: impl FnOnce(&wgpu::Device) -> T + Send + 'static,
+    ) -> Arc<Self> {
+        use std::hash::{Hash, Hasher};
+        // The web's renderers are one a page.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = key;
+            Arc::new(Self::start(device, label, build))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (std::any::TypeId::of::<T>(), key).hash(&mut hasher);
+            let key = (device.clone(), hasher.finish());
+            let mut held = held();
+            if let Some(bundle) = held.get(&key).and_then(std::sync::Weak::upgrade) {
+                if let Ok(bundle) = bundle.downcast::<Self>() {
+                    return bundle;
+                }
+            }
+            let mut bundle = Self::start(device, label, build);
+            bundle.shared = Some(Shared);
+            let bundle = Arc::new(bundle);
+            let any: Arc<dyn std::any::Any + Send + Sync> = bundle.clone();
+            held.insert(key, Arc::downgrade(&any));
+            bundle
+        }
+    }
+}
+
+/// Bundles renderers hold ([`Compiling::shared`]), by device and key.
+#[cfg(not(target_arch = "wasm32"))]
+type Held = std::collections::HashMap<
+    (wgpu::Device, u64),
+    std::sync::Weak<dyn std::any::Any + Send + Sync>,
+>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn held() -> std::sync::MutexGuard<'static, Held> {
+    static HELD: std::sync::LazyLock<Mutex<Held>> = std::sync::LazyLock::new(Default::default);
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Marks a bundle others may hold. Its end takes the bundle's entry, and the
+/// device the entry's key keeps, out of [`held`].
+struct Shared;
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // Entries' devices drop after the lock is let go.
+        #[cfg(not(target_arch = "wasm32"))]
+        let _gone: Vec<_> = held()
+            .extract_if(|_, bundle| bundle.strong_count() == 0)
+            .collect();
     }
 }
 
