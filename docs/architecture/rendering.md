@@ -6367,7 +6367,7 @@ the stored image (times 16).
 
 **What the examples gained** (example switches and the editor harness's
 steps, no engine code): the GI examples' captures render at a fixed step,
-count frames from the first one with no pipeline compile in flight
+count frames from the first one that asked for no pipeline and had none in flight
 (`helio_core::compile::in_flight`: without it the cathedral's runs read
 0.97-1.05 of the reference with 64 frames averaged, the frame count started
 before GI's kernels existed), and take every `HELIO_CAPTURE_EVERY`-th frame;
@@ -7981,7 +7981,7 @@ bless and gate run held the build slot). No renderer behaviour changed.
 
 - `helio-capture` (Helio, host layer): the frame capture every plugin's
   examples share (`SurfaceCapture`: a fixed 1/60 s step, frames counted from
-  the first with no pipeline compile in flight, bursts, pass timings and frame
+  the first that asked for no pipeline and had none in flight, bursts, pass timings and frame
   statistics), moved from GI's examples, whose copy was the complete one; the
   lights' and meshes' examples' simpler copies are deleted and all three use
   it (the particles', portals' and water's examples keep their own simpler
