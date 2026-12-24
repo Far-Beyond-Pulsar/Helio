@@ -23,10 +23,12 @@
 //!    says where the history is read, not how many samples it rests on: a
 //!    pixel under sub-pixel detail the camera's jitter moves, a canopy's
 //!    leaves, keeps part of its taps every frame, and a length scaled by
-//!    that part each frame never grew past one or two). The length is
-//!    multiplied by the producer's confidence, then grows by this frame's
-//!    weight up to [`DenoiseSettings::max_history`]; the running mean
-//!    blends by weight over length.
+//!    that part each frame never grew past one or two). The length
+//!    falls to the frames the producer's confidence leaves worth keeping
+//!    (`denoise_history_kept`: the least sum of what changing light lags and
+//!    what a shorter history leaves of the noise), then grows by this
+//!    frame's weight up to [`DenoiseSettings::max_history`]; the running
+//!    mean blends by weight over length.
 //! 2. **Records** (a block; blocks of 4 and 16): the temporal result at the
 //!    block's representative pixel (its centre). Traced at every pixel, the
 //!    pixels are the records.
@@ -239,11 +241,12 @@ const HALF_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use denoise_half", "../shaders/half_unbiased.wgsl");
 
 /// The snippets `irradiance.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 6] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
     history::SNIPPET,
     history::SURFACE_STOPS_SNIPPET,
     history::SURFACE_SEEN_SNIPPET,
     denoise::IRRADIANCE_SNIPPET,
+    denoise::VISIBILITY_SNIPPET,
     helio_frame_api::sampling::HASH_SNIPPET,
     HALF_SNIPPET,
 ];
@@ -365,7 +368,7 @@ impl Targets {
             made.borrow_mut().push(texture);
             view
         };
-        // Visibility signals carry `(S, U, 1/blocker_dist, worth)` in A alone;
+        // Visibility signals carry their colour and `1 / blocker distance` in A alone;
         // allocate 1x1 dummy B textures (~8 B each) so unused B bindings never
         // alias `dummy_half` across read and write usages in the same pass.
         let b_size = if visibility { [1, 1] } else { size };

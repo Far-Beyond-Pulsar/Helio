@@ -486,6 +486,30 @@ mod tests {
         assert!(has(&fxaa, "fxaa") && !has(&fxaa, "antialiasing"));
     }
 
+    /// The reference's image is shown on the resolved colour: anti-aliasing
+    /// removes part of its speckles' light, and every picture judged against
+    /// it would read as too bright.
+    #[test]
+    fn the_reference_is_shown_after_anti_aliasing() {
+        use crate::presets::Preset;
+        let registry = base_registry();
+        for (preset, resolve) in [
+            (Preset::Deferred, "antialiasing"),
+            (Preset::DeferredFxaa, "fxaa"),
+        ] {
+            let order = built_order(&graph_asset(preset, &registry), &registry);
+            let at = |name: &str| {
+                order
+                    .iter()
+                    .position(|(_, k, _)| *k == kind(name))
+                    .unwrap_or_else(|| panic!("no {name}: {order:?}"))
+            };
+            assert!(at("reference") < at(resolve), "{order:?}");
+            assert!(at(resolve) < at("reference_display"), "{order:?}");
+            assert!(at("reference_display") < at("post_process"), "{order:?}");
+        }
+    }
+
     /// The frame setup leads the chain and carries the lighting model the
     /// preset chose, by id, whether or not a plugin registered it.
     #[test]
