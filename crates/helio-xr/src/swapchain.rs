@@ -220,6 +220,7 @@ pub fn wrap_vk_image(
         format,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     };
 
     let hal_descriptor = wgpu::hal::TextureDescriptor {
@@ -232,6 +233,7 @@ pub fn wrap_vk_image(
         usage: map_texture_usage_to_hal(descriptor.usage),
         memory_flags: wgpu::hal::MemoryFlags::empty(),
         view_formats: Vec::new(),
+        texture_binding_view_dimension: None,
     };
 
     // OpenXR owns the VkImage and its backing memory; never let wgpu-hal
@@ -254,6 +256,8 @@ pub fn wrap_vk_image(
             hal_texture,
             &descriptor,
             wgpu::wgt::TextureUses::UNINITIALIZED,
+            // Its contents are unknown too: wgpu clears it if it is read before it is drawn.
+            false,
         )
     };
     Ok(texture)

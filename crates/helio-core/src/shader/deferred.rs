@@ -175,6 +175,21 @@ impl<T: Send + Sync> Deferred<T> {
         self.cell.value.get().is_some()
     }
 
+    /// Whether the pipeline is built and did not fail.
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    pub(super) fn is_built(&self) -> bool {
+        matches!(self.cell.value.get(), Some(Ok(_)))
+    }
+
+    /// The pipeline's own handle, once it is built.
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    pub(super) fn clone_built(&self) -> T
+    where
+        T: Clone,
+    {
+        T::clone(self)
+    }
+
     /// A pipeline that is already built (made outside any batch).
     pub fn ready(pipeline: T) -> Self {
         let cell = Cell {
@@ -236,15 +251,17 @@ impl Batch {
             return;
         }
         let batch = Arc::clone(self);
-        helio_tasks::compute(move || loop {
-            while let Some(item) = batch.next() {
-                item.run();
-            }
-            batch.active.fetch_sub(1, Ordering::SeqCst);
-            // One queued after the last look, by a caller that found every
-            // place taken, is still this job's.
-            if batch.is_queue_empty() || !batch.take_place() {
-                return;
+        helio_tasks::compute(move || {
+            loop {
+                while let Some(item) = batch.next() {
+                    item.run();
+                }
+                batch.active.fetch_sub(1, Ordering::SeqCst);
+                // One queued after the last look, by a caller that found every
+                // place taken, is still this job's.
+                if batch.is_queue_empty() || !batch.take_place() {
+                    return;
+                }
             }
         });
     }
@@ -424,6 +441,20 @@ pub fn create_compute_pipeline_deferred(
     device: &wgpu::Device,
     descriptor: wgpu::ComputePipelineDescriptor<'_>,
 ) -> DeferredCompute {
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    {
+        super::reuse::compute(descriptor, |descriptor| queue_compute(device, descriptor))
+    }
+    #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
+    {
+        queue_compute(device, descriptor)
+    }
+}
+
+fn queue_compute(
+    device: &wgpu::Device,
+    descriptor: wgpu::ComputePipelineDescriptor<'_>,
+) -> DeferredCompute {
     let label = descriptor.label.unwrap_or("compute pipeline").to_owned();
     let owned = OwnedCompute::capture(&descriptor);
     let device = device.clone();
@@ -433,7 +464,7 @@ pub fn create_compute_pipeline_deferred(
             let started = std::time::Instant::now();
             let pipeline = checked(&device, || {
                 owned.with_descriptor(|descriptor| {
-                    super::create_compute_pipeline(&device, descriptor)
+                    super::compile_compute_pipeline(&device, descriptor)
                 })
             });
             note(owned.label.as_deref(), started.elapsed());
@@ -448,6 +479,20 @@ pub fn create_render_pipeline_deferred(
     device: &wgpu::Device,
     descriptor: wgpu::RenderPipelineDescriptor<'_>,
 ) -> DeferredRender {
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    {
+        super::reuse::render(descriptor, |descriptor| queue_render(device, descriptor))
+    }
+    #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
+    {
+        queue_render(device, descriptor)
+    }
+}
+
+fn queue_render(
+    device: &wgpu::Device,
+    descriptor: wgpu::RenderPipelineDescriptor<'_>,
+) -> DeferredRender {
     let label = descriptor.label.unwrap_or("render pipeline").to_owned();
     let owned = OwnedRender::capture(&descriptor);
     let device = device.clone();
@@ -457,7 +502,7 @@ pub fn create_render_pipeline_deferred(
             let started = std::time::Instant::now();
             let pipeline = checked(&device, || {
                 owned.with_descriptor(|descriptor| {
-                    super::create_render_pipeline(&device, descriptor)
+                    super::compile_render_pipeline(&device, descriptor)
                 })
             });
             note(owned.label.as_deref(), started.elapsed());

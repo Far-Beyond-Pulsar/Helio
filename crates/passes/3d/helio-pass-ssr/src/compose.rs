@@ -238,6 +238,7 @@ mod tests {
                     format,
                     usage,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
             };
             let upload = |data: &[[f32; 4]; 3]| {

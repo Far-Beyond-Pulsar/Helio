@@ -67,6 +67,7 @@ fn blur(max_samples: u32, enabled: bool, image: fn(u32) -> u8, reduced: u32) -> 
                     format,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
                 bytes,

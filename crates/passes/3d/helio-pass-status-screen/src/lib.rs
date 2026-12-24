@@ -200,7 +200,7 @@ impl StatusScreenPass {
         Self {
             content,
             size: [size[0].max(1), size[1].max(1)],
-            srgb_target: target_format.is_srgb(),
+            srgb_target: target_format.has_srgb_suffix(),
             layout: None,
             dirty: true,
             pipeline,

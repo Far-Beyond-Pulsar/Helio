@@ -39,20 +39,20 @@ impl PassStepping {
 
     /// Submits `buffers` one at a time, waiting for each.
     ///
-    /// `labels` names them in the same order.
+    /// `labels` names them in the same order. `None` when a submission failed.
     pub(super) fn submit(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         labels: Vec<String>,
         buffers: impl IntoIterator<Item = wgpu::CommandBuffer>,
-    ) -> wgpu::SubmissionIndex {
+    ) -> Option<wgpu::SubmissionIndex> {
         let mut labels = labels.into_iter();
         let mut last = None;
         for buffer in buffers {
             let label = labels.next().unwrap_or_else(|| "unnamed work".to_owned());
             let index = queue.submit([buffer]);
-            self.wait(device, label, Some(index.clone()));
+            self.wait(device, label, index.clone());
             last = Some(index);
         }
         last.unwrap_or_else(|| queue.submit([]))

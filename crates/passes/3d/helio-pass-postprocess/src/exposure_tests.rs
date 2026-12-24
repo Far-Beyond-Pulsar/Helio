@@ -205,6 +205,7 @@ fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let depth_view = depth.create_view(&Default::default());
             let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -220,6 +221,7 @@ fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             queue.write_texture(
                 texture.as_image_copy(),

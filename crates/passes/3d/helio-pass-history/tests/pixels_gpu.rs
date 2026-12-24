@@ -447,6 +447,7 @@ fn a_clear_coat_s_roughness_guides_the_filters() {
             format: wgpu::TextureFormat::Rgba32Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let texels: Vec<[f32; 4]> = (0..SIZE[0] * SIZE[1]).map(|i| texel(i % SIZE[0])).collect();
         gpu.queue.write_texture(

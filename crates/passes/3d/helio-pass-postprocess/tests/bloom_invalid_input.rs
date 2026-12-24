@@ -31,6 +31,7 @@ fn bloom_extraction_rejects_invalid_texels_before_filtering() {
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let source = texture(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);

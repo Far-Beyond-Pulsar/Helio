@@ -89,6 +89,7 @@ impl Guides {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let texture = |label: &str, format| make(label, format).create_view(&Default::default());
@@ -450,6 +451,7 @@ impl HistoryPixelsPass {
                 format: helio_frame_api::gbuffer::VELOCITY_FORMAT.to_wgpu(),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         Self {
