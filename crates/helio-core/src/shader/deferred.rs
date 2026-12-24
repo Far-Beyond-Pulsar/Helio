@@ -251,15 +251,17 @@ impl Batch {
             return;
         }
         let batch = Arc::clone(self);
-        helio_tasks::compute(move || loop {
-            while let Some(item) = batch.next() {
-                item.run();
-            }
-            batch.active.fetch_sub(1, Ordering::SeqCst);
-            // One queued after the last look, by a caller that found every
-            // place taken, is still this job's.
-            if batch.is_queue_empty() || !batch.take_place() {
-                return;
+        helio_tasks::compute(move || {
+            loop {
+                while let Some(item) = batch.next() {
+                    item.run();
+                }
+                batch.active.fetch_sub(1, Ordering::SeqCst);
+                // One queued after the last look, by a caller that found every
+                // place taken, is still this job's.
+                if batch.is_queue_empty() || !batch.take_place() {
+                    return;
+                }
             }
         });
     }
