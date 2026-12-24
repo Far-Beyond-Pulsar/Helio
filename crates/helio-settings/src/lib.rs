@@ -529,9 +529,9 @@ pub static RENDERER: Group = Group {
             "History Length (Moving)",
             "Upscaling",
             (1.0, 32.0, 1.0),
-            4.0,
-            "How many frames build up the picture where things move. More keeps detail in motion and \
-             can leave trails behind it; fewer is cleaner and noisier. No cost either way",
+            2.0,
+            "How many frames build up the picture where things move. More is calmer in motion, but \
+             blurs fine detail and can leave trails; fewer is sharper and noisier. No cost either way",
         )))),
         advanced(only_when("tsr_quality", UPSCALING, live(number(
             "upscale_filter_width",

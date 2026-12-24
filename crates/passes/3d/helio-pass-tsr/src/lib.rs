@@ -660,7 +660,7 @@ impl TsrPass {
             previous_jitter_uv: [0.0; 2],
             previous_view_id: None,
             reactivity: 0.0,
-            tuning: [64.0, 4.0, 0.4],
+            tuning: [64.0, 2.0, 0.4],
             quality,
             surface_format: format,
         };

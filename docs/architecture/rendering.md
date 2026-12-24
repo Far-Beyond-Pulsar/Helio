@@ -12104,9 +12104,20 @@ history is clipped to; from a pixel of motion a frame it does not (it would trai
 so every such frame clipped the joints away. History is kept whole now at any speed
 where the input agrees with it: the pixel and all that history blends there lie on
 one surface by the stored depths, and the means over the same 3x3 differ by no more
-than they have been seen to. In
-`a_moving_view_keeps_its_bricks_and_draws_what_it_uncovers` (0.7 to 2.7 pixels a
-frame) a brick wall keeps 0.76 to 0.78 of its contrast at Performance, from 0.43 to
-0.53, and 0.81 to 0.85 at Quality, from 0.76 to 0.80; at rest it keeps 0.88. What
-trailed before trails no more than it did (`moving_edges_leave_no_trails`,
-`emissive_object_over_foliage_leaves_no_trail`). Outlines are clipped as before.
+than they have been seen to.
+
+**A moving history is short, and read sharply.** History read between texels is
+blurred, and again every frame it is held. The cap on it fell with speed, to four
+native frames at a pixel a frame: at Performance, where a frame gives a pixel a
+quarter of a sample, that is sixteen reads, and a slow pan held over a hundred. It
+falls now with how far between texels the read is as well, to two native frames,
+and the read is Keys' cubic at a = -3/4 instead of Catmull-Rom.
+
+In `a_moving_view_keeps_its_bricks_and_draws_what_it_uncovers` (0.7 to 2.7 pixels a
+frame) a brick wall keeps 0.79 to 0.83 of its contrast at Performance, from 0.43 to
+0.53, and 0.84 to 0.89 at Quality, from 0.76 to 0.80; at rest it keeps 0.88. A walk
+through Sponza at Performance keeps 0.61 of the settled picture's fine detail
+(deviation of the log luminance from its 3x3 mean), from 0.43. What trailed before
+trails about as it did (`moving_edges_leave_no_trails`,
+`emissive_object_over_foliage_leaves_no_trail`: 0.9 pixels a frame at most in the
+second, from 0.4). Outlines are clipped as before.

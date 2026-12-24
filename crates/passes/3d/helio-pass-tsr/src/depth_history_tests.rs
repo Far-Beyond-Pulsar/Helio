@@ -288,7 +288,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
                 flags,
                 previous_jitter_uv: [0.0; 2],
                 history_frames: 64.0,
-                moving_history_frames: 4.0,
+                moving_history_frames: 2.0,
                 filter_sigma: 0.4,
                 _pad: [0.0; 3],
             };

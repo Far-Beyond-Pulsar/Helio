@@ -36,7 +36,8 @@
 //      metres): the reconstruction above finds those from the object's
 //      motion vectors. History there keeps no more than a rejection does
 //      (step 6) and no thin-feature lock (step 7).
-//   4. Sample history with Catmull-Rom, de-ringed to its own 2x2.
+//   4. Sample history with a cubic a little sharper than Catmull-Rom,
+//      de-ringed to its own 2x2.
 //   5. Detect what the per-pixel box cannot tell from noise, two ways, each
 //      against the measured spread of what it tests:
 //      - fine: how far history is from the input, the running mean of the
@@ -89,8 +90,10 @@
 //   allowance matched.
 //   8. Accumulate as a weighted running mean: history weight vs this frame's
 //      kernel weight, capped at tsr.history_frames while still and toward
-//      tsr.moving_history_frames at a pixel per frame of motion, so repeated
-//      reprojection does not blur (Karis-style TSR, FSR 2). Blending happens in a
+//      tsr.moving_history_frames at a pixel per frame of motion (Karis-style
+//      TSR, FSR 2), or as far as it is read between texels: each such read
+//      blurs, a slow pan's as much as a fast one's, and the reads of all the
+//      frames held add up. Blending happens in a
 //      reversible max-channel tonemap, so a single bright sample cannot
 //      dominate (Karis).
 // Sharpen: RCAS on the accumulated history. History itself stays
@@ -299,23 +302,27 @@ fn linear_rgb(ycocg: vec3<f32>) -> vec3<f32> {
 
 // ── History sampling ──────────────────────────────────────────────────────────
 
-fn catmull_rom_weights(f: vec2<f32>) -> array<vec2<f32>, 4> {
+// Keys' cubic convolution at a = -3/4, whose second derivative is continuous
+// a texel from the centre. Catmull-Rom (a = -1/2) keeps 0.88 of a four-texel
+// wave read midway between texels, this 0.97: a loss taken again every frame
+// the view moves.
+fn cubic_weights(f: vec2<f32>) -> array<vec2<f32>, 4> {
     return array<vec2<f32>, 4>(
-        f * (-0.5 + f * (1.0 - 0.5 * f)),
-        1.0 + f * f * (-2.5 + 1.5 * f),
-        f * (0.5 + f * (2.0 - 1.5 * f)),
-        f * f * (-0.5 + 0.5 * f),
+        f * (-0.75 + f * (1.5 - 0.75 * f)),
+        1.0 + f * f * (-2.25 + 1.25 * f),
+        f * (0.75 + f * (1.5 - 1.25 * f)),
+        f * f * (-0.75 + 0.75 * f),
     );
 }
 
-// Catmull-Rom over the 4x4 texels around `uv`, clamped to the range of the
+// That cubic over the 4x4 texels around `uv`, clamped to the range of the
 // inner 2x2 so its negative lobes cannot ring (a bright texel next to a dark
 // one would otherwise leave a dark halo that only rectification removes).
 fn sample_history(uv: vec2<f32>) -> vec3<f32> {
     let dims = vec2<i32>(textureDimensions(history_frame));
     let p = uv * vec2<f32>(dims) - 0.5;
     let base = vec2<i32>(floor(p));
-    let w = catmull_rom_weights(p - floor(p));
+    let w = cubic_weights(p - floor(p));
     var sum = vec3<f32>(0.0);
     var lo = vec3<f32>(3.0e38);
     var hi = vec3<f32>(0.0);
@@ -834,7 +841,12 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     history_weight *= mix(min(1.0, 1.0 / (clip.w * clip.w)), 1.0, protection);
     history_weight = max(history_weight, min(kept_weight, REJECTED_HISTORY_WEIGHT));
     // Accumulation (step 8).
-    history_weight = min(history_weight, mix(tsr.history_frames, tsr.moving_history_frames, saturate(velocity)));
+    // `between`: how far between texels history was read, 1 midway (the
+    // variance f (1 - f) of a linear read, over its largest).
+    let f = fract(history_uv * vec2<f32>(out_dims) - 0.5);
+    let between = 4.0 * max(f.x * (1.0 - f.x), f.y * (1.0 - f.y));
+    history_weight = min(history_weight,
+        mix(tsr.history_frames, tsr.moving_history_frames, saturate(max(velocity, between))));
     let rectified = mix(clip.xyz, history_colour, protection);
     let total = history_weight + n.weight;
     let alpha = n.weight / max(total, 1.0e-6);
