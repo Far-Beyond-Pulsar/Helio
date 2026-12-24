@@ -11605,7 +11605,7 @@ the settings are gone; what they did that the direct pass did not is in it now:
 No range came back: the direct pass traces the sun to the horizon since r6, and
 terrain far off is a real caster.
 
-**Not done here:** particles, lens flares and the neural fog and fluid passes
+**Not done here:** particles, lens flares and the neural fluids passes
 read the atlas the same way glass did. Coloured glass still tints the sun's
 shadow grey on opaque surfaces.
 

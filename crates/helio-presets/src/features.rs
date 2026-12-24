@@ -36,6 +36,7 @@ pub fn default_features() -> FeatureSet {
         .with(helio_spine::SpineFeature)
         .with(helio_pass_ssr::SsrFeature)
         .with(helio_pass_gtao::GtaoFeature)
+        .with(helio_pass_media_composite::MediaCompositeFeature)
         .with(helio_pass_planar_reflection::PlanarReflectionFeature)
         .with(helio_pass_fxaa::FxaaFeature)
         .with(helio_pass_buffer_view::BufferViewFeature)
