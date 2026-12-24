@@ -65,19 +65,24 @@ fn object_position(t: ObjectTransform) -> vec3<f32> {
     return position_hi(t) + position_lo(t);
 }
 
+/// `v` rounded to f32 here, whatever is computed with it next. Compilers
+/// reorder float sums (DirectX's; NVIDIA's for Vulkan in some shaders), which
+/// folds the parts an f32 pair is kept by into nothing. A factor of one is no
+/// guard: they take it out of the sum first. Nothing reorders floats across an
+/// integer operation, here with a zero no compiler knows (`one` is 1.0, from a
+/// buffer).
+fn rounded(v: vec3<f32>, one: f32) -> vec3<f32> {
+    let zero = vec3<u32>(bitcast<u32>(one) ^ 0x3f800000u);
+    return bitcast<vec3<f32>>(bitcast<vec3<u32>>(v) ^ zero);
+}
+
 /// A position kept as an f32 pair (`hi`, the nearest f32, and `lo`, what that
 /// drops) less another (an origin, an eye: `scene_join::origin_pair`), part by
 /// part: near it `hi - origin_hi` is exact, so the offset keeps the f64
 /// position's precision. Added in any other order, `hi + lo` rounds the low
-/// part away, up to half a metre on a planet, and compilers do reorder
-/// (DirectX's; NVIDIA's for Vulkan in some shaders). A factor of one on each
-/// part is no guard: they take it out of the sum first. The far part goes
-/// through an integer operation, which nothing reorders floats across, with a
-/// zero no compiler knows (`origin_hi.w` is 1.0).
+/// part away, up to half a metre on a planet (`rounded`; `origin_hi.w` is 1.0).
 fn less_origin(hi: vec3<f32>, lo: vec3<f32>, origin_hi: vec4<f32>, origin_lo: vec3<f32>) -> vec3<f32> {
-    let zero = vec3<u32>(bitcast<u32>(origin_hi.w) ^ 0x3f800000u);
-    let far = bitcast<vec3<f32>>(bitcast<vec3<u32>>(hi - origin_hi.xyz) ^ zero);
-    return far + (lo - origin_lo);
+    return rounded(hi - origin_hi.xyz, origin_hi.w) + (lo - origin_lo);
 }
 
 /// The object's position relative to the world origin (`less_origin`).
