@@ -542,6 +542,15 @@ pub static RENDERER: Group = Group {
             "How wide, in display pixels, each drawn sample is spread over the picture. Narrower is \
              sharper and shows more jagged edges, wider is softer. No cost either way",
         )))),
+        advanced(only_when("tsr_quality", UPSCALING, live(number(
+            "upscale_sharpening",
+            "Upscaling Sharpening",
+            "Upscaling",
+            (0.0, 1.0, 0.05),
+            1.0,
+            "How much the resolved picture is sharpened: 1 the full amount, 0 none. No cost either \
+             way",
+        )))),
         live(number(
             "camera_fov_y_degrees",
             "Viewport Field of View",
@@ -848,6 +857,15 @@ mod tests {
         assert_eq!(r.number("render_scale"), 1.0);
         assert_eq!(r.text("render_mode"), "deferred");
         assert!(r.bool("planar_reflections"));
+    }
+
+    /// The upscaling's sharpening is all of it unless turned down, and turns
+    /// down to none.
+    #[test]
+    fn the_upscaling_sharpening_defaults_to_all_and_reaches_none() {
+        assert_eq!(RENDERER.defaults().number("upscale_sharpening"), 1.0);
+        let off = RENDERER.resolve(|key| (key == "upscale_sharpening").then_some(Value::Number(-1.0)));
+        assert_eq!(off.number("upscale_sharpening"), 0.0);
     }
 
     #[test]

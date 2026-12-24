@@ -140,7 +140,8 @@ struct TsrUniform {
     history_frames: f32,
     moving_history_frames: f32,
     filter_sigma: f32,
-    _pad: [f32; 3],
+    sharpening: f32,
+    _pad: [f32; 2],
 }
 
 /// The snippets `tsr_main.wgsl` is built with.
@@ -284,8 +285,9 @@ pub struct TsrPass {
     bind_group_key: Option<ResolveKey>,
     _reactivity_fallback: wgpu::Texture,
     reactivity_fallback_view: wgpu::TextureView,
-    /// [`Self::set_tuning`]: history frames still and moving, filter sigma.
-    tuning: [f32; 3],
+    /// [`Self::set_tuning`]: history frames still and moving, filter sigma,
+    /// sharpening.
+    tuning: [f32; 4],
     /// Read the G-buffer's motion vectors (`helio_frame_api::gbuffer::VELOCITY`) (none when off: the camera's motion).
     motion_vectors: bool,
     /// The uniform's flags as `prepare` set them; `execute` adds bit 2 when
@@ -661,7 +663,7 @@ impl TsrPass {
             previous_jitter_uv: [0.0; 2],
             previous_view_id: None,
             reactivity: 0.0,
-            tuning: [64.0, 4.0, 0.4],
+            tuning: [64.0, 4.0, 0.4, 1.0],
             quality,
             surface_format: format,
         };
@@ -725,11 +727,16 @@ impl TsrPass {
     /// can have different TSR responsiveness.
     /// History length in frames while still and at speed, and the
     /// reconstruction filter's sigma in output pixels.
-    pub fn set_tuning(&mut self, history: f32, moving: f32, sigma: f32) {
+    pub fn set_tuning(&mut self, history: f32, moving: f32, sigma: f32, sharpening: f32) {
         let history = history.clamp(2.0, 256.0);
-        self.tuning = [history, moving.clamp(1.0, history), sigma.clamp(0.2, 1.0)];
+        self.tuning = [
+            history,
+            moving.clamp(1.0, history),
+            sigma.clamp(0.2, 1.0),
+            sharpening.clamp(0.0, 1.0),
+        ];
         if let Some(right) = &mut self.xr_right {
-            right.set_tuning(history, moving, sigma);
+            right.set_tuning(history, moving, sigma, sharpening);
         }
     }
 
@@ -1229,7 +1236,8 @@ impl RenderPass for TsrPass {
             history_frames: self.tuning[0],
             moving_history_frames: self.tuning[1],
             filter_sigma: self.tuning[2],
-            _pad: [0.0; 3],
+            sharpening: self.tuning[3],
+            _pad: [0.0; 2],
         };
 
         ctx.queue
