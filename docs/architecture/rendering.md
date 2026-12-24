@@ -6272,7 +6272,10 @@ G-buffer writes) is retaken once.
 **Deterministic runs, from what the examples already offer.** Every case
 renders at a fixed step of 1/60 s (`Renderer::set_frame_delta_override`), with
 its clock held or stepped by the frame: the GI examples' captures
-(`SurfaceCapture::configure`), voxel_craft's tour (its sun held or stepped
+(`SurfaceCapture::configure`, which also keeps the editor's ground grid and
+line layers out of the picture: the grid lies on world y = 0, so over a floor
+at that height it shows on one GPU and not on another), voxel_craft's tour
+(its sun held or stepped
 1/60 s a frame), voxel_flight's `HELIO_VOXEL_FLIGHT_HOLD_FRAMES` (the clock
 still while the view settles, then running by the frame; the last
 `HELIO_VOXEL_FLIGHT_BURST` frames saved), and the harness's `still` step (the
@@ -6365,7 +6368,7 @@ the stored image (times 16).
 
 **What the examples gained** (example switches and the editor harness's
 steps, no engine code): the GI examples' captures render at a fixed step,
-count frames from the first one with no pipeline compile in flight
+count frames from the first one that asked for no pipeline and had none in flight
 (`helio_core::compile::in_flight`: without it the cathedral's runs read
 0.97-1.05 of the reference with 64 frames averaged, the frame count started
 before GI's kernels existed), and take every `HELIO_CAPTURE_EVERY`-th frame;
@@ -7979,7 +7982,7 @@ bless and gate run held the build slot). No renderer behaviour changed.
 
 - `helio-capture` (Helio, host layer): the frame capture every plugin's
   examples share (`SurfaceCapture`: a fixed 1/60 s step, frames counted from
-  the first with no pipeline compile in flight, bursts, pass timings and frame
+  the first that asked for no pipeline and had none in flight, bursts, pass timings and frame
   statistics), moved from GI's examples, whose copy was the complete one; the
   lights' and meshes' examples' simpler copies are deleted and all three use
   it (the particles', portals' and water's examples keep their own simpler
@@ -11603,7 +11606,7 @@ the settings are gone; what they did that the direct pass did not is in it now:
 No range came back: the direct pass traces the sun to the horizon since r6, and
 terrain far off is a real caster.
 
-**Not done here:** particles, lens flares and the neural fog and fluid passes
+**Not done here:** particles, lens flares and the neural fluids passes
 read the atlas the same way glass did. Coloured glass still tints the sun's
 shadow grey on opaque surfaces.
 

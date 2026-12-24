@@ -188,7 +188,7 @@ As built, A1-A3 (2026-11-02, branch `rewrite/p6-frame`):
     phase draws for the lights' shadow faces.
   - **Colour chain** (`color::current` / `color::advance`): a post node
     reads the current scene colour when it builds and advances the chain to
-    what it writes. Fog composite, TSR, FXAA, lens, flare, transparency and
+    what it writes. TSR, FXAA, lens, flare, transparency and
     the tone map use it; no node names `lens_color`, `fxaa_color`,
     `tsr_color` or `fogged_hdr` any more, and the tone map lost its
     `color_input` parameter (and its pin alternatives). `ReactiveMask` is
@@ -596,7 +596,7 @@ helio-foliage-api, helio-pass-foliage-place, helio-pass-foliage-gbuffer).
 - **Generic frame seams** (Helio, `helio-frame-api`; no Helio crate names
   fog any more):
   - `color::advance_aliasing` / `color::alias`: a node may publish an earlier
-    image's view as its output (the fog composite when no fog is possible);
+    image's view as its output (when it has nothing to add);
     readers of the current colour read the alias too so the pool keeps it.
     FXAA, TSR, the tone map, transparency, and the lens and flare (Pulsar)
     replaced their `"fogged_hdr"` checks with it.
@@ -3713,3 +3713,36 @@ its existing rigid routes using the engine's space producer extension.
   component plays one, or its own fields as a single emitter, through the same
   rows. The plugin's editor crate edits them, and a saved file reloads in
   every scene playing it.
+
+## As built: one media composite
+
+Fog, light shafts, smoke and clouds each put themselves over the scene with
+their own full-screen pass, in the order the passes ran. Smoke behind a fog bank
+was drawn over it, glass knew the fog's grid only, and water, which writes no
+depth, was a special case of the clouds.
+
+- **Contract** (`helio_frame_api::media`). A medium that is marched per pixel
+  publishes a `MediaLayer`: the light it added and its opacity, and a second
+  image with its mean distance along the ray and the distance of the surface the
+  march stopped at. A froxel medium publishes its grid (`publish`, as before). A
+  drawer that writes no depth publishes where it is (`publish_surface`: water),
+  and one that shows another place publishes where (`publish_opening`: portals).
+- **`helio-pass-media-composite`** (`helio.pass.media_composite`, `Media` 100)
+  sorts the layers of a pixel by distance, holds the frame's fog between them,
+  and draws once, in place, into the scene colour. A layer marched at reduced
+  size is resized by the distances of the surfaces its texels stopped at.
+- **What draws later sees every medium.** The pass writes the layers into the
+  published grid (or makes one), so transparency, particles and glass need the
+  grid and nothing else. A layer has one distance a pixel, so a surface inside
+  it takes the part before it as if the layer were even. Beyond the grid's reach
+  (the fog's distance, 4096 m without fog) the layers are not in it.
+- **Clouds stay in the sky's composite** (`in_scene_colour`), which knows the
+  air between them and the eye. The pass draws only what they cover of a surface
+  in front of them, and puts them into the grid.
+- **Quiet stays free**: with no medium published, or every row buffer empty, the
+  pass is not a member of the frame. A new medium plugs in with
+  `publish_layer`; nothing here names one.
+- **Deleted**: the fog's, light shafts' and smoke's composites, their
+  `fogged_hdr`, `ray_fogged_hdr` and `neural_fluids_hdr` images, and the node
+  kind `helio.pass.fog_composite`. A saved custom graph that names that kind
+  reports an unknown node: remove it, the media slot fills itself.

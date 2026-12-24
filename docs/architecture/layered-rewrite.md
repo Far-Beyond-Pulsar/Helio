@@ -613,9 +613,8 @@ As built (2026-11-02): layer violations 9 → 0.
   still no wgpu). Deferred lighting, HLFS, fog, water and voxel read these,
   never `helio-pass-sky` / `-gi` / `-foliage-place`. The pass crates
   re-export their api, so existing paths keep working.
-- Water names no terrain: `WaterTerrainProvider` is its seam, and the voxel
-  adapter (`VoxelShoreTerrain`, `shore_map_from_voxel_planet`) lives where
-  the two features meet, `helio_default_passes::water_shore`.
+- Water names no terrain: `WaterShoreMap::from_terrain` bakes from a closure
+  of heights, and the voxel terrain answers with `ground_height`.
 - Voxel split into `helio-voxel-world` (grid, terrain, edits, queries,
   maps, features and their WGSL mirrors; no GPU) and
   `helio-pass-voxel-planet` (chunk passes, residency, sun pages, meadow),
@@ -783,10 +782,10 @@ As built, step 5 (2026-11-02): the presets name no feature pair.
   builds wherever `stream::traced` > 0 (`rendering.md`). `GiSettings::terrain_traced`,
   `with_voxel_terrain` and the presets' voxel check are gone; a host adds a
   feature setting with the generic `RendererConfig::with_feature`.
-- Water's terrain seam is `helio-water-api::WaterTerrainProvider`; the
-  voxel adapter is `helio_pass_voxel_planet::VoxelShoreTerrain`, and the
-  host bakes with `WaterShoreMap::from_terrain`. `helio_presets::water_shore`
-  is gone.
+- Water has no terrain interface: a host bakes with
+  `WaterShoreMap::from_terrain` and a closure of heights
+  (`helio_pass_voxel_planet::ground_height` for the voxel terrain).
+  `helio_presets::water_shore` is gone.
 
 Next, step 6: voxel through its component (replaces the earlier
 "`pulsar.voxel` plugin crate" item, which would have moved today's bespoke
