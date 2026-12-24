@@ -25,8 +25,15 @@ jobs:
     # Tests, benches and examples may.
     - name: No direct file access
       run: cargo clippy --workspace --lib --bins -- -A clippy::all -D clippy::disallowed_methods
-    # A software Vulkan driver: the tests that draw need an adapter.
-    - name: Install a graphics driver
+    # The integration tests run without a graphics driver, and those that draw
+    # return early: they also need scenedb_impl and profiling_impl, which only
+    # Pulsar-Native builds (AGENTS.md).
+    - name: Run the integration tests and doctests
+      run: |
+        cargo test --verbose --test '*' --examples
+        cargo test --verbose --doc
+    # The unit tests that draw need no more than an adapter.
+    - name: Install a software graphics driver
       run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
-    - name: Run tests
-      run: cargo test --verbose
+    - name: Run the unit tests
+      run: cargo test --verbose --lib --bins
