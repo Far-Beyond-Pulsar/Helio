@@ -60,9 +60,9 @@ pub mod movability;
 pub mod profiling;
 pub mod radix_sort;
 pub mod registry;
+pub mod runtime;
 pub mod render_environment;
 pub mod resource_keys;
-pub mod runtime;
 pub mod scene_derivation;
 pub mod scene_input;
 pub mod scene_liveness;
@@ -125,12 +125,12 @@ pub use view::{
 };
 
 // Re-export managers
-pub use crate::acceleration::{
-    default_static_build, set_default_static_build, AccelerationError, BlasCounters, BlasGeometry,
-    BlasManager, BlasMemory, BlasPolicy, BlasSegment, BlasWork, OpacityMicromaps, StaticBuild,
-    TlasCounters, TlasInstanceInput, TlasManager, TlasPolicy,
-};
 pub use crate::acceleration::{BlasSource, LayeredBlas, SHARED_BLAS_ID};
+pub use crate::acceleration::{
+    AccelerationError, BlasCounters, BlasGeometry, BlasManager, BlasMemory, BlasPolicy,
+    BlasSegment, BlasWork, OpacityMicromaps, StaticBuild, TlasCounters, TlasInstanceInput,
+    TlasManager, TlasPolicy, default_static_build, set_default_static_build,
+};
 // Re-export core types
 pub use context::{PassContext, PrepareContext};
 pub use entity::Entity;
@@ -273,17 +273,16 @@ pub fn texture_table_capacity(features: wgpu::Features, limits: &wgpu::Limits) -
     capacity
 }
 pub use profiling::{
-    CompletedGpuFrame, GpuSpanTicks, GpuTimingAvailability, Profiler, RenderPassTiming,
-    RenderTimingSnapshot,
+    CompletedGpuFrame, GpuSpanTicks, GpuTimingAvailability, Profiler, RenderPassTiming, RenderTimingSnapshot,
 };
 pub use scene_derivation::{
     run_scene_derivations, SceneDerivation, SceneDerivationContext, SceneDerivationFactory,
     SceneDerivationOutput,
 };
 pub use scene_input::{
-    BufferContract, BufferHandle, BufferKey, BuildHints, ContractError, FlushedRows,
-    PayloadContract, PoolContract, SceneBufferProjection, SceneInput, ScenePayloads,
-    CAMERA_BUFFER_KEY, ENTITY_GENERATIONS_KEY,
+    BufferContract, BufferHandle, BufferKey, BuildHints, ContractError, FlushedRows, PayloadContract,
+    PoolContract, SceneBufferProjection, SceneInput, ScenePayloads, CAMERA_BUFFER_KEY,
+    ENTITY_GENERATIONS_KEY,
 };
 pub use scene_liveness::SceneBufferLiveness;
 pub use shader::{populate_bind_group_entries, CachedBindGroup, ReflectedShader};
