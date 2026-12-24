@@ -2,8 +2,8 @@
 //! case (Pulsar-Native `tools/render_regress`, `.agents/RENDER_REGRESSION.md`):
 //!
 //! - [`SurfaceCapture`]: `HELIO_CAPTURE=<png>` saves frames of a windowed
-//!   host at a fixed step of 1/60 s, counted from the first frame with no
-//!   pipeline compile in flight, with the passes' GPU times and the frame
+//!   host at a fixed step of 1/60 s, counted from the first frame that drew
+//!   with every pipeline it asked for, with the passes' GPU times and the frame
 //!   statistics of the run;
 //! - [`reference_settings`]: a run's choices of the reference path tracer's
 //!   settings (`HELIO_REFERENCE_<KEY>`, `max_depth` 1 for direct light only).
@@ -33,8 +33,8 @@ type PassTimes = (
 
 /// `HELIO_CAPTURE=<png>`: a windowed example saves its frame number
 /// `HELIO_CAPTURE_FRAME` (default 240: probes, shadows and temporal
-/// effects settled; counted from the first frame with no pipeline compile
-/// in flight) and exits; with `HELIO_CAPTURE_FRAMES=<n>` (default 1)
+/// effects settled; counted from the first frame that drew with every
+/// pipeline it asked for) and exits; with `HELIO_CAPTURE_FRAMES=<n>` (default 1)
 /// the `n` frames from there, as `<png>` with `_<k>` before its extension
 /// (frames to average, and their per-frame noise: one frame of a stochastic
 /// estimate is noisy), every `HELIO_CAPTURE_EVERY`-th frame (default 1: a
@@ -51,7 +51,33 @@ pub struct SurfaceCapture {
     frames: u32,
     every: u32,
     frame: u32,
+    settling: Settling,
     timings: Option<PassTimes>,
+}
+
+/// Finds the first frame drawn with every pipeline it asked for, the one a
+/// capture counts from.
+struct Settling {
+    /// Compiles started in the process when the frame looked at next began.
+    started: usize,
+}
+
+impl Settling {
+    fn from_now() -> Self {
+        Self {
+            started: helio_core::compile::started(),
+        }
+    }
+
+    /// Whether the frame just rendered is that one, with `started` compiles
+    /// started by now and `in_flight` of them unfinished. A frame that started
+    /// one is not, even when the compile ended before the frame did: whether it
+    /// does is the machine's luck, and runs would count from different frames.
+    fn settled(&mut self, started: usize, in_flight: usize) -> bool {
+        let asked = started != self.started;
+        self.started = started;
+        !asked && in_flight == 0
+    }
 }
 
 impl SurfaceCapture {
@@ -74,6 +100,7 @@ impl SurfaceCapture {
                 .unwrap_or(1u32)
                 .max(1),
             frame: 0,
+            settling: Settling::from_now(),
             timings: std::env::var_os("HELIO_CAPTURE_TIMINGS").map(|_| (Vec::new(), None, None)),
         }
     }
@@ -179,6 +206,9 @@ impl SurfaceCapture {
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
             _ => return Ok(()),
         };
+        if self.frame == 0 {
+            self.settling = Settling::from_now();
+        }
         let result = renderer.render(camera, &output.texture.create_view(&Default::default()));
         self.timings(renderer.timing_snapshot());
         self.stats(renderer.frame_stats());
@@ -199,11 +229,15 @@ impl SurfaceCapture {
         queue: &wgpu::Queue,
         texture: &wgpu::Texture,
     ) -> bool {
-        // Frames count from the first one with no pipeline compile in flight
-        // (`helio_core::compile::in_flight`): a run whose compiles took
-        // longer starts later, and every run captures the same frames of
-        // the same state.
-        if self.frame == 0 && helio_core::compile::in_flight() > 0 {
+        // Frames count from the first one that asked for no pipeline and had
+        // none in flight: a run whose compiles took longer starts later, and
+        // every run captures the same frames of the same state.
+        if self.frame == 0
+            && !self.settling.settled(
+                helio_core::compile::started(),
+                helio_core::compile::in_flight(),
+            )
+        {
             return false;
         }
         self.frame += 1;
@@ -278,5 +312,29 @@ impl SurfaceCapture {
             self.print_timings();
         }
         last
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settling;
+
+    /// The frame that starts a compile is never the first one counted, whether
+    /// the compile ends within the frame or after it: both runs count from the
+    /// frame after.
+    #[test]
+    fn a_fast_compile_and_a_slow_one_count_from_the_same_frame() {
+        for in_flight_after_the_first in [0, 1] {
+            let mut settling = Settling { started: 3 };
+            assert!(!settling.settled(4, in_flight_after_the_first));
+            assert!(settling.settled(4, 0));
+        }
+    }
+
+    #[test]
+    fn a_frame_waits_for_compiles_started_before_it() {
+        let mut settling = Settling { started: 3 };
+        assert!(!settling.settled(3, 1));
+        assert!(settling.settled(3, 0));
     }
 }

@@ -58,8 +58,8 @@ helio-core = { path = "crates/helio-core" }
 helio-scene-join = { path = "crates/helio-scene-join" }
 helio-settings = { path = "crates/helio-settings" }
 helio-tasks = { path = "crates/helio-tasks" }
-pulsar_scenedb = { package = "scenedb_api", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "3d04ace41271957a58964c3726c8254acfe582b1", features = ["gpu"] }
-pulsar_scenedb_derive = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "3d04ace41271957a58964c3726c8254acfe582b1" }
+pulsar_scenedb = { package = "scenedb_api", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "3654ba1fb68ff0ff1ccfe7ce8966b90bcd65c5a5", features = ["gpu"] }
+pulsar_scenedb_derive = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "3654ba1fb68ff0ff1ccfe7ce8966b90bcd65c5a5" }
 # Must stay pinned to the exact rev pulsar_scenedb's own Cargo.toml pins --
 # a different rev is a different SourceId and thus a second,
 # type-incompatible copy of this crate in the build (see helio-wasm's
@@ -82,6 +82,7 @@ helio-pass-fxaa = { path = "crates/passes/3d/helio-pass-fxaa" }
 helio-pass-buffer-view = { path = "crates/passes/3d/helio-pass-buffer-view" }
 helio-pass-hiz = { path = "crates/passes/3d/helio-pass-hiz" }
 helio-pass-gtao = { path = "crates/passes/3d/helio-pass-gtao" }
+helio-pass-media-composite = { path = "crates/passes/3d/helio-pass-media-composite" }
 helio-controls = { path = "crates/helio-controls" }
 helio-capture = { path = "crates/helio-capture" }
 microfont = "3.7.8"
