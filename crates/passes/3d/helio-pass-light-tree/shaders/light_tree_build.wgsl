@@ -13,10 +13,11 @@
 // on the way up, each node once); an origin move shifts every node.
 //
 // Nodes: internal ones at [0, capacity), the leaf of the record at sorted
-// position i at capacity + i. Sorted: live finite records, then null ones
-// (power 0: unused slots, kept in the tree so a light that appears in one is
-// a refit), then infinite ones (directional lights: not under the root, the
-// choice weighs them beside it).
+// position i at capacity + i. Sorted: finite records with a place (live, or
+// dark: a light that went out, `RECORD_DARK`), then null ones (power 0:
+// slots no light has used, kept in the tree so a light that appears in one
+// is a refit), then infinite ones (directional lights: not under the root,
+// the choice weighs them beside it).
 
 const TREE_LEVELS: u32 = 96u;
 const GROUP: u32 = 64u;
@@ -39,7 +40,8 @@ struct Control {
     finite: atomic<u32>,
     infinite: atomic<u32>,
     max_depth: atomic<u32>,
-    _pad0: u32,
+    // Lights taken this frame whose leaf is not where they would sort.
+    misplaced: atomic<u32>,
     _pad1: u32,
     _pad2: u32,
     lo: array<atomic<u32>, 4>,
@@ -123,6 +125,33 @@ fn is_infinite(r: LightRecord) -> bool {
     return (light_record_flags(r.info) & LIGHT_RECORD_INFINITE) != 0u;
 }
 
+// This tree's own flag on a record it holds: power 0, the other words the
+// light's when it was last lit. Its leaf keeps its place through builds, so
+// a light that comes back on where it went out is a refit, however often it
+// blinks.
+const RECORD_DARK: u32 = 32u;
+
+fn is_dark(r: LightRecord) -> bool {
+    return (light_record_flags(r.info) & RECORD_DARK) != 0u;
+}
+
+// Whether a record sorts by a place of its own.
+fn has_place(r: LightRecord) -> bool {
+    return r.power > 0.0 || is_dark(r);
+}
+
+// Whether a light that is lit again belongs at the leaf `held` kept for it:
+// of the same sort, and no farther from it than the light's own scale (its
+// range, or its size when nothing ends its reach), the distance over which
+// a point's choice changes.
+fn at_its_place(held: LightRecord, fresh: LightRecord) -> bool {
+    if !is_dark(held) || is_infinite(held) != is_infinite(fresh) { return false; }
+    if is_infinite(fresh) { return true; }
+    let gap = max(max(held.lo - fresh.hi, fresh.lo - held.hi), vec3<f32>(0.0));
+    let scale = select(fresh.range, length(fresh.hi - fresh.lo), fresh.range >= LIGHT_RECORD_FAR);
+    return length(gap) <= scale;
+}
+
 // ── Every frame with work ──────────────────────────────────────────────────
 
 // An origin move: every node and record moves by `delta` (directional
@@ -148,6 +177,7 @@ fn tree_begin() {
     info.updates += 1u;
     atomicStore(&control.changes, 0u);
     atomicStore(&control.dirty, 0u);
+    atomicStore(&control.misplaced, 0u);
     for (var d = 0u; d < TREE_LEVELS; d++) {
         atomicStore(&control.depth_count[d], 0u);
         atomicStore(&control.depth_cursor[d], 0u);
@@ -163,17 +193,17 @@ fn tree_begin() {
     }
 }
 
-// A sampler's changes this frame: its take's dispatch, and the set changes
-// the CPU rebuilds the tree for (`set_changes`, read back; a change this
-// frame's build takes in needs none).
+// A sampler's changes this frame: its take's dispatch.
 @compute @workgroup_size(1)
 fn tree_take_header() {
     let count = min(sampler_changes[0], sampler.capacity);
-    if sampler_changes[1] != 0u && params.rebuild == 0u { info.set_changes += 1u; }
     set_args(TAKE_ARGS + sampler.number * 3u, groups(count));
 }
 
-// A sampler's changed records into the slots, each listed for the refit.
+// A sampler's changed records into the slots, each listed for the refit. A
+// light that went out keeps its last place, dark. A light lit where its slot
+// holds no place for it, or one that turned between finite and infinite, is
+// misplaced.
 @compute @workgroup_size(64)
 fn tree_take(@builtin(global_invocation_id) id: vec3<u32>) {
     let count = min(sampler_changes[0], sampler.capacity);
@@ -181,26 +211,38 @@ fn tree_take(@builtin(global_invocation_id) id: vec3<u32>) {
     let local = sampler_changes[4u + id.x];
     if local >= sampler.capacity { return; }
     let slot = sampler.base + local;
-    records[slot] = sampler_records[local];
+    let held = records[slot];
+    var fresh = sampler_records[local];
+    if fresh.power > 0.0 {
+        let stays = held.power > 0.0 && is_infinite(held) == is_infinite(fresh);
+        if !stays && !at_its_place(held, fresh) { atomicAdd(&control.misplaced, 1u); }
+    } else if has_place(held) {
+        fresh = held;
+        fresh.power = 0.0;
+        fresh.info |= RECORD_DARK;
+    }
+    records[slot] = fresh;
     let at = atomicAdd(&control.changes, 1u);
     atomicStore(&scratch[section(CHANGES) + at], slot);
 }
 
 // The refit's dispatch over the changed slots (none on a build: the build
-// reads every slot).
+// reads every slot), and the misplaced lights the CPU rebuilds the tree for
+// (`set_changes`, read back; this frame's build places its own).
 @compute @workgroup_size(1)
 fn tree_plan() {
+    if params.rebuild == 0u && atomicLoad(&control.misplaced) != 0u { info.set_changes += 1u; }
     set_args(APPLY_ARGS, select(groups(atomicLoad(&control.changes)), 0u, params.rebuild != 0u));
 }
 
 // ── A build ────────────────────────────────────────────────────────────────
 
-// The live finite records' centres' bounds.
+// The bounds of the centres of the finite records with a place.
 @compute @workgroup_size(64)
 fn tree_bounds(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= params.records { return; }
     let r = records[id.x];
-    if is_infinite(r) || !(r.power > 0.0) { return; }
+    if is_infinite(r) || !has_place(r) { return; }
     let c = 0.5 * (r.lo + r.hi);
     for (var k = 0u; k < 3u; k++) {
         atomicMin(&control.lo[k], order_bits(c[k]));
@@ -218,10 +260,10 @@ fn spread3(v: u32) -> u32 {
     return x;
 }
 
-// Each slot's 64-bit key (high, low): a live finite record's 57-bit Morton
+// Each slot's 64-bit key (high, low): a placed finite record's 57-bit Morton
 // code of its centre (19 bits an axis over the centres' bounds) then 4 bits
 // of its axis (a directed light's octahedral quadrant pair: lights at one
-// place facing apart sort apart); null records after every live one,
+// place facing apart sort apart); null records after every placed one,
 // infinite ones last. The low words sort first (the sort is stable).
 @compute @workgroup_size(64)
 fn tree_keys(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -236,7 +278,7 @@ fn tree_keys(@builtin(global_invocation_id) id: vec3<u32>) {
         atomicAdd(&control.infinite, 1u);
     } else {
         atomicAdd(&control.finite, 1u);
-        if r.power > 0.0 {
+        if has_place(r) {
             var low = vec3<f32>(0.0);
             var size = vec3<f32>(0.0);
             for (var k = 0u; k < 3u; k++) {
@@ -351,8 +393,8 @@ fn tree_mark_all(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // A changed slot's leaf, and its ancestors into the refit (each once: the
 // first to mark a node walks on). A record that changed between finite and
-// infinite keeps its leaf's place as no light until the CPU rebuilds (its
-// sampler reported a set change).
+// infinite keeps its leaf's place as no light until the CPU rebuilds (it was
+// taken as misplaced).
 @compute @workgroup_size(64)
 fn tree_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= atomicLoad(&control.changes) { return; }

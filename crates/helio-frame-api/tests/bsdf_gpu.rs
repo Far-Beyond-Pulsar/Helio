@@ -42,6 +42,9 @@
 //!   sampler and uniform directions (a density the sampler does not draw by
 //!   would not integrate to 1 under it).
 //!
+//! - **Layers** (`a_layer_takes_from_the_base_what_it_reflects`): a sheen or a
+//!   clear coat over a base, against its closed form.
+//!
 //! The integral is estimated without the BSDF's own sampling: from an even
 //! mixture of uniform directions over the sphere and reflections about GGX
 //! normals (Walter et al. 2007), both drawn and weighed by the kernel here.
@@ -772,7 +775,7 @@ fn anywhere(r: u32) -> vec3<f32> {
 }
 
 // A plain surface, a leaf, a subsurface one, a crown, a leaf black to light
-// from the front, an anisotropic one, a black one.
+// from the front, an anisotropic one, a black one, a lacquered one, a cloth.
 fn surface(config: u32) -> SurfaceData {
     var s = surface_data(vec3<f32>(0.6, 0.3, 0.1), vec3<f32>(0.0, 0.0, 1.0), 0.45, 0.0, vec3<f32>(0.0));
     s.subsurface_color = vec3<f32>(0.2, 0.5, 0.0);
@@ -790,14 +793,16 @@ fn surface(config: u32) -> SurfaceData {
             s.roughness_aniso_x = 0.09;
             s.roughness_aniso_y = 0.4;
         }
-        default: { s.flags = 0u; s.albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+        case 6u: { s.flags = 0u; s.albedo = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+        case 7u: { s.flags = SURFACE_FLAG_CLEARCOAT; s.subsurface_radius = 0.2; }
+        default: { s.flags = SURFACE_FLAG_SHEEN; s.subsurface_radius = 0.4; }
     }
     return s;
 }
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    for (var config = 0u; config < 7u; config++) {
+    for (var config = 0u; config < 9u; config++) {
         var worst = 0.0;
         var least = 1e9;
         for (var k = 0u; k < 16u; k++) {
@@ -814,13 +819,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             worst = max(worst, max(error.r, max(error.g, error.b)));
             if wi.z > 0.1 { least = min(least, min(light.r, min(light.g, light.b))); }
         }
-        out[(id.x * 7u + config) * 2u] = worst;
-        out[(id.x * 7u + config) * 2u + 1u] = least;
+        out[(id.x * 9u + config) * 2u] = worst;
+        out[(id.x * 9u + config) * 2u + 1u] = least;
     }
 }
 "#;
 
-/// The rest of the BSDF past its specular lobe is a reflectance times a light
+/// The rest of the BSDF past its specular lobe and layers is a reflectance times a light
 /// (`bsdf_body_reflectance`, `bsdf_body_light`), from the front and from
 /// behind; a black surface still says what light reaches it, so a filter does
 /// not read it as shade.
@@ -830,11 +835,11 @@ fn the_body_and_its_light_are_the_bsdf_less_its_specular_lobe() {
         eprintln!("no GPU: skipped");
         return;
     };
-    let values = dispatch(&device, &queue, BODY_KERNEL, u64::from(THREADS) * 14);
-    for config in 0..7 {
+    let values = dispatch(&device, &queue, BODY_KERNEL, u64::from(THREADS) * 18);
+    for config in 0..9 {
         let at = || {
             values
-                .chunks(14)
+                .chunks(18)
                 .map(move |t| (t[2 * config], t[2 * config + 1]))
         };
         let worst = at().map(|t| t.0).fold(0.0, f32::max);
@@ -845,6 +850,144 @@ fn the_body_and_its_light_are_the_bsdf_less_its_specular_lobe() {
             assert!(
                 least > 0.0,
                 "configuration {config}: lit from the front by {least}"
+            );
+        }
+    }
+}
+
+const LAYERS_KERNEL: &str = r#"//!use frame_hash
+//!use frame_surface
+//!use frame_bsdf
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+
+fn h(x: u32) -> f32 {
+    return frame_unit(frame_hash(x));
+}
+
+// A white sheen over a white base with no reflectance of its own, narrow and
+// wide; a coloured cloth over a coloured plastic; a lacquer over a rough
+// coloured plastic; a rough half-strength one over a white metal.
+fn surface(config: u32) -> SurfaceData {
+    let n = vec3<f32>(0.0, 0.0, 1.0);
+    var s = surface_data(vec3<f32>(1.0), n, 0.5, 0.0, vec3<f32>(0.0));
+    s.flags = SURFACE_FLAG_SHEEN;
+    s.subsurface_color = vec3<f32>(1.0);
+    switch config {
+        case 0u: { s.specular_f0 = vec3<f32>(0.0); s.subsurface_radius = 0.3; }
+        case 1u: { s.specular_f0 = vec3<f32>(0.0); s.subsurface_radius = 1.0; }
+        case 2u: {
+            s = surface_data(vec3<f32>(0.6, 0.3, 0.1), n, 0.45, 0.0, vec3<f32>(0.0));
+            s.flags = SURFACE_FLAG_SHEEN;
+            s.subsurface_color = vec3<f32>(0.2, 0.5, 0.9);
+            s.subsurface_radius = 0.6;
+        }
+        case 3u: {
+            s = surface_data(vec3<f32>(0.6, 0.3, 0.1), n, 0.6, 0.0, vec3<f32>(0.0));
+            s.flags = SURFACE_FLAG_CLEARCOAT;
+            s.subsurface_color = vec3<f32>(1.0, 0.0, 0.0);
+            s.subsurface_radius = 0.05;
+        }
+        default: {
+            s = surface_data(vec3<f32>(1.0), n, 0.5, 1.0, vec3<f32>(0.0));
+            s.flags = SURFACE_FLAG_CLEARCOAT;
+            s.subsurface_color = vec3<f32>(0.5, 0.0, 0.0);
+            s.subsurface_radius = 0.4;
+        }
+    }
+    return s;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    for (var config = 0u; config < 5u; config++) {
+        let s = surface(config);
+        for (var view = 0u; view < 5u; view++) {
+            let c = array<f32, 5>(1.0, 0.5, 0.2, 0.05, 0.02)[view];
+            let wo = vec3<f32>(sqrt(1.0 - c * c), 0.0, c);
+            let p = bsdf_prepare(s, wo);
+            var stats = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            for (var k = 0u; k < 256u; k++) {
+                let r = (((id.x * 256u + k) * 5u + config) * 5u + view) * 8u;
+                let b = bsdf_sample(s, wo, vec3<f32>(h(r), h(r + 1u), h(r + 2u)));
+                stats[0] += b.weight.g;
+                stats[1] += b.weight.g * b.weight.g;
+                if b.pdf > 0.0 {
+                    let spec = bsdf_eval_specular(p, b.wi).g / b.pdf;
+                    stats[2] += spec;
+                    stats[3] += spec * spec;
+                }
+                // The density's integral, as `the_specular_lobe_is_ggx` does.
+                var wi = bsdf_sample(s, wo, vec3<f32>(h(r + 4u), h(r + 5u), h(r + 6u))).wi;
+                if h(r + 3u) < 0.5 {
+                    let z = h(r + 4u) * 2.0 - 1.0;
+                    let phi = h(r + 5u) * 6.2831853;
+                    wi = vec3<f32>(sqrt(max(1.0 - z * z, 0.0)) * vec2<f32>(cos(phi), sin(phi)), z);
+                }
+                let pdf = bsdf_pdf(s, wo, wi);
+                let mass = pdf / (0.5 * pdf + 0.5 / 12.566371);
+                stats[4] += mass;
+                stats[5] += mass * mass;
+            }
+            stats[6] = bsdf_body_reflectance(p).g;
+            stats[7] = bsdf_specular_albedo_of(p).g;
+            let at = ((id.x * 5u + config) * 5u + view) * 8u;
+            for (var j = 0u; j < 8u; j++) { out[at + j] = stats[j]; }
+        }
+    }
+}
+"#;
+
+/// A layer over a base (a sheen, a clear coat), under a uniform environment
+/// of radiance 1: `bsdf_sample`'s weights and their specular share average to
+/// the closed forms the lighting multiplies an irradiance and the lights'
+/// specular signal by (`bsdf_body_reflectance`, `bsdf_specular_albedo_of`), so
+/// the base loses what the layer reflects; and the sampler's density
+/// integrates to 1 (what its lobes send below the horizon, over the sphere).
+/// Tolerance: five standard errors, and the three fits' bounds.
+#[test]
+fn a_layer_takes_from_the_base_what_it_reflects() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU: skipped");
+        return;
+    };
+    let values = dispatch(&device, &queue, LAYERS_KERNEL, u64::from(THREADS) * 200);
+    let n = f64::from(THREADS) * 256.0;
+    for config in 0..5 {
+        for view in 0..5 {
+            let at = (config * 5 + view) * 8;
+            let sum = |k: usize| -> f64 { values.chunks(200).map(|t| f64::from(t[at + k])).sum() };
+            let stat = |k: usize| {
+                let mean = sum(k) / n;
+                (
+                    mean,
+                    ((sum(k + 1) / n - mean * mean).max(0.0) / n).sqrt() * 5.0,
+                )
+            };
+            let (all, specular, mass) = (stat(0), stat(2), stat(4));
+            let (body, albedo) = (f64::from(values[at + 6]), f64::from(values[at + 7]));
+            let label = format!("configuration {config}, view {view}");
+            println!(
+                "{label}: {:.4} (+-{:.4}) against {:.4}, specular {:.4} (+-{:.4}) against {albedo:.4}, density {:.4}",
+                all.0, all.1, body + albedo, specular.0, specular.1, mass.0
+            );
+            // The sheen's fit, the base's and the coat's.
+            let fits = 0.0055 + 2.0 * 0.0048;
+            assert!(
+                (all.0 - body - albedo).abs() <= all.1 + fits,
+                "{label}: reflects {} against {}",
+                all.0,
+                body + albedo
+            );
+            assert!(
+                (specular.0 - albedo).abs() <= specular.1 + fits,
+                "{label}: its specular light {} against {albedo}",
+                specular.0
+            );
+            assert!(all.0 <= 1.0 + all.1 + fits, "{label}: reflects {}", all.0);
+            assert!(
+                (mass.0 - 1.0).abs() <= mass.1 + 1e-3,
+                "{label}: the density integrates to {}",
+                mass.0
             );
         }
     }

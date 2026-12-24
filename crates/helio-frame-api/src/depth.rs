@@ -10,13 +10,6 @@ pub use crate::gbuffer::DEPTH;
 /// against it.
 pub const FULL_RES_DEPTH: &str = "full_res_depth";
 
-/// The depth of what is drawn over the opaque scene into the scene colour before
-/// the frame's media are laid over it (a water surface): reverse-Z, in the
-/// colour's shape, zero where there is none. Absent in a frame without any. What
-/// lies between the camera and a pixel's colour ends at the nearer of this and
-/// [`DEPTH`].
-pub const COVER_DEPTH: &str = "cover_depth";
-
 /// The depth pyramid (Hi-Z) the spine builds at [`crate::Slot::Visibility`]
 /// from the previous frame's [`DEPTH`]: each texel the farthest depth in its
 /// footprint (`helio_hiz_occludes` in the prelude tests against it; the

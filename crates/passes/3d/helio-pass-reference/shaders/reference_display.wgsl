@@ -1,7 +1,9 @@
 // The reference's image on screen (`helio_pass_reference`): each pixel of
-// the scene colour takes the mean of the paths of the image pixel it covers
-// (the image may be smaller: the reference's resolution scale), the whole
-// image or (`view.mode.x` 1) its indirect diffuse part. And the snapshot: the
+// the resolved scene colour takes the mean of the paths of the image's pixels
+// around it, bilinearly (the image may be smaller: an upscaled frame's
+// internal resolution, the reference's own scale; at the same size each pixel
+// takes its own), the whole image or (`view.mode.x` 1) its indirect diffuse
+// part. And the snapshot: the
 // scene colour the real-time lighting wrote, at the image's pixels, for a
 // host that compares the two.
 
@@ -26,17 +28,23 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
     return VsOut(vec4<f32>(p[i], 0.0, 1.0));
 }
 
-// The image pixel holding scene colour pixel `xy`.
-fn image_pixel(xy: vec2<u32>) -> u32 {
-    let at = min(xy * view.size.xy / max(view.size.zw, vec2<u32>(1u)), view.size.xy - 1u);
-    return at.y * view.size.x + at.x;
+// The mean of the paths of image pixel `at` (clamped to the image).
+fn image_mean(at: vec2<i32>) -> vec3<f32> {
+    let p = vec2<u32>(clamp(at, vec2<i32>(0), vec2<i32>(view.size.xy) - 1));
+    let i = p.y * view.size.x + p.x;
+    let sum = select(image[i], image_diffuse[i], view.mode.x == 1u);
+    return sum.rgb / max(sum.w, 1.0);
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let i = image_pixel(vec2<u32>(in.position.xy));
-    let sum = select(image[i], image_diffuse[i], view.mode.x == 1u);
-    return vec4<f32>(sum.rgb / max(sum.w, 1.0), 1.0);
+    let at = in.position.xy * vec2<f32>(view.size.xy) / vec2<f32>(view.size.zw) - 0.5;
+    let base = floor(at);
+    let f = at - base;
+    let p = vec2<i32>(base);
+    let top = mix(image_mean(p), image_mean(p + vec2<i32>(1, 0)), f.x);
+    let bottom = mix(image_mean(p + vec2<i32>(0, 1)), image_mean(p + vec2<i32>(1, 1)), f.x);
+    return vec4<f32>(mix(top, bottom, f.y), 1.0);
 }
 
 @group(0) @binding(3) var scene_color: texture_2d<f32>;

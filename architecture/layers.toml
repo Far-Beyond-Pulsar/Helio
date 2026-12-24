@@ -113,6 +113,8 @@ helio-pass-denoise = { layer = "feature", group = "denoise" }
 helio-pass-light-tree = { layer = "feature", group = "light-tree" }
 # Ground-truth ambient occlusion: the frame's indirect occlusion (helio_frame_api::lighting::indirect_occlusion) from the G-buffer's depth and normals.
 helio-pass-gtao = { layer = "feature", group = "occlusion" }
+# Every participating medium of the frame (helio_frame_api::media) over the scene colour, in depth order.
+helio-pass-media-composite = { layer = "feature", group = "media" }
 
 # renderer
 helio = { layer = "renderer" }

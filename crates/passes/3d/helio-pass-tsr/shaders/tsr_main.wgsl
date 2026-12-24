@@ -37,13 +37,18 @@
 //      motion vectors. History there keeps no more than a rejection does
 //      (step 6) and no thin-feature lock (step 7).
 //   4. Sample history with Catmull-Rom, de-ringed to its own 2x2.
-//   5. Detect changes the per-pixel box cannot tell from noise, two ways,
-//      each a fast running mean against a slow one (a bias-free test: a
-//      static offset between input and history is not a change), against
-//      the measured spread of that difference:
-//      - fine: this frame and history low-passed at the same sample
-//        positions (Karis-style TSR compares low-passed input and history);
-//      - coarse: the mean log luminance of the 4x4 input texels, FSR 2's
+//   5. Detect what the per-pixel box cannot tell from noise, two ways, each
+//      against the measured spread of what it tests:
+//      - fine: how far history is from the input, the running mean of the
+//        difference of their means over the same 3x3 samples (Karis-style
+//        TSR compares low-passed input and history). History holds the mean
+//        of the input, so a mean difference beyond its noise is history
+//        that is out of date, however long it has been so: light that
+//        drifts leaves history a constant distance behind. Over the 3x3 a
+//        wire or an edge weighs the same in both, whatever the jitter hit
+//        and the kernel blurred;
+//      - coarse: a fast running mean against a slow one of the mean log
+//        luminance of the 4x4 input texels, FSR 2's
 //        shading-change luma, which aliasing on wires and fine texture
 //        barely moves, so a light switching there is still seen. A shading
 //        change over FSR 2's 10 % (in luma^(1/6)) is decisive.
@@ -59,16 +64,14 @@
 //        the converged value far beyond the frame's neighbourhood; history
 //        may oscillate within what the pixel is known to do (Karis-style TSR's
 //        flicker amplitude and FSR 2's luma instability serve the same end).
-//        Real changes still reject: step 5 forgets the variance first;
-//      - with a stochastic-shading mask (lib.rs STOCHASTIC_MASK), the
-//        neighbourhood's whole range (FSR 2's box on still pixels).
+//        Real changes still reject: step 5 forgets the variance first.
 //      How far outside history was scales its weight down (1/k^2), keeping
 //      at least two samples' worth of the clipped value (Karis-style TSR).
 //   7. Thin features (FSR 2 locks): a ridge seen in the input locks the
 //      pixel for a short lifetime, during which the clip yields to history,
 //      so a sub-pixel wire the jitter missed this frame is not clipped away.
 //      A detected change releases it.
-//   The two widenings of step 6 and the locks are what a still view needs
+//   The widening of step 6 and the locks are what a still view needs
 //   (the jitter's misses, stochastic samples); they fade out over the first
 //   pixel a frame of motion, as the history cap does (step 8): moving,
 //   history holds a few frames anyway and the pixel's learnt variation says
@@ -126,11 +129,8 @@ const DEPTH_SLOPE_TEXELS: f32 = 2.0;
 // nearer than its own by this fraction. Dilation already covers the texels
 // next to it, which the 2x2 scatter reaches.
 const OCCLUDER_RELATIVE: f32 = 0.02;
-// Low-pass sigma (output pixels) of the fine detector: wide enough to
-// average the jitter, narrow enough for the 3x3 the clip box reads anyway.
-const LOW_PASS_SIGMA: f32 = 1.0;
 // The detectors' running means: fast (about 4 frames) and slow (about 16),
-// and the rate at which they learn their difference's spread, from values
+// and the rate at which they learn their statistic's spread, from values
 // limited to LEARN_SIGMAS deviations so a change acts before it can teach
 // the detector that differences that large are noise.
 const FAST_RATE: f32 = 0.25;
@@ -190,16 +190,13 @@ struct TsrUniform {
 @group(0) @binding(7) var history_depth_coarse: texture_2d<f32>;
 @group(0) @binding(8) var transparency_reactivity: texture_2d<f32>;
 // x: accumulated weight, y: thin-feature lock lifetime (0..1), z: the fine
-// detector's fast mean residual, w: the deviation of its fast - slow.
+// detector's mean residual, w: that mean's deviation.
 @group(0) @binding(9) var history_state: texture_2d<f32>;
 // x: the input's temporal deviation about history, y: the deviation of the
-// coarse detector's fast - slow, z: the fine detector's slow mean residual,
-// w: the shading-change reference (log luminance). Deviations are stored,
+// coarse detector's fast - slow, z: nothing, w: the shading-change reference
+// (log luminance). Deviations are stored,
 // not variances: half floats flush small variances to zero.
 @group(0) @binding(11) var history_noise: texture_2d<f32>;
-// Fraction of the pixel's shading sampled stochastically per frame (lib.rs
-// STOCHASTIC_MASK); zero when the graph does not provide it.
-@group(0) @binding(13) var stochastic_mask: texture_2d<f32>;
 // Motion vectors (helio_frame_api::gbuffer::VELOCITY): xy each texel's motion since last
 // frame in input pixels, from last frame's raster position to this one's
 // (both jittered), for geometry that moves by itself (bit 0 of w); other
@@ -363,8 +360,6 @@ struct Neighbourhood {
     weight: f32,            // summed kernel weight (1 = a sample on the centre)
     mean: vec3<f32>,        // of the 3x3 around the nearest texel
     deviation: vec3<f32>,
-    lo: vec3<f32>,
-    hi: vec3<f32>,
     nearest_depth: f32,     // dilated: the nearest raw depth of that 3x3
     nearest_texel: vec2<i32>, // ...and the input texel holding it
     centre_depth: f32,      // raw depth of the texel under the pixel
@@ -375,7 +370,6 @@ struct Neighbourhood {
     // A thin feature crossing a texel this pixel draws on, the nearest such:
     // its tonemapped luma, negative for a dark one, 0 for none.
     ridge: f32,
-    low_luma: f32,          // luma low-passed by the change detector's kernel
     log_luma: f32,          // mean log luminance of the 4x4 (FSR 2's shading-change luma)
     log_variance: f32,      // its variance over the 4x4
 }
@@ -464,8 +458,6 @@ fn gather(in_pos: vec2<f32>, tile_origin: vec2<i32>) -> Neighbourhood {
     let to_output = vec2<f32>(textureDimensions(history_frame)) / vec2<f32>(dims);
     let kx = gaussian4(f32(origin.x), in_pos.x, to_output.x, tsr.filter_sigma);
     let ky = gaussian4(f32(origin.y), in_pos.y, to_output.y, tsr.filter_sigma);
-    let lx = gaussian4(f32(origin.x), in_pos.x, to_output.x, LOW_PASS_SIGMA);
-    let ly = gaussian4(f32(origin.y), in_pos.y, to_output.y, LOW_PASS_SIGMA);
     var n: Neighbourhood;
     // The 4x4: the kernel's samples and the coarse luma.
     let first = local.y * row + local.x;
@@ -480,24 +472,16 @@ fn gather(in_pos: vec2<f32>, tile_origin: vec2<i32>) -> Neighbourhood {
     }
     // The 3x3 around the nearest texel, in the same order.
     let centre = first + nearest.y * row + nearest.x;
-    let lx3 = select(lx.xyz, lx.yzw, nearest.x == 2);
-    let ly3 = select(ly.xyz, ly.yzw, nearest.y == 2);
-    var low = vec2<f32>(0.0);
     var m1 = vec3<f32>(0.0);
     var m2 = vec3<f32>(0.0);
     var depth = 0.0;
     var nearest_offset = vec2<i32>(0);
-    n.lo = vec3<f32>(3.0e38);
-    n.hi = vec3<f32>(-3.0e38);
     for (var y = 0; y < 3; y++) {
         for (var x = 0; x < 3; x++) {
             let i = centre + (y - 1) * row + x - 1;
             let q = tile_colour[i].xyz;
             m1 += q;
             m2 += q * q;
-            n.lo = min(n.lo, q);
-            n.hi = max(n.hi, q);
-            low += lx3[x] * ly3[y] * vec2<f32>(q.x, 1.0);
             let nearer = helio_depth_nearest(depth, tile_depth[i].x);
             if nearer != depth {
                 nearest_offset = vec2<i32>(x - 1, y - 1);
@@ -519,7 +503,6 @@ fn gather(in_pos: vec2<f32>, tile_origin: vec2<i32>) -> Neighbourhood {
     // Sky (view depth 0) next to the pixel is a silhouette, not slope.
     let steps = select(abs(around - centre_view), vec4<f32>(3.0e38), around == vec4<f32>(0.0));
     n.slope = max(min(steps.x, steps.y), min(steps.z, steps.w));
-    n.low_luma = low.x / low.y;
     n.log_luma = log_sum.x / 16.0;
     n.log_variance = max(log_sum.y / 16.0 - n.log_luma * n.log_luma, 0.0);
     // The ridge nearest the pixel centre among the four texels it draws on.
@@ -559,25 +542,22 @@ fn thin_ridge_polarity(top: vec3<f32>, middle: vec3<f32>, bottom: vec3<f32>) -> 
     return select(-1.0, 1.0, c > high);
 }
 
-// History's luma low-passed exactly like `Neighbourhood::low_luma`: the same
-// weights at the same 3x3 sample positions, carried back to `history_uv`.
-// Sharing the sampling pattern leaves in the residual only what the scene
-// did, plus zero-mean noise, not where this frame's jitter put the samples.
-fn history_low_luma(in_pos: vec2<f32>, history_uv: vec2<f32>) -> f32 {
+// History's mean luma over the input's 3x3 samples (`Neighbourhood::mean`),
+// carried back to `history_uv`. Sharing the sampling pattern leaves in the
+// residual only what the scene did, plus zero-mean noise, not where this
+// frame's jitter put the samples.
+fn history_mean_luma(in_pos: vec2<f32>, history_uv: vec2<f32>) -> f32 {
     let in_dims = vec2<f32>(textureDimensions(current_frame));
-    let to_output = vec2<f32>(textureDimensions(history_frame)) / in_dims;
     let first = floor(in_pos) - 1.0;
-    let lx = gaussian4(first.x, in_pos.x, to_output.x, LOW_PASS_SIGMA);
-    let ly = gaussian4(first.y, in_pos.y, to_output.y, LOW_PASS_SIGMA);
-    var sum = vec2<f32>(0.0);
+    var sum = 0.0;
     for (var y = 0; y < 3; y++) {
         for (var x = 0; x < 3; x++) {
             let offset = first + vec2<f32>(f32(x), f32(y)) + 0.5 - in_pos;
             let q = perceptual(finite_rgb(textureSampleLevel(history_frame, linear_sampler, history_uv + offset / in_dims, 0.0).rgb));
-            sum += lx[x] * ly[y] * vec2<f32>(q.x, 1.0);
+            sum += q.x;
         }
     }
-    return sum.x / sum.y;
+    return sum / 9.0;
 }
 
 // FSR 2's shading change between two log luminances: 1 - min / max of
@@ -757,16 +737,17 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
         history_weight = min(history_weight, REJECTED_HISTORY_WEIGHT);
     }
 
-    // Fine change detector (step 5): the residual's fast mean against its
-    // slow one.
-    let residual = n.low_luma - history_low_luma(in_pos, history_uv);
-    let residual_fast = mix(previous.z, residual, FAST_RATE);
-    let residual_slow = moments.z;
+    // Fine detector (step 5): the mean residual against its own deviation,
+    // learnt from how far each residual falls from the mean before it. The
+    // residuals' variance V gives such a difference 2 V / (2 - r) and a
+    // running mean of rate r r V / (2 - r): r / 2 of it.
+    let residual = n.mean.x - history_mean_luma(in_pos, history_uv);
+    let mean_residual = mix(previous.z, residual, FAST_RATE);
     let deviation = previous.w;
-    let slack = CHANGE_RELATIVE * max(n.low_luma, CHANGE_FLOOR);
-    let statistic = residual_fast - residual_slow;
-    var unchanged = saturate(2.0 - abs(statistic) / (CHANGE_SIGMAS * deviation + FAST_RATE * slack));
-    let learnt = clamp(statistic, -LEARN_SIGMAS * deviation - slack, LEARN_SIGMAS * deviation + slack);
+    let slack = CHANGE_RELATIVE * max(n.mean.x, CHANGE_FLOOR);
+    var unchanged = saturate(2.0 - abs(mean_residual) / (CHANGE_SIGMAS * deviation + FAST_RATE * slack));
+    let innovation = (residual - previous.z) * sqrt(0.5 * FAST_RATE);
+    let learnt = clamp(innovation, -LEARN_SIGMAS * deviation - slack, LEARN_SIGMAS * deviation + slack);
     let learnt_deviation = sqrt(mix(deviation * deviation, learnt * learnt, NOISE_RATE));
 
     // Coarse change detector: the mean log luminance's fast mean against its
@@ -793,8 +774,7 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // describe the place.
     history_weight *= unchanged;
     let kept_weight = history_weight;
-    let new_residual_fast = mix(residual_fast, residual, 1.0 - unchanged);
-    let new_residual_slow = mix(mix(residual_slow, residual, SLOW_RATE), residual, 1.0 - unchanged);
+    let new_mean_residual = mix(mean_residual, residual, 1.0 - unchanged);
     // The coarse means restart only for what the coarse detectors acted on,
     // so a partial drop by the fine one does not use up their evidence.
     let restart = select(1.0 - coarse_unchanged, 1.0, shading_changed);
@@ -820,10 +800,7 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // FSR 2's lock protection.
     let relit = select(1.0 - change, 0.0, change > SHADING_CHANGE);
     let temporal = TEMPORAL_GAMMA * sqrt(variance) * still * relit;
-    let stochastic = saturate(textureSampleLevel(stochastic_mask, linear_sampler, cur_uv, 0.0).r) * still;
-    let range = max(n.hi - n.mean, n.mean - n.lo);
-    let extent = max(max(VARIANCE_CLIP_GAMMA * n.deviation, vec3<f32>(temporal)),
-        max(stochastic * range, vec3<f32>(MIN_BOX_EXTENT)));
+    let extent = max(max(VARIANCE_CLIP_GAMMA * n.deviation, vec3<f32>(temporal)), vec3<f32>(MIN_BOX_EXTENT));
     let clip = clip_toward_mean(history_colour, n.mean, extent);
     // History outside the box by k box sizes keeps 1/k^2 of its weight: a
     // small excursion is sampling noise, a large one is a change. What is
@@ -844,11 +821,11 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     var out: TsrOutput;
     out.color = vec4<f32>(linear_rgb(blended), output_alpha);
     out.view_depth = current_depth;
-    out.state = vec4<f32>(min(total, tsr.history_frames), lock, new_residual_fast, learnt_deviation);
+    out.state = vec4<f32>(min(total, tsr.history_frames), lock, new_mean_residual, learnt_deviation);
     // Learnt at rest only: moving, the spread is the reprojection's.
     let learn = alpha * still;
     out.noise = vec4<f32>(sqrt((1.0 - learn) * (variance + learn * dot(spread, spread))), learnt_coarse_deviation,
-        new_residual_slow, new_reference);
+        0.0, new_reference);
     out.coarse = vec2<f32>(new_slow, new_fast);
     return out;
 }

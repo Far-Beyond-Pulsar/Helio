@@ -1,0 +1,17 @@
+[package]
+name = "helio-pass-media-composite"
+version = "0.1.0"
+edition = "2021"
+description = "Helio render pass: every participating medium of the frame over the scene colour, in depth order"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+helio-frame-api = { path = "../../../helio-frame-api" }
+helio-feature-api = { path = "../../../helio-feature-api" }
+helio-core = { workspace = true }
+wgpu = { workspace = true }
+bytemuck = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+glam = { workspace = true }
+pollster = { workspace = true }

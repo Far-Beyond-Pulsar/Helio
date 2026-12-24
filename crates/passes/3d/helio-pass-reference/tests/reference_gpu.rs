@@ -183,7 +183,6 @@ fn publish() {
     records[0] = LightRecord(p, max(scene.point.w, 0.0), p, scene.range.x, scene_pack_unit(vec3<f32>(0.0, -1.0, 0.0)), light_record_cones(-1.0, 0.0), light_id(info.x, 0u), light_record_info(LIGHT_RECORD_DELTA, 0u));
     records[1] = LightRecord(vec3<f32>(0.0), max(scene.sun.w, 0.0), vec3<f32>(0.0), LIGHT_RECORD_FAR, scene_pack_unit(scene.sun.xyz), light_record_cones(1.0, 0.0), light_id(info.x, 1u), light_record_info(LIGHT_RECORD_DELTA | LIGHT_RECORD_INFINITE, 0u));
     changes[0] = 2u;
-    changes[1] = 1u;
     changes[4] = 0u;
     changes[5] = 1u;
 }
@@ -699,17 +698,17 @@ fn render_held(
         .with(ReferenceFeature)
         .register_into(&mut registry);
     let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
-    let node = registry
-        .get("helio.pass.reference")
-        .expect("the node is registered");
-    let params = node.effective_params(&Default::default());
-    node.run(&mut NodeBuild {
-        graph: &mut graph,
-        env: &mut env,
-        params: &params,
-        node_id: "reference",
-    })
-    .expect("the reference builds");
+    for id in ["helio.pass.reference", "helio.pass.reference_display"] {
+        let node = registry.get(id).expect("the node is registered");
+        let params = node.effective_params(&Default::default());
+        node.run(&mut NodeBuild {
+            graph: &mut graph,
+            env: &mut env,
+            params: &params,
+            node_id: id,
+        })
+        .expect("the reference builds");
+    }
     graph.lock(SIZE, SIZE);
     graph.set_debug_mode(REFERENCE_VIEW);
     let mut input = Input {
