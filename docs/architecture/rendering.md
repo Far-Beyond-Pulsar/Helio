@@ -2889,19 +2889,30 @@ one signal's); ours is under **Verified**.
   tests, with the history now publishing this frame's guides) passes.
 - **TSR**: its suite (14 tests, the reprojection and origin cases driven
   through the history's pass) passes; its image on real frames: below.
-- **A workgroup shares what it reads** (after the table below): every stage
-  read its neighbours' texels, positions and normals for each pixel or
-  record on its own, sixteen texels of the four nearest samples and up to
-  fifty of nine records. An 8x8 workgroup now loads its window (the blocks
-  nearest its pixels; the records' 10x10) once into workgroup memory, and a
-  group whose records are all even loads no guides. The numbers the suite
+- **What a workgroup shares** (after the table below): every stage read its
+  neighbours' texels, positions and normals for each pixel or record on its
+  own. An 8x8 workgroup can load its window once into workgroup memory
+  instead. Tried on every stage and timed (`the_stages_cost_at_1080p`, which
+  now covers visibilities and radiances; NVIDIA RTX Spark N1X, Vulkan, old
+  and new interleaved, two runs each, medians in ms), it wins in some stages
+  and loses in others, so only the first share:
+
+  | stage | each reads its own | shared | |
+  |---|---|---|---|
+  | irradiance 1/16, temporal and reconstruct | 1.15 / 1.23 | 1.06 / 1.07 | shares |
+  | irradiance 1/4, temporal and reconstruct | 0.92 / 0.86 | 0.83 / 0.82 | shares |
+  | radiance 1/4, temporal | 1.10 / 0.93 | 0.83 / 0.74 | shares |
+  | radiance lobe, every pixel, temporal | 1.00 / 1.02 | 0.91 / 0.92 | shares |
+  | irradiance, every pixel, spatial | 1.12 / 1.22 | 1.43 / 1.47 | its own |
+  | visibility, every pixel, all | 2.96 / 2.96 | 3.70 / 3.87 | its own |
+  | radiance, every pixel, spatial | 0.64 / 0.72 | 1.19 / 1.20 | its own |
+
+  The spatial stages read whole records of the same few texels, which the
+  texture cache holds: copying them to workgroup memory with their guides,
+  and the barriers, cost more than reading them again. The numbers the suite
   prints are the ones before, but for a visibility traced at every pixel,
   whose reconstruction asks its own record alone whether it is even (a
   penumbra's variance 0.76 for 0.77, 3.66 for 3.69, 18.25 for 18.39).
-  The radiance stages (highlights, traced reflections) do the same with
-  their samples, the density of the lobe each was drawn from included, and
-  with the pixels their filter meets: the same numbers to the last digit.
-  `the_stages_cost_at_1080p` measures visibilities and radiances too.
 - **Cost** at 1920x1080 internal, pipelined (two frames in flight), the
   graph's GPU timings, medians of 200 frames after 100, a signal whose noise
   is redrawn every frame (four half-float draws uploaded in turn); the first

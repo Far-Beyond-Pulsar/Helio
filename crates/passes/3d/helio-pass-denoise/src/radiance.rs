@@ -10,10 +10,11 @@
 //!
 //! **Cost** (internal pixels `P`): temporal 9 samples and up to 8 history
 //! taps a pixel; spatial 2 x 9 taps where the lobe is wider than a pixel. An
-//! 8x8 workgroup loads its samples and pixels, with their guides and the lobes
-//! the samples were drawn from, once into workgroup memory (its own and one
-//! around it: 100 loads where its pixels read 576); a tap past it loads its
-//! own, and a workgroup that filters nothing reads nothing around it.
+//! 8x8 workgroup of the temporal stage loads its samples, their guides and
+//! the density of the lobes they were drawn from once into workgroup memory
+//! (100 loads where its pixels read 576). The spatial stage loads its own:
+//! shared, it took 60 to 80% longer (docs/architecture/rendering.md, "What a
+//! workgroup shares").
 //! Memory: three `Rgba16Float` pairs (history, temporal result, the spatial
 //! stage's ping), 48 bytes a pixel a view. Nothing scales with the scene.
 

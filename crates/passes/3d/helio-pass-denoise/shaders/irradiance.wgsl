@@ -269,20 +269,20 @@ fn seen(a: vec2<i32>, b: vec2<i32>, ga: Guide, gb: Guide) -> bool {
 
 // ── What a workgroup shares ──
 //
-// An 8x8 group's pixels read the same few blocks around them, and its records
-// each other: each is loaded, and its place worked out, once a group. (A pixel
-// on its own read sixteen texels of the four samples nearest it, and a record
-// fifty of its nine neighbours.) `shared_from`: the first block of the group's
-// window; `shared_wide`: its side, 0 where nothing is shared (a signal traced
-// at every pixel: a pixel's nearest sample is its own). What lies outside the
-// window (a young record's disc, a pixel none of whose nearest records holds
-// its surface) is loaded where it is read.
+// The pixels of an 8x8 group read the same few blocks around them. Where an
+// irradiance's blocks are of several pixels, each is loaded, and its place
+// worked out, once a group (`temporal`'s samples, `reconstruct`'s records).
+// `shared_from`: the first block of the group's window; `shared_wide`: its
+// side, 0 where nothing is shared. A pixel none of whose nearest records holds
+// its surface loads the blocks past the window itself.
+//
+// Only where it is faster (lib.rs, "Cost"): the texture cache serves a block a
+// pixel, a visibility's mostly even blocks and the spatial stage's records
+// for less than a workgroup's memory and its barriers cost.
 const GROUP: i32 = 8;
-// The widest window of the pixel stages: the 2x2 blocks nearest any pixel of
-// a group, for blocks of 2x2 pixels.
+// The widest window: the 2x2 blocks nearest any pixel of a group, for blocks
+// of 2x2 pixels.
 const BLOCKS_WIDE: i32 = 6;
-// The records' window: the group's and one around it, what a 3x3 reads.
-const RECORDS_WIDE: i32 = 10;
 
 var<private> shared_from: vec2<i32>;
 var<private> shared_wide: i32;
@@ -298,8 +298,11 @@ fn share_blocks(group: vec2<u32>) {
     shared_wide = select(GROUP / i32(params.side) + 2, 0, params.side == 1u);
 }
 
-// Block `q`'s place in the window (-1: outside it).
+// Block `q`'s place in the window (-1: outside it, or nothing is shared).
 fn shared_at(q: vec2<i32>) -> i32 {
+    if DENOISE_VISIBILITY {
+        return -1;
+    }
     let o = q - shared_from;
     return select(-1, o.y * shared_wide + o.x, all(o >= vec2<i32>(0)) && all(o < vec2<i32>(shared_wide)));
 }
@@ -443,13 +446,24 @@ struct Traced {
 
 var<workgroup> group_traced: array<Traced, BLOCKS_WIDE * BLOCKS_WIDE>;
 
-fn load_traced(block: vec2<i32>) -> Traced {
+// A traced pixel's share of pixel `p` within its block: a tent of the block.
+fn tent_weight(p: vec2<i32>, traced: vec2<i32>) -> f32 {
+    let tent = saturate(1.0 - abs(vec2<f32>(p - traced)) / f32(params.side));
+    return tent.x * tent.y;
+}
+
+// Block `block`'s sample, for pixel `p` alone or (`every`) any pixel: one
+// whose tent does not reach `p` is not loaded.
+fn load_traced(block: vec2<i32>, p: vec2<i32>, every: bool) -> Traced {
     var t: Traced;
     t.g.sky = true;
     if any(block < vec2<i32>(0)) || any(block >= vec2<i32>(params.traced)) {
         return t;
     }
     t.at = vec2<i32>(denoise_traced_pixel(vec2<u32>(block), params.frame, params.side, params.size));
+    if !every && tent_weight(p, t.at) <= 0.0 {
+        return t;
+    }
     t.g = guide(t.at);
     t.s0 = textureLoad(signal0, block, 0);
     if !DENOISE_VISIBILITY {
@@ -458,21 +472,12 @@ fn load_traced(block: vec2<i32>) -> Traced {
     return t;
 }
 
-fn traced_at(block: vec2<i32>) -> Traced {
+fn traced_at(block: vec2<i32>, p: vec2<i32>) -> Traced {
     let i = shared_at(block);
     if i >= 0 {
         return group_traced[i];
     }
-    return load_traced(block);
-}
-
-// Block `block`'s first texel alone (inside the image).
-fn traced_texel(block: vec2<i32>) -> vec4<f32> {
-    let i = shared_at(block);
-    if i >= 0 {
-        return group_traced[i].s0;
-    }
-    return textureLoad(signal0, block, 0);
+    return load_traced(block, p, false);
 }
 
 // This frame's visibility where the samples of the 2x2 blocks from `first`
@@ -484,14 +489,14 @@ fn even_samples(first: vec2<i32>) -> vec4<f32> {
     if !DENOISE_VISIBILITY || any(first < vec2<i32>(0)) || any(first + 1 >= vec2<i32>(params.traced)) {
         return none;
     }
-    let s = traced_texel(first);
+    let s = textureLoad(signal0, first, 0);
     if s.w < 0.0 {
         return none;
     }
     var near = inverse_hit(s.w);
     var blocked = f32(near > 0.0);
     for (var i = 1; i < 4; i++) {
-        let t = traced_texel(first + vec2<i32>(i & 1, i >> 1u));
+        let t = textureLoad(signal0, first + vec2<i32>(i & 1, i >> 1u), 0);
         if t.w < 0.0 || any(t.rgb != s.rgb) {
             return none;
         }
@@ -504,12 +509,14 @@ fn even_samples(first: vec2<i32>) -> vec4<f32> {
 
 @compute @workgroup_size(8, 8)
 fn temporal(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32, @builtin(global_invocation_id) id: vec3<u32>) {
-    share_blocks(group.xy);
-    let wide = shared_wide;
-    if i32(lane) < wide * wide {
-        group_traced[lane] = load_traced(shared_from + vec2<i32>(i32(lane) % wide, i32(lane) / wide));
+    if !DENOISE_VISIBILITY {
+        share_blocks(group.xy);
+        let wide = shared_wide;
+        if i32(lane) < wide * wide {
+            group_traced[lane] = load_traced(shared_from + vec2<i32>(i32(lane) % wide, i32(lane) / wide), vec2<i32>(0), true);
+        }
+        workgroupBarrier();
     }
-    workgroupBarrier();
     if all(id.xy < params.size) {
         temporal_pixel(id.xy);
     }
@@ -525,8 +532,6 @@ fn temporal_pixel(id: vec2<u32>) {
     }
     let face = face_at(p);
     // This frame's samples at the pixel.
-    let side = params.side;
-    let fside = f32(side);
     let first = nearest_blocks(p);
     var fresh: State;
     var weight = 0.0;
@@ -543,14 +548,13 @@ fn temporal_pixel(id: vec2<u32>) {
     for (var i = select(0, 4, even.w >= 0.0); i < near_count(); i++) {
         // Blocks past the image's edge hold no sample (their share of the
         // tent is lost: an edge pixel's sample counts a little less).
-        let traced = traced_at(first + vec2<i32>(i & 1, i >> 1u));
+        let traced = traced_at(first + vec2<i32>(i & 1, i >> 1u), p);
         let t = traced.at;
         let gt = traced.g;
         if gt.sky {
             continue;
         }
-        let tent = saturate(1.0 - abs(vec2<f32>(p - t)) / fside);
-        let w_space = tent.x * tent.y;
+        let w_space = tent_weight(p, t);
         if w_space <= 0.0 {
             continue;
         }
@@ -641,6 +645,7 @@ fn temporal_pixel(id: vec2<u32>) {
     // A history that this frame's own samples agree with has nothing to snap to.
     let agrees = even.w >= 0.0 && same_visibility(history.a, even);
     if DENOISE_VISIBILITY && (params.flags & 2u) != 0u && length > 0.0 && !agrees {
+        let side = params.side;
         let center_block = p / vec2<i32>(i32(side));
         let depth_tol = max(0.05 * g.depth, footprint(g) * 4.0);
         var v_sum = vec3<f32>(0.0);
@@ -751,65 +756,16 @@ fn b1(k: i32) -> f32 {
     return select(0.25, 0.5, k == 0);
 }
 
-// The records of the group's window: A, B and N, and the guides of the pixels
-// that stand for them (loaded only where one of the group filters).
-var<workgroup> group_a: array<vec4<f32>, RECORDS_WIDE * RECORDS_WIDE>;
-var<workgroup> group_b: array<vec4<f32>, RECORDS_WIDE * RECORDS_WIDE>;
-var<workgroup> group_n: array<vec2<f32>, RECORDS_WIDE * RECORDS_WIDE>;
-var<workgroup> group_guide: array<Guide, RECORDS_WIDE * RECORDS_WIDE>;
-// How many of the group's records filter.
-var<workgroup> group_filters: atomic<u32>;
-var<workgroup> group_guides: u32;
-
-fn record_a(q: vec2<i32>) -> vec4<f32> {
-    let i = shared_at(q);
-    if i >= 0 {
-        return group_a[i];
-    }
-    return textureLoad(in_a, q, 0);
-}
-
-fn record_b(q: vec2<i32>) -> vec4<f32> {
-    let i = shared_at(q);
-    if i >= 0 {
-        return group_b[i];
-    }
-    return textureLoad(in_b, q, 0);
-}
-
-fn record_n(q: vec2<i32>) -> vec2<f32> {
-    let i = shared_at(q);
-    if i >= 0 {
-        return group_n[i];
-    }
-    return textureLoad(in_n, q, 0).xy;
-}
-
-fn record_guide(q: vec2<i32>) -> Guide {
-    let i = shared_at(q);
-    if i >= 0 {
-        return group_guide[i];
-    }
-    return guide(representative(q));
-}
-
-// The window's block `i`, held inside the image: what lies past its edge is
-// never read.
-fn window_block(i: u32) -> vec2<i32> {
-    let q = shared_from + vec2<i32>(i32(i) % RECORDS_WIDE, i32(i) / RECORDS_WIDE);
-    return clamp(q, vec2<i32>(0), vec2<i32>(params.traced) - 1);
-}
-
 // Whether block `b` and the eight `step` blocks from it hold the same
 // visibility.
 fn even_records(b: vec2<i32>, step: i32) -> bool {
-    let own = record_a(b);
+    let own = textureLoad(in_a, b, 0);
     if own.w < 0.0 {
         return false;
     }
     for (var j = 0; j < 9; j++) {
         let q = clamp(b + vec2<i32>(j % 3 - 1, j / 3 - 1) * step, vec2<i32>(0), vec2<i32>(params.traced) - 1);
-        let tap = record_a(q);
+        let tap = textureLoad(in_a, q, 0);
         if tap.w >= 0.0 && !same_visibility(tap, own) {
             return false;
         }
@@ -817,65 +773,15 @@ fn even_records(b: vec2<i32>, step: i32) -> bool {
     return true;
 }
 
-// Whether a record of `length` frames is young enough for the disc to reach
-// past the 3x3.
-fn is_young(length: f32) -> bool {
-    return young_reach(length) > 2.0;
-}
-
-// Visibility pools blocker `1/d` wider so pixels just outside a far
-// blocker's edge still pick up its penumbra radius.
-fn pool_step() -> i32 {
-    return select(1, max(1, 8 / i32(params.side)), DENOISE_VISIBILITY && iteration.x == 0u);
-}
-
 @compute @workgroup_size(8, 8)
-fn spatial(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32, @builtin(global_invocation_id) id: vec3<u32>) {
-    shared_from = vec2<i32>(group.xy) * GROUP - 1;
-    shared_wide = RECORDS_WIDE;
-    for (var i = lane; i < u32(RECORDS_WIDE * RECORDS_WIDE); i += 64u) {
-        let q = window_block(i);
-        group_a[i] = textureLoad(in_a, q, 0);
-        group_n[i] = textureLoad(in_n, q, 0).xy;
-        if !DENOISE_VISIBILITY {
-            group_b[i] = textureLoad(in_b, q, 0);
-        }
-    }
-    atomicStore(&group_filters, 0u);
-    workgroupBarrier();
-    let b = vec2<i32>(id.xy);
-    let inside = all(id.xy < params.traced);
-    // A settled record among records alike: whatever the taps weigh, their
-    // mean is its own.
-    let n = record_n(b);
-    let even = DENOISE_VISIBILITY && inside && !is_young(n.x) && even_records(b, pool_step());
-    if even {
-        let samples = select(n.x, n.y, iteration.x > 0u);
-        textureStore(out_a, b, record_a(b));
-        textureStore(out_n, b, vec4<f32>(n.x, samples * KERNEL_WORTH, 0.0, 0.0));
-    } else if inside {
-        atomicAdd(&group_filters, 1u);
-    }
-    workgroupBarrier();
-    if lane == 0u {
-        group_guides = atomicLoad(&group_filters);
-    }
-    if workgroupUniformLoad(&group_guides) == 0u {
+fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.traced) {
         return;
     }
-    for (var i = lane; i < u32(RECORDS_WIDE * RECORDS_WIDE); i += 64u) {
-        group_guide[i] = guide(representative(window_block(i)));
-    }
-    workgroupBarrier();
-    if inside && !even {
-        spatial_record(b);
-    }
-}
-
-fn spatial_record(b: vec2<i32>) {
+    let b = vec2<i32>(id.xy);
     let rb = representative(b);
-    let g = record_guide(b);
-    let length = record_n(b).x;
+    let g = guide(rb);
+    let length = textureLoad(in_n, b, 0).x;
     if g.sky {
         textureStore(out_a, b, vec4<f32>(0.0, 0.0, 0.0, -1.0));
         if !DENOISE_VISIBILITY {
@@ -884,10 +790,21 @@ fn spatial_record(b: vec2<i32>) {
         textureStore(out_n, b, vec4<f32>(length, 0.0, 0.0, 0.0));
         return;
     }
+    // Whether this record is young enough for the disc to reach past the 3x3.
     let reach = young_reach(length);
-    let young = is_young(length);
+    let young = reach > 2.0;
     let disc = iteration.x == 0u && young;
-    let pool_step = pool_step();
+    // Visibility pools blocker `1/d` wider so pixels just outside a far
+    // blocker's edge still pick up its penumbra radius.
+    let pool_step = select(1, max(1, 8 / i32(params.side)), DENOISE_VISIBILITY && iteration.x == 0u);
+    // A settled record among records alike: whatever the taps weigh, their
+    // mean is its own.
+    if DENOISE_VISIBILITY && !young && even_records(b, pool_step) {
+        textureStore(out_a, b, textureLoad(in_a, b, 0));
+        let samples = select(length, textureLoad(in_n, b, 0).y, iteration.x > 0u);
+        textureStore(out_n, b, vec4<f32>(length, samples * KERNEL_WORTH, 0.0, 0.0));
+        return;
+    }
     // One radius for every tap: the harmonic mean hit distance of the
     // footprint's records, each counted alike (a record's own ray lengths
     // go with its light, so a radius of its own would weigh it by its
@@ -901,20 +818,20 @@ fn spatial_record(b: vec2<i32>) {
         if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.traced)) {
             continue;
         }
-        let tap_a = record_a(q);
+        let tap_a = textureLoad(in_a, q, 0);
         if tap_a.w < 0.0 {
             continue;
         }
         if DENOISE_VISIBILITY {
             if tap_a.w > 0.0 {
-                let gq_p = record_guide(q);
+                let gq_p = guide(representative(q));
                 if !gq_p.sky && surface_weight(g, face, gq_p) > 0.0 {
                     pooled += tap_a.w;
                     blocker_count += 1.0;
                 }
             }
         } else {
-            pooled += record_b(q).w;
+            pooled += textureLoad(in_b, q, 0).w;
         }
         counted += 1.0;
     }
@@ -961,31 +878,31 @@ fn spatial_record(b: vec2<i32>) {
         if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.traced)) {
             continue;
         }
-        let fa = record_a(q);
+        let fa = textureLoad(in_a, q, 0);
         if fa.w < 0.0 {
             continue;
         }
         if any(o != vec2<i32>(0)) {
-            let gq = record_guide(q);
+            let rq = representative(q);
+            let gq = guide(rq);
             if gq.sky {
                 continue;
             }
             // The neighbour's record held over the footprint's radius, and
             // seen from ours.
             w *= geometry_weight(g, face, gq, radius);
-            if w <= 0.0 || !seen(rb, representative(q), g, gq) {
+            if w <= 0.0 || !seen(rb, rq, g, gq) {
                 continue;
             }
         }
         // The samples behind the neighbour's estimate: its history's length
         // before the first iteration, what that iteration left after.
-        let held = record_n(q);
-        let nq = select(held.x, held.y, iteration.x > 0u);
+        let nq = select(textureLoad(in_n, q, 0).x, textureLoad(in_n, q, 0).y, iteration.x > 0u);
         if DENOISE_VISIBILITY {
             sum_a += w * fa;
             sum_blocked += select(0.0, w, fa.w > 0.0);
         } else {
-            let fb = record_b(q);
+            let fb = textureLoad(in_b, q, 0);
             let y = luma_at(fa.x, fb.xyz, g.n);
             sum_a += w * vec4<f32>(fa.x, fa.yz * y, 0.0);
             sum_luma += w * y;
@@ -1057,15 +974,6 @@ fn record_at(q: vec2<i32>) -> Record {
     return load_record(q);
 }
 
-// Block `q`'s A alone (inside the image).
-fn record_visibility(q: vec2<i32>) -> vec4<f32> {
-    let i = shared_at(q);
-    if i >= 0 {
-        return group_records[i].a;
-    }
-    return textureLoad(rec_a, q, 0);
-}
-
 // Whether the records of the 2x2 blocks from `first` hold visibility `own`.
 fn even_around(own: vec4<f32>, first: vec2<i32>) -> bool {
     if own.w < 0.0 {
@@ -1073,7 +981,7 @@ fn even_around(own: vec4<f32>, first: vec2<i32>) -> bool {
     }
     for (var i = 0; i < near_count(); i++) {
         let q = clamp(first + vec2<i32>(i & 1, i >> 1u), vec2<i32>(0), vec2<i32>(params.traced) - 1);
-        if !same_visibility(record_visibility(q), own) {
+        if !same_visibility(textureLoad(rec_a, q, 0), own) {
             return false;
         }
     }
@@ -1082,12 +990,14 @@ fn even_around(own: vec4<f32>, first: vec2<i32>) -> bool {
 
 @compute @workgroup_size(8, 8)
 fn reconstruct(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32, @builtin(global_invocation_id) id: vec3<u32>) {
-    share_blocks(group.xy);
-    let wide = shared_wide;
-    if i32(lane) < wide * wide {
-        group_records[lane] = load_record(shared_from + vec2<i32>(i32(lane) % wide, i32(lane) / wide));
+    if !DENOISE_VISIBILITY {
+        share_blocks(group.xy);
+        let wide = shared_wide;
+        if i32(lane) < wide * wide {
+            group_records[lane] = load_record(shared_from + vec2<i32>(i32(lane) % wide, i32(lane) / wide));
+        }
+        workgroupBarrier();
     }
-    workgroupBarrier();
     if all(id.xy < params.size) {
         reconstruct_pixel(vec2<i32>(id.xy));
     }

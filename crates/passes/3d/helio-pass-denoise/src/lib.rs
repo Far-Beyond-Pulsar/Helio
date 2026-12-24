@@ -117,20 +117,19 @@
 //! copied: 56 bytes a pixel (40);
 //! records 24 bytes a block in two or three sets.
 //!
-//! Pixels side by side read the same few blocks, and records each other, so
-//! an 8x8 workgroup loads its window once into workgroup memory (the blocks
-//! nearest any of its pixels: 36 for blocks of 4, 16 for blocks of 16; the
-//! records' 10x10) and its pixels read that: for blocks of 4 a pixel loads
-//! about half a block's texels and guides, not four blocks'. A disc's taps
-//! reach past the window and load their own.
+//! Pixels side by side read the same few blocks. For an irradiance traced in
+//! blocks of 4 or 16 pixels, an 8x8 workgroup of the two pixel stages loads
+//! the blocks nearest any of its pixels once into workgroup memory (36, or 16)
+//! and its pixels read that. Nothing else shares: measured, the texture cache
+//! is cheaper for a block a pixel, for a visibility and for the spatial stage
+//! (docs/architecture/rendering.md, "What a workgroup shares").
 //!
 //! A visibility is one value over most of a frame (lit, or in shadow), and
 //! a normalised filter over values alike returns the value whatever its
 //! weights: where the samples, the records or both are the same to an 8-bit
 //! display's step, the stage writes that value and takes no geometry weight
 //! (`even_samples`, `even_records`, `even_around`). The full cost is paid
-//! along penumbrae and where the light changes; a workgroup all of whose
-//! records are even loads no guides.
+//! along penumbrae and where the light changes.
 //! Nothing scales with the scene.
 
 pub mod radiance;

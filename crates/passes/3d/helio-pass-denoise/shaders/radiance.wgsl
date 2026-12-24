@@ -264,22 +264,17 @@ fn held_around(p: vec2<i32>) -> f32 {
 
 // ── What a workgroup shares ──
 //
-// An 8x8 group's pixels read the same samples and pixels around them: each is
-// loaded, and what depends on it alone worked out, once a group. A window is
-// the group's and one around it, what a 3x3 reads. `shared_from`: its first
-// block (`temporal`) or pixel (`spatial`); `shared_wide`: its side.
+// The pixels of an 8x8 group read the same samples around them: `temporal`
+// loads each, and what depends on it alone, once a group. Its window is the
+// group's blocks and one around them, `shared_wide` a side from block
+// `shared_from`. The spatial stage loads its own taps: a workgroup's memory
+// and barriers cost more there than the texture cache (radiance.rs, "Cost").
 const GROUP: i32 = 8;
-const SHARED_WIDE: i32 = 10;
+// The window's most blocks: of one pixel each.
 const SHARED: u32 = 100u;
 
 var<private> shared_from: vec2<i32>;
 var<private> shared_wide: i32;
-
-// `q`'s place in the window (-1: outside it).
-fn shared_at(q: vec2<i32>) -> i32 {
-    let o = q - shared_from;
-    return select(-1, o.y * shared_wide + o.x, all(o >= vec2<i32>(0)) && all(o < vec2<i32>(shared_wide)));
-}
 
 // A block's traced sample.
 struct Traced {
@@ -350,7 +345,8 @@ fn temporal_pixel(p: vec2<i32>) {
     let lobe_estimate = (params.flags & 4u) != 0u;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
-            let i = shared_at(block + vec2<i32>(x, y));
+            let o = block + vec2<i32>(x, y) - shared_from;
+            let i = o.y * shared_wide + o.x;
             let sample = group_traced[i].radiance;
             if sample.w < 0.0 { continue; }
             let theirs = group_traced[i].g;
@@ -504,52 +500,35 @@ fn temporal_pixel(p: vec2<i32>) {
     textureStore(temp_b_out, p, vec4<f32>(min(hit_kept, MISS), 0.0, 0.0, 0.0));
 }
 
-// A pixel of the image the spatial stage reads: its A, its hit distance and
-// its guides.
-struct Lit {
-    a: vec4<f32>,
-    g: Guide,
-    hit: f32,
-}
-
-var<workgroup> group_lit: array<Lit, SHARED>;
-// How many of the group's pixels are filtered: none (mirrors, settled lobe
-// estimates, the sky) reads nothing around it.
-var<workgroup> group_filters: atomic<u32>;
-var<workgroup> group_filtered: u32;
-
-fn load_lit(q: vec2<i32>) -> Lit {
-    let at = clamp(q, vec2<i32>(0), vec2<i32>(params.size) - 1);
-    return Lit(textureLoad(in_a, at, 0), guide(at), textureLoad(in_b, at, 0).x);
-}
-
-fn lit_at(q: vec2<i32>) -> Lit {
-    let i = shared_at(q);
-    if i >= 0 { return group_lit[i]; }
-    return load_lit(q);
-}
-
-// How far on screen (pixels, an axis) the filter reaches from `own`: 0 takes
-// nothing around it.
-fn filter_reach(own: Lit) -> vec2<f32> {
-    let g = own.g;
-    if g.sky { return vec2<f32>(0.0); }
+@compute @workgroup_size(8, 8)
+fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = vec2<i32>(id.xy);
+    if any(id.xy >= params.size) { return; }
+    let a = textureLoad(in_a, p, 0);
+    let b = textureLoad(in_b, p, 0);
+    let g = guide(p);
+    if g.sky {
+        textureStore(out_a, p, a);
+        textureStore(out_b, p, b);
+        return;
+    }
+    let face = face_at(p);
     // The lobe's width on screen: its spread over the hit's distance, seen
     // at the reflected image's. A lobe estimate holds the whole lobe's light
     // already.
-    let hit = select(0.0, own.hit, own.hit > 0.0 && own.hit < 0.99 * MISS);
+    let hit = select(0.0, b.x, b.x > 0.0 && b.x < 0.99 * MISS);
     let alpha = g.roughness * g.roughness;
     let lobe_estimate = (params.flags & 4u) != 0u;
     let lobe = select(hit * alpha / (params.pixel_scale * (g.depth + hit) + 1e-6), 0.0, lobe_estimate);
     // Its result is the next frame's history, blurred again: over a history of
     // n frames n such blurs add up (their squares), so each is the nth part
     // of the lobe's. A lobe within its own pixel needs none.
-    var radius = select(lobe / sqrt(max(own.a.w, 1.0)), 0.0, lobe < 0.5);
+    var radius = select(lobe / sqrt(max(a.w, 1.0)), 0.0, lobe < 0.5);
     // Short histories reach further, in proportion to how rough the lobe is.
-    let young = sqrt(DENOISE_SETTLED_SAMPLES / max(own.a.w, 1.0)) - 1.0;
+    let young = sqrt(DENOISE_SETTLED_SAMPLES / max(a.w, 1.0)) - 1.0;
     radius = max(radius, 2.0 * young * saturate(g.roughness * 5.0));
     // A pixel with no light yet takes its neighbours'.
-    if own.a.w <= 0.0 { radius = MAX_STEP; }
+    if a.w <= 0.0 { radius = MAX_STEP; }
     radius = min(radius, 2.0 * MAX_STEP);
     // Roughness-aware anisotropic screen step (NRD ReBLUR pattern): at grazing
     // angles on flat floors, vertical view-depth foreshortens faster than
@@ -563,56 +542,15 @@ fn filter_reach(own: Lit) -> vec2<f32> {
     // horizontally when the surface is nearly edge-on vertically.
     let aniso_x = mix(max(abs(g.nv.x), 0.35), 1.0, cos_v);
     let aniso_y = mix(max(abs(g.nv.y), 0.35), 1.0, cos_v);
-    return base_step * vec2<f32>(
+    let reach = base_step * vec2<f32>(
         min(aniso_y / max(aniso_x, 0.35), 1.0),
         min(aniso_x / max(aniso_y, 0.35), 1.0),
     );
-}
-
-@compute @workgroup_size(8, 8)
-fn spatial(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32, @builtin(global_invocation_id) id: vec3<u32>) {
-    let p = vec2<i32>(id.xy);
-    let inside = all(id.xy < params.size);
-    shared_from = vec2<i32>(group.xy) * GROUP - 1;
-    shared_wide = SHARED_WIDE;
-    if lane == 0u { atomicStore(&group_filters, 0u); }
-    workgroupBarrier();
-    let own = load_lit(p);
-    group_lit[shared_at(p)] = own;
-    let reach = filter_reach(own);
-    let filtered = inside && max(reach.x, reach.y) > 0.0;
-    if filtered { atomicAdd(&group_filters, 1u); }
-    workgroupBarrier();
-    if lane == 0u { group_filtered = atomicLoad(&group_filters); }
-    if workgroupUniformLoad(&group_filtered) > 0u {
-        // The ring around the group, clockwise from its first corner.
-        let last = SHARED_WIDE - 1;
-        if i32(lane) < 4 * last {
-            let along = i32(lane) % last;
-            var o = vec2<i32>(along, 0);
-            switch i32(lane) / last {
-                case 0: {}
-                case 1: { o = vec2<i32>(last, along); }
-                case 2: { o = vec2<i32>(last - along, last); }
-                default: { o = vec2<i32>(0, last - along); }
-            }
-            group_lit[o.y * SHARED_WIDE + o.x] = load_lit(shared_from + o);
-        }
-        workgroupBarrier();
-    }
-    if !inside { return; }
-    if !filtered {
-        textureStore(out_a, p, own.a);
-        textureStore(out_b, p, vec4<f32>(own.hit, 0.0, 0.0, 0.0));
+    if max(reach.x, reach.y) <= 0.0 {
+        textureStore(out_a, p, a);
+        textureStore(out_b, p, b);
         return;
     }
-    spatial_pixel(p, own, reach);
-}
-
-fn spatial_pixel(p: vec2<i32>, lit: Lit, reach: vec2<f32>) {
-    let a = lit.a;
-    let g = lit.g;
-    let face = face_at(p);
     // The B-spline of a reach that is no whole number of pixels: taps at the
     // next whole step, weighted to its variance (`reach^2 / 2`). A settled
     // history's reach is under a pixel, and rounding it would drop the blur.
@@ -628,14 +566,15 @@ fn spatial_pixel(p: vec2<i32>, lit: Lit, reach: vec2<f32>) {
             if x == 0 && y == 0 { continue; }
             let q = p + vec2<i32>(x, y) * vec2<i32>(step_xy);
             if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.size)) { continue; }
-            let near = lit_at(q);
-            let other = near.a;
-            let there = near.g;
-            if other.w <= 0.0 || there.sky { continue; }
+            let other = textureLoad(in_a, q, 0);
+            if other.w <= 0.0 { continue; }
+            let there = guide(q);
+            if there.sky { continue; }
+            let other_hit = textureLoad(in_b, q, 0).x;
             let ring = select(side.x, 1.0, x == 0) * select(side.y, 1.0, y == 0);
             let w = ring * surface_stops_weight(g.x, g.nv, face, there.x, there.nv, footprint(g))
                 * roughness_weight(g.roughness, there.roughness)
-                * saturate(1.0 - abs(near.hit - lit.hit) / (0.5 * lit.hit + 4.0 * footprint(g) + select(0.0, 1.0e6, a.w <= 0.0)));
+                * saturate(1.0 - abs(other_hit - b.x) / (0.5 * b.x + 4.0 * footprint(g) + select(0.0, 1.0e6, a.w <= 0.0)));
             sum += other.rgb * w;
             lengths += other.w * w;
             weights += w;
@@ -643,11 +582,11 @@ fn spatial_pixel(p: vec2<i32>, lit: Lit, reach: vec2<f32>) {
     }
     if weights <= 1e-5 {
         textureStore(out_a, p, a);
-        textureStore(out_b, p, vec4<f32>(lit.hit, 0.0, 0.0, 0.0));
+        textureStore(out_b, p, b);
         return;
     }
     // The pixel keeps its own length; one without light takes the mean.
     let samples = select(lengths / weights, a.w, a.w > 0.0);
     textureStore(out_a, p, half4(vec4<f32>(sum / weights, samples), p, 1u + iteration.x));
-    textureStore(out_b, p, vec4<f32>(lit.hit, 0.0, 0.0, 0.0));
+    textureStore(out_b, p, b);
 }
