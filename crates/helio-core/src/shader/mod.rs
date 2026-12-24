@@ -117,6 +117,23 @@ pub fn create_render_pipeline(
     device: &wgpu::Device,
     descriptor: wgpu::RenderPipelineDescriptor<'_>,
 ) -> wgpu::RenderPipeline {
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    {
+        reuse::render(descriptor, |descriptor| {
+            Deferred::ready(compile_render_pipeline(device, descriptor))
+        })
+        .clone_built()
+    }
+    #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
+    {
+        compile_render_pipeline(device, descriptor)
+    }
+}
+
+fn compile_render_pipeline(
+    device: &wgpu::Device,
+    descriptor: wgpu::RenderPipelineDescriptor<'_>,
+) -> wgpu::RenderPipeline {
     let cache = crate::graph::driver_cache_for_device(device);
     let cached = cache.is_some() || descriptor.cache.is_some();
     let descriptor = wgpu::RenderPipelineDescriptor {
@@ -145,6 +162,23 @@ pub fn create_render_pipeline(
 /// Create a compute pipeline with the device's shared driver cache when one is
 /// configured.
 pub fn create_compute_pipeline(
+    device: &wgpu::Device,
+    descriptor: wgpu::ComputePipelineDescriptor<'_>,
+) -> wgpu::ComputePipeline {
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    {
+        reuse::compute(descriptor, |descriptor| {
+            Deferred::ready(compile_compute_pipeline(device, descriptor))
+        })
+        .clone_built()
+    }
+    #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
+    {
+        compile_compute_pipeline(device, descriptor)
+    }
+}
+
+fn compile_compute_pipeline(
     device: &wgpu::Device,
     descriptor: wgpu::ComputePipelineDescriptor<'_>,
 ) -> wgpu::ComputePipeline {
@@ -177,6 +211,8 @@ pub mod directives;
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
 pub mod hot;
 pub mod reflection;
+#[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+pub mod reuse;
 mod value_arrays;
 pub use deferred::{
     batched, build_cancelled, create_compute_pipeline_deferred, create_render_pipeline_deferred,
@@ -618,13 +654,27 @@ pub fn module_with<'a>(
     );
     #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
     let text = Cow::Borrowed(source.text);
+    let text = resolve_with(&text, snippets);
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    {
+        reuse::module(label, &text, std::panic::Location::caller(), || {
+            compile_module(device, label, &text)
+        })
+    }
+    #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
+    {
+        compile_module(device, label, &text)
+    }
+}
+
+fn compile_module(device: &wgpu::Device, label: &str, text: &str) -> wgpu::ShaderModule {
     // The one sanctioned call: every other site goes through here so the
     // shader is hot reloadable (see clippy.toml).
     let started = std::time::Instant::now();
     #[allow(clippy::disallowed_methods)]
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(resolve_with(&text, snippets)),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(text)),
     });
     let took = started.elapsed();
     note_compile("shader module", Some(label), took, |cost| {

@@ -822,6 +822,27 @@ fn crate_of_source(root: &Path, source_file: &str) -> Option<String> {
         .and_then(|manifest| library_name(&manifest))
 }
 
+/// Whether the engine's sources are on this machine, so a shader can be
+/// edited at all. Looked up once.
+pub fn has_sources() -> bool {
+    static FOUND: OnceLock<bool> = OnceLock::new();
+    enabled() && *FOUND.get_or_init(|| tree_root(file!()).is_some())
+}
+
+/// The crate that builds a shader at `caller`, when it is known.
+pub(super) fn crate_of(caller: &'static Location<'static>) -> Option<String> {
+    let mut state = state();
+    let root = state
+        .root
+        .get_or_insert_with(|| tree_root(caller.file()))
+        .clone()?;
+    state
+        .crates
+        .entry(caller.file())
+        .or_insert_with(|| crate_of_source(&root, caller.file()))
+        .clone()
+}
+
 /// The library name a `Cargo.toml` gives: `[lib] name`, else the package's.
 fn library_name(manifest: &str) -> Option<String> {
     let mut section = "";

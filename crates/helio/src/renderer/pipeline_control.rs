@@ -296,7 +296,7 @@ impl Renderer {
                 helio_core::shader::set_build_cancel(Some(cancel));
                 // Its pipelines compile side by side when the build ends.
                 let built = guard_build(&device, || {
-                    Some(helio_core::shader::batched(|| {
+                    Some(built_in_batch(Default::default(), || {
                         pipeline.into_graph(inputs.context())
                     }))
                 });
@@ -360,6 +360,13 @@ impl Renderer {
         let slot = Arc::new(BuildSlot::default());
         let cancel = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
+        #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+        let keep = match kind {
+            BuildKind::ShaderReload => self.pipelines_to_keep(),
+            _ => Default::default(),
+        };
+        #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
+        let keep = ();
         let job = {
             let slot = Arc::clone(&slot);
             let cancel = Arc::clone(&cancel);
@@ -367,7 +374,7 @@ impl Renderer {
                 let device = Arc::clone(&inputs.device);
                 helio_core::shader::set_build_cancel(Some(cancel));
                 let built = guard_build(&device, || {
-                    Some(helio_core::shader::batched(|| {
+                    Some(built_in_batch(keep, || {
                         rebuilder(
                             &inputs.device,
                             &inputs.queue,
@@ -624,6 +631,40 @@ impl Renderer {
         self.enable_jitter = false;
         self.clear_target_next_frame = true;
         self.pipeline_status = status;
+    }
+}
+
+/// What a build takes over from the graph it replaces: its pipelines, and the
+/// crates whose shaders changed ([`Renderer::pipelines_to_keep`]).
+#[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+type Keep = (
+    Option<Arc<helio_core::shader::reuse::BuiltPipelines>>,
+    Vec<String>,
+);
+#[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
+type Keep = ();
+
+/// Runs `build` with its pipelines compiled side by side when it ends, all
+/// but those `keep` has.
+fn built_in_batch(
+    keep: Keep,
+    build: impl FnOnce() -> Result<RenderGraph, PipelineFailure>,
+) -> Result<RenderGraph, PipelineFailure> {
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    {
+        let (from, changed) = keep;
+        let (graph, built) = helio_core::shader::reuse::recorded(from, changed, || {
+            helio_core::shader::batched(build)
+        });
+        graph.map(|mut graph| {
+            graph.set_built_pipelines(built);
+            graph
+        })
+    }
+    #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
+    {
+        let () = keep;
+        helio_core::shader::batched(build)
     }
 }
 

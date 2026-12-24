@@ -34,12 +34,16 @@
 //! the error instead of tearing the frame down.
 //!
 //! The replacement graph is always built in full (a pass can only be built by
-//! its constructor); what a selective swap saves is state.
+//! its constructor), but it takes over the modules and pipelines of the graph
+//! it replaces that the edit leaves as they are (`shader::reuse`), so what is
+//! compiled is the edited shaders; what a selective swap saves is state.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use helio_core::graph::plan_selective_swap;
 use helio_core::shader::hot;
+use helio_core::shader::reuse::{BuiltPipelines, Reused};
 use helio_core::RenderGraph;
 
 use super::pipeline_control::BuildKind;
@@ -73,6 +77,9 @@ pub struct ShaderReloadStatus {
     pub last_reload: Option<Instant>,
     /// How the last applied reload was done; `None` before the first.
     pub last_mode: Option<ReloadMode>,
+    /// The pipelines the last applied reload took over from the graph it
+    /// replaced, and those it compiled.
+    pub pipelines: Reused,
     /// Edited files of the last applied reload that no shader has been built
     /// from yet: what draws them is built when it is first needed, or belongs
     /// to the scene and not to the pipeline, and is built with the next
@@ -94,6 +101,7 @@ pub(crate) struct ShaderReloadState {
     rebuild_error: Option<String>,
     last_reload: Option<Instant>,
     last_mode: Option<ReloadMode>,
+    pipelines: Reused,
     /// The last applied edits, and the frames left before the log names those
     /// no shader was built from.
     applied: Option<(hot::ReloadBatch, u32)>,
@@ -114,6 +122,7 @@ impl Default for ShaderReloadState {
             rebuild_error: None,
             last_reload: None,
             last_mode: None,
+            pipelines: Reused::default(),
             applied: None,
             building: None,
         }
@@ -260,6 +269,20 @@ impl Renderer {
         }
     }
 
+    /// What the build of an edited shader takes over from the graph that
+    /// draws, and the crates it does not; nothing when the edit cannot be
+    /// attributed.
+    pub(crate) fn pipelines_to_keep(&self) -> (Option<Arc<BuiltPipelines>>, Vec<String>) {
+        let Some((batch, _)) = &self.shader_reload.building else {
+            return (None, Vec::new());
+        };
+        let attribution = hot::attribute_changes(&batch.paths);
+        if !attribution.is_complete() {
+            return (None, Vec::new());
+        }
+        (self.graph.built_pipelines(), attribution.crates())
+    }
+
     /// The build with the edited shaders ended: its passes, or all of it, go
     /// into service, or the edits are taken back.
     pub(crate) fn finish_shader_reload(
@@ -292,6 +315,9 @@ impl Renderer {
             replacement.resize(size);
         }
 
+        let pipelines = replacement
+            .built_pipelines()
+            .map_or_else(Reused::default, |built| built.count());
         let mode = self.apply_replacement(replacement, &batch.paths);
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         match &mode {
@@ -306,7 +332,13 @@ impl Renderer {
                  ({reason}) in {elapsed_ms:.1}ms"
             ),
         }
+        log::info!(
+            "[helio-shader] {} pipeline(s) compiled for it, {} taken over",
+            pipelines.compiled,
+            pipelines.reused
+        );
         self.shader_reload.applied(batch, generation, mode);
+        self.shader_reload.pipelines = pipelines;
     }
 
     /// Puts `replacement` into service for the shader edits in `changed`:
@@ -367,6 +399,8 @@ impl Renderer {
         // before they are moved, so they match the passes around them.
         self.apply_post_build_settings(replacement);
         self.graph.swap_passes_from(replacement, &plan.picks)?;
+        self.graph
+            .set_built_pipelines(replacement.built_pipelines());
         self.graph_revision += 1;
         Ok(plan.pass_names)
     }
@@ -412,6 +446,7 @@ impl Renderer {
             last_error,
             last_reload: self.shader_reload.last_reload,
             last_mode: self.shader_reload.last_mode.clone(),
+            pipelines: self.shader_reload.pipelines,
             not_reached: self
                 .shader_reload
                 .applied

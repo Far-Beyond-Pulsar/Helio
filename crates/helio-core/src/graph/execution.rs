@@ -343,6 +343,10 @@ pub struct RenderGraph {
     /// Kept apart from `graph_data` (which holds a single value, the
     /// rebuilder) so a builder can set both. See [`SwapPolicy`].
     swap_policy: Option<crate::graph::SwapPolicy>,
+    /// What the graph's build made, for the build of an edited shader to take
+    /// over (`shader::reuse`).
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    built_pipelines: Option<Arc<crate::shader::reuse::BuiltPipelines>>,
     /// The scene derivations the graph's features bring
     /// ([`crate::SceneDerivationFactory`]), taken by the renderer that
     /// installs the graph.
@@ -511,6 +515,8 @@ impl RenderGraph {
             resize_pending: false,
             graph_data: None,
             swap_policy: None,
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            built_pipelines: None,
             scene_derivations: Vec::new(),
             untraced_geometry: Vec::new(),
             external_inputs: std::collections::HashSet::new(),
@@ -664,6 +670,22 @@ impl RenderGraph {
     /// see: a ray-tracing projection refuses a scene holding their rows.
     pub fn untraced_geometry(&self) -> &[&'static str] {
         &self.untraced_geometry
+    }
+
+    /// What this graph's build made (`shader::reuse::recorded`).
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    pub fn built_pipelines(&self) -> Option<Arc<crate::shader::reuse::BuiltPipelines>> {
+        self.built_pipelines.clone()
+    }
+
+    /// Sets what this graph's build made; after a swap of its passes, what the
+    /// build they came from did.
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    pub fn set_built_pipelines(
+        &mut self,
+        built: Option<Arc<crate::shader::reuse::BuiltPipelines>>,
+    ) {
+        self.built_pipelines = built;
     }
 
     /// The policy set by [`set_swap_policy`](Self::set_swap_policy), if any.
