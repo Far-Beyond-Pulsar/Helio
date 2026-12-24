@@ -94,8 +94,8 @@ impl BuildSlot {
 }
 
 /// What a build off the frame thread makes.
-#[derive(Clone, Copy)]
-enum BuildKind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildKind {
     /// A pipeline [`Renderer::set_pipeline`] assigned. `inherit`: it already
     /// renders under this id, so the new graph takes its passes' persistent
     /// state.
@@ -103,6 +103,10 @@ enum BuildKind {
     /// The renderer's own pipeline again from its changed configuration
     /// ([`Renderer::request_graph_rebuild`], a quality or resolution change).
     Rebuild,
+    /// The renderer's own pipeline again from edited shaders
+    /// (`shader_reload`, which decides what of it is used).
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    ShaderReload,
 }
 
 /// A pipeline being built off the frame thread.
@@ -120,6 +124,12 @@ pub(crate) struct PipelineBuild {
     /// The size the build was made for: a resize while it ran is applied to
     /// its graph when it is installed (a graph resizes in place).
     built_for: (u32, u32, f32),
+}
+
+impl PipelineBuild {
+    pub(crate) fn kind(&self) -> BuildKind {
+        self.kind
+    }
 }
 
 impl Drop for PipelineBuild {
@@ -325,6 +335,11 @@ impl Renderer {
     /// rebuilder, and waits for a build already running (its configuration was
     /// taken when it started).
     pub(crate) fn begin_rebuild(&mut self) {
+        self.begin_build_again(BuildKind::Rebuild);
+    }
+
+    /// [`Self::begin_rebuild`], for `kind`'s reason.
+    pub(crate) fn begin_build_again(&mut self, kind: BuildKind) {
         if self.pipeline_build.is_some() {
             self.pending_rebuild = true;
             return;
@@ -377,7 +392,7 @@ impl Renderer {
         );
         self.pipeline_build = Some(PipelineBuild {
             id,
-            kind: BuildKind::Rebuild,
+            kind,
             slot,
             cancel,
             again: None,
@@ -426,6 +441,13 @@ impl Renderer {
                     "render pipeline `{id}`: its configuration changed {:.0} ms into the rebuild; rebuilding from the new one",
                     running.started.elapsed().as_secs_f64() * 1000.0
                 );
+                self.pipeline_build = None;
+                self.begin_rebuild();
+                true
+            }
+            // The rebuild reads the edited shaders as well.
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            BuildKind::ShaderReload => {
                 self.pipeline_build = None;
                 self.begin_rebuild();
                 true
@@ -495,22 +517,30 @@ impl Renderer {
             // shader broke): say so on the output instead of keeping a graph
             // that is not what was asked for.
             (BuildKind::Rebuild, Err(failure)) => self.fail_current_pipeline(failure),
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            (BuildKind::ShaderReload, result) => {
+                self.finish_shader_reload(result, build.started, build.built_for);
+            }
         }
     }
 
     /// Resized while a build ran: the graph sizes its textures in place.
     fn resize_to_current(&mut self, built_for: (u32, u32, f32)) {
+        if let Some(size) = self.size_since(built_for) {
+            self.graph.resize(size);
+        }
+    }
+
+    /// The size to give a graph built for `built_for`, if it is another now.
+    pub(crate) fn size_since(&self, built_for: (u32, u32, f32)) -> Option<RenderSize> {
         let now = (self.output_width, self.output_height, self.render_scale);
-        if now != built_for {
+        (now != built_for).then(|| {
             let internal = [
                 ((self.output_width as f32 * self.render_scale).ceil() as u32).max(1),
                 ((self.output_height as f32 * self.render_scale).ceil() as u32).max(1),
             ];
-            self.graph.resize(RenderSize::new(
-                internal,
-                [self.output_width, self.output_height],
-            ));
-        }
+            RenderSize::new(internal, [self.output_width, self.output_height])
+        })
     }
 
     /// The current pipeline failed to rebuild: its status is invalid.

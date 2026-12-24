@@ -20,8 +20,8 @@
 //!   diagnostic is stored (line mapped back to the original file), logged, and
 //!   the old source is kept. If it passes, the override is stored, the
 //!   [`generation`] is bumped and the dirty flag is set.
-//! * The host polls [`take_dirty`] at a frame boundary and rebuilds whatever
-//!   owns pipelines. Every accepted change is also recorded in a *pending*
+//! * The host polls [`take_dirty`] at a frame boundary and builds whatever
+//!   owns pipelines again, off the frame. Every accepted change is also recorded in a *pending*
 //!   set, which the host drains with [`begin_reload`]; [`attribute_changes`]
 //!   maps those paths to the crates (and so the passes) that own the shaders
 //!   they affect, so the host can replace only those. Helio's
@@ -176,6 +176,21 @@ pub struct ReloadBatch {
     /// Each file's override as of the last applied reload (`None`: it had
     /// none), restored by [`reject_reload`].
     baseline: HashMap<PathBuf, Option<String>>,
+}
+
+impl ReloadBatch {
+    /// This batch and `later`, accepted after it, as one: for a host that was
+    /// still building this one when the next edit came and starts again with
+    /// both. A file in both goes back to what it was before the first.
+    pub fn and_then(mut self, later: ReloadBatch) -> ReloadBatch {
+        for (path, before) in later.baseline {
+            self.baseline.entry(path).or_insert(before);
+        }
+        self.paths.extend(later.paths);
+        self.paths.sort();
+        self.paths.dedup();
+        self
+    }
 }
 
 type PathKey = (&'static str, &'static str, &'static str);

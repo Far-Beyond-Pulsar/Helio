@@ -3,9 +3,11 @@
 //! `helio_core::shader::hot` watches the `.wgsl` files that passes registered
 //! through `include_wgsl!`, validates edits on the CPU and records accepted
 //! ones. A pass bakes its shader into pipelines in `new()`, so a new shader
-//! text only matters once the pass is built again. This module builds a
-//! replacement graph from the stored [`GraphRebuilder`](super::GraphRebuilder)
-//! -- the same path a resize takes -- and then either
+//! text only matters once the pass is built again. This module has a
+//! replacement graph built from the stored [`GraphRebuilder`](super::GraphRebuilder),
+//! off the frame thread as any pipeline is (`pipeline_control`), while the
+//! frames keep drawing the graph with the old shaders. The first frame that
+//! finds it done either
 //!
 //! * swaps in only the passes whose shaders changed, leaving every other pass
 //!   (and the history, residency and caches it owns) exactly as it was
@@ -20,6 +22,11 @@
 //! Which passes may be swapped together is the graph builder's
 //! [`SwapPolicy`](helio_core::SwapPolicy); see its docs for the audit.
 //!
+//! An edit accepted while a replacement builds starts the build again with
+//! both; one accepted while the pipeline is being changed for another reason
+//! waits for that change. A host whose builds block
+//! ([`Renderer::set_blocking_builds`]) gets the edit in the frame that finds it.
+//!
 //! The rebuild runs inside a validation error scope and a panic guard, so a
 //! shader that passes the CPU check but fails pipeline creation (or a pass
 //! whose `new()` panics on a changed interface) leaves the current graph
@@ -27,8 +34,7 @@
 //! the error instead of tearing the frame down.
 //!
 //! The replacement graph is always built in full (a pass can only be built by
-//! its constructor), so the hitch is the same as a resize; what a selective
-//! swap saves is state, not time.
+//! its constructor); what a selective swap saves is state.
 
 use std::time::Instant;
 
@@ -36,6 +42,8 @@ use helio_core::graph::plan_selective_swap;
 use helio_core::shader::hot;
 use helio_core::RenderGraph;
 
+use super::pipeline_control::BuildKind;
+use super::pipeline_status::PipelineFailure;
 use super::renderer_impl::Renderer;
 
 /// How the most recent shader reload was applied.
@@ -77,12 +85,24 @@ pub(crate) struct ShaderReloadState {
     rebuild_error: Option<String>,
     last_reload: Option<Instant>,
     last_mode: Option<ReloadMode>,
+    /// The edits the build in flight is for, and their generation.
+    building: Option<(hot::ReloadBatch, u64)>,
+}
+
+impl ShaderReloadState {
+    /// The running graph has the edits of `generation`.
+    fn applied(&mut self, generation: u64, mode: ReloadMode) {
+        self.generation = generation;
+        self.rebuild_error = None;
+        self.last_reload = Some(Instant::now());
+        self.last_mode = Some(mode);
+    }
 }
 
 impl Renderer {
-    /// Applies accepted shader edits. Call once per frame at a frame
-    /// boundary; `render` already does. Cheap when nothing changed (one
-    /// atomic swap).
+    /// Takes accepted shader edits and starts building the graph with them.
+    /// Call once per frame at a frame boundary; `render` already does. Cheap
+    /// when nothing changed (one atomic swap).
     ///
     /// The first call starts the file watcher.
     pub fn poll_shader_reload(&mut self) {
@@ -99,14 +119,30 @@ impl Renderer {
             self.shader_reload.watcher_started = true;
             hot::start_watcher(Vec::new());
         }
-        if !hot::take_dirty() {
+        let reloading = self
+            .pipeline_build
+            .as_ref()
+            .map(|build| build.kind() == BuildKind::ShaderReload);
+        if reloading != Some(true) {
+            if let Some((_, generation)) = self.shader_reload.building.take() {
+                // A pipeline change took the build's place: it reads the
+                // latest sources, these edits among them.
+                self.shader_reload.applied(
+                    generation,
+                    ReloadMode::Full {
+                        reason: "the pipeline was changed meanwhile".to_owned(),
+                    },
+                );
+            }
+        }
+        if reloading == Some(false) || !hot::take_dirty() {
             return;
         }
         helio_core::cpu_scope!("Helio: shader hot reload");
         let generation = hot::generation();
         // Everything accepted so far is this reload's; later edits start the
         // next batch. Dropping the batch commits it.
-        let batch = hot::begin_reload();
+        let mut batch = hot::begin_reload();
 
         // A status screen is a graph of its own, built from its own shader:
         // build it again so it draws with the edit, whatever becomes of the
@@ -117,23 +153,23 @@ impl Renderer {
         if self.pending_rebuild {
             // The pending rebuild builds the graph from the latest sources
             // anyway (the override table is global); don't build twice.
-            self.shader_reload.generation = generation;
-            self.shader_reload.rebuild_error = None;
-            self.shader_reload.last_reload = Some(Instant::now());
-            self.shader_reload.last_mode = Some(ReloadMode::Full {
-                reason: "a graph rebuild was already pending".to_owned(),
-            });
+            self.shader_reload.applied(
+                generation,
+                ReloadMode::Full {
+                    reason: "a graph rebuild was already pending".to_owned(),
+                },
+            );
             return;
         }
         if self.graph_rebuilder.is_none() {
             if showing_status {
                 // No pipeline to rebuild: the screen is all there is.
-                self.shader_reload.generation = generation;
-                self.shader_reload.rebuild_error = None;
-                self.shader_reload.last_reload = Some(Instant::now());
-                self.shader_reload.last_mode = Some(ReloadMode::Full {
-                    reason: "the status screen was built again".to_owned(),
-                });
+                self.shader_reload.applied(
+                    generation,
+                    ReloadMode::Full {
+                        reason: "the status screen was built again".to_owned(),
+                    },
+                );
                 return;
             }
             if !self.shader_reload.warned_no_rebuilder {
@@ -153,20 +189,32 @@ impl Renderer {
             return;
         }
 
-        let started = Instant::now();
-        let config = self.renderer_config();
-        // Pass constructors create pipelines eagerly; a pipeline built from a
-        // shader the GPU rejects is a validation error, captured here rather
-        // than reported to the uncaptured-error handler.
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.build_replacement_graph(config)
-        }));
-        let gpu_error = pollster::block_on(scope.pop());
+        if let Some((earlier, _)) = self.shader_reload.building.take() {
+            // The build in flight started from older text: abandon it.
+            self.pipeline_build = None;
+            batch = earlier.and_then(batch);
+        }
+        self.shader_reload.building = Some((batch, generation));
+        self.begin_build_again(BuildKind::ShaderReload);
+        if self.blocking_builds {
+            self.finish_pipeline_build(true);
+        }
+    }
 
-        let replacement = match built {
-            Ok(Some(Ok(replacement))) => replacement,
-            Ok(Some(Err(failure))) if showing_status => {
+    /// The build with the edited shaders ended: its passes, or all of it, go
+    /// into service, or the edits are taken back.
+    pub(crate) fn finish_shader_reload(
+        &mut self,
+        built: Result<RenderGraph, PipelineFailure>,
+        started: Instant,
+        built_for: (u32, u32, f32),
+    ) {
+        let Some((batch, generation)) = self.shader_reload.building.take() else {
+            return;
+        };
+        let mut replacement = match built {
+            Ok(replacement) => replacement,
+            Err(failure) if !self.pipeline_status.is_ready() => {
                 // Still not building: the screen says why, and the edit that
                 // was applied to it stays.
                 self.fail_current_pipeline(failure);
@@ -174,26 +222,15 @@ impl Renderer {
                 self.shader_reload.last_reload = Some(Instant::now());
                 return;
             }
-            Ok(Some(Err(failure))) => {
+            // The replacement is dropped; the old graph (and its persistent
+            // state, which nothing has touched yet) keeps running.
+            Err(failure) => {
                 self.reject_reload(&batch, format!("the pipeline does not build: {failure}"));
                 return;
             }
-            Ok(None) => return,
-            Err(payload) => {
-                let reason = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_owned())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".to_owned());
-                self.reject_reload(&batch, format!("graph rebuild panicked: {reason}"));
-                return;
-            }
         };
-        if let Some(error) = gpu_error {
-            // The replacement is dropped; the old graph (and its persistent
-            // state, which nothing has touched yet) keeps running.
-            self.reject_reload(&batch, format!("GPU rejected the rebuilt graph: {error}"));
-            return;
+        if let Some(size) = self.size_since(built_for) {
+            replacement.resize(size);
         }
 
         let mode = self.apply_replacement(replacement, &batch.paths);
@@ -210,10 +247,7 @@ impl Renderer {
                  ({reason}) in {elapsed_ms:.1}ms"
             ),
         }
-        self.shader_reload.generation = generation;
-        self.shader_reload.rebuild_error = None;
-        self.shader_reload.last_reload = Some(Instant::now());
-        self.shader_reload.last_mode = Some(mode);
+        self.shader_reload.applied(generation, mode);
     }
 
     /// Puts `replacement` into service for the shader edits in `changed`:

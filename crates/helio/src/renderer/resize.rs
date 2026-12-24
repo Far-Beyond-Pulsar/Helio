@@ -5,8 +5,7 @@ use web_time::Instant;
 
 use helio_core::RenderGraph;
 
-use super::config::RendererConfig;
-use super::pipeline_status::{PipelineFailure, PipelineStatus};
+use super::pipeline_status::PipelineStatus;
 use super::renderer_impl::Renderer;
 
 impl Renderer {
@@ -101,25 +100,6 @@ impl Renderer {
     /// How long the last resize took on the CPU, in milliseconds.
     pub fn last_resize_ms(&self) -> f64 {
         self.last_resize_ms
-    }
-
-    /// Builds a fresh graph from `config` with the stored rebuilder, or `None`
-    /// if the renderer has none. Shared by resize and shader hot reload; it
-    /// does not touch the current graph.
-    pub(crate) fn build_replacement_graph(
-        &self,
-        config: RendererConfig,
-    ) -> Option<Result<RenderGraph, PipelineFailure>> {
-        let rebuilder = self.graph_rebuilder.clone()?;
-        Some(rebuilder(
-            &self.device,
-            &self.queue,
-            config,
-            self.debug_state.clone(),
-            &self.camera_buffer,
-            &self.debug_camera_buffer,
-            &self.stats,
-        ))
     }
 
     /// Swaps `replacement` in for the current graph, carrying over what a
