@@ -1089,20 +1089,9 @@ fn intern_evaluation_wgsl(
         text,
         "        if !any(d.radiance > vec3<f32>(0.0)) {{ return LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u); }}"
     );
-    let _ = writeln!(text, "        var chosen = 0.0;");
-    let _ = writeln!(text, "        if d.density > 0.0 {{");
     let _ = writeln!(
         text,
-        "            let record = light_tree_record(light_id_sampler(light), light_id_local(light));"
-    );
-    let _ = writeln!(
-        text,
-        "            chosen = light_tree_probability(q, record);"
-    );
-    let _ = writeln!(text, "        }}");
-    let _ = writeln!(
-        text,
-        "        return light_sample_at(q, chosen, d.radiance, d.dir, d.distance, d.density);"
+        "        return light_sample_at(q, d.radiance, d.dir, d.distance);"
     );
     let _ = writeln!(text, "    }}");
     let _ = writeln!(text, "    let c = light_tree_choose(q);");

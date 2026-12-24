@@ -10444,18 +10444,18 @@ Helio and the lights and meshes plugins on `render/r6-s6`, as decided above
   `light_query_at_point`); the row stays 32 bytes. A sampler answers a draw
   with `light_sample_of(light, chosen, radiance, dir, distance, density,
   point)` (the word is the sampler's, no longer the query's numbers) and an
-  "at" query with `light_sample_at(q, chosen, radiance, dir, distance,
-  density)`: `radiance` in the light's measure, `pdf` the draw's solid-angle
-  density times the tree's probability. A light that sends this receiver
+  "at" query with `light_sample_at(q, radiance, dir, distance)`: `radiance` in
+  the light's measure. Its `pdf` was the draw's density times the tree's
+  probability until it was found that nothing reads it, while every reuse
+  stage of the direct pass walked up a lamp's whole tree of triangles for it
+  (RADV's compiler, for one, keeps the unread loop); it is 0 now, and
+  `light_evaluate_density` answers who wants it. A light that sends this receiver
   nothing answers a cleared row, which a consumer reads as target 0.
 - **The choice** (`light_tree_choose.wgsl`): an "at" row draws nothing; it
-  gets the named light and `light_tree_probability` of its record at the
-  query's point. The record slot is taken from the id and checked against
+  gets the named light. The record slot is taken from the id and checked against
   its leaf's light id (`light_tree_nodes[leaf].first`): a sampler absent from
   this frame (whose base is 0), an id past its sampler's slots, or a light
-  whose slot went null keeps a cleared row. The probability may be 0 (a
-  light that cannot reach the point): the sampler still answers, with
-  density 0, since its radiance there is 0 too.
+  whose slot went null keeps a cleared row.
 - **The lights** (`light_shapes.wgsl`): two 16-bit numbers in [0, 1) a word,
   read at the middle of their step as `light_query_position_uniforms`
   reads a query's: a rect's place along its two edges, a disk's (radius
@@ -10493,8 +10493,7 @@ Helio and the lights and meshes plugins on `render/r6-s6`, as decided above
   smaller than itself, so the step on the emitter stays a lattice far finer
   than the shape. Not grown to more bits (the reservoir's 4-byte point).
   The draw encodes its point and shades the decoded one (the resolve ray
-  goes to it); an "at" row takes its triangle from the word, the bottom
-  tree's probability by `light_bottom_probability`, and its answer is the
+  goes to it); an "at" row takes its triangle from the word, and its answer is the
   emission there times `cos_l / d^2` (`Drawn` gained the measure and the
   word: 24 bytes a row).
 - **Consumers**: GI and the reference read no `point`; their images do not
@@ -10547,9 +10546,8 @@ kernel's bindings with its layout; the graph's pipeline build did).
 `point` of its kept sample; reusing it at a receiver is one "at" row of a
 light batch (`light_query_at`) through `light_samples::sample`, which the
 tree's choice and every sampler already answer; the answer's radiance in the
-light's measure makes the target there, its `pdf` the MIS density. An "at"
-row costs one record walk (`light_tree_probability`) and one evaluation, no
-descent; a spherical rect pays its spherical construction twice in a draw
+light's measure makes the target there. An "at" row costs one evaluation, no
+walk of a tree; a spherical rect pays its spherical construction twice in a draw
 (once to draw, once in `light_shape_at`), not measured. The two meshes
 tests of the ray-tracing projection (brief: written again on the
 `mesh_rays_gpu` fixture) are not written yet. Pulsar's layer gate's kind
@@ -10678,8 +10676,7 @@ batch costs the tree's choice pass and every sampler's evaluation: each
 round is a chain of passes, which the stage profile must show.
 
 **Measures.** A draw's answer `r = L / (p_w P)`; an "at" answer `a = L cos_l
-/ d^2` (area), `L` (a disc), `I / d^2` (a delta); its `pdf` keeps the draw's
-solid-angle density. The kept candidate's `W` in the light's measure is
+/ d^2` (area), `L` (a disc), `I / d^2` (a delta). The kept candidate's `W` in the light's measure is
 `w_sum / (C p(y))` with `p(y) = lum(f_r cos a)` from batch B; the estimate
 `f_r cos a W` equals `f_r cos r w_sum / (C lum(f_r cos r))`, so batch B's row
 changes no estimate, only what is kept. M: one a frame for the canonical
