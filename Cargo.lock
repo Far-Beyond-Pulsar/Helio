@@ -895,6 +895,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "helio-frame-api",
+ "helio-pass-denoise",
  "helio-pass-hiz",
  "helio-pass-light-tree",
  "helio-pass-perf-overlay",
