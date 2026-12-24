@@ -3790,3 +3790,33 @@ depth, was a special case of the clouds.
   `pulsar_solids::loose` for the same bodies. Helio has no part in either.
 - **Not built**: a body notes no texture demand, and shows whole blocks where the
   terrain draws shaped ones.
+
+## As built: the light the air holds
+
+Fog and smoke were lit by the lights they test one by one. The sky's own light,
+and what the scene bounces, reached surfaces but no medium: fog in the shade of
+a hill was black under a blue sky.
+
+- **Contract** (`helio_frame_api::air_light`). One coarse volume over the view
+  (48 x 27 x 32 cells to 4096 m, on the media grid's depth mapping) holds the
+  mean radiance over all directions. A medium scatters
+  `albedo * extinction * air_light` of it toward the eye whatever its phase
+  function, one filtered fetch (`air_light_at`) a step.
+- **A medium asks** while its graph builds (`request`, naming its row buffers).
+  The first request adds the passes ahead of that medium, the others share
+  them, and they run only in frames where one of the media that asked has a row.
+- **`helio-pass-air-light`** fills it: the frame's sky at each cell's height
+  (`surface_ambient` over the six axis directions, whose mean is exact for the
+  harmonics the sky's table holds), or the environment's ambient
+  light without a sky.
+- **A source** (`air_light_source`) knows the scene around a point better: a
+  volume of the same cells with the share of the point it answers for, towards
+  which the pass mixes. GI offers one from its probes (their first harmonic, by
+  the resolve's own weights), so fog in a cave is dark and fog by a red wall is
+  red. Nothing here names GI, the sky or a medium.
+- **What it is not**: the volume does not know the media themselves. Fog does
+  not dim the light on its way through it, which is exact where the medium
+  absorbs nothing (the white furnace both media are tested with); smoke dims it
+  by what it absorbs, along four cones through its own density.
+- Ray fog takes none of it: it is seen only where the sun crosses it. Clouds
+  light themselves from the sky's table.

@@ -52,6 +52,7 @@
 //! Depends on `helio-core`, `helio-feature-api` and the scene join's
 //! building blocks (`helio-scene-join`, for [`collision`]'s placement).
 
+pub mod air_light;
 pub mod canvas;
 pub mod collision;
 pub mod color;
