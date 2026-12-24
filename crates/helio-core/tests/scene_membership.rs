@@ -529,3 +529,53 @@ fn each_schedule_tells_a_member_what_is_written_before_it() {
     assert_eq!(graph.member_names().len(), 1);
     assert!(last(&told[1]), "the first again once it left");
 }
+
+#[test]
+fn a_pass_is_swapped_wherever_the_scene_has_put_it() {
+    let Some(gpu) = gpu() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: swapping dormant passes");
+        return;
+    };
+    let mut scene = RowScene::new(Arc::clone(&gpu.device), Arc::clone(&gpu.queue));
+    let build = |content: &Arc<Counters>| {
+        let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
+        graph.add_pass(Box::new(ContentPass {
+            counters: Arc::clone(content),
+        }));
+        graph.add_pass(Box::new(Named("After", Arc::default())));
+        graph.lock(16, 16);
+        graph
+    };
+    let [first, second, third] = [0; 3].map(|_| Arc::new(Counters::default()));
+    let prepared = |counters: &Counters| counters.prepared.load(Ordering::Relaxed);
+
+    // The scene has the content; the graph just built has not seen it. They
+    // are the same passes, and the new one draws from the next frame on.
+    let mut graph = build(&first);
+    scene.write_rows(7);
+    run(&mut graph, &mut scene, [16, 16], 4);
+    assert_eq!(graph.member_names(), ["Content", "After"]);
+    let mut rebuilt = build(&second);
+    assert_eq!(rebuilt.member_names(), ["After"]);
+    assert_eq!(graph.pass_identities(), rebuilt.pass_identities());
+    graph.swap_passes_from(&mut rebuilt, &[(0, 0)]).unwrap();
+    assert_eq!(graph.member_names(), ["Content", "After"]);
+    let before = prepared(&first);
+    run(&mut graph, &mut scene, [16, 16], 1);
+    assert_eq!((prepared(&first), prepared(&second)), (before, 1));
+
+    // Dormant ones are swapped where they are, and join as they would have.
+    scene.write_rows(0);
+    run(&mut graph, &mut scene, [16, 16], 4);
+    assert_eq!(graph.member_names(), ["After"]);
+    graph
+        .swap_passes_from(&mut build(&third), &[(0, 0)])
+        .unwrap();
+    assert_eq!(graph.member_names(), ["After"]);
+    scene.write_rows(7);
+    let before = prepared(&second);
+    run(&mut graph, &mut scene, [16, 16], 4);
+    assert_eq!(graph.member_names(), ["Content", "After"]);
+    assert_eq!(prepared(&second), before);
+    assert!(prepared(&third) >= 2);
+}

@@ -343,6 +343,10 @@ pub struct RenderGraph {
     /// Kept apart from `graph_data` (which holds a single value, the
     /// rebuilder) so a builder can set both. See [`SwapPolicy`].
     swap_policy: Option<crate::graph::SwapPolicy>,
+    /// What the graph's build made, for the build of an edited shader to take
+    /// over (`shader::reuse`).
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    built_pipelines: Option<Arc<crate::shader::reuse::BuiltPipelines>>,
     /// The scene derivations the graph's features bring
     /// ([`crate::SceneDerivationFactory`]), taken by the renderer that
     /// installs the graph.
@@ -366,6 +370,14 @@ pub struct RenderGraph {
     pub(crate) uploads: crate::upload::FrameUploads,
 }
 
+/// Where a graph holds one of its passes now: in its schedule, or among the
+/// passes the scene has nothing for.
+#[derive(Clone, Copy)]
+enum PassPlace {
+    Member(usize),
+    Dormant(usize),
+}
+
 /// Everything about a pass that the locked schedule was computed from. Two
 /// passes with equal interfaces can trade places without re-locking the graph
 /// (see [`RenderGraph::swap_passes_from`]).
@@ -380,6 +392,20 @@ struct PassInterface {
     requires_camera_jitter: bool,
     initializes_target: bool,
     debug_views: Vec<(&'static str, u32)>,
+}
+
+/// The pipeline of a pass whose bindings are reflected from its shader.
+fn reflected_pipeline(
+    device: &wgpu::Device,
+    pass: &dyn RenderPass,
+) -> std::result::Result<Option<crate::shader::ReflectedPipeline>, String> {
+    let Some(shader) = pass.reflected_shader() else {
+        return Ok(None);
+    };
+    let mut pipeline = crate::shader::create_reflected_pipeline(device, pass.name(), shader)
+        .map_err(|error| format!("{}: reflected shader setup failed: {error}", pass.name()))?;
+    pass.declare_bindings(&mut pipeline.overrides);
+    Ok(Some(pipeline))
 }
 
 impl PassInterface {
@@ -511,6 +537,8 @@ impl RenderGraph {
             resize_pending: false,
             graph_data: None,
             swap_policy: None,
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            built_pipelines: None,
             scene_derivations: Vec::new(),
             untraced_geometry: Vec::new(),
             external_inputs: std::collections::HashSet::new(),
@@ -666,22 +694,110 @@ impl RenderGraph {
         &self.untraced_geometry
     }
 
+    /// What this graph's build made (`shader::reuse::recorded`).
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    pub fn built_pipelines(&self) -> Option<Arc<crate::shader::reuse::BuiltPipelines>> {
+        self.built_pipelines.clone()
+    }
+
+    /// Sets what this graph's build made; after a swap of its passes, what the
+    /// build they came from did.
+    #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+    pub fn set_built_pipelines(
+        &mut self,
+        built: Option<Arc<crate::shader::reuse::BuiltPipelines>>,
+    ) {
+        self.built_pipelines = built;
+    }
+
     /// The policy set by [`set_swap_policy`](Self::set_swap_policy), if any.
     pub fn swap_policy(&self) -> Option<&crate::graph::SwapPolicy> {
         self.swap_policy.as_ref()
     }
 
-    /// Identity of every pass in execution-list order, for matching this
-    /// graph's passes against another graph's.
+    /// Identity of every pass, scheduled or dormant, in build order, for
+    /// matching this graph's passes against another graph's: which of them are
+    /// members depends on the scene, which a graph just built has not seen.
     pub fn pass_identities(&self) -> Vec<crate::graph::PassIdentity> {
-        self.passes
-            .iter()
+        self.build_order()
+            .into_iter()
+            .map(|at| self.pass_at(at))
             .map(|pass| crate::graph::PassIdentity {
                 type_id: pass.as_any().type_id(),
                 name: pass.name(),
                 type_name: pass.type_name(),
             })
             .collect()
+    }
+
+    /// Where each pass is now, in build order.
+    fn build_order(&self) -> Vec<PassPlace> {
+        let members = self.member_slots.iter().enumerate();
+        let dormant = self.dormant.iter().enumerate();
+        let mut order: Vec<(usize, PassPlace)> = members
+            .map(|(index, slot)| (*slot, PassPlace::Member(index)))
+            .chain(dormant.map(|(index, (slot, _))| (*slot, PassPlace::Dormant(index))))
+            .collect();
+        order.sort_by_key(|(slot, _)| *slot);
+        order.into_iter().map(|(_, place)| place).collect()
+    }
+
+    fn pass_at(&self, place: PassPlace) -> &dyn RenderPass {
+        match place {
+            PassPlace::Member(index) => &*self.passes[index],
+            PassPlace::Dormant(index) => &*self.dormant[index].1,
+        }
+    }
+
+    fn pass_at_mut(&mut self, place: PassPlace) -> &mut Box<dyn RenderPass> {
+        match place {
+            PassPlace::Member(index) => &mut self.passes[index],
+            PassPlace::Dormant(index) => &mut self.dormant[index].1,
+        }
+    }
+
+    /// Has this graph's passes start building what they need to draw what
+    /// `drawing` draws, the graph they are about to replace
+    /// ([`RenderPass::prewarm`]): the passes of `picks` (`(index in drawing,
+    /// index in self)`, in build order), or every pass both graphs have.
+    pub fn prewarm(&mut self, drawing: &RenderGraph, picks: Option<&[(usize, usize)]>) {
+        let (theirs, ours) = (drawing.build_order(), self.build_order());
+        let every: Vec<(usize, usize)>;
+        let picks = match picks {
+            Some(picks) => picks,
+            None => {
+                let mut left = drawing.pass_identities();
+                let mut at: Vec<usize> = (0..left.len()).collect();
+                every = self
+                    .pass_identities()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(new, pass)| {
+                        let found = left.iter().position(|old| old == pass)?;
+                        left.remove(found);
+                        Some((at.remove(found), new))
+                    })
+                    .collect();
+                &every
+            }
+        };
+        let device = self.device.clone();
+        for &(live, new) in picks {
+            self.pass_at_mut(ours[new])
+                .prewarm(&device, drawing.pass_at(theirs[live]));
+        }
+    }
+
+    /// Whether what [`Self::prewarm`] started is built, waiting for it with
+    /// `wait`; why, if something of it does not build.
+    pub fn prewarmed(&self, wait: bool) -> std::result::Result<bool, String> {
+        let mut warm = true;
+        for (_, pass) in self.all_passes() {
+            warm &= pass
+                .prewarmed(wait)
+                .map_err(|reason| format!("{}: {reason}", pass.name()))?;
+        }
+        Ok(warm)
     }
 
     /// [`resize`](Self::resize) to `width` x `height` at both resolutions.
@@ -1283,8 +1399,9 @@ impl RenderGraph {
         }
     }
 
-    /// Checks whether `picks` (`(index in self, index in replacement)`) can be
-    /// swapped in with [`swap_passes_from`](Self::swap_passes_from), without
+    /// Checks whether `picks` (`(index in self, index in replacement)`, both in
+    /// build order as [`pass_identities`](Self::pass_identities) lists them)
+    /// can be swapped in with [`swap_passes_from`](Self::swap_passes_from), without
     /// changing anything. The error says why not.
     ///
     /// A swap leaves the schedule, the pooled textures and every other pass
@@ -1308,20 +1425,20 @@ impl RenderGraph {
         }
         if self.pass_cache.len() != self.passes.len()
             || self.reflected_pipelines.len() != self.passes.len()
-            || replacement.reflected_pipelines.len() != replacement.passes.len()
         {
             return Err("the graph's per-pass tables are out of step with its passes".into());
         }
+        let (ours, theirs) = (self.build_order(), replacement.build_order());
         let mut seen_live = std::collections::HashSet::new();
         let mut seen_new = std::collections::HashSet::new();
         for &(live, new) in picks {
             if !seen_live.insert(live) || !seen_new.insert(new) {
                 return Err("a pass was picked twice".into());
             }
-            let (Some(old), Some(fresh)) = (self.passes.get(live), replacement.passes.get(new))
-            else {
+            let (Some(&old), Some(&fresh)) = (ours.get(live), theirs.get(new)) else {
                 return Err(format!("pass index {live}/{new} is out of range"));
             };
+            let (old, fresh) = (self.pass_at(old), replacement.pass_at(fresh));
             if old.as_any().type_id() != fresh.as_any().type_id() || old.name() != fresh.name() {
                 return Err(format!(
                     "pass '{}' is not the same pass as '{}'",
@@ -1329,15 +1446,13 @@ impl RenderGraph {
                     fresh.name()
                 ));
             }
-            if PassInterface::of(&**old) != PassInterface::of(&**fresh) {
+            if PassInterface::of(old) != PassInterface::of(fresh) {
                 return Err(format!(
                     "pass '{}' declares different resources or scheduling after the edit",
                     old.name()
                 ));
             }
-            if self.reflected_pipelines[live].is_some()
-                != replacement.reflected_pipelines[new].is_some()
-            {
+            if old.reflected_shader().is_some() != fresh.reflected_shader().is_some() {
                 return Err(format!(
                     "pass '{}' changed its reflected bindings",
                     old.name()
@@ -1352,9 +1467,9 @@ impl RenderGraph {
     /// schedule untouched.
     ///
     /// Each incoming pass takes over what its predecessor opted to pass on
-    /// ([`RenderPass::inherit_persistent_state`]), and brings along the
-    /// reflected pipeline the replacement built for it. The graph's pipeline
-    /// cache entries for the swapped pass are invalidated and its recipes
+    /// ([`RenderPass::inherit_persistent_state`]), and goes where its
+    /// predecessor was: into the schedule with a reflected pipeline of its own
+    /// shader, or among the dormant passes. The graph's pipeline cache entries for the swapped pass are invalidated and its recipes
     /// re-declared from the new instance.
     ///
     /// Validated by [`check_swap`](Self::check_swap) first: on `Err` nothing
@@ -1367,25 +1482,52 @@ impl RenderGraph {
     ) -> std::result::Result<(), String> {
         self.check_swap(replacement, picks)?;
 
-        let mut incoming: Vec<Option<Box<dyn RenderPass>>> =
-            std::mem::take(&mut replacement.passes)
-                .into_iter()
-                .map(Some)
-                .collect();
+        let (ours, theirs) = (self.build_order(), replacement.build_order());
+        // The replacement reflected its members; the rest is made here, before
+        // the first pass moves, as it can fail.
+        let mut reflected = Vec::with_capacity(picks.len());
         for &(live, new) in picks {
+            reflected.push(match (ours[live], theirs[new]) {
+                (PassPlace::Member(_), PassPlace::Dormant(_)) => {
+                    reflected_pipeline(&self.device, replacement.pass_at(theirs[new]))?
+                }
+                _ => None,
+            });
+        }
+
+        let mut incoming: Vec<(usize, Option<Box<dyn RenderPass>>)> =
+            std::mem::take(&mut replacement.member_slots)
+                .into_iter()
+                .zip(std::mem::take(&mut replacement.passes))
+                .chain(std::mem::take(&mut replacement.dormant))
+                .map(|(slot, pass)| (slot, Some(pass)))
+                .collect();
+        incoming.sort_by_key(|(slot, _)| *slot);
+        let (device, size) = (self.device.clone(), self.render_size());
+        for (&(live, new), reflected) in picks.iter().zip(reflected) {
             let mut fresh = incoming[new]
+                .1
                 .take()
                 .expect("check_swap rejects repeated picks");
-            if fresh.inherit_persistent_state(&mut *self.passes[live]) {
-                fresh.on_resize(&self.device, self.render_size());
+            let old = self.pass_at_mut(ours[live]);
+            if fresh.inherit_persistent_state(&mut **old) {
+                fresh.on_resize(&device, size);
             }
-            self.pipeline_cache
-                .invalidate_pass(self.passes[live].name());
-            self.passes[live] = fresh;
-            self.reflected_pipelines[live] = replacement.reflected_pipelines[new].take();
-            if let Some(cache) = self.reflected_group_cache.get_mut(live) {
-                // Keyed by layout, which the new pipeline owns.
-                cache.clear();
+            let name = old.name();
+            *old = fresh;
+            self.pipeline_cache.invalidate_pass(name);
+            if let PassPlace::Member(live) = ours[live] {
+                self.reflected_pipelines[live] = match theirs[new] {
+                    PassPlace::Member(new) => replacement
+                        .reflected_pipelines
+                        .get_mut(new)
+                        .and_then(Option::take),
+                    PassPlace::Dormant(_) => reflected,
+                };
+                if let Some(cache) = self.reflected_group_cache.get_mut(live) {
+                    // Keyed by layout, which the new pipeline owns.
+                    cache.clear();
+                }
             }
         }
         Ok(())
@@ -3010,15 +3152,7 @@ impl RenderGraph {
             .passes
             .iter()
             .map(|pass| {
-                pass.reflected_shader().map(|shader| {
-                    let mut pipeline =
-                        crate::shader::create_reflected_pipeline(&self.device, pass.name(), shader)
-                            .unwrap_or_else(|error| {
-                                panic!("{}: reflected shader setup failed: {error}", pass.name())
-                            });
-                    pass.declare_bindings(&mut pipeline.overrides);
-                    pipeline
-                })
+                reflected_pipeline(&self.device, &**pass).unwrap_or_else(|error| panic!("{error}"))
             })
             .collect();
 
