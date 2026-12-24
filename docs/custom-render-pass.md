@@ -4,7 +4,7 @@ This guide follows the `RenderPass` API in `helio-core`. The pass trait and cont
 
 ## 1. Put the pass in its own crate
 
-Helio's own passes are `helio-pass-*` crates under `crates/passes/3d/`. A pass that draws or reads an object kind belongs to that kind's plugin (its `feature` crate in Pulsar-Native `plugins/vendor/<kind>/`), never to Helio. A minimal crate usually depends on `helio-core` and `wgpu`; add other dependencies only for APIs the pass actually uses. Keep shader files beside the implementation and load them with `helio_core::include_wgsl!` as the existing passes do.
+Helio's own passes are `helio-pass-*` crates under `crates/passes/3d/`. A pass that draws or reads an object kind belongs to that kind's plugin (its `feature` crate in Pulsar-Native `plugins/vendor/<kind>/`), never to Helio. A minimal crate usually depends on `helio-core` and `wgpu`; add other dependencies only for APIs the pass actually uses. Keep shader files beside the implementation and load them with `helio_core::include_wgsl!` as the existing passes do, or hand a text put together in Rust to `helio_core::shader::module`: both can be edited while the app runs ([shader-hot-reload.md](shader-hot-reload.md)). A pass that compiles pipelines when a frame first asks for them (`helio_core::compile::Variants`) implements `RenderPass::prewarm` and `prewarmed`, so what it draws stays on the screen while a graph with an edited shader takes over.
 
 ## 2. Keep persistent GPU state on the pass
 
