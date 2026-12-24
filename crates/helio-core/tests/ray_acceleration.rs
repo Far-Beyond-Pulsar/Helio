@@ -596,6 +596,70 @@ fn static_blas_is_compacted_without_waiting_and_the_tlas_follows_the_swap() {
     assert_eq!(gpu.read(encoder, &readback), [0, 1, 0, 0]);
 }
 
+/// A mesh pool that grows leaves its old buffer to the structures built from
+/// it. None may keep it: each growth of a load would stay in video memory.
+#[test]
+#[ignore = "requires Vulkan hardware ray queries"]
+fn structures_do_not_keep_the_buffers_they_were_built_from() {
+    let gpu = Gpu::new();
+    let mut blas = BlasManager::new(gpu.device.clone());
+    let live = |label: &str| {
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let report = gpu.device.generate_allocator_report()?;
+        let allocations = report.allocations.iter();
+        Some(allocations.filter(|a| a.name.contains(label)).count())
+    };
+    let pool = |label, contents: &[u8]| {
+        gpu.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST,
+            })
+    };
+    for growth in 0..3u64 {
+        let vertices = pool("kept_vertices", bytemuck::cast_slice(&triangle(0.0)));
+        let indices = pool("kept_indices", bytemuck::cast_slice(&[0u32, 1, 2]));
+        if live("kept_vertices").is_none() {
+            return; // This backend reports no allocations.
+        }
+        let mesh = || indexed(&vertices, &indices, 3, 3, 0);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        // One more mesh of each kind a growth, the earlier ones left as built.
+        for (id, movability) in [
+            (growth * 2, Movability::Static),
+            (growth * 2 + 1, Movability::Dynamic),
+        ] {
+            assert_eq!(
+                build(&mut blas, id, &mut encoder, mesh(), movability),
+                Ok(BlasWork::Built)
+            );
+            assert_eq!(
+                build(&mut blas, id, &mut encoder, mesh(), movability),
+                Ok(BlasWork::Unchanged),
+                "the same buffers are still known"
+            );
+        }
+        gpu.finish(encoder);
+        drop((vertices, indices));
+        assert_eq!(live("kept_vertices"), Some(0), "after growth {growth}");
+        assert_eq!(live("kept_indices"), Some(0), "after growth {growth}");
+        assert_eq!(blas.memory().count, (growth + 1) * 2);
+    }
+    // A buffer made since is another one, though the old is gone.
+    let vertices = pool("kept_vertices", bytemuck::cast_slice(&triangle(2.0)));
+    let indices = pool("kept_indices", bytemuck::cast_slice(&[0u32, 1, 2]));
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let mesh = indexed(&vertices, &indices, 3, 3, 0);
+    assert_eq!(
+        build(&mut blas, 0, &mut encoder, mesh, Movability::Static),
+        Ok(BlasWork::Built)
+    );
+    gpu.finish(encoder);
+}
+
 #[test]
 #[ignore = "requires Vulkan hardware ray queries"]
 fn deforming_blas_refits_to_moved_vertices_and_rebuilds_on_policy() {

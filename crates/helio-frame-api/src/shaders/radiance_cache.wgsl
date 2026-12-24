@@ -13,15 +13,16 @@
 // the stand-in (`radiance_cache::stand_in`), whose frame holds no slots: a
 // read then finds nothing and a mark does nothing.
 //
-// A reader with a hit calls `radiance_cache_read(p, n, space, footprint)`
+// A reader with a hit calls `radiance_cache_read(p, n, space, footprint, leaf)`
 // (what the cache holds there, or nothing, and why) and
-// `radiance_cache_mark(p, n, space, footprint)` (the cell is in use; a cell
+// `radiance_cache_mark(p, n, space, footprint, leaf)` (the cell is in use; a cell
 // first used takes its point and normal from the hit), or
-// `radiance_cache_read_mark(p, n, space, footprint)` for both with one find
+// `radiance_cache_read_mark(p, n, space, footprint, leaf)` for both with one find
 // a level, with the hit's frame-space point, the unit normal of the side
 // the ray arrived on (the face turned toward the ray), its coordinate space
-// (`scene_ray_space`) and its ray's width there (`scene_ray_footprint`; 0
-// for a reader as sharp as the eye angle). Every reader reads a cell alike: a
+// (`scene_ray_space`), its ray's width there (`scene_ray_footprint`; 0
+// for a reader as sharp as the eye angle) and whether light passes through its
+// surface (`surface_transmission`). Every reader reads a cell alike: a
 // cell's light is the prefiltered irradiance of its surface about its
 // point, which is what a diffuse bounce gathers from there however far the
 // reader's ray came (as a surface cache supplies it), and a reader beside an
@@ -60,6 +61,19 @@
 // floor beside it) is in another layer, another cell at the same level. A
 // surface's relief over a cell's width claims a cell a layer it spans, at
 // its own level.
+//
+// A thin surface that lets light through (`leaf`: a leaf, a blade of grass) is
+// no such surface: thousands of them lie in one cell, each turned its own way,
+// so each blocked the others' cell and claimed finer ones, tens of thousands
+// a frame. Their cell is a volume: a cube RADIANCE_CACHE_LEAF_LEVELS levels
+// wider, no layers, holding the light that arrives there along the six
+// directions of the axes (six keys). A leaf reads the one its normal draws by
+// the square of its component along the axis (`radiance_cache_leaf_side`): on
+// average the light on its own side. A curtain's two faces stay two cells.
+//
+// How many cells a frame's marks claim is the publisher's: the queue's `used`
+// word holds the share of claims it turns away (of 2^32), so cells are
+// claimed in proportion to their hits, and never more than are lit.
 
 // Levels of cells: level `l` is `2^(l + RADIANCE_CACHE_FINEST)` metres wide,
 // 1/64 m to 1024 m. The coarsest is the frame origin's step (a multiple of
@@ -107,6 +121,13 @@ const RADIANCE_CACHE_PHASE: f32 = 0.381966;
 // never the slots; a mark that finds it full claims nothing (its read finds
 // nothing until a later frame's mark claims it).
 const RADIANCE_CACHE_QUEUE_SHARE: u32 = 4u;
+// How many levels wider a leaves' cell is than a surface's there: six keys a
+// cube against an eighth of the cubes, so leaves claim about the cells one
+// key a cube would.
+const RADIANCE_CACHE_LEAF_LEVELS: u32 = 1u;
+// Added to a side (0..5) for a leaves' cell of that direction; bit 17 of a
+// key's tag.
+const RADIANCE_CACHE_LEAF_SIDE: u32 = 8u;
 // A cell's clear distance (`RadianceCacheEntry::clear`) along a way its
 // rays found open: as far as f16 holds.
 const RADIANCE_CACHE_FAR: f32 = 65504.0;
@@ -142,15 +163,16 @@ struct RadianceCacheFrame {
 }
 
 // A slot of the hash: `state` the key's checksum (0: empty), `used` the
-// frame a reader last marked it.
+// frame a reader last marked it (the queue's count's: the share of claims
+// turned away, of 2^32).
 struct RadianceCacheSlot {
     state: atomic<u32>,
     used: atomic<u32>,
 }
 
 // A cell: `tag` its level (bits 0..5), the dominant side of its normal
-// (5..8: axis * 2 + negative) and the coordinate space (8..17,
-// `SceneRay::space`'s encoding); the world cell, 64 bits an axis: in the
+// (5..8: axis * 2 + negative), the coordinate space (8..17,
+// `SceneRay::space`'s encoding) and whether it is leaves' (17); the world cell, 64 bits an axis: in the
 // level's cells across its side, in its layers along the side's axis
 // (`radiance_cache_key`).
 struct RadianceCacheKey {
@@ -178,7 +200,8 @@ struct RadianceCacheKey {
 // `sample_point`, `sample_normal`: the hit that read the cell's light last
 // (one a frame), where its next light samples are taken: the cell's direct
 // light is the mean over the hits that read it, not the light at the one
-// point it was seated at (`radiance_cache_entry_sample`);
+// point it was seated at (`radiance_cache_entry_sample`; a leaves' cell
+// gathers about its axis and takes them at its own point);
 // `clear`: how far from the cell's point, along its surface, its rays found
 // nothing in the way, in RADIANCE_CACHE_WAYS directions
 // (`radiance_cache_holds`: f16 pairs, metres; RADIANCE_CACHE_FAR open, 0 not
@@ -222,8 +245,8 @@ struct RadianceCacheIrradiance {
 // finer than the finest of them). A reader stands in for it nothing that
 // cannot tell an occluder's two sides apart.
 const RADIANCE_CACHE_MISS_NONE: u32 = 0u;
-// No slot holds the cell: not marked yet, or its key turned away (two full
-// buckets, a full queue) until a slot frees.
+// No slot holds the cell: not marked yet, or its claim turned away (the
+// publisher's share, two full buckets, a full queue) for this frame.
 const RADIANCE_CACHE_MISS_ABSENT: u32 = 1u;
 // The cell holds no value yet (new, or unseated).
 const RADIANCE_CACHE_MISS_NEW: u32 = 2u;
@@ -279,6 +302,48 @@ fn radiance_cache_side(n: vec3<f32>) -> u32 {
     return select(4u, 5u, n.z < 0.0);
 }
 
+// The numbers a hit at frame point `p` draws, the same every frame (a value
+// that changed with the frame would read as a change of light).
+fn radiance_cache_draw(p: vec3<f32>) -> u32 {
+    let b = bitcast<vec3<u32>>(p);
+    return radiance_cache_mix(b.x ^ radiance_cache_mix(b.y ^ radiance_cache_mix(b.z)));
+}
+
+// The side of a leaves' cell the hit at `p` on the side of unit `n` reads.
+fn radiance_cache_leaf_side(p: vec3<f32>, n: vec3<f32>) -> u32 {
+    let u = f32(radiance_cache_draw(p) >> 8u) / 16777216.0;
+    let w = n * n;
+    let axis = select(select(2u, 1u, u < w.x + w.y), 0u, u < w.x);
+    return RADIANCE_CACHE_LEAF_SIDE + axis * 2u + select(0u, 1u, n[axis] < 0.0);
+}
+
+// The side a key's `tag` holds.
+fn radiance_cache_tag_side(tag: u32) -> u32 {
+    return ((tag >> 5u) & 7u) | ((tag >> 14u) & RADIANCE_CACHE_LEAF_SIDE);
+}
+
+// Whether entry `e` is a leaves' cell.
+fn radiance_cache_leaves(e: RadianceCacheEntry) -> bool {
+    return (e.key.tag & (1u << 17u)) != 0u;
+}
+
+// The direction entry `e`'s light arrives about: its surface's normal, or a
+// leaves' cell's axis.
+fn radiance_cache_entry_normal(e: RadianceCacheEntry) -> vec3<f32> {
+    if !radiance_cache_leaves(e) { return scene_unpack_unit(e.normal); }
+    let side = (e.key.tag >> 5u) & 7u;
+    var n = vec3<f32>(0.0);
+    n[side >> 1u] = select(1.0, -1.0, (side & 1u) != 0u);
+    return n;
+}
+
+// Which way a ray of direction `dir` from entry `e`'s point leaves the surface
+// the point is on: its normal; a leaf's, the side the ray goes to.
+fn radiance_cache_entry_off(e: RadianceCacheEntry, dir: vec3<f32>) -> vec3<f32> {
+    let n = scene_unpack_unit(e.normal);
+    return select(n, -n, radiance_cache_leaves(e) && dot(n, dir) < 0.0);
+}
+
 // A 64-bit `lo`, `hi` shifted left by `s` (0..31).
 fn radiance_cache_shl(lo: u32, hi: u32, s: u32) -> vec2<u32> {
     if s == 0u { return vec2<u32>(lo, hi); }
@@ -330,13 +395,17 @@ fn radiance_cache_place(p: vec3<f32>, level: u32, side: u32) -> vec3<f32> {
 // The key of the cell holding frame point `p` at `level`, on the side of
 // unit `n`, in coordinate space `space`.
 fn radiance_cache_key(p: vec3<f32>, n: vec3<f32>, level: u32, space: u32) -> RadianceCacheKey {
-    let side = radiance_cache_side(n);
+    return radiance_cache_key_on(p, radiance_cache_side(n), level, space);
+}
+
+// ... on side `side` (a leaves' cell has no layers: no axis is its own).
+fn radiance_cache_key_on(p: vec3<f32>, side: u32, level: u32, space: u32) -> RadianceCacheKey {
     let c = vec3<i32>(floor(radiance_cache_place(p, level, side)));
     let o = radiance_cache_origin_cell(level, side);
     let x = radiance_cache_add(o[0], c.x);
     let y = radiance_cache_add(o[1], c.y);
     let z = radiance_cache_add(o[2], c.z);
-    let tag = level | (side << 5u) | ((space & 0x1ffu) << 8u);
+    let tag = level | ((side & 7u) << 5u) | ((space & 0x1ffu) << 8u) | ((side >> 3u) << 17u);
     return RadianceCacheKey(tag, x.x, x.y, y.x, y.y, z.x, z.y);
 }
 
@@ -440,11 +509,13 @@ fn radiance_cache_clear(e: RadianceCacheEntry, w: u32) -> f32 {
 //   cell's, or past what its rays met that way: a finer cell is `p`'s;
 // - RADIANCE_CACHE_UNKNOWN: its rays have not explored that way yet: it has
 //   no light for `p` until they have (a few updates).
+// A leaves' cell's light holds all through it.
 const RADIANCE_CACHE_HOLDS: u32 = 0u;
 const RADIANCE_CACHE_BLOCKED: u32 = 1u;
 const RADIANCE_CACHE_UNKNOWN: u32 = 2u;
 
 fn radiance_cache_light_at(e: RadianceCacheEntry, p: vec3<f32>, n: vec3<f32>) -> u32 {
+    if radiance_cache_leaves(e) { return RADIANCE_CACHE_HOLDS; }
     let point = radiance_cache_entry_point(e);
     let normal = scene_unpack_unit(e.normal);
     let along = radiance_cache_along(normal, p - point);
@@ -480,19 +551,28 @@ fn radiance_cache_holds(e: RadianceCacheEntry, p: vec3<f32>, n: vec3<f32>) -> bo
 // this frame), its rays have not explored the way to `p` (UNEXPLORED: the
 // cell's light comes with it, which holds at its point; whether anything
 // along its surface stands between that and `p` is not known for a few of
-// its updates), or no cell up to the finest holds (OCCLUDED).
-fn radiance_cache_walk(p: vec3<f32>, n: vec3<f32>, space: u32, footprint: f32, mark: bool) -> RadianceCacheIrradiance {
-    return radiance_cache_walk_from(p, n, space, radiance_cache_level_at(p, footprint), mark);
+// its updates), or no cell up to the finest holds (OCCLUDED). `leaf`: `p` is
+// on a thin surface that lets light through, whose cell is the leaves'.
+fn radiance_cache_walk(p: vec3<f32>, n: vec3<f32>, space: u32, footprint: f32, leaf: bool, mark: bool) -> RadianceCacheIrradiance {
+    return radiance_cache_walk_from(p, n, space, radiance_cache_read_level(p, footprint, leaf), leaf, mark);
+}
+
+// The level a read of frame point `p` begins at.
+fn radiance_cache_read_level(p: vec3<f32>, footprint: f32, leaf: bool) -> u32 {
+    let wider = select(0u, RADIANCE_CACHE_LEAF_LEVELS, leaf);
+    return min(radiance_cache_level_at(p, footprint) + wider, RADIANCE_CACHE_LEVELS - 1u);
 }
 
 // `radiance_cache_walk` from level `level`.
-fn radiance_cache_walk_from(p: vec3<f32>, n: vec3<f32>, space: u32, level: u32, mark: bool) -> RadianceCacheIrradiance {
+fn radiance_cache_walk_from(p: vec3<f32>, n: vec3<f32>, space: u32, level: u32, leaf: bool, mark: bool) -> RadianceCacheIrradiance {
     var none = RadianceCacheIrradiance(vec3<f32>(0.0), vec3<f32>(0.0), 0u, false, vec2<u32>(0u), RADIANCE_CACHE_MISS_ABSENT, false);
     if !radiance_cache_present() { return none; }
     let finest = level - min(level, RADIANCE_CACHE_DESCENT);
+    var side = radiance_cache_side(n);
+    if leaf { side = radiance_cache_leaf_side(p, n); }
     var at = level;
     loop {
-        let key = radiance_cache_key(p, n, at, space);
+        let key = radiance_cache_key_on(p, side, at, space);
         none.level = at;
         var s = RADIANCE_CACHE_NONE;
         var first = false;
@@ -513,7 +593,7 @@ fn radiance_cache_walk_from(p: vec3<f32>, n: vec3<f32>, space: u32, level: u32, 
         }
         let light = radiance_cache_light_at(e, p, n);
         if first && light == RADIANCE_CACHE_HOLDS {
-            let q = radiance_cache_pack_point(p, at, (key.tag >> 5u) & 7u);
+            let q = radiance_cache_pack_point(p, at, side);
             radiance_cache_entries[s].sample_point = q.x;
             radiance_cache_entries[s].sample_normal = scene_pack_unit(n);
             radiance_cache_entries[s].bounced_history = (e.bounced_history & 0xffffu) | q.y;
@@ -547,15 +627,15 @@ fn radiance_cache_walk_from(p: vec3<f32>, n: vec3<f32>, space: u32, level: u32, 
 // the readers that mark, whose cells these are, may be sharper than this
 // one there (a finer cell is the same light, less prefiltered), and one
 // that only reads claims none of its own.
-fn radiance_cache_read(p: vec3<f32>, n: vec3<f32>, space: u32, footprint: f32) -> RadianceCacheIrradiance {
-    let surface = radiance_cache_level(p);
-    var at = radiance_cache_level_at(p, footprint);
+fn radiance_cache_read(p: vec3<f32>, n: vec3<f32>, space: u32, footprint: f32, leaf: bool) -> RadianceCacheIrradiance {
+    let surface = radiance_cache_read_level(p, 0.0, leaf);
+    var at = radiance_cache_read_level(p, footprint, leaf);
     loop {
-        let r = radiance_cache_walk_from(p, n, space, at, false);
+        let r = radiance_cache_walk_from(p, n, space, at, leaf, false);
         if r.miss != RADIANCE_CACHE_MISS_ABSENT || at <= surface { return r; }
         at -= 1u;
     }
-    return radiance_cache_walk_from(p, n, space, surface, false);
+    return radiance_cache_walk_from(p, n, space, surface, leaf, false);
 }
 
 // `found` (a read that found light at frame point `p`, side `n`) blended
@@ -566,9 +646,11 @@ fn radiance_cache_read(p: vec3<f32>, n: vec3<f32>, space: u32, footprint: f32) -
 // own noise. A neighbour counts only where its light holds at `p` itself
 // (`radiance_cache_light_at`, the test the read passed), so nothing crosses
 // an occluder or a turn of the surface that a plain read would not. Reads
-// only: it marks and claims nothing.
-fn radiance_cache_filtered(p: vec3<f32>, n: vec3<f32>, space: u32, found: RadianceCacheIrradiance) -> RadianceCacheIrradiance {
+// only: it marks and claims nothing. On a leaf, its cube's three directions by
+// their shares instead of the one the read drew.
+fn radiance_cache_filtered(p: vec3<f32>, n: vec3<f32>, space: u32, leaf: bool, found: RadianceCacheIrradiance) -> RadianceCacheIrradiance {
     if !found.found { return found; }
+    if leaf { return radiance_cache_leaf_filtered(p, n, space, found); }
     let a = radiance_cache_side(n) / 2u;
     let b = (a + 1u) % 3u;
     let c = (a + 2u) % 3u;
@@ -611,21 +693,46 @@ fn radiance_cache_filtered(p: vec3<f32>, n: vec3<f32>, space: u32, found: Radian
     return out;
 }
 
+// `radiance_cache_filtered` on a leaf. A direction without light: the read's.
+fn radiance_cache_leaf_filtered(p: vec3<f32>, n: vec3<f32>, space: u32, found: RadianceCacheIrradiance) -> RadianceCacheIrradiance {
+    var out = found;
+    out.direct = vec3<f32>(0.0);
+    out.indirect = vec3<f32>(0.0);
+    for (var axis = 0u; axis < 3u; axis++) {
+        let w = n[axis] * n[axis];
+        let side = RADIANCE_CACHE_LEAF_SIDE + axis * 2u + select(0u, 1u, n[axis] < 0.0);
+        let key = radiance_cache_key_on(p, side, found.level, space);
+        let s = radiance_cache_find(key);
+        var direct = found.direct;
+        var indirect = found.indirect;
+        if s != RADIANCE_CACHE_NONE {
+            let e = radiance_cache_entries[s];
+            if radiance_cache_same(e.key, key) && radiance_cache_has_value(e) {
+                direct = vec3<f32>(e.direct[0], e.direct[1], e.direct[2]);
+                indirect = vec3<f32>(e.indirect[0] + e.bounced[0], e.indirect[1] + e.bounced[1], e.indirect[2] + e.bounced[2]);
+            }
+        }
+        out.direct += w * direct;
+        out.indirect += w * indirect;
+    }
+    return out;
+}
+
 // Marks the cells a read of frame point `p` (side of unit `n`, coordinate
 // space `space`, a reader `footprint` wide) goes to as used this frame
 // (`radiance_cache_walk`): the read's level's and, where a cell's light is
 // blocked at `p`, the finer ones, down to the first that holds or has no
 // value yet.
-fn radiance_cache_mark(p: vec3<f32>, n: vec3<f32>, space: u32, footprint: f32) {
-    _ = radiance_cache_walk(p, n, space, footprint, true);
+fn radiance_cache_mark(p: vec3<f32>, n: vec3<f32>, space: u32, footprint: f32, leaf: bool) {
+    _ = radiance_cache_walk(p, n, space, footprint, leaf, true);
 }
 
 // `radiance_cache_read` and `radiance_cache_mark` at once, with one find a
 // level: what a reader that does both calls. A cell this read claims holds
 // no value yet (RADIANCE_CACHE_MISS_NEW, where a read before the mark
 // would find it ABSENT): ABSENT is then only a key the hash turned away.
-fn radiance_cache_read_mark(p: vec3<f32>, n: vec3<f32>, space: u32, footprint: f32) -> RadianceCacheIrradiance {
-    return radiance_cache_walk(p, n, space, footprint, true);
+fn radiance_cache_read_mark(p: vec3<f32>, n: vec3<f32>, space: u32, footprint: f32, leaf: bool) -> RadianceCacheIrradiance {
+    return radiance_cache_walk(p, n, space, footprint, leaf, true);
 }
 
 // Frame point `p`'s place in its cell at `level` on side `side` (a key's
@@ -659,7 +766,7 @@ fn radiance_cache_entry_sample(e: RadianceCacheEntry) -> vec3<f32> {
 // ones) in entry `e`'s cell.
 fn radiance_cache_unpack_point(e: RadianceCacheEntry, point: u32, fine: u32) -> vec3<f32> {
     let level = e.key.tag & 31u;
-    let side = (e.key.tag >> 5u) & 7u;
+    let side = radiance_cache_tag_side(e.key.tag);
     let o = radiance_cache_origin_cell(level, side);
     let c = vec3<f32>(vec3<i32>(bitcast<i32>(e.key.x_lo - o[0].x), bitcast<i32>(e.key.y_lo - o[1].x), bitcast<i32>(e.key.z_lo - o[2].x)));
     let high = vec3<u32>(point & 1023u, (point >> 10u) & 1023u, (point >> 20u) & 1023u);
@@ -680,9 +787,10 @@ fn radiance_cache_unpack_point(e: RadianceCacheEntry, point: u32, fine: u32) -> 
 // `n`): its slot, found in its bucket or the next, or claimed where no slot
 // holds it (an empty slot of its bucket, or of the next where that is full;
 // its point and normal this hit's, a place in the new cells' queue).
-// RADIANCE_CACHE_NONE where two full buckets or a full queue keep it out (a
-// read then finds nothing); in y, RADIANCE_CACHE_CLAIMED where this mark
-// claimed it, RADIANCE_CACHE_FIRST where it is the frame's first of the cell.
+// RADIANCE_CACHE_NONE where the publisher's share of claims turned away, two
+// full buckets or a full queue keep it out (a read then finds nothing); in y,
+// RADIANCE_CACHE_CLAIMED where this mark claimed it, RADIANCE_CACHE_FIRST where
+// it is the frame's first of the cell.
 fn radiance_cache_mark_key(key: RadianceCacheKey, p: vec3<f32>, n: vec3<f32>) -> vec2<u32> {
     let base = radiance_cache_bucket(key);
     let check = radiance_cache_checksum(key);
@@ -708,6 +816,8 @@ fn radiance_cache_mark_key(key: RadianceCacheKey, p: vec3<f32>, n: vec3<f32>) ->
         var state = atomicLoad(&radiance_cache_slots[s].state);
         if state == 0u {
             if place == RADIANCE_CACHE_NONE {
+                let away = atomicLoad(&radiance_cache_slots[slots].used);
+                if radiance_cache_mix(radiance_cache_draw(p) ^ (frame * 0x9e3779b9u)) < away { return vec2<u32>(RADIANCE_CACHE_NONE, 0u); }
                 let queued = slots / RADIANCE_CACHE_QUEUE_SHARE;
                 if atomicLoad(&radiance_cache_slots[slots].state) >= queued { return vec2<u32>(RADIANCE_CACHE_NONE, 0u); }
                 let q = atomicAdd(&radiance_cache_slots[slots].state, 1u);
@@ -716,7 +826,7 @@ fn radiance_cache_mark_key(key: RadianceCacheKey, p: vec3<f32>, n: vec3<f32>) ->
             }
             let claim = atomicCompareExchangeWeak(&radiance_cache_slots[s].state, 0u, check);
             if claim.exchanged {
-                let at = radiance_cache_pack_point(p, key.tag & 31u, (key.tag >> 5u) & 7u);
+                let at = radiance_cache_pack_point(p, key.tag & 31u, radiance_cache_tag_side(key.tag));
                 radiance_cache_entries[s] = RadianceCacheEntry(key, at.x, scene_pack_unit(n), at.y, array<f32, 3>(0.0, 0.0, 0.0), array<f32, 3>(0.0, 0.0, 0.0), array<f32, 3>(0.0, 0.0, 0.0), at.y, array<u32, 4>(0u, 0u, 0u, 0u), at.x, scene_pack_unit(n));
                 atomicStore(&radiance_cache_slots[s].used, frame);
                 atomicStore(&radiance_cache_slots[place].state, s);
@@ -749,7 +859,7 @@ fn radiance_cache_mark_key(key: RadianceCacheKey, p: vec3<f32>, n: vec3<f32>) ->
 // RADIANCE_CACHE_FIRST for the frame's first mark of the cell, exactly one.
 fn radiance_cache_used(s: u32, key: RadianceCacheKey, p: vec3<f32>, n: vec3<f32>, frame: u32) -> u32 {
     if radiance_cache_entries[s].point == RADIANCE_CACHE_UNSEATED {
-        let at = radiance_cache_pack_point(p, key.tag & 31u, (key.tag >> 5u) & 7u);
+        let at = radiance_cache_pack_point(p, key.tag & 31u, radiance_cache_tag_side(key.tag));
         radiance_cache_entries[s].normal = scene_pack_unit(n);
         radiance_cache_entries[s].history = at.y;
         radiance_cache_entries[s].clear = array<u32, 4>(0u, 0u, 0u, 0u);

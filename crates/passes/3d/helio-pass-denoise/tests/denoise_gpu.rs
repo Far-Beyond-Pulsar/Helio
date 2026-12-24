@@ -225,14 +225,20 @@ impl Producer {
 }
 
 fn fixture(gpu: &'static support::Gpu, signal: Signal) -> Fixture {
+    fixture_set(gpu, signal, DenoiseSettings::default())
+}
+
+/// [`fixture`] with `settings`, but for the history's length.
+fn fixture_set(gpu: &'static support::Gpu, signal: Signal, settings: DenoiseSettings) -> Fixture {
     Fixture::new(
         gpu,
         SIZE,
-        |env| {
+        move |env| {
             history::offer(env, helio_pass_history::publisher());
             denoise::offer(env, helio_pass_denoise::denoiser());
             env.insert_setting(DenoiseSettings {
                 max_history: MAX_HISTORY,
+                ..settings
             });
         },
         move |build| {
@@ -1281,14 +1287,24 @@ fn the_stages_cost_at_1080p() {
 }
 
 fn vis_fixture(gpu: &'static support::Gpu, signal: Signal) -> Fixture {
+    vis_fixture_of(gpu, signal, SIZE, helio_pass_denoise::denoiser())
+}
+
+fn vis_fixture_of(
+    gpu: &'static support::Gpu,
+    signal: Signal,
+    size: [u32; 2],
+    denoiser: denoise::Denoiser,
+) -> Fixture {
     Fixture::new(
         gpu,
-        SIZE,
+        size,
         |env| {
             history::offer(env, helio_pass_history::publisher());
-            denoise::offer(env, helio_pass_denoise::denoiser());
+            denoise::offer(env, denoiser);
             env.insert_setting(DenoiseSettings {
                 max_history: MAX_HISTORY,
+                ..Default::default()
             });
         },
         move |build| {
@@ -1418,6 +1434,71 @@ fn visibility_no_pixel_holds_reads_as_unoccluded() {
             assert_eq!(visibility(*px), [1.0; 3]);
         }
     }
+}
+
+/// The tiles the filter does not run in show what it would have made of them
+/// (`denoiser_without_tiles`): one noisy band between a shadow and full light,
+/// pixels without a sample strewn over all three, the image's size no whole
+/// number of tiles.
+#[test]
+fn visibility_tiles_change_nothing_the_filter_shows() {
+    const SIZE: [u32; 2] = [444, 204];
+    // The band is wide enough that its two sides' tiles are far from one
+    // another, and leaves tiles on both sides out of its reach.
+    const BAND: std::ops::Range<u32> = 180..240;
+    let Some(gpu) = support::gpu() else { return };
+    let (scene, view) = (wall_scene(), front_view());
+    let signal = Signal::visibility("test_vis_tiles", TraceBlock::One, 0.05);
+    // Two shadow casters a pixel apart: the filter averages their nearness, a
+    // pixel it leaves alone keeps its own.
+    let blocker = |x: u32, y: u32| if (x + y) % 2 == 0 { 4.0 } else { 16.0 };
+    let run = |denoiser| {
+        let mut f = vis_fixture_of(gpu, signal, SIZE, denoiser);
+        let (tex0, view0) = make_half_tex(gpu, SIZE, signal.inputs[0]);
+        for _ in 0..12 {
+            f.draw(&scene, &view, DVec3::ZERO);
+            let data: Vec<[f32; 4]> = (0..SIZE[0] * SIZE[1])
+                .map(|i| {
+                    let (x, y) = (i % SIZE[0], i / SIZE[0]);
+                    let lit = if BAND.contains(&x) {
+                        random(i, f.frame as u32) < 0.5
+                    } else {
+                        x >= BAND.end
+                    };
+                    if random(i, 77) < 0.1 {
+                        NO_VISIBILITY
+                    } else if lit {
+                        grey(1.0, denoise::VISIBILITY_MISS)
+                    } else {
+                        grey(0.0, blocker(x, y))
+                    }
+                })
+                .collect();
+            support::write_half(gpu, &tex0, &data);
+            f.run(&[(signal.inputs[0], &view0)]);
+        }
+        let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
+        (support::read(gpu, &out[0]), lengths(&f), hits(&f))
+    };
+    let (with, with_lengths, hit) = run(helio_pass_denoise::denoiser());
+    let (without, without_lengths, _) = run(helio_pass_denoise::denoiser_without_tiles());
+    assert_eq!(with_lengths, without_lengths, "the history changed");
+    let mut left_alone = 0;
+    for (i, (a, b)) in with.iter().zip(&without).enumerate() {
+        let (x, y) = (i as u32 % SIZE[0], i as u32 / SIZE[0]);
+        assert_eq!(a[3] < 0.0, b[3] < 0.0, "a sample at {x}, {y}: {a:?}, {b:?}");
+        for (a, b) in visibility(*a).into_iter().zip(visibility(*b)) {
+            assert!((a - b).abs() <= 2.0 / 1024.0, "at {x}, {y}: {a} for {b}");
+        }
+        let own = 1.0 / blocker(x, y);
+        if hit[i] && x < BAND.start && (a[3] - own).abs() < 1e-3 && (b[3] - own).abs() > 1e-2 {
+            left_alone += 1;
+        }
+    }
+    // Most of the shadow is out of the band's reach (five tiles and a part).
+    let shadow = ((BAND.start - 48) * SIZE[1]) as usize;
+    println!("{left_alone} of {shadow} pixels in the dark tiles kept their own");
+    assert!(left_alone > shadow / 2, "{left_alone} of {shadow}");
 }
 
 /// A shadow with no history is filled in from its neighbours over its own
@@ -1732,6 +1813,7 @@ fn radiance_lobe_form_filters_neighbours_and_honors_confidence() {
             denoise::offer(env, helio_pass_denoise::denoiser());
             env.insert_setting(DenoiseSettings {
                 max_history: MAX_HISTORY,
+                ..Default::default()
             });
         },
         move |build| {
@@ -1810,6 +1892,87 @@ fn radiance_lobe_form_filters_neighbours_and_honors_confidence() {
         max_len <= 1.0 + 1e-2,
         "confidence=0 did not reset lobe history length to ~1: {max_len}"
     );
+}
+
+/// `denoise.visibility_passes` at 1: a penumbra of random samples keeps its
+/// mean, what is all light or all shadow stays that, and the second pass is
+/// what takes the rest of the grain out.
+#[test]
+fn one_visibility_pass_keeps_the_mean_and_more_grain() {
+    let Some(gpu) = support::gpu() else { return };
+    let (scene, view) = (wall_scene(), front_view());
+    let signal = Signal::visibility("test_vis_passes", TraceBlock::One, 0.05);
+    let run = |visibility_passes| {
+        let settings = DenoiseSettings {
+            visibility_passes,
+            ..Default::default()
+        };
+        let mut f = fixture_set(gpu, signal, settings);
+        let (tex0, view0) = make_half_tex(gpu, SIZE, signal.inputs[0]);
+        for _ in 0..4 {
+            f.draw(&scene, &view, DVec3::ZERO);
+            let data: Vec<[f32; 4]> = (0..SIZE[0] * SIZE[1])
+                .map(|i| match random(i, f.frame as u32) < 0.5 {
+                    true => grey(1.0, denoise::VISIBILITY_MISS),
+                    false => grey(0.0, 8.0),
+                })
+                .collect();
+            support::write_half(gpu, &tex0, &data);
+            f.run(&[(signal.inputs[0], &view0)]);
+        }
+        let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
+        let lit: Vec<f64> = support::read(gpu, &out[0])
+            .iter()
+            .zip(hits(&f))
+            .filter(|(_, hit)| *hit)
+            .map(|(t, _)| f64::from(visibility(*t)[0]))
+            .collect();
+        let mean = lit.iter().sum::<f64>() / lit.len() as f64;
+        let spread = lit.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / lit.len() as f64;
+        (mean, spread.sqrt())
+    };
+    let ((one, grain), (two, settled)) = (run(1), run(2));
+    println!("one pass: {one:.4} +- {grain:.4}, two: {two:.4} +- {settled:.4}");
+    assert!(
+        (one - 0.5).abs() < 0.01 && (two - 0.5).abs() < 0.01,
+        "{one}, {two}"
+    );
+    // A sample's own deviation is 0.5.
+    assert!(settled < grain && grain < 0.25, "{settled}, {grain}");
+}
+
+/// `denoise.reflection_roughness`: a surface past it holds no reflection (its
+/// reader takes the probes'), one under it holds what it held.
+#[test]
+fn a_reflection_past_the_roughness_limit_is_not_filtered() {
+    let Some(gpu) = support::gpu() else { return };
+    let (scene, view) = (wall_scene(), front_view());
+    let signal = Signal::radiance("test_reflection_limit", TraceBlock::One);
+    let run = |roughness: f32, reflection_roughness| {
+        let settings = DenoiseSettings {
+            reflection_roughness,
+            ..Default::default()
+        };
+        let mut f = fixture_set(gpu, signal, settings);
+        f.roughness = roughness;
+        let (tex0, view0) = make_half_tex(gpu, SIZE, signal.inputs[0]);
+        let (tex1, view1) = make_half_tex(gpu, SIZE, signal.inputs[1]);
+        let texels = (SIZE[0] * SIZE[1]) as usize;
+        support::write_half(gpu, &tex0, &vec![[0.5, 0.5, 0.5, 2.0]; texels]);
+        support::write_half(gpu, &tex1, &vec![[0.0, 0.0, 1.0, 1.0]; texels]);
+        for _ in 0..4 {
+            f.draw(&scene, &view, DVec3::ZERO);
+            f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+        }
+        let pass = f
+            .graph
+            .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
+            .expect("radiance denoiser built");
+        support::read(gpu, &pass.textures().unwrap()[0])
+    };
+    assert_eq!(run(0.4, 0.5), run(0.4, 1.0), "a surface under the limit");
+    assert!(run(0.8, 1.0).iter().any(|t| t[3] > 0.0));
+    assert!(run(0.8, 0.5).iter().all(|t| t[3] < 0.0));
 }
 
 /// The same edge in a lobe estimate (a lamp's specular): a pixel takes it

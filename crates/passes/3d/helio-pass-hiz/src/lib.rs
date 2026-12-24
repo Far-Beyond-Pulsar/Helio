@@ -1,6 +1,9 @@
 //! Hi-Z (Hierarchical Z) pyramid builder.
 //!
-//! Two-phase build each frame — fully GPU-driven, O(1) CPU:
+//! Two-phase build each frame — fully GPU-driven, O(1) CPU. Every frame, a
+//! still camera's too: what reaches depth changes with neither the camera nor
+//! the scene (a mesh's detail arrives, a plant sways), and a pyramid kept from
+//! before that hides what is there now, or misses what hides.
 //!
 //!  Phase 1 — Depth copy  (texture -> buffer -> texture)
 //!    Copies the exact previous-frame `Depth32Float` render-target bytes into
@@ -105,9 +108,6 @@ pub struct HiZBuildPass {
     width: u32,
     height: u32,
 
-    /// Which depth the farthest pyramid holds and which depth the next copy reads.
-    farthest_source: PyramidSource,
-
     /// Set for a mid-frame pyramid ([`HiZBuildPass::mid_frame`]): the graph texture it writes.
     mid_frame: Option<MidFrame>,
 }
@@ -117,62 +117,6 @@ pub struct HiZBuildPass {
 struct MidFrame {
     pass: &'static str,
     output: &'static str,
-}
-
-/// What a frame's depth was drawn from: everything the CPU knows that decides
-/// which geometry reached it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct DepthInputs {
-    camera_generation: u64,
-    /// `SceneBufferProjection::content_signature`.
-    scene_signature: u64,
-    /// `helio_core::resource_keys::depth_draw_signature`, 0 when no pass
-    /// publishes one.
-    draw_signature: u64,
-    /// `helio_core::compile::finished`: a draw whose pipeline was still
-    /// compiling left no depth.
-    pipelines_built: usize,
-}
-
-/// Reuse bookkeeping for the farthest pyramid.
-///
-/// The pyramid is built from the depth texture as it stands when HiZBuild
-/// runs, which is ahead of this frame's geometry: it holds the PREVIOUS
-/// frame's depth. So a pyramid is tagged with the inputs of the frame that
-/// drew that depth, not the frame that copied it, and is reused only while the
-/// current frame's inputs equal that tag -- i.e. only while the depth it came
-/// from is exactly what this frame would draw again.
-///
-/// Tagging with the copying frame's inputs instead (the old behaviour) froze
-/// any pyramid built just after a change: with the camera at rest, the
-/// pyramid built on frame 0 from a depth buffer nothing had drawn into yet
-/// was reused forever and occlusion culling hid every object.
-#[derive(Clone, Copy, Debug, Default)]
-struct PyramidSource {
-    /// Inputs of the depth the pyramid was built from; `None` when unknown
-    /// (never built, or built from a depth no tracked frame drew).
-    built_from: Option<DepthInputs>,
-    /// Inputs of the frame that last ran: what the depth texture holds now.
-    depth_holds: Option<DepthInputs>,
-}
-
-impl PyramidSource {
-    /// Starts a frame drawn from `current`. Returns whether the pyramid must
-    /// be rebuilt from the depth texture this frame.
-    fn begin_frame(&mut self, current: DepthInputs) -> bool {
-        let rebuild = self.built_from != Some(current);
-        if rebuild {
-            self.built_from = self.depth_holds;
-        }
-        self.depth_holds = Some(current);
-        rebuild
-    }
-
-    /// The depth texture was reallocated: neither it nor the pyramid holds
-    /// anything a tracked frame drew.
-    fn invalidate(&mut self) {
-        *self = Self::default();
-    }
 }
 
 impl HiZBuildPass {
@@ -366,7 +310,6 @@ impl HiZBuildPass {
             mip_views: Vec::new(),
             width,
             height,
-            farthest_source: PyramidSource::default(),
             mid_frame: None,
         }
     }
@@ -498,12 +441,7 @@ impl RenderPass for HiZBuildPass {
         if self.mid_frame.is_some() {
             return &[helio_frame_api::gbuffer::DEPTH];
         }
-        // The signature orders this pass after every depth-draw producer, so
-        // `execute` sees this frame's value.
-        &[
-            helio_frame_api::gbuffer::DEPTH,
-            helio_core::resource_keys::DEPTH_DRAW_SIGNATURE,
-        ]
+        &[helio_frame_api::gbuffer::DEPTH]
     }
 
     fn writes(&self) -> &'static [&'static str] {
@@ -548,7 +486,6 @@ impl RenderPass for HiZBuildPass {
         self.nearest_mip_views.clear();
         self.nearest_mip_bind_groups.clear();
         self.fallback_bind_group = None;
-        self.farthest_source.invalidate();
     }
 
     fn render_pass_descriptor<'a>(
@@ -573,7 +510,6 @@ impl RenderPass for HiZBuildPass {
                 self.height,
                 "HiZ Mip Uniform",
             );
-            self.farthest_source.invalidate();
         }
         Ok(())
     }
@@ -719,24 +655,11 @@ impl RenderPass for HiZBuildPass {
         let mut cmds = ctx.graphics_cmds();
 
         // The nearest pyramid is optional: only SSR and WaterSim's reflections
-        // read it, and they declare that before the frame executes. The depth
-        // copy feeds both pyramids, so it is needed only when one of them is
-        // rebuilt this frame.
+        // read it, and they declare that before the frame executes.
         let nearest_wanted = self.mid_frame.is_none()
             && helio_core::is_demanded(ctx.registry, helio_frame_api::depth::HIZ_NEAREST);
-        // A mid-frame pyramid holds this frame's depth: nothing to reuse it by.
-        let farthest_rebuild = self.mid_frame.is_some()
-            || self.farthest_source.begin_frame(DepthInputs {
-                camera_generation: ctx.camera_generation,
-                scene_signature: ctx.scene_buffers.content_signature(),
-                draw_signature: ctx
-                    .registry
-                    .get(helio_core::resource_keys::depth_draw_signature())
-                    .unwrap_or(0),
-                pipelines_built: helio_core::compile::finished(),
-            });
 
-        if self.depth_copy_supported && (nearest_wanted || farthest_rebuild) {
+        if self.depth_copy_supported {
             let depth_texture = ctx
                 .registry
                 .get::<&wgpu::Texture>(helio_core::ResourceKey::new(
@@ -771,7 +694,7 @@ impl RenderPass for HiZBuildPass {
                     copy_extent,
                 );
             }
-        } else if !self.depth_copy_supported {
+        } else {
             if self.fallback_bind_group.is_none() {
                 self.fallback_bind_group =
                     Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -804,21 +727,8 @@ impl RenderPass for HiZBuildPass {
             );
         }
 
-        // ── Nearest pyramid: rebuilt every frame ─────────────────────────────
-        // Deliberately outside the farthest pyramid's reuse early-out below. That optimization
-        // is sound for the farthest chain because its consumer (occlusion culling) is
-        // temporal by design and tolerates a frame-stale pyramid. SSR is not: it
-        // reflects the *current* frame, and a static camera does not imply static
-        // depth — anything that moves while the camera holds still would otherwise
-        // reflect a frozen pyramid.
         if nearest_wanted {
             self.build_nearest_pyramid(&mut cmds);
-        }
-
-        // ── HiZ reuse: skip the rebuild while the pyramid already holds the
-        // depth this frame would draw (see `PyramidSource`) ──────────────────
-        if !farthest_rebuild {
-            return Ok(());
         }
 
         if self.depth_copy_supported {
@@ -877,96 +787,5 @@ impl RenderPass for HiZBuildPass {
             hiz_sampler,
             "HiZBuild",
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{DepthInputs, PyramidSource};
-
-    fn inputs(camera_generation: u64, scene_signature: u64, draw_signature: u64) -> DepthInputs {
-        DepthInputs {
-            camera_generation,
-            scene_signature,
-            draw_signature,
-            pipelines_built: 0,
-        }
-    }
-
-    /// Runs `frames` frames at `current`, returning which of them rebuilt.
-    fn run(source: &mut PyramidSource, current: DepthInputs, frames: usize) -> Vec<bool> {
-        (0..frames).map(|_| source.begin_frame(current)).collect()
-    }
-
-    #[test]
-    fn static_view_rebuilds_until_the_pyramid_holds_its_own_depth() {
-        let mut source = PyramidSource::default();
-        // Frame 0 copies a depth nothing drew; frame 1 copies frame 0's.
-        assert_eq!(
-            run(&mut source, inputs(1, 7, 3), 4),
-            [true, true, false, false]
-        );
-    }
-
-    /// Objects present before the first frame, camera never moves: the draw
-    /// counts reach the CPU frames after the upload, so the first frames draw
-    /// nothing. The pyramid built from those empty depths must not outlive
-    /// the frame whose draws finally reach depth.
-    #[test]
-    fn late_draws_under_a_static_camera_rebuild_the_pyramid() {
-        let mut source = PyramidSource::default();
-        let nothing_drawn = inputs(1, 7, 0);
-        let drawn = inputs(1, 7, 42);
-        assert_eq!(
-            run(&mut source, nothing_drawn, 5),
-            [true, true, false, false, false]
-        );
-        // First frame drawing the scene still copies the previous, empty
-        // depth; the next copies the drawn one; then it is reused.
-        assert_eq!(
-            run(&mut source, drawn, 5),
-            [true, true, false, false, false]
-        );
-    }
-
-    /// A change is seen by the frame that copies the depth drawn BEFORE it,
-    /// so that rebuild alone is stale: the pyramid must rebuild once more
-    /// from the first depth drawn after the change.
-    #[test]
-    fn a_change_rebuilds_from_the_first_depth_drawn_after_it() {
-        let compiled = DepthInputs {
-            pipelines_built: 1,
-            ..inputs(1, 7, 42)
-        };
-        for changed in [
-            inputs(2, 7, 42),
-            inputs(1, 8, 42),
-            inputs(1, 7, 43),
-            compiled,
-        ] {
-            let mut source = PyramidSource::default();
-            run(&mut source, inputs(1, 7, 42), 4);
-            assert_eq!(
-                run(&mut source, changed, 4),
-                [true, true, false, false],
-                "{changed:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_moving_camera_rebuilds_every_frame() {
-        let mut source = PyramidSource::default();
-        for camera in 0..6 {
-            assert!(source.begin_frame(inputs(camera, 7, 42)));
-        }
-    }
-
-    #[test]
-    fn invalidation_forgets_the_depth_texture() {
-        let mut source = PyramidSource::default();
-        run(&mut source, inputs(1, 7, 42), 4);
-        source.invalidate();
-        assert_eq!(run(&mut source, inputs(1, 7, 42), 3), [true, true, false]);
     }
 }

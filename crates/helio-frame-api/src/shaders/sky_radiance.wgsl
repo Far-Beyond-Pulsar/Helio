@@ -10,6 +10,9 @@
 // the table's resolution: the air's single and multiple scattering and the
 // lit ground below the horizon, without the suns' discs (each sun is a
 // light its samplers sample), the stars, a panorama or the clouds.
+// Towards the ground a sky may ask for black instead
+// (`SkyFrame.directional_light_count.z`): the sky above stays, and the
+// irradiance `sky_table` holds is integrated from the black too.
 
 // The log of the radiance table at `uvw`, bilinear within its slice.
 fn sky_radiance_read(uvw: vec3<f32>) -> vec3<f32> {
@@ -36,6 +39,9 @@ fn sky_radiance_eval(from_camera: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
     // point on it.
     let r = clamp(length(pos), p.bottom_radius, p.top_radius);
     let up = normalize(pos);
+    if sky_frame.directional_light_count.z != 0u && hits_ground(p, r, dot(up, d)) {
+        return vec3<f32>(0.0);
+    }
     let fr = sky_table_row(p, r);
     let r0 = min(u32(fr), SKY_TABLE_R - 2u);
     let wr = fr - f32(r0);
@@ -65,5 +71,10 @@ fn sky_radiance_eval(from_camera: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
         // in twilight.
         result += exp(mix(mix(a, b, wm), mix(c, e, wm), wr)) * energy;
     }
-    return result;
+    // The clouds round the eye, as low harmonics (`SkyFrame.cover_sky`).
+    let basis = sky_cover_basis(d);
+    for (var k = 0u; k < 9u; k++) {
+        result += sky_frame.cover_sky[k].rgb * basis[k];
+    }
+    return max(result, vec3<f32>(0.0));
 }
