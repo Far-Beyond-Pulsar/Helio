@@ -255,6 +255,14 @@ fn light_draw_none() -> LightDraw {
     return LightDraw(vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, 0u, false);
 }
 
+// The part of a light its sampler chose for many receivers at once
+// (`light_evaluate_part`; a mesh's triangle) and the probability of the
+// choice (0: none of it reaches them). A light of one part is part 0.
+struct LightPart {
+    part: u32,
+    probability: f32,
+}
+
 // A density question (`LightPdfQuery`): the point a ray left (frame space,
 // its footprint, the side it is lit from, its space as in `LightQuery`: the
 // query the point's light sample was asked with) and the row of the batch's

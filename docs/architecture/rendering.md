@@ -11265,7 +11265,7 @@ WGSL constant in the attribute).
   - Skipped dead `light_tree_probability` walks on delta-light `"at"` queries (`d.density <= 0.0`) in `light_evaluate_sample` (`light_samples.rs`), preserving bit-exact `LightSample::pdf == 0.0`.
 - **Screen-tile presampling in `DirectPass` (`plugins/vendor/lights/feature/direct`):**
   - Split `Stage::Candidates` into two compute dispatches inside the existing `DirectCandidates` pass (no new graph pass or topology change): `direct_tile_presample` over `8x8` traced-texel tiles (`16x16` screen pixels at default `block = 4`; `TILE_SIDE = 8`, `TILE_STRIDE = 65` = `520 B/tile`, `~1.8 MB` at 720p `block = 4`) and `direct_candidates` loading its tile's presampled set into `var<workgroup>` shared memory.
-  - Across depth discontinuities (`max_z > 1.5 * min_z` with `min_z > 1e-4`), splits the tile at `z_split = sqrt(min_z * max_z)` into tight near/far AABBs (`32` presampled lights on warp 0 + `32` on warp 1); unsplit tiles presample `32` lights on warp 0 only. Each pixel draws `C` guaranteed-distinct i.i.d. entries via an odd-strided permutation `(start + k * stride) & 31u`, keeping exact `q = p_tile * p_shape` and per-pixel bottom-level emitter evaluation.
+  - Across depth discontinuities (`max_z > 1.5 * min_z` with `min_z > 1e-4`), splits the tile at `z_split = sqrt(min_z * max_z)` into tight near/far AABBs (`32` presampled lights on warp 0 + `32` on warp 1); unsplit tiles presample `32` lights on warp 0 only. Each pixel draws `C` distinct entries, keeping exact `q = p_tile * p_shape` (the entries are evenly spread and carry an emitter's triangle since "A tile's samples are spread evenly over its lights", below).
 - **Area-light basis deduplication (`plugins/vendor/lights/api/src/shaders/light_shapes.wgsl`):**
   - Added `axis` to `LightRectFrame` and shared single-basis encode/decode helpers (`light_{rect,disk,tube,sphere}_{word,point}_of`, `light_tube_draw_with`) across `light_shape_word`, `light_shape_point`, `light_shape_at_width`, `light_shape_draw`, and `light_sample_evaluate_width`.
   - `light_sample_evaluate_width` checks flat-facing and range radiance upfront and constructs each shape's frame/view/spherical-rectangle (`light_rect_spherical`, `light_tube_view`, `light_sphere_basis`) once instead of 2–4x while preserving exact lattice-quantized parity with `light_shape_at_width`.
@@ -12257,3 +12257,37 @@ through Sponza at Performance keeps 0.61 of the settled picture's fine detail
 trails about as it did (`moving_edges_leave_no_trails`,
 `emissive_object_over_foliage_leaves_no_trail`: 0.9 pixels a frame at most in the
 second, from 0.4). Outlines are clipped as before.
+
+**A tile's samples are spread evenly over its lights, down to a mesh's
+triangle.** `DirectCandidates` walked an emitting mesh's own tree for every
+candidate of every texel: in Sponza with lamps of many triangles it was the
+dearest pass of the direct light (3.0 to 3.5 ms on the laptop, 0.6 ms where the
+sun and curtains leave the lamps out). The tile chooses the triangle too now,
+32 walks for its 64 texels instead of 512 at eight candidates:
+`SamplerEvaluation::parts` says a sampler's lights have parts,
+`light_evaluate_part` chooses one for every receiver in the tile's box
+(`light_bottom_choose_box`, by the frame tree's own box importance) and
+`light_evaluate_draw_part` draws on it. A texel's density is the tile's
+probability of light and triangle times the point's.
+
+Done only so, it costs quality no filter gives back: 64 texels that share 32
+independent choices are too bright or too dark together. The table is the
+variance of a 12x12 texel block's mean over 256 frames, in a room lit by two
+glowing boxes of 12 triangles (`a_mesh_lights_as_its_triangles_do_apart`),
+against a walk per candidate: median (least to most) over the 16 blocks of the
+diffuse signal.
+
+| tile's choices | variance |
+|---|---:|
+| 32 independent ones | 4.3x (1.8 to 18) |
+| 32 spread evenly | 1.0x (0.26 to 4.1) |
+
+So a bucket's samples start at `(k + shift) / 32`, one random shift for the
+bucket, and one number carries each through the lights at infinity, the frame's
+tree and the mesh's (`LightBoxDraw`: what a choice leaves of a uniform number
+is uniform again). A texel takes every `32 / C`th sample from a random one, so
+its own candidates are as evenly spread. Each candidate still has the
+probability the tile says: the mean is unchanged
+(`tile_presampling_matches_brute_force_…`, `the_reused_estimate_is_the_plain_one`
+and the test above, which holds a mesh against the same triangles as meshes of
+their own). What it saves on the laptop is not timed yet.
