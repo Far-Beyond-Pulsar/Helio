@@ -128,10 +128,15 @@ pub fn groups(count: u32) -> [u32; 3] {
 pub const MASK_STATIC: u8 = 1;
 /// TLAS instance and ray mask bit: casters that may move.
 pub const MASK_MOVABLE: u8 = 2;
-/// Ray mask bit: coarse volumes that dim light for a crowd of casters
-/// (`RAY_MASK_VOLUMES`).
-pub const MASK_VOLUMES: u8 = 4;
-/// A ray that sees every surface and no coarse volume (`RAY_MASK_SURFACES`):
+/// Ray mask bit: casters whose triangles are mostly air
+/// ([`INSTANCE_PARTIAL`], `RAY_MASK_PARTIAL`).
+pub const MASK_PARTIAL: u8 = 4;
+/// TLAS instance mask bit of what [`MASK_PARTIAL`] asks for: a far plant's
+/// picture on a card. Such a caster stops a ray only where the test of the
+/// tracer that placed it says so, so a pass that takes a TLAS hit as it is
+/// leaves the bit out of its cull mask.
+pub const INSTANCE_PARTIAL: u8 = 0x40;
+/// A ray that sees every surface and no partial caster (`RAY_MASK_SURFACES`):
 /// what a shadow ray asks for.
 pub const MASK_SURFACES: u8 = MASK_STATIC | MASK_MOVABLE;
 /// A ray that sees every caster (a ray's mask holds four bits).
