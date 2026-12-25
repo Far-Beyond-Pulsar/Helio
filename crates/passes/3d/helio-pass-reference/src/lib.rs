@@ -31,6 +31,11 @@
 //!    left (`light_samples::pdf`), which weighs the emission `Shade` adds: a
 //!    light both techniques find (an emitter, a shaped light, a sun's disc;
 //!    the streams meet lights, `Stream::meeting_lights`) is counted once.
+//!    Its streams cross media (`Stream::through_media`): a hit may be a point
+//!    in a medium, which scatters by its phase function where a surface does
+//!    by its BSDF, and a medium stops a shadow ray by its density (so the
+//!    light samples hold none of the media's published shadow,
+//!    `LightBatch::through_media`).
 //! 3. [`ReferenceAccumulate`]: each path's radiance into its pixel's 32-bit
 //!    float sum and count. No cache, no denoiser, no clamp.
 //! 4. [`ReferenceDisplay`] (a node of its own, after anti-aliasing): the mean
@@ -246,10 +251,11 @@ impl ReferenceSettings {
 }
 
 /// The snippets `reference.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
     helio_frame_api::sampling::HASH_SNIPPET,
     stream::SNIPPET,
     stream::SURFACE_SNIPPET,
+    stream::MEDIUM_SNIPPET,
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
     light_samples::SNIPPET,
@@ -298,7 +304,8 @@ impl Streams {
             let mut s = Stream::new(name(format!("reference_d{d}")), RayClass::Nearest, capacity)
                 .with_detail(SurfaceDetail::Full)
                 .with_origins()
-                .meeting_lights();
+                .meeting_lights()
+                .through_media();
             if d == 0 {
                 // Every camera ray leaves the eye: one run.
                 s = s.with_run(capacity);
@@ -309,12 +316,10 @@ impl Streams {
                 s,
             ));
             nearest.push(s);
-            shadows.push(Stream::new(
-                name(format!("reference_shadow_d{d}")),
-                RayClass::Occlusion,
-                capacity,
-            ));
-            batches.push(LightBatch::new(name(format!("reference_d{d}")), capacity));
+            let shadow = name(format!("reference_shadow_d{d}"));
+            shadows.push(Stream::new(shadow, RayClass::Occlusion, capacity).through_media());
+            let lights = LightBatch::new(name(format!("reference_d{d}")), capacity);
+            batches.push(lights.through_media());
         }
         Self {
             nearest,
@@ -456,6 +461,8 @@ struct Shared {
     /// The streams' answers this frame (`stream::answers`): a frame any
     /// tracer answered short of is not summed.
     answers: Vec<Arc<stream::Answers>>,
+    /// The tracers that are media (`stream::media`).
+    media: u32,
     kernels: Kernels,
     state: Mutex<State>,
     cache: helio_core::gpu_cache::GpuCache,
@@ -780,6 +787,7 @@ fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         exact::require(build.env, batch.header);
     }
     let shared = Arc::new(Shared {
+        media: stream::media(build.env),
         kernels: Kernels::new(&device, &settings, &stats),
         streams: streams.clone(),
         answers,
@@ -1138,7 +1146,7 @@ impl RenderPass for ReferenceBegin {
                 shared.settings.max_depth - 1,
             ],
             sky: sky.extend(shared.settings.roulette_depth as f32).to_array(),
-            ground: (sky * 0.15).extend(0.0).to_array(),
+            ground: (sky * 0.15).extend(shared.media as f32).to_array(),
         };
         helio_core::upload::write_buffer(
             ctx.queue,
