@@ -318,7 +318,7 @@ impl RadiancePorts {
 }
 
 /// The denoiser's pass for one radiance signal (module docs), its stages
-/// under the GPU scopes `Denoise reflections: temporal` and `...: spatial`.
+/// under the GPU scopes `Denoise <signal>: temporal` and `...: spatial`.
 pub struct RadianceDenoisePass {
     decls: Vec<PortDecl>,
     io: RadiancePorts,
@@ -504,23 +504,12 @@ impl RenderPass for RadianceDenoisePass {
         ];
         let groups = [targets.size[0].div_ceil(8), targets.size[1].div_ceil(8)];
         let mut cmds = ctx.graphics_cmds();
-        for (scope, pipeline, group) in [
-            (
-                "Denoise reflections: temporal",
-                &k.temporal,
-                &temporal_group,
-            ),
-            (
-                "Denoise reflections: spatial",
-                &k.spatial,
-                &spatial_groups[0],
-            ),
-            (
-                "Denoise reflections: spatial",
-                &k.spatial,
-                &spatial_groups[1],
-            ),
+        for (stage, pipeline, group) in [
+            ("temporal", &k.temporal, &temporal_group),
+            ("spatial", &k.spatial, &spatial_groups[0]),
+            ("spatial", &k.spatial, &spatial_groups[1]),
         ] {
+            let scope = crate::stage_scope(self.signal.name, stage);
             ctx.begin_gpu_scope(&mut cmds, scope);
             {
                 let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {

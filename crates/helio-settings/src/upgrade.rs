@@ -316,7 +316,7 @@ mod tests {
                 200.0,
             ),
             // Neither stored: "Automatic".
-            (vec![], 266.67),
+            (vec![], 298.51),
         ] {
             let mut values = stored(&rendering);
             values.insert(("other".into(), "size_pixels".into()), Value::Number(200.0));

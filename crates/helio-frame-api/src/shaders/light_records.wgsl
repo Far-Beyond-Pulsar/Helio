@@ -264,6 +264,40 @@ fn light_tree_box(box_lo: vec3<f32>, box_hi: vec3<f32>) -> LightTreeBox {
     return LightTreeBox(box_lo, r_b, box_hi, 0.25 * r_b2, centre, 1e-4 + 1e-5 * b_l1);
 }
 
+// The uniform number a box's descents choose with, spent a choice at a time:
+// what a choice leaves of it is uniform again. Samples whose numbers are spread
+// evenly over [0, 1) are so spread over the lights, and over the parts of a
+// light they share: sample `k` of `n` starts at `(k + shift) / n`
+// (`light_box_draw`).
+struct LightBoxDraw {
+    u: f32,
+    // The width of the interval a choice left `u` in, of which f32 still tells
+    // values apart; past LIGHT_BOX_DRAW_FINEST `u` is drawn anew.
+    width: f32,
+    seed: u32,
+}
+
+// Leaves `u` 2^-24 / 2^-14: ten bits at the finest.
+const LIGHT_BOX_DRAW_FINEST: f32 = 6.1035e-5;
+
+fn light_box_draw(u: f32, seed: u32) -> LightBoxDraw {
+    return LightBoxDraw(clamp(u, 0.0, 0.99999994), 1.0, seed);
+}
+
+// Whether the draw falls in the first `p` of [0, 1); spends that choice.
+fn light_box_draw_first(draw: ptr<function, LightBoxDraw>, p: f32) -> bool {
+    let first = (*draw).u < p;
+    let share = select(1.0 - p, p, first);
+    (*draw).u = clamp(select((*draw).u - p, (*draw).u, first) / max(share, 1e-30), 0.0, 0.99999994);
+    (*draw).width *= share;
+    if (*draw).width < LIGHT_BOX_DRAW_FINEST {
+        (*draw).seed = frame_hash((*draw).seed ^ 0x9e3779b9u);
+        (*draw).u = f32((*draw).seed >> 8u) / 16777216.0;
+        (*draw).width = 1.0;
+    }
+    return first;
+}
+
 // Conservative importance of node `n` over an entire receiver AABB `b`
 // (for screen-tile presampling): no receiver normal culling (orientation bound
 // = 1.0), exact AABB-to-AABB minimum distance for range culling, and emission

@@ -313,6 +313,23 @@ impl RenderPass for HistoryReprojectionPass {
         ports.publish(self.io.probe, HistoryProbe(self.views.clone()));
     }
 
+    /// Where the views looked from last frame outlives the graph that drew
+    /// it: a history a pass carries over (TSR's) is reprojected by it. The
+    /// guides start again: their passes', and the internal resolution, may
+    /// be others.
+    fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
+        let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
+            return false;
+        };
+        let mut views = std::mem::take(&mut *previous.views.lock().unwrap());
+        for view in &mut views.views {
+            view.guides = None;
+            view.lit = None;
+        }
+        *self.views.lock().unwrap() = views;
+        true
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let camera = ctx.camera_data;
         let id = camera.jitter_frame[3].to_bits();

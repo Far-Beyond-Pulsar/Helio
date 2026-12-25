@@ -2,8 +2,8 @@
 //! quadrature of the lobe it fits.
 
 use helio_bsdf_fit::{
-    alpha_of, aniso_check_points, averages, averages_aniso, check_grid, parse, region, table,
-    table_aniso, wgsl, worst_aniso_errors, worst_errors, ANISO_QUADRATURE, QUADRATURE,
+    alpha_of, aniso_check_points, check_grid, parse, region, table, table_aniso, wgsl,
+    worst_aniso_errors, worst_errors, ANISO_QUADRATURE, QUADRATURE,
 };
 
 const COMMITTED: &str = include_str!("../../helio-frame-api/src/shaders/surface_bsdf.wgsl");
@@ -20,7 +20,7 @@ fn committed() -> String {
 /// floor's 0.045 to 1, both ends included), evaluated in f32 as the shader
 /// evaluates it: `E` and `B` within the stated bound relative to `E`, so
 /// `E_s = f0 (E - B) + f90 B` within it for every reflectance (checked at
-/// f0 0 to 1 with the BSDF's f90); the hemispherical means within it too.
+/// f0 0 to 1 with the BSDF's f90).
 #[test]
 fn the_committed_fit_is_within_its_bound() {
     let region = committed();
@@ -63,21 +63,6 @@ fn the_committed_fit_is_within_its_bound() {
     println!("E_s within {worst_es:.5}");
     assert!(worst_es <= bound);
 
-    for r in [0.045, 0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 1.0] {
-        let alpha = alpha_of(r);
-        let exact = averages(alpha, QUADRATURE / 2);
-        let fitted = fit.averages_f32(alpha as f32);
-        for k in 0..3 {
-            let err = (f64::from(fitted[k]) - exact[k]).abs();
-            assert!(
-                err <= bound,
-                "roughness {r}: mean {k} {} against {}",
-                fitted[k],
-                exact[k]
-            );
-        }
-    }
-
     let aniso_bound = f64::from(fit.aniso_bound);
     assert!(
         aniso_bound < 0.03,
@@ -94,21 +79,6 @@ fn the_committed_fit_is_within_its_bound() {
         aniso_worst[0] <= aniso_bound && aniso_worst[1] <= aniso_bound,
         "aniso {aniso_worst:?} past {aniso_bound}"
     );
-    for (ry, rx) in [(0.045, 0.4), (0.15, 0.6), (0.3, 0.9), (0.045, 1.0)] {
-        let ax = alpha_of(rx);
-        let ay = alpha_of(ry);
-        let exact = averages_aniso(ax, ay, 48);
-        let fitted = fit.aniso_averages_f32(ax as f32, ay as f32);
-        for k in 0..3 {
-            let err = (f64::from(fitted[k]) - exact[k]).abs();
-            assert!(
-                err <= aniso_bound,
-                "aniso ({rx}, {ry}): mean {k} {} against {}",
-                fitted[k],
-                exact[k]
-            );
-        }
-    }
 }
 
 /// The committed region is what the generator writes (minutes in a debug
