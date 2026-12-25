@@ -18,7 +18,8 @@ pub struct RenderEnvironment {
     pub ambient_color: [f32; 3],
     pub ambient_intensity: f32,
     /// Hardware ray tracing TLAS, if available. None on non-RT hardware or WASM.
-    pub tlas: Option<wgpu::Tlas>,
+    /// Shared: a `wgpu::Tlas` cloned copies its instance list.
+    pub tlas: Option<std::sync::Arc<wgpu::Tlas>>,
 }
 
 pub const ENVIRONMENT: crate::graph::ports::Contract<

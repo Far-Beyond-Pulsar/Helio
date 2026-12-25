@@ -99,13 +99,7 @@ fn shared_driver_cache(
         },
         path.as_ref().map_or_else(|| "none: not persisted".to_owned(), |p| p.display().to_string())
     );
-    let cache = Arc::new(unsafe {
-        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-            label: Some("Helio Pipeline Cache"),
-            data: data.as_deref(),
-            fallback: true,
-        })
-    });
+    let cache = Arc::new(create_driver_cache(device, data.as_deref()));
     let persist_lock = caches
         .get(&device_key)
         .map(|record| Arc::clone(&record.persist_lock))
@@ -119,6 +113,37 @@ fn shared_driver_cache(
         },
     );
     (Some(cache), path, Some(persist_lock))
+}
+
+/// A cache with what an earlier run saved, or an empty one when that was saved
+/// by another adapter or backend. wgpu starts empty by itself on data of an
+/// older driver, but counts another adapter's data as the caller's mistake, and
+/// a machine that changes its card or its graphics API finds just that.
+fn create_driver_cache(device: &wgpu::Device, data: Option<&[u8]>) -> wgpu::PipelineCache {
+    // SAFETY: `data` is what `persist` wrote from `PipelineCache::get_data`,
+    // and wgpu checks whose it is.
+    let create = |data| unsafe {
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+            label: Some("Helio Pipeline Cache"),
+            data,
+            fallback: true,
+        })
+    };
+    let Some(data) = data else {
+        return create(None);
+    };
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let cache = create(Some(data));
+    match pollster::block_on(scope.pop()) {
+        None => cache,
+        Some(why) => {
+            log::info!(
+                target: "helio::pipeline",
+                "driver pipeline cache: the saved one is not this device's, starting empty ({why})"
+            );
+            create(None)
+        }
+    }
 }
 
 /// The wgpu cache shared by all pipeline construction for this device.
@@ -136,6 +161,69 @@ mod binding_tests {
     #[test]
     fn pipeline_cache_is_safe_to_share_with_recording_workers() {
         assert_sync::<PipelineFormatCache>();
+    }
+}
+
+#[cfg(test)]
+mod driver_cache_tests {
+    use super::create_driver_cache;
+
+    fn device() -> Option<wgpu::Device> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let required_features = wgpu::Features::PIPELINE_CACHE;
+        if !adapter.features().contains(required_features) {
+            return None;
+        }
+        let descriptor = wgpu::DeviceDescriptor {
+            required_features,
+            ..Default::default()
+        };
+        Some(
+            pollster::block_on(adapter.request_device(&descriptor))
+                .ok()?
+                .0,
+        )
+    }
+
+    fn compile(device: &wgpu::Device, cache: &wgpu::PipelineCache) {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
+        });
+        let _ = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: Some(cache),
+        });
+    }
+
+    /// The cache file outlives a change of card or graphics API. Neither may
+    /// raise an error, and pipelines must still build with the cache.
+    #[test]
+    fn a_cache_saved_by_another_backend_is_started_empty() {
+        let Some(device) = device() else {
+            eprintln!("skipped: no adapter with PIPELINE_CACHE");
+            return;
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let saved = create_driver_cache(&device, None);
+        compile(&device, &saved);
+        let own = saved.get_data().expect("the device has a pipeline cache");
+        // wgpu's header: 8 bytes of magic, its version, the pointer size, then
+        // the backend.
+        let mut foreign = own.clone();
+        foreign[16] ^= 0xff;
+
+        for data in [own, foreign] {
+            let cache = create_driver_cache(&device, Some(&data));
+            compile(&device, &cache);
+            assert!(cache.get_data().is_some());
+        }
+        assert!(pollster::block_on(scope.pop()).is_none());
     }
 }
 

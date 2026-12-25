@@ -11,7 +11,7 @@
 //! | [`INDIRECT_SPECULAR_LAYERS`] | rgba16f textures, straight alpha, any resolution | SSR (half res), planar reflections | no layer |
 //! | [`ENVIRONMENT_PROBES`] + [`ENVIRONMENT_CUBES`] | probe rows + cube array | reflection captures, bake | sky cube only |
 //! | [`SUN_VISIBILITY`] / [`DIRECTIONAL_VISIBILITY`] | rgba16f (`SUN_VISIBILITY` 2D, [`DIRECTIONAL_VISIBILITY`] 2D array + [`DIRECTIONAL_VISIBILITY_LIGHTS`]), full res | clouds / direct infinite lights | fully visible |
-//! | [`sun_transmittance`] | world-space map along the sun + frame | clouds | fully lit |
+//! | [`sun_transmittance`] | world-space maps along the sun + frame | clouds, smoke | fully lit |
 //! | [`TRANSMISSION`] | rgba16f, internal res | water caustics | nothing added |
 //! | [`sky`] | sky frame (medium, suns), sky irradiance table, sky radiance table | the sky | no sky |
 //! | [`VIEW_REMAPS`] | `mat4` per remap chain + G-buffer tag | what draws through remaps (the portals' chains) | no remap |
@@ -704,45 +704,7 @@ pub mod sky {
     }
 }
 
-/// The sun's transmittance through the media above the scene at any point,
-/// for what lights points no pixel holds (probes' rays, a medium's froxels);
-/// surfaces read the per-pixel [`SUN_VISIBILITY`], which the publisher folds
-/// it into. A world-space Beer shadow map along the sun round the camera
-/// (`shaders/sun_transmittance.wgsl`): two cascades side by side,
-/// [`FORMAT`] texels, and a frame (`SunTransmittanceFrame` in WGSL,
-/// [`FRAME_BYTES`]).
-///
-/// A medium (clouds) publishes [`MAP`] and [`FRAME`]; a reader declares both
-/// with `Io::read`: nothing wired is a blank map and a zeroed frame, fully
-/// lit. Neither side knows the other.
-///
-/// [`MAP`]: sun_transmittance::MAP
-/// [`FRAME`]: sun_transmittance::FRAME
-///
-/// [`FORMAT`]: sun_transmittance::FORMAT
-/// [`FRAME_BYTES`]: sun_transmittance::FRAME_BYTES
-pub mod sun_transmittance {
-    use helio_core::graph::ports::{Buffer, Contract, Texture};
-
-    /// The map.
-    pub const MAP: Contract<Texture> = super::internal("sun_transmittance_map", FORMAT);
-    /// Its frame (a uniform buffer).
-    pub const FRAME: Contract<Buffer> = super::words(
-        "sun_transmittance_frame",
-        "helio.sun_transmittance_frame",
-        FRAME_BYTES,
-    );
-
-    pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-    pub const FRAME_BYTES: u64 = 80;
-
-    /// Marker opting a shader into [`SNIPPET`].
-    pub const MARKER: &str = "//!use sun_transmittance";
-    /// `SunTransmittanceFrame` and `sun_transmittance_at(p)`, for a shader
-    /// binding `sun_transmittance_map` and `sun_transmittance_frame`.
-    pub const SNIPPET: helio_core::shader::ShaderSnippet =
-        helio_core::wgsl_snippet!(MARKER, "shaders/sun_transmittance.wgsl");
-}
+pub mod sun_transmittance;
 
 /// How the graph's lighting model takes the indirect-specular layers: a
 /// setting its preset supplies (absent: [`SpecularLayers::Read`]).

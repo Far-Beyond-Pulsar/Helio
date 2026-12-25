@@ -97,11 +97,14 @@ pub const LAYER: Contract<Value<MediaLayer>> =
 /// others, and `media_before` reads the grid.
 #[derive(Clone, Debug)]
 pub struct MediaFront {
-    /// `rgb` the light of everything up to the last layer, `a` what the
-    /// layers together let through.
+    /// An array of two. The first slice: `rgb` the light of everything up to
+    /// and with the nearest layer, `a` what that layer lets through. The
+    /// second: the same up to the last layer.
     pub light: wgpu::TextureView,
     /// `x` the nearest layer's distance along the ray, `y` the last one's,
-    /// metres ([`FRONT_EMPTY`] in both: no layer at this pixel).
+    /// metres ([`FRONT_EMPTY`] in both: no layer at this pixel). `y` is
+    /// negative where more layers stand between the two: what draws among
+    /// those reads the grid.
     pub reach: wgpu::TextureView,
     /// The soft media's grid without the layers, with the composited grid's
     /// parameters. `None` (or a stand-in of one slice): no soft medium.

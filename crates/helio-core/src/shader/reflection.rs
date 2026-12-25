@@ -1,5 +1,7 @@
 //! Runtime WGSL reflection used by opt-in automated pass construction.
 
+use crate::gpu_cache::{group_key, GroupKey};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingKind {
     UniformBuffer,
@@ -186,108 +188,6 @@ pub enum ReflectionError {
     Validation(String),
 }
 
-/// What one bind-group entry binds, by resource identity: equal keys mean
-/// an existing bind group binds exactly the same resources.
-#[derive(Clone, PartialEq, Eq)]
-enum BindingIdentity {
-    Buffer(wgpu::Buffer, wgpu::BufferAddress, Option<wgpu::BufferSize>),
-    Buffers(Vec<(wgpu::Buffer, wgpu::BufferAddress, Option<wgpu::BufferSize>)>),
-    Sampler(wgpu::Sampler),
-    Samplers(Vec<wgpu::Sampler>),
-    TextureView(wgpu::TextureView),
-    TextureViews(Vec<wgpu::TextureView>),
-    AccelerationStructure(wgpu::Tlas),
-    AccelerationStructures(Vec<wgpu::Tlas>),
-}
-
-/// `None` for a resource kind without a known identity; such a group is
-/// rebuilt every time, as all of them used to be.
-fn binding_identity(entry: &wgpu::BindGroupEntry<'_>) -> Option<(u32, BindingIdentity)> {
-    let buffer = |b: &wgpu::BufferBinding<'_>| (b.buffer.clone(), b.offset, b.size);
-    let identity = match &entry.resource {
-        wgpu::BindingResource::Buffer(binding) => {
-            let (buffer, offset, size) = buffer(binding);
-            BindingIdentity::Buffer(buffer, offset, size)
-        }
-        wgpu::BindingResource::BufferArray(bindings) => {
-            BindingIdentity::Buffers(bindings.iter().map(buffer).collect())
-        }
-        wgpu::BindingResource::Sampler(sampler) => BindingIdentity::Sampler((*sampler).clone()),
-        wgpu::BindingResource::SamplerArray(samplers) => {
-            BindingIdentity::Samplers(samplers.iter().map(|s| (*s).clone()).collect())
-        }
-        wgpu::BindingResource::TextureView(view) => BindingIdentity::TextureView((*view).clone()),
-        wgpu::BindingResource::TextureViewArray(views) => {
-            BindingIdentity::TextureViews(views.iter().map(|v| (*v).clone()).collect())
-        }
-        wgpu::BindingResource::AccelerationStructure(tlas) => {
-            BindingIdentity::AccelerationStructure((*tlas).clone())
-        }
-        wgpu::BindingResource::AccelerationStructureArray(tlases) => {
-            BindingIdentity::AccelerationStructures(tlases.iter().map(|t| (*t).clone()).collect())
-        }
-        _ => return None,
-    };
-    Some((entry.binding, identity))
-}
-
-/// Compare borrowed entries to the retained key. Building another owned key
-/// on a hit used to allocate a vector (and every resource array) per draw.
-fn binding_key_matches(
-    key: &[(u32, BindingIdentity)],
-    entries: &[wgpu::BindGroupEntry<'_>],
-) -> bool {
-    key.len() == entries.len()
-        && key.iter().zip(entries).all(|((binding, identity), entry)| {
-            *binding == entry.binding
-                && match (identity, &entry.resource) {
-                    (
-                        BindingIdentity::Buffer(buffer, offset, size),
-                        wgpu::BindingResource::Buffer(actual),
-                    ) => {
-                        buffer == actual.buffer && *offset == actual.offset && *size == actual.size
-                    }
-                    (
-                        BindingIdentity::Buffers(buffers),
-                        wgpu::BindingResource::BufferArray(actual),
-                    ) => {
-                        buffers.len() == actual.len()
-                            && buffers.iter().zip(*actual).all(
-                                |((buffer, offset, size), actual)| {
-                                    buffer == actual.buffer
-                                        && *offset == actual.offset
-                                        && *size == actual.size
-                                },
-                            )
-                    }
-                    (BindingIdentity::Sampler(cached), wgpu::BindingResource::Sampler(actual)) => {
-                        cached == *actual
-                    }
-                    (
-                        BindingIdentity::Samplers(cached),
-                        wgpu::BindingResource::SamplerArray(actual),
-                    ) => cached.iter().eq(actual.iter().copied()),
-                    (
-                        BindingIdentity::TextureView(cached),
-                        wgpu::BindingResource::TextureView(actual),
-                    ) => cached == *actual,
-                    (
-                        BindingIdentity::TextureViews(cached),
-                        wgpu::BindingResource::TextureViewArray(actual),
-                    ) => cached.iter().eq(actual.iter().copied()),
-                    (
-                        BindingIdentity::AccelerationStructure(cached),
-                        wgpu::BindingResource::AccelerationStructure(actual),
-                    ) => cached == *actual,
-                    (
-                        BindingIdentity::AccelerationStructures(cached),
-                        wgpu::BindingResource::AccelerationStructureArray(actual),
-                    ) => cached.iter().eq(actual.iter().copied()),
-                    _ => false,
-                }
-        })
-}
-
 /// A bind group kept across frames by a pass, rebuilt only when its layout
 /// or a resource it binds changes. Resources compare by identity, so a
 /// buffer SceneDB reallocated, or a view recreated on resize, is a change
@@ -299,11 +199,8 @@ fn binding_key_matches(
 /// ```
 #[derive(Default)]
 pub struct CachedBindGroup {
-    cached: Option<(
-        wgpu::BindGroupLayout,
-        Option<Vec<(u32, BindingIdentity)>>,
-        wgpu::BindGroup,
-    )>,
+    /// The key is `None` over a resource without an identity.
+    cached: Option<(Option<GroupKey>, wgpu::BindGroup)>,
 }
 
 impl CachedBindGroup {
@@ -322,19 +219,17 @@ impl CachedBindGroup {
     ) -> &wgpu::BindGroup {
         let reusable = matches!(
             &self.cached,
-            Some((layout, Some(cached), _)) if layout == desc.layout && binding_key_matches(cached, desc.entries)
+            Some((Some(key), _)) if key.describes(desc)
         );
         if !reusable {
-            let key: Option<Vec<_>> = desc.entries.iter().map(binding_identity).collect();
-            let group = device.create_bind_group(desc);
-            self.cached = Some((desc.layout.clone(), key, group));
+            self.cached = Some((group_key(desc), device.create_bind_group(desc)));
         }
-        &self.cached.as_ref().expect("filled above").2
+        &self.cached.as_ref().expect("filled above").1
     }
 
     /// The group from the last [`Self::get_or_create`], if any.
     pub fn get(&self) -> Option<&wgpu::BindGroup> {
-        self.cached.as_ref().map(|(_, _, group)| group)
+        self.cached.as_ref().map(|(_, group)| group)
     }
 
     /// Drop the group, so the next call rebuilds it.
