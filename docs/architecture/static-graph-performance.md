@@ -86,6 +86,14 @@ unsafe, and it would fight every upstream merge. **Not proposed.** What the grap
 to do: fewer encoder segments where finishing does not need them, chains that stay whole, and no
 render pass whose only job is a clear (`clear_columns`; fold it into the first writer's load op).
 
+**What a barrier costs the GPU** (measured 2026-12-25, RTX Spark, a benchmark of 100 compute passes that share a
+read-write buffer or do not, one run per API): the wait itself is about 1 us, on DirectX 12 and on Vulkan alike, so
+the frame's hundred or so passes lose about 0.1 ms to it. What waiting passes lose is overlap: 100 one-workgroup
+passes that each take 130 us in turn took 0.15 ms side by side and 13 ms one after another. It is worth having only
+for passes that leave the GPU mostly empty. A pass that fills it gains little from a neighbour (`rendering.md`: joining
+the denoiser's stages measured slower), and every pass that counts into the frame statistics waits for the last one that
+did, because they share one read-write buffer. **Not planned** until a GPU trace shows idle time inside a frame.
+
 Note that tracking cost follows the number of resources in a bind group, so passes that bind the material texture
 arrays pay for every texture in them. Whether that matters is a question for the finish breakdown, not a guess.
 
