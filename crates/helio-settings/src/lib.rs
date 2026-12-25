@@ -97,7 +97,7 @@ pub enum Applies {
     /// allocations depend on it).
     Rebuild,
     /// At once in part; the renderer rebuilds its graph itself for the rest
-    /// (the resolution frames render at: what the graph sized by it follows).
+    /// (whether frames go through an upscaler: a pass of the graph).
     LiveThenRebuild,
     /// When the application starts again.
     Restart,
@@ -106,9 +106,9 @@ pub enum Applies {
 /// What a number counts, where its label alone would leave that open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unit {
-    /// Pixels of the output, whatever resolution frames render at. The graph's
-    /// builder converts them (`helio_feature_api::FeatureSettings::insert_scaled`),
-    /// so no reader sees them.
+    /// Pixels of the output, whatever resolution frames render at. The passes
+    /// hold them as `helio_core::DisplayPixels` and convert them with the
+    /// frame's scale.
     DisplayPixels,
     Metres,
 }
@@ -497,7 +497,7 @@ pub static RENDERER: Group = Group {
              instead, with noisier light. Sizes given in display pixels stay the same \
              on screen at every choice",
         )),
-        only_when("tsr_quality", "off", live_then_rebuild(number(
+        only_when("tsr_quality", "off", live(number(
             "render_scale",
             "Render Scale",
             "Quality",
@@ -656,6 +656,16 @@ pub static RENDERER: Group = Group {
              on its own and names the slow ones in the log. A frame then takes far longer than \
              its passes add up to, so frame rate and GPU time are not the scene's. Turn it off \
              when done",
+        )),
+        live(toggle(
+            "split_gpu_submissions",
+            "Split GPU Submissions",
+            "Advanced",
+            false,
+            "Send each frame to the GPU pass by pass, without waiting, instead of all at once. For \
+             scenes so heavy that the system resets the graphics driver (very many separate cut-out \
+             objects): the frame stays as slow and looks the same, but no single piece of work is as \
+             long. Costs some CPU time",
         )),
         live(integer(
             "encode_workers",

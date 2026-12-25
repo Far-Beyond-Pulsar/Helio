@@ -27,7 +27,11 @@ only point to it, so change the skill rather than copying rules here.
 
 | File | What |
 |---|---|
-| `docs/architecture/layered-rewrite.md` | Layers, rules, buffer contracts, extension points, and why this shape |
+| `README.md` | What Helio is, its layers, and every seam a plugin plugs into |
+| `docs/custom-render-pass.md` | Writing a pass and putting it in a pipeline |
+| `docs/architecture/rendering.md` | How the frame is lit; start with "The frame today" |
+| `docs/architecture/typed-bindings.md` | Ports and columns: how a pass gets what it reads |
+| `docs/architecture/layered-rewrite.md` | Layers, rules, buffer contracts, and why this shape |
 | `docs/architecture/plugin-migration.md` | Every object kind is a plugin; what Helio is; the plugin table; "As built" notes per phase |
 | `architecture/layers.toml` | The layer gate (`just arch`); `architecture/layer-violations.txt` only shrinks |
 | `architecture/std-fs-allowed.txt` | The files that may touch the real disk (`clippy.toml` bans it elsewhere; `just arch`); only shrinks |
@@ -43,5 +47,7 @@ just co-change   how often a change to one unit also changed others
 ## Building on its own
 
 The workspace resolves without Pulsar-Native (the `[patch]` sections at the end of `Cargo.toml`). Tests
-that run SceneDB or the profiler need `scenedb_impl` and `profiling_impl`, which only Pulsar-Native
-builds: run those from a Pulsar-Native checkout (`just test-crate helio_tests`).
+that run SceneDB or the profiler load `scenedb_impl` and `profiling_impl` from beside the test executable:
+`ci/` builds both as part of the workspace, so run `cargo test` for the whole workspace (with `-p`, also
+name `-p helio-scenedb-impl -p helio-profiling-impl`). `ci/scenedb_impl` names the same SceneDB rev as the
+workspace. Pulsar-Native builds its own copies and does not include `ci/`.

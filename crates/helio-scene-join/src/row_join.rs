@@ -184,7 +184,10 @@ struct Uniforms {
     gate_word: u32,
     /// The bits of the gate word that place a row (all for a plain gate).
     gate_bits: u32,
-    _pad: [u32; 3],
+    records: u32,
+    /// Words of one record.
+    record_words: u32,
+    _pad: u32,
     /// The frame's world origin as an f32 pair, subtracted from placed
     /// positions: every table is in the frame's space.
     origin_hi: [f32; 4],
@@ -212,6 +215,8 @@ pub struct RowTable {
     /// `gate_bits` for the row to be placed, or [`NO_GATE_WORD`].
     gate_word: u32,
     gate_bits: u32,
+    /// Records each source row holds ([`RowTable::records`]).
+    records: u32,
     phase_period: f64,
     /// The kind's placement, if its rows need one.
     placement: Option<Placement>,
@@ -244,6 +249,7 @@ impl RowTable {
             copy_words: 0,
             gate_word: NO_GATE_WORD,
             gate_bits: u32::MAX,
+            records: 1,
             phase_period: 0.0,
             placement: None,
             layers: Vec::new(),
@@ -262,6 +268,17 @@ impl RowTable {
     pub fn packed(self, capacity: u32) -> Self {
         Self {
             capacity: Some(capacity),
+            ..self
+        }
+    }
+
+    /// Each source row holds `records` records of equal size, one after another, and each
+    /// is placed on its own: [`slice`](Self::slice) offsets and gate words count from the
+    /// record's start. For a component that yields several pass rows. Packed tables only
+    /// ([`packed`](Self::packed)): a row in place has one slot.
+    pub fn records(self, records: u32) -> Self {
+        Self {
+            records: records.max(1),
             ..self
         }
     }
@@ -391,6 +408,12 @@ struct Table {
 
 impl Table {
     fn new(device: &wgpu::Device, mut spec: RowTable) -> Self {
+        debug_assert!(
+            spec.capacity.is_some()
+                || (spec.records == 1 && spec.layers.iter().all(|layer| layer.records == 1)),
+            "{}: a table with several records a row must be packed",
+            spec.label
+        );
         let rows = spec.capacity.unwrap_or(1);
         let uniforms = |label| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -742,7 +765,9 @@ impl SceneDerivation for RowJoin {
                         copy_words: spec.copy_words,
                         gate_word: spec.gate_word,
                         gate_bits: spec.gate_bits,
-                        _pad: [0; 3],
+                        records: spec.records,
+                        record_words: (spec.source_row_bytes / 4) as u32 / spec.records,
+                        _pad: 0,
                         origin_hi,
                         origin_lo,
                         phase: spec.phase(ctx.world_origin),
@@ -794,5 +819,29 @@ impl SceneDerivation for RowJoin {
             flushed: Vec::new(),
             recorded,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_join_shader_validates() {
+        let source = placement_source(None);
+        let module = naga::front::wgsl::parse_str(source.as_str())
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source.as_str())));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("valid");
+    }
+
+    #[test]
+    fn the_uniforms_keep_their_layout() {
+        // `row_join.wgsl`'s `JoinUniforms`: twelve words, then three vec4s.
+        assert_eq!(std::mem::size_of::<Uniforms>(), 12 * 4 + 3 * 16);
     }
 }

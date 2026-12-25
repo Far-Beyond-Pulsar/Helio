@@ -72,6 +72,9 @@ helio-settings = { layer = "leaf" }
 helio-tasks = { layer = "leaf" }
 scenedb-inspector-agent = { layer = "leaf" }
 helio-passes = { layer = "leaf" }
+# The implementation libraries the tests load (ci/), built from SceneDB and Pulsar-Profiling.
+helio-scenedb-impl = { layer = "leaf" }
+helio-profiling-impl = { layer = "leaf" }
 
 # core
 helio-core = { layer = "core" }
