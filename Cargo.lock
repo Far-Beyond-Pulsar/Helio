@@ -1035,6 +1035,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "helio-pass-external-upscaler"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "half",
+ "helio-core",
+ "helio-feature-api",
+ "helio-frame-api",
+ "helio-pass-history",
+ "log",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "helio-pass-fxaa"
 version = "0.1.0"
 dependencies = [

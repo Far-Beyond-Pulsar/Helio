@@ -1,0 +1,20 @@
+[package]
+name = "helio-pass-external-upscaler"
+version = "0.1.0"
+edition = "2021"
+description = "Helio render pass: an upscaler from outside the engine (a vendor's library), given the frame as such libraries read it"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+helio-core = { workspace = true }
+helio-feature-api = { path = "../../../helio-feature-api" }
+helio-frame-api = { path = "../../../helio-frame-api" }
+wgpu = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+bytemuck = { workspace = true, features = ["derive"] }
+glam = { workspace = true }
+half = { version = "2", features = ["bytemuck"] }
+helio-pass-history = { path = "../helio-pass-history" }
+pollster = { workspace = true }

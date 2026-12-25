@@ -12511,7 +12511,7 @@ own in the frame.
 
 ### What the others ask for
 
-| | TSR | DLSS (`dlss_wgpu` 7.0) | FSR 3.1 and later |
+| | TSR | DLSS (SDK 310.9) | FSR 3.1 and later |
 |---|---|---|---|
 | Colour, depth, motion | internal, linear | the same | the same |
 | Motion vectors | unjittered, UV | unjittered, any scale | unjittered, any scale |
@@ -12549,16 +12549,32 @@ The project setting that fills `UpscalerChoice` comes with the first upscaler
 there is to choose besides TSR.
 
 A vendor's upscaler is a plugin outside Helio, because its files have their
-own licence and an engine without them must build and run the same. It needs
-two things from the core that nothing else does:
+own licence and an engine without them must build and run the same. The vendors
+ask for the same frame, so what they are handed has one owner in Helio,
+`helio-pass-external-upscaler`:
 
-- **Commands of its own.** A pass declares that it records into a raw
-  encoder. The graph ends the open segment there and submits the pass's
-  command buffer between that one and the next, in graph order.
-- **Extensions at device creation.** `helio_core` has one place that creates
-  the instance and the device for every host, and a list of callbacks that
-  add extensions there. A plugin adds its callback before the device exists,
-  and one that is refused leaves the upscaler unsupported.
+- **`ExternalUpscaler`** is the feature a plugin registers: an id, a name and
+  an `Engine`, which says whether the library runs on a device and makes an
+  `Evaluator` for each view.
+- **`ExternalUpscalerPass`** draws the motion the libraries reproject by (every
+  texel's, without the jitter), and hands the evaluator the frame: colour,
+  depth, motion, the reactive mask, the jitter as the picture's shift, the
+  sizes, the time, the camera's near plane and field of view, and whether to
+  start over. An evaluator that fails is not asked again, and the frame is
+  stretched.
+- **`SAMPLING`** is the jitter and the texture bias of the table above: the
+  same Halton sequence and `log2(scale) - 1` serve both vendors.
+
+A library needs two things from the engine that nothing else does:
+
+- **Commands of its own.** `PassContext::submit_after` takes command buffers a
+  pass recorded itself, and the graph submits them in order between what was
+  drawn before the pass and what is drawn after.
+- **Extensions at device creation.** wgpu's `open_with_callback` adds them. The
+  host that opens the device owns the list (Pulsar's
+  `services::device_extensions`), because the device is older than the plugins;
+  an adapter without them gets the device it always did, and the library is
+  then not supported.
 
 NVIDIA's ray reconstruction is not an `Upscaler`: it takes the noisy light
 and replaces the denoiser as well. It gets its own contract when it is built.
@@ -12608,5 +12624,7 @@ that no pipeline is built does not depend on the device. The measurement is
    and being chosen (`graph_parity`), the camera takes its jitter
    (`render_scale`), and every preset builds the passes it built before.
 2. A step of the scale, measured, and made in place. **Built**.
-3. Raw commands and device extensions, then DLSS on Vulkan.
-4. FSR.
+3. Commands of its own and what a library is handed of the frame. **Built**,
+   with a stand-in for the library in the tests. DLSS on Vulkan is its first
+   user, a plugin in its own repository (Plugin_DLSS).
+4. FSR, the second.
