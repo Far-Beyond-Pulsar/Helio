@@ -1,7 +1,7 @@
 // Composes each object's world transform from its parent chain (see
 // `hierarchy_resolve.rs`). Prepended with scene_join_common.wgsl, which
 // supplies `ObjectTransform` (positions as f32 pairs), `object_rotation`,
-// `object_scale`, `position_hi` and `position_lo`.
+// `object_scale`, `position_hi`, `position_lo` and `rounded`.
 //
 // Output rows are world positions as f32 pairs, like the frontend's: chains
 // compose in pair arithmetic, so an object 6371 km out keeps its millimetres
@@ -34,7 +34,7 @@ const BIT_FRAME: u32 = 4u;
 
 struct ResolveUniforms {
     rows: u32,
-    // 1.0, unknown to the compiler: `pair_add`'s guard.
+    // 1.0, unknown to the compiler: `rounded`'s.
     one: f32,
     _pad1: u32,
     _pad2: u32,
@@ -85,18 +85,17 @@ fn linear_part(t: ObjectTransform) -> mat3x3<f32> {
 
 /// `a + b` for f32 pairs (`hi + lo` each), renormalised: the sum's f32 and
 /// what that drops (two-sum), so world positions keep their precision.
-/// Each rounding is kept through `u.one`: a driver reassociating floats
-/// folds `(s + lo) - s` to `lo` and the dropped part to zero (NVIDIA's
-/// Vulkan driver did, half a metre on a planet).
+/// Each step is `rounded`: reordered, `(s + lo) - s` folds to `lo` and the
+/// dropped part to zero, half a metre on a planet.
 fn pair_add(a_hi: vec3<f32>, a_lo: vec3<f32>, b_hi: vec3<f32>, b_lo: vec3<f32>) -> array<vec3<f32>, 2> {
-    let s = (a_hi + b_hi) * u.one;
-    let b_virtual = (s - a_hi) * u.one;
-    let a_virtual = (s - b_virtual) * u.one;
-    let a_dropped = (a_hi - a_virtual) * u.one;
-    let b_dropped = (b_hi - b_virtual) * u.one;
+    let s = rounded(a_hi + b_hi, u.one);
+    let b_virtual = rounded(s - a_hi, u.one);
+    let a_virtual = rounded(s - b_virtual, u.one);
+    let a_dropped = rounded(a_hi - a_virtual, u.one);
+    let b_dropped = rounded(b_hi - b_virtual, u.one);
     let error = a_dropped + b_dropped;
     let lo = error + a_lo + b_lo;
-    let hi = (s + lo) * u.one;
+    let hi = rounded(s + lo, u.one);
     return array<vec3<f32>, 2>(hi, lo - (hi - s));
 }
 

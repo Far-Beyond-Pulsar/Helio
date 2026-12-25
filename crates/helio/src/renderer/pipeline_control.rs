@@ -514,6 +514,7 @@ impl Renderer {
         // What the scene holds now, for nodes that start content-dependent
         // work early (`helio_core::BuildHints`).
         let mut config = self.renderer_config();
+        config.render_scale = self.next_render_scale;
         config.features.insert(helio_core::BuildHints {
             payloads: self.scene_payloads.clone(),
             first_build: !self.pipeline_status.is_ready(),
@@ -556,12 +557,13 @@ impl Renderer {
             build.id,
             build.started.elapsed().as_secs_f64() * 1000.0
         );
+        // The graph about to draw is built at this scale.
+        self.take_render_scale(build.built_for.2);
         match (build.kind, result) {
             (BuildKind::Pipeline { inherit }, Ok(graph)) => {
                 self.install_pipeline_graph(graph, inherit && self.pipeline_status.is_ready());
                 self.pipeline_id = Some(build.id.clone());
                 self.pipeline_status = PipelineStatus::Ready;
-                self.resize_to_current(build.built_for);
             }
             (BuildKind::Pipeline { .. }, Err(failure)) => {
                 self.show_invalid(build.id.clone(), failure)
@@ -569,7 +571,6 @@ impl Renderer {
             (BuildKind::Rebuild, Ok(replacement)) => {
                 self.install_replacement_graph(replacement);
                 self.clear_target_next_frame = true;
-                self.resize_to_current(build.built_for);
             }
             // The pipeline no longer builds (a plugin it needs was disabled, a
             // shader broke): say so on the output instead of keeping a graph
@@ -579,6 +580,11 @@ impl Renderer {
             (BuildKind::ShaderReload, result) => {
                 self.finish_shader_reload(result, build.started, build.built_for);
             }
+        }
+        // Resized while the build ran, or an edit's build was refused and the
+        // graph from before it draws on: it sizes its textures in place.
+        if self.graph.render_size() != self.render_size() {
+            self.graph.resize(self.render_size());
         }
     }
 
@@ -625,23 +631,10 @@ impl Renderer {
         true
     }
 
-    /// Resized while a build ran: the graph sizes its textures in place.
-    fn resize_to_current(&mut self, built_for: (u32, u32, f32)) {
-        if let Some(size) = self.size_since(built_for) {
-            self.graph.resize(size);
-        }
-    }
-
     /// The size to give a graph built for `built_for`, if it is another now.
     pub(crate) fn size_since(&self, built_for: (u32, u32, f32)) -> Option<RenderSize> {
         let now = (self.output_width, self.output_height, self.render_scale);
-        (now != built_for).then(|| {
-            let internal = [
-                ((self.output_width as f32 * self.render_scale).ceil() as u32).max(1),
-                ((self.output_height as f32 * self.render_scale).ceil() as u32).max(1),
-            ];
-            RenderSize::new(internal, [self.output_width, self.output_height])
-        })
+        (now != built_for).then(|| self.render_size())
     }
 
     /// The current pipeline failed to rebuild: its status is invalid.
@@ -705,16 +698,12 @@ impl Renderer {
                 PipelineStatus::Ready => {}
             }
         }
-        let internal = [
-            (((self.output_width as f32) * self.render_scale).ceil() as u32).max(1),
-            (((self.output_height as f32) * self.render_scale).ceil() as u32).max(1),
-        ];
         let graph = status_screen::graph(
             &self.device,
             &self.queue,
             self.owns_device,
             self.surface_format,
-            RenderSize::new(internal, [self.output_width, self.output_height]),
+            self.render_size(),
             content,
             matches!(status, PipelineStatus::Building { .. }).then(|| self.build_monitor.clone()),
         );

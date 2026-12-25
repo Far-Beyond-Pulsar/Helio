@@ -89,7 +89,7 @@ microfont = "3.7.8"
 # Far-Beyond-Pulsar/wgpu branch helio/v31.0.1: acceleration-structure refit
 # (PreferUpdate, request_rebuild), compaction safe against present, AS sizes
 # for memory accounting, overlapping compute dispatches, allocation owners,
-# the encoder pool trim and pipeline constants by name. Every crate of the wgpu workspace is patched together so naga
+# the encoder pool trim, pipeline constants by name and opacity micromaps. Every crate of the wgpu workspace is patched together so naga
 # and wgpu-types stay one version. Pulsar-Native's root manifest carries the
 # same section.
 [patch.crates-io]

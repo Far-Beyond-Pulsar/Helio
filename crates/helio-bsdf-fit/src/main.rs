@@ -27,13 +27,12 @@ fn main() {
     let started = Instant::now();
     let fit = helio_bsdf_fit::fit();
     println!(
-        "fit in {:.1} s: iso bound {} ({} terms), aniso bound {} ({} terms), means degree {}",
+        "fit in {:.1} s: iso bound {} ({} terms), aniso bound {} ({} terms)",
         started.elapsed().as_secs_f64(),
         fit.bound,
         helio_bsdf_fit::terms().len(),
         fit.aniso_bound,
-        helio_bsdf_fit::aniso_terms().len(),
-        helio_bsdf_fit::AVERAGE_DEGREE
+        helio_bsdf_fit::aniso_terms().len()
     );
     let sheen = helio_bsdf_fit::sheen::fit();
     println!("sheen bound {}", sheen.bound);

@@ -74,6 +74,7 @@ impl Renderer {
         #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
         self.poll_shader_reload();
 
+        self.follow_frame_budget();
         if let Some((w, h)) = self.pending_resize.take() {
             helio_core::cpu_scope!("Helio: apply_resize_now");
             self.apply_resize_now(w, h);
@@ -94,6 +95,7 @@ impl Renderer {
                 self.finish_pipeline_build(true);
             }
         }
+        self.settle_render_scale();
 
         let now = Instant::now();
         let dt = now
@@ -107,8 +109,7 @@ impl Renderer {
         self.graph.set_delta_time(self.delta_time);
         self.advance_frame_clock(self.delta_time);
 
-        let internal_w = (((self.output_width as f32) * self.render_scale).ceil() as u32).max(1);
-        let internal_h = (((self.output_height as f32) * self.render_scale).ceil() as u32).max(1);
+        let [internal_w, internal_h] = self.render_size().internal;
 
         // Frame sequencing is renderer scheduling state; scene identity comes
         // from the SceneDB projection below.
