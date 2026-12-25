@@ -1,0 +1,20 @@
+# `scenedb_impl`, built in this workspace so that its tests find it beside their executables: SceneDB's
+# API loads it at run time and nothing depends on it. Pulsar-Native builds its own copy from its SceneDB
+# submodule and does not include this crate.
+[package]
+name = "helio-scenedb-impl"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+# The name the API loads, without the platform's prefix and extension.
+name = "scenedb_impl"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+# The same rev as the workspace's `pulsar_scenedb`, with every feature a member enables on it (the
+# inspector agent's `telemetry`): a mismatch does not compile (the assertion in scenedb_impl).
+implementation = { package = "scenedb_impl", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "996c9cb294c270a32eadef6d2bdfdff9c5b8a58d", features = ["gpu", "telemetry"] }
