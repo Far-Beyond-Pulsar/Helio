@@ -8826,8 +8826,24 @@ grid within the stated bound, the means within it at eight roughnesses)
 takes 7.6 s in a debug build; `the_committed_fit_is_the_generators`
 (ignored) refits and compares.
 
-*The diffuse lobe* is Kelemen and Szirmay-Kalos's reciprocal coupling
-(2001), in Kulla and Conty's form (2017):
+*The diffuse lobe, since 2026-12-25*, takes the view's share alone:
+
+    f_d = albedo (1 - metallic) (1 - E_c(n.wo)) / pi
+
+the albedo scaling of OpenPBR, MaterialX's `layer` and Blender's Principled
+BSDF (Cycles). It returns the same `bsdf_diffuse_reflectance` of light from
+every direction as the reciprocal lobe described next, and is what a picture
+is compared with. The reciprocal lobe darkened light that grazes a surface:
+Sponza's sunlit wall (sun at n.wi 0.31, 18,463 pixels, direct light, against
+Cycles) stood at 0.973 of the reference and stands at 0.992 with this one.
+A light costs no albedo fit, so `bsdf_weight`, `bsdf_diffuse_light_share`,
+`bsdf_diffuse_normalisation` and the fitted means (`bsdf_albedo_average_fit`,
+its anisotropic form and their generator) are deleted. The BSDF was not
+reciprocal before either (the compensation, below); nothing here traces
+light from its source.
+
+*The diffuse lobe before that* was Kelemen and Szirmay-Kalos's reciprocal
+coupling (2001), in Kulla and Conty's form (2017):
 
     f_d = albedo (1 - metallic) (1 - E_c(n.wo)) (1 - E_c(n.wi)) / (pi (1 - E_c_avg))
 
@@ -10770,7 +10786,7 @@ Helio and the lights, meshes and GI plugins on `render/r6-s6`.
   calls the same `bsdf_specular_lobe`).
 - **The signals**: diffuse as `Signal::irradiance("direct_diffuse")` with a
   confidence, since then its change ("The history moves with the light")
-  (`a W cos_i bsdf_diffuse_light_share` along the light's
+  (`a W cos_i` along the light's
   direction: demodulated by `bsdf_diffuse_reflectance / pi`); specular in
   `Signal::radiance("direct_specular")`'s textures in the decided form (b):
   input 0 the estimate over the pixel's own lobe (`bsdf_eval_specular a W`)

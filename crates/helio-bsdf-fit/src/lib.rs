@@ -1,5 +1,5 @@
 //! The frame's specular lobe's directional albedo, fitted (`frame_bsdf`'s
-//! `bsdf_albedo_fit` and `bsdf_albedo_average_fit`, written into
+//! `bsdf_albedo_fit` and `bsdf_albedo_aniso_fit`, written into
 //! `helio-frame-api/src/shaders/surface_bsdf.wgsl` between [`BEGIN`] and
 //! [`END`] by this crate's binary).
 //!
@@ -33,10 +33,6 @@
 //! (35 terms) reaches 0.0041 absolute but not 0.005 relative; backward
 //! elimination from degree 5 toward the relative bound keeps all 56.
 //!
-//! The cosine-weighted hemispherical means (`2 int x mu dmu`) of `E`, `B`
-//! and `B / E` ([`averages`]) are degree-[`AVERAGE_DEGREE`] polynomials in
-//! `r`.
-//!
 //! Every number depends only on this crate's constants: the same
 //! coefficients on every machine.
 
@@ -51,8 +47,6 @@ pub const MIN_COS: f64 = 0.02;
 /// Quadrature points per dimension ([`moments`]): within 3e-5 of 800 at
 /// the grid's worst points (grazing, smallest alpha).
 pub const QUADRATURE: usize = 400;
-/// The hemispherical means' polynomial degree in `r`.
-pub const AVERAGE_DEGREE: usize = 6;
 /// Lawson's iterations.
 pub const LAWSON_ITERATIONS: usize = 300;
 
@@ -74,10 +68,6 @@ pub type AnisoTerm = [u8; 5];
 /// vanishing identically on isotropic surfaces).
 pub const ANISO_DEGREE: u8 = 3;
 
-/// Total degree of the 2D anisotropic hemispherical average correction in
-/// `(r_g, d_a)` (multiplied by `d_a^2`).
-pub const ANISO_AVERAGE_DEGREE: u8 = 4;
-
 /// Quadrature points per dimension for anisotropic training/checking.
 pub const ANISO_QUADRATURE: usize = 96;
 
@@ -96,18 +86,6 @@ pub fn aniso_terms() -> Vec<AnisoTerm> {
                     }
                 }
             }
-        }
-    }
-    out
-}
-
-/// Every 2-variable monomial `(r_g^a, d_a^b)` of total degree at most
-/// [`ANISO_AVERAGE_DEGREE`].
-pub fn aniso_average_terms() -> Vec<[u8; 2]> {
-    let mut out = Vec::new();
-    for a in 0..=ANISO_AVERAGE_DEGREE {
-        for b in 0..=ANISO_AVERAGE_DEGREE - a {
-            out.push([a, b]);
         }
     }
     out
@@ -160,26 +138,6 @@ pub fn moments_aniso(ax: f64, ay: f64, cos_o: f64, phi_o: f64, n: usize) -> [f64
     }
     let count = (n * m) as f64;
     [e / count, b / count]
-}
-
-/// Cosine-weighted hemispherical means `[E_avg, B_avg, (B / E)_avg]` of an
-/// anisotropic GGX lobe `(ax, ay)`.
-pub fn averages_aniso(ax: f64, ay: f64, n: usize) -> [f64; 3] {
-    let k_mu = 48;
-    let k_phi = 8;
-    let mut out = [0.0; 3];
-    for p in 0..k_phi {
-        let phi = (p as f64 + 0.5) / k_phi as f64 * (0.5 * PI);
-        for i in 0..k_mu {
-            let x = (i as f64 + 0.5) / k_mu as f64;
-            let w = 4.0 * x * x * x / (k_mu * k_phi) as f64;
-            let [e, b] = moments_aniso(ax, ay, (x * x).max(1e-6), phi, n);
-            out[0] += w * e;
-            out[1] += w * b;
-            out[2] += w * b / e;
-        }
-    }
-    out
 }
 
 /// Smooth, pole-free anisotropic variables for `(lo, ax, ay)`:
@@ -647,9 +605,6 @@ impl AnisoPoly {
 pub struct Fit {
     pub e: Poly,
     pub b: Poly,
-    /// `E_avg`, `B_avg` and `(B / E)_avg`'s coefficients of `r^0 ..
-    /// r^AVERAGE_DEGREE`.
-    pub averages: [[f32; AVERAGE_DEGREE + 1]; 3],
     /// The largest error of `E` and of `B`, relative to `E`, over
     /// [`check_grid`] (f32 evaluation), rounded up to 0.0001: what the
     /// shader's `BSDF_ALBEDO_FIT_ERROR` states.
@@ -660,29 +615,12 @@ pub struct Fit {
     pub aniso_e1: AnisoPoly,
     pub aniso_b0: AnisoPoly,
     pub aniso_b1: AnisoPoly,
-    /// Anisotropic hemispherical average residuals for `[E_avg, B_avg, (B/E)_avg]`,
-    /// indexed by [`aniso_average_terms()`], multiplied by `d_a^2`.
-    pub aniso_averages: [Vec<f32>; 3],
     /// Largest relative error of `bsdf_albedo_aniso_fit` over
     /// [`aniso_check_points()`] (f32 evaluation), rounded up to 0.0001.
     pub aniso_bound: f32,
 }
 
 impl Fit {
-    pub fn averages_f32(&self, alpha: f32) -> [f32; 3] {
-        let r = alpha.max(MIN_ALPHA as f32).sqrt();
-        let mut out = [0.0f32; 3];
-        for (k, o) in out.iter_mut().enumerate() {
-            let c = &self.averages[k];
-            let mut h = c[AVERAGE_DEGREE];
-            for d in (0..AVERAGE_DEGREE).rev() {
-                h = c[d] + r * h;
-            }
-            *o = h;
-        }
-        out
-    }
-
     pub fn aniso_eval_f32(&self, lo: [f32; 3], ax: f32, ay: f32) -> [f32; 2] {
         let ax = ax.max(MIN_ALPHA as f32);
         let ay = ay.max(MIN_ALPHA as f32);
@@ -718,31 +656,6 @@ impl Fit {
             (bo + dr * self.aniso_b0.eval_f32(v) + (bp - bo) * self.aniso_b1.eval_f32(v))
                 .clamp(0.0, 1.0),
         ]
-    }
-
-    pub fn aniso_averages_f32(&self, ax: f32, ay: f32) -> [f32; 3] {
-        let ax = ax.max(MIN_ALPHA as f32);
-        let ay = ay.max(MIN_ALPHA as f32);
-        let ag = (ax * ay).sqrt();
-        let mut out = self.averages_f32(ag);
-        if ax == ay {
-            return out;
-        }
-        let rx = ax.sqrt();
-        let ry = ay.sqrt();
-        let d_a = (rx - ry).abs() / (rx + ry);
-        let rn = ((rx * ry).sqrt() - CENTRE[2]) * SCALE[2];
-        let dn = d_a * 2.0 - 1.0;
-        let terms = aniso_average_terms();
-        let d2 = d_a * d_a;
-        for (k, o) in out.iter_mut().enumerate() {
-            let mut sum = 0.0f32;
-            for (t, &coef) in terms.iter().zip(&self.aniso_averages[k]) {
-                sum += coef * rn.powi(t[0] as i32) * dn.powi(t[1] as i32);
-            }
-            *o += d2 * sum;
-        }
-        out
     }
 }
 
@@ -787,23 +700,6 @@ pub fn table_aniso(points: &[(f64, f64, f64, f64)], n: usize) -> Vec<[f64; 2]> {
             h.join().expect("an anisotropic quadrature thread");
         }
     });
-    out
-}
-
-/// The hemispherical means `[E_avg, B_avg, (B / E)_avg]` (`2 int x mu
-/// dmu`) at `alpha`: midpoints in `x = sqrt(mu)` (`2 mu dmu = 4 x^3 dx`),
-/// 256 of them, each [`moments`] with `n` points.
-pub fn averages(alpha: f64, n: usize) -> [f64; 3] {
-    let k = 256;
-    let mut out = [0.0; 3];
-    for i in 0..k {
-        let x = (i as f64 + 0.5) / k as f64;
-        let w = 4.0 * x * x * x / k as f64;
-        let [e, b] = moments(alpha, (x * x).max(1e-6), n);
-        out[0] += w * e;
-        out[1] += w * b;
-        out[2] += w * b / e;
-    }
     out
 }
 
@@ -919,43 +815,6 @@ pub fn fit() -> Fit {
     let e = Poly::from_terms(&terms, &lawson(&rows_e, &y_e, LAWSON_ITERATIONS));
     let b = Poly::from_terms(&terms, &lawson(&rows_b, &y_b, LAWSON_ITERATIONS));
 
-    let average_roughnesses = linspace(0.045, 1.0, 40);
-    let threads = std::thread::available_parallelism().map_or(4, |t| t.get());
-    let mut means = vec![[0.0; 3]; average_roughnesses.len()];
-    std::thread::scope(|scope| {
-        let per = average_roughnesses.len().div_ceil(threads);
-        let handles: Vec<_> = means
-            .chunks_mut(per)
-            .enumerate()
-            .map(|(k, chunk)| {
-                let rs = &average_roughnesses;
-                scope.spawn(move || {
-                    for (i, m) in chunk.iter_mut().enumerate() {
-                        *m = averages(alpha_of(rs[k * per + i]), QUADRATURE / 2);
-                    }
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().expect("a quadrature thread");
-        }
-    });
-    let rows: Vec<Vec<f64>> = average_roughnesses
-        .iter()
-        .map(|&r| {
-            (0..=AVERAGE_DEGREE)
-                .map(|d| alpha_of(r).sqrt().powi(d as i32))
-                .collect()
-        })
-        .collect();
-    let mut avg = [[0.0f32; AVERAGE_DEGREE + 1]; 3];
-    for (k, a) in avg.iter_mut().enumerate() {
-        let y: Vec<f64> = means.iter().map(|m| m[k]).collect();
-        for (d, c) in lawson(&rows, &y, LAWSON_ITERATIONS).into_iter().enumerate() {
-            a[d] = c as f32;
-        }
-    }
-
     // Anisotropic two-curve residual fit:
     //   E(lo; ax, ay) = e_o + dr * P_e0 + (e_p - e_o) * P_e1
     //   B(lo; ax, ay) = b_o + dr * P_b0 + (b_p - b_o) * P_b1
@@ -999,79 +858,16 @@ pub fn fit() -> Fit {
     let aniso_b0 = AnisoPoly::from_terms(&a_terms, &cb[..split]);
     let aniso_b1 = AnisoPoly::from_terms(&a_terms, &cb[split..]);
 
-    // Anisotropic hemispherical average residual: (exact - iso_avg(sqrt(ax*ay))) / d_a^2
-    let avg_rs = linspace(0.045, 1.0, 9);
-    let mut avg_pairs = Vec::new();
-    for i in 0..avg_rs.len() {
-        for j in (i + 1)..avg_rs.len() {
-            avg_pairs.push((alpha_of(avg_rs[j]), alpha_of(avg_rs[i])));
-        }
-    }
-    let mut aniso_means = vec![[0.0; 3]; avg_pairs.len()];
-    std::thread::scope(|scope| {
-        let per = avg_pairs.len().div_ceil(threads).max(1);
-        let handles: Vec<_> = aniso_means
-            .chunks_mut(per)
-            .enumerate()
-            .map(|(k, chunk)| {
-                let first = k * per;
-                let pairs = &avg_pairs;
-                scope.spawn(move || {
-                    for (i, dst) in chunk.iter_mut().enumerate() {
-                        let (ax, ay) = pairs[first + i];
-                        *dst = averages_aniso(ax, ay, 48);
-                    }
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().expect("an anisotropic average thread");
-        }
-    });
-    let avg_terms = aniso_average_terms();
-    let avg_rows: Vec<Vec<f64>> = avg_pairs
-        .iter()
-        .map(|&(ax, ay)| {
-            let rx = ax.sqrt();
-            let ry = ay.sqrt();
-            let d_a = (rx - ry).abs() / (rx + ry);
-            let rn = ((rx * ry).sqrt() - f64::from(CENTRE[2])) * f64::from(SCALE[2]);
-            let dn = d_a * 2.0 - 1.0;
-            let d2 = d_a * d_a;
-            avg_terms
-                .iter()
-                .map(|&t| d2 * rn.powi(t[0] as i32) * dn.powi(t[1] as i32))
-                .collect()
-        })
-        .collect();
-
     let mut fit = Fit {
         e,
         b,
-        averages: avg,
         bound: 0.0,
         aniso_e0,
         aniso_e1,
         aniso_b0,
         aniso_b1,
-        aniso_averages: [Vec::new(), Vec::new(), Vec::new()],
         aniso_bound: 0.0,
     };
-    for k in 0..3 {
-        let y: Vec<f64> = avg_pairs
-            .iter()
-            .zip(&aniso_means)
-            .map(|(&(ax, ay), m)| {
-                let base = f64::from(fit.averages_f32((ax * ay).sqrt() as f32)[k]);
-                m[k] - base
-            })
-            .collect();
-        fit.aniso_averages[k] = lawson(&avg_rows, &y, ANISO_LAWSON_ITERATIONS)
-            .into_iter()
-            .map(|c| c as f32)
-            .collect();
-    }
-
     let (cc, cr) = check_grid();
     let worst = worst_errors(&fit, &table(&cc, &cr, QUADRATURE));
     fit.bound = ((worst[0].max(worst[1]) * 10000.0).ceil() / 10000.0) as f32;
@@ -1160,59 +956,7 @@ pub fn wgsl(fit: &Fit) -> String {
     fit.aniso_b0.wgsl("ab0", &mut out);
     out += "    var ab1 = 0.0;\n";
     fit.aniso_b1.wgsl("ab1", &mut out);
-    out += "    return vec2<f32>(clamp(bo.x + dr * ae0 + (bp.x - bo.x) * ae1, 1e-4, 1.0), clamp(bo.y + dr * ab0 + (bp.y - bo.y) * ab1, 0.0, 1.0));\n}\n\n";
-    out += "fn bsdf_albedo_average_fit(alpha: f32) -> vec3<f32> {\n";
-    out += "    let r = sqrt(max(alpha, BSDF_MIN_ALPHA));\n";
-    let column = |d: usize| {
-        format!(
-            "vec3<f32>({}, {}, {})",
-            literal(fit.averages[0][d]),
-            literal(fit.averages[1][d]),
-            literal(fit.averages[2][d])
-        )
-    };
-    let mut horner = String::new();
-    for d in 0..AVERAGE_DEGREE {
-        horner += &format!("{} + r * (", column(d));
-    }
-    horner += &column(AVERAGE_DEGREE);
-    horner += &")".repeat(AVERAGE_DEGREE);
-    out += &format!("    return {horner};\n}}\n\n");
-    out += "fn bsdf_albedo_average_aniso_fit(alpha: vec2<f32>) -> vec3<f32> {\n";
-    out += "    let ax = max(alpha.x, BSDF_MIN_ALPHA);\n";
-    out += "    let ay = max(alpha.y, BSDF_MIN_ALPHA);\n";
-    out += "    let base = bsdf_albedo_average_fit(sqrt(ax * ay));\n";
-    out += "    if ax == ay {\n";
-    out += "        return base;\n";
-    out += "    }\n";
-    out += "    let rx = sqrt(ax);\n";
-    out += "    let ry = sqrt(ay);\n";
-    out += "    let d_a = abs(rx - ry) / (rx + ry);\n";
-    out += &format!(
-        "    let r = (sqrt(rx * ry) - {}) * {};\n",
-        CENTRE[2], SCALE[2]
-    );
-    out += "    let d = d_a * 2.0 - 1.0;\n";
-    out += "    let r1 = r;\n    let r2 = r1 * r;\n    let r3 = r2 * r;\n    let r4 = r3 * r;\n";
-    out += "    let d1 = d;\n    let d2 = d1 * d;\n    let d3 = d2 * d;\n    let d4 = d3 * d;\n";
-    out += "    var am = vec3<f32>(0.0);\n";
-    let avg_terms = aniso_average_terms();
-    for (idx, t) in avg_terms.iter().enumerate() {
-        let mut mono = String::new();
-        if t[0] > 0 {
-            mono += &format!("r{} * ", t[0]);
-        }
-        if t[1] > 0 {
-            mono += &format!("d{} * ", t[1]);
-        }
-        out += &format!(
-            "    am += {mono}vec3<f32>({}, {}, {});\n",
-            literal(fit.aniso_averages[0][idx]),
-            literal(fit.aniso_averages[1][idx]),
-            literal(fit.aniso_averages[2][idx]),
-        );
-    }
-    out += "    return base + (d_a * d_a) * am;\n}\n";
+    out += "    return vec2<f32>(clamp(bo.x + dr * ae0 + (bp.x - bo.x) * ae1, 1e-4, 1.0), clamp(bo.y + dr * ab0 + (bp.y - bo.y) * ab1, 0.0, 1.0));\n}\n";
     out += END;
     out += "\n";
     out
@@ -1244,10 +988,8 @@ pub fn parse(region: &str) -> Option<Fit> {
     let mut aniso_e1 = AnisoPoly { groups: Vec::new() };
     let mut aniso_b0 = AnisoPoly { groups: Vec::new() };
     let mut aniso_b1 = AnisoPoly { groups: Vec::new() };
-    let mut aniso_averages = [Vec::new(), Vec::new(), Vec::new()];
     let mut bound = None;
     let mut aniso_bound = None;
-    let mut averages = None;
     for line in region.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("const BSDF_ALBEDO_FIT_ERROR: f32 = ") {
@@ -1312,42 +1054,16 @@ pub fn parse(region: &str) -> Option<Fit> {
             }
             .groups
             .push(group);
-        } else if let Some(rest) = line.strip_prefix("am += ") {
-            let (_, vec_part) = rest.split_once("vec3<f32>(")?;
-            let vals = numbers(vec_part);
-            if vals.len() != 3 {
-                return None;
-            }
-            for k in 0..3 {
-                aniso_averages[k].push(vals[k]);
-            }
-        } else if let Some(rest) = line.strip_prefix("return vec3<f32>(") {
-            let values: Vec<f32> = rest.split("vec3<f32>").flat_map(numbers).collect();
-            if values.len() != 3 * (AVERAGE_DEGREE + 1) {
-                return None;
-            }
-            let mut avg = [[0.0f32; AVERAGE_DEGREE + 1]; 3];
-            for d in 0..=AVERAGE_DEGREE {
-                for k in 0..3 {
-                    avg[k][d] = values[3 * d + k];
-                }
-            }
-            averages = Some(avg);
         }
-    }
-    if aniso_averages[0].len() != aniso_average_terms().len() {
-        return None;
     }
     Some(Fit {
         e,
         b,
-        averages: averages?,
         bound: bound?,
         aniso_e0,
         aniso_e1,
         aniso_b0,
         aniso_b1,
-        aniso_averages,
         aniso_bound: aniso_bound?,
     })
 }
