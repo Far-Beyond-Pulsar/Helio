@@ -123,15 +123,14 @@ fn a_ray_toward_a_light_ends_in_front_of_the_light_s_surface() {
     let mut slanted = 0;
     for (i, v) in values.as_chunks::<FIELDS>().0.iter().enumerate() {
         let [cos_l, in_front, left, start, end, off] = *v;
-        // The direction's 16 bits a component place the point it aims at within
-        // 1e-3 m at 30 m: a light seen flatter than this much of the two
-        // offsets it stops short by can still meet its ray.
-        if cos_l > 0.25 {
+        // Flatter than this the rounded direction can still end behind it.
+        if cos_l > 0.07 {
             assert!(in_front > 0.0, "pair {i}: {in_front} m, cosine {cos_l}");
             slanted += u32::from(cos_l < 0.5);
         }
-        // Nothing nearer than this to the light's point is passed unseen.
-        assert!(left < 2.0 * off + 1.1e-3, "pair {i}: {left} m short");
+        // Nothing nearer than this to the light's point is passed unseen:
+        // `LIGHT_RAY_SHORT` and the rounding, at 30 m.
+        assert!(left < 2.0 * off + 0.016, "pair {i}: {left} m short");
         // It never goes back through the surface it leaves.
         assert!((start - off).abs() < 1e-5, "pair {i}: starts at {start}");
         assert!(end > -1.1e-3, "pair {i}: ends at {end}");
