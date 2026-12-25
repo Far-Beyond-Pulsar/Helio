@@ -295,10 +295,11 @@ fn radiance(f: &Fixture) -> std::sync::Arc<RadianceProbe> {
 /// The history's length at each pixel.
 fn lengths(f: &Fixture) -> Vec<f32> {
     let (history, _) = pass(f).textures().expect("a frame ran");
-    // M: (length).
+    // M: (length), or the temporal result's A, whose w it is (-1: no light).
+    let in_a = history[2].format() == wgpu::TextureFormat::Rgba16Float;
     support::read(f.gpu, &history[2])
         .iter()
-        .map(|t| t[0])
+        .map(|t| if in_a { t[3].max(0.0) } else { t[0] })
         .collect()
 }
 

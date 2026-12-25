@@ -8,15 +8,18 @@
 //! (nothing for a mirror). This is the specular path of ReBLUR and of Lumen's
 //! reflection resolve, over the frame's history alone.
 //!
-//! **Cost** (internal pixels `P`): temporal 9 samples and up to 8 history
-//! taps a pixel; spatial 2 x 9 taps where the lobe is wider than a pixel. An
+//! **Cost** (internal pixels `P`): temporal 9 samples (of a lobe estimate
+//! those whose tent reaches the pixel, one where every pixel is traced, and the
+//! 9 where its history moved on the screen) and up to 8 history taps a pixel; spatial 2 x 9 taps where the lobe is wider than a pixel. An
 //! 8x8 workgroup of the temporal stage loads its samples, their guides and
 //! the density of the lobes they were drawn from once into workgroup memory
-//! (100 loads where its pixels read 576). The spatial stage loads its own:
+//! (100 loads where its pixels read 576), but a lobe estimate's. The spatial
+//! stage loads its own:
 //! shared, it took 60 to 80% longer (docs/architecture/rendering.md, "What a
 //! workgroup shares").
-//! Memory: three `Rgba16Float` pairs (history, temporal result, the spatial
-//! stage's ping), 48 bytes a pixel a view. Nothing scales with the scene.
+//! Memory: the radiance three times (history, temporal result, the spatial
+//! stage's ping: `Rgba16Float`) and the hit distance twice (last frame's and
+//! this one's: `R32Float`), 32 bytes a pixel a view. Nothing scales with the scene.
 
 use std::sync::{Arc, Mutex};
 
@@ -47,20 +50,31 @@ pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
 const MAX_VIEWS: usize = 8;
 const SPATIAL_ITERATIONS: usize = 2;
 
-/// One view's textures, each a pair (radiance and length, hit distance).
+/// A pixel's hit distance: what `temporal` makes of it, which the spatial stage
+/// reads and does not change.
+const HIT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+
+/// One view's textures.
 struct Targets {
     size: [u32; 2],
-    /// The signal's outputs, and the next frame's history.
-    history: [wgpu::TextureView; 2],
-    temp: [wgpu::TextureView; 2],
-    ping: [wgpu::TextureView; 2],
+    /// Radiance and length: the signal's output and the next frame's history,
+    /// the temporal result, and the spatial stage's first iteration.
+    history: wgpu::TextureView,
+    temp: wgpu::TextureView,
+    ping: wgpu::TextureView,
+    /// Hit distances, one the last frame's and the other this one's (an
+    /// output, too).
+    hits: [wgpu::TextureView; 2],
+    /// The one of `hits` the last frame wrote.
+    latest: usize,
     primed: bool,
-    textures: [wgpu::Texture; 2],
+    /// The textures behind `history` and `hits` (tests read them back).
+    textures: [wgpu::Texture; 3],
 }
 
 impl Targets {
     fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
-        let make = |label: &str| {
+        let make = |label: &str, format: wgpu::TextureFormat| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
@@ -71,7 +85,7 @@ impl Targets {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: HALF,
+                format,
                 // Copies: tests read the output back.
                 usage: wgpu::TextureUsages::STORAGE_BINDING
                     | wgpu::TextureUsages::TEXTURE_BINDING
@@ -80,16 +94,19 @@ impl Targets {
                 texture_binding_view_dimension: None,
             })
         };
-        let pair = |labels: [&str; 2]| labels.map(|l| make(l).create_view(&Default::default()));
+        let view = |texture: &wgpu::Texture| texture.create_view(&Default::default());
         let textures = [
-            make("Denoise radiance history A"),
-            make("Denoise radiance history B"),
+            make("Denoise radiance history", HALF),
+            make("Denoise radiance hits A", HIT),
+            make("Denoise radiance hits B", HIT),
         ];
         Self {
             size,
-            history: [0, 1].map(|i| textures[i].create_view(&Default::default())),
-            temp: pair(["Denoise radiance temporal A", "Denoise radiance temporal B"]),
-            ping: pair(["Denoise radiance ping A", "Denoise radiance ping B"]),
+            history: view(&textures[0]),
+            temp: view(&make("Denoise radiance temporal", HALF)),
+            ping: view(&make("Denoise radiance ping", HALF)),
+            hits: [view(&textures[1]), view(&textures[2])],
+            latest: 0,
             primed: false,
             textures,
         }
@@ -132,12 +149,12 @@ impl Kernels {
                 },
             )
         };
-        let storage = |binding| {
+        let storage = |binding, format| {
             entry(
                 binding,
                 wgpu::BindingType::StorageTexture {
                     access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: HALF,
+                    format,
                     view_dimension: wgpu::TextureViewDimension::D2,
                 },
             )
@@ -181,19 +198,13 @@ impl Kernels {
                 texture(4),
                 texture(5),
                 uniform(6),
-                storage(7),
-                storage(8),
+                storage(7, HALF),
+                storage(8, HIT),
             ],
         );
         let spatial_layout = layout(
             "Denoise radiance spatial",
-            &[
-                texture(9),
-                texture(10),
-                storage(11),
-                storage(12),
-                uniform(13),
-            ],
+            &[texture(9), texture(10), storage(11, HALF), uniform(13)],
         );
         let module = helio_core::shader::module_with(
             device,
@@ -450,6 +461,7 @@ impl RenderPass for RadianceDenoisePass {
             .targets
             .get_or_insert_with(|| Targets::new(ctx.device, size));
         let k = &self.kernels;
+        let (had, has) = (targets.latest, targets.latest ^ 1);
         self.cache.end_frame();
         let device = ctx.device;
         let group = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry<'_>]| {
@@ -477,23 +489,22 @@ impl RenderPass for RadianceDenoisePass {
             &[
                 texture_entry(0, &signal0),
                 texture_entry(1, &signal1),
-                texture_entry(2, &targets.history[0]),
-                texture_entry(3, &targets.history[1]),
+                texture_entry(2, &targets.history),
+                texture_entry(3, &targets.hits[had]),
                 texture_entry(4, &previous_depth),
                 texture_entry(5, &previous_normal),
                 buffer_entry(6, &reprojection),
-                texture_entry(7, &targets.temp[0]),
-                texture_entry(8, &targets.temp[1]),
+                texture_entry(7, &targets.temp),
+                texture_entry(8, &targets.hits[has]),
             ],
         );
-        let step = |i: usize, input: &[wgpu::TextureView; 2], output: &[wgpu::TextureView; 2]| {
+        let step = |i: usize, input: &wgpu::TextureView, output: &wgpu::TextureView| {
             group(
                 &k.spatial_layout,
                 &[
-                    texture_entry(9, &input[0]),
-                    texture_entry(10, &input[1]),
-                    texture_entry(11, &output[0]),
-                    texture_entry(12, &output[1]),
+                    texture_entry(9, input),
+                    texture_entry(10, &targets.hits[has]),
+                    texture_entry(11, output),
                     buffer_entry(13, &k.iterations[i]),
                 ],
             )
@@ -524,8 +535,9 @@ impl RenderPass for RadianceDenoisePass {
             ctx.end_gpu_scope(&mut cmds, scope);
         }
         targets.primed = true;
-        let outputs = targets.history.clone();
-        let textures = targets.textures.clone();
+        targets.latest = has;
+        let outputs = [targets.history.clone(), targets.hits[has].clone()];
+        let textures = [0, 1 + has].map(|i| targets.textures[i].clone());
         drop(views);
         for (port, view) in self.io.out.into_iter().zip(&outputs) {
             ctx.publish_view(port, view);

@@ -33,15 +33,16 @@
 //    blurring it by that lobe again widens a lamp's highlight), shared out
 //    over the frames of the history it feeds (a share under a pixel is
 //    lighter taps, not none), wider while that is short, stopped by the
-//    surface, the roughness and the hit distance. Its second result is the output and the next frame's history.
+//    surface, the roughness and the hit distance. Its second result is the
+//    output and the next frame's history.
 //
 // No weight depends on the radiance a sample carries, but that one sample past
 // every scale of what a settled history holds is held to `DENOISE_OUTLIER`
 // times it before it is kept (`denoise_outlier_share`).
 //
-// State: A Rgba16Float (radiance, history length; below 0: none), B
-// Rgba16Float (hit distance, 0, 0, 0). A is stored without a rounding bias
-// (`half_unbiased`).
+// State: A Rgba16Float (radiance, history length; below 0: none), stored
+// without a rounding bias (`half_unbiased`), B R32Float (hit distance:
+// `temporal`'s, which the spatial stage reads and never writes again).
 
 struct DenoiseParams {
     view_x: vec4<f32>,
@@ -85,12 +86,11 @@ override DENOISE_LOBE: bool = false;
 @group(1) @binding(5) var previous_normal: texture_2d<f32>;
 @group(1) @binding(6) var<uniform> reprojection: HistoryReprojection;
 @group(1) @binding(7) var temp_a_out: texture_storage_2d<rgba16float, write>;
-@group(1) @binding(8) var temp_b_out: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(8) var temp_b_out: texture_storage_2d<r32float, write>;
 // spatial
 @group(1) @binding(9) var in_a: texture_2d<f32>;
 @group(1) @binding(10) var in_b: texture_2d<f32>;
 @group(1) @binding(11) var out_a: texture_storage_2d<rgba16float, write>;
-@group(1) @binding(12) var out_b: texture_storage_2d<rgba16float, write>;
 // x: the iteration.
 @group(1) @binding(13) var<uniform> iteration: vec4<u32>;
 
@@ -282,7 +282,8 @@ fn held_around(p: vec2<i32>) -> f32 {
 // The pixels of an 8x8 group read the same samples around them: `temporal`
 // loads each, and what depends on it alone, once a group. Its window is the
 // group's blocks and one around them, `shared_wide` a side from block
-// `shared_from`. The spatial stage loads its own taps: a workgroup's memory
+// `shared_from`. Not a lobe estimate's: a pixel takes the estimates whose tent
+// reaches it, of blocks of one pixel its own alone. The spatial stage loads its own taps: a workgroup's memory
 // and barriers cost more there than the texture cache (radiance.rs, "Cost").
 const GROUP: i32 = 8;
 // The window's most blocks: of one pixel each.
@@ -328,11 +329,56 @@ fn temporal(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
     let blocks = GROUP / i32(DENOISE_SIDE);
     shared_from = vec2<i32>(group.xy) * blocks - 1;
     shared_wide = blocks + 2;
-    for (var i = i32(lane); i < shared_wide * shared_wide; i += GROUP * GROUP) {
-        group_traced[i] = load_traced(shared_from + vec2<i32>(i % shared_wide, i / shared_wide));
+    if !DENOISE_LOBE {
+        for (var i = i32(lane); i < shared_wide * shared_wide; i += GROUP * GROUP) {
+            group_traced[i] = load_traced(shared_from + vec2<i32>(i % shared_wide, i / shared_wide));
+        }
+        workgroupBarrier();
     }
-    workgroupBarrier();
     if all(id.xy < params.size) { temporal_pixel(vec2<i32>(id.xy)); }
+}
+
+// How well lobe estimate `t` serves pixel `g` (drawn face `face`): the light
+// through its own pixel's lobe, as that lobe is like this one. Its direction is
+// the light's (zero where shadowed or unlit), not drawn from a lobe.
+fn estimate_weight(g: Guide, face: vec3<f32>, t: Traced) -> f32 {
+    let direction = t.direction.xyz;
+    if dot(direction, direction) > 1e-6 {
+        var toward = direction;
+        if t.radiance.w < MISS { toward = normalize(t.g.x + normalize(direction) * t.radiance.w - g.x); }
+        if dot(g.nv, toward) <= 0.0 { return 0.0; }
+    }
+    let lobe_half_angle = atan(max(pow(min(g.roughness, t.g.roughness), 2.0), ESTIMATE_MIN_ALPHA));
+    let normal_angle = acos(clamp(dot(g.nv, t.g.nv), -1.0, 1.0));
+    return surface_stops_weight(g.x, g.nv, face, t.g.x, t.g.nv, footprint(g))
+        * roughness_weight(g.roughness, t.g.roughness)
+        * saturate(1.0 - normal_angle / (2.0 * lobe_half_angle));
+}
+
+// This frame's samples around a pixel: their mean and its square's (their
+// spread, what a moved history is held to), how many, and their weight.
+struct Spread {
+    mean: vec3<f32>,
+    square: vec3<f32>,
+    // Of both sums.
+    weight: f32,
+    count: u32,
+}
+
+fn spread_add(s: Spread, light: vec3<f32>, w: f32) -> Spread {
+    return Spread(s.mean + light * w, s.square + light * light * w, s.weight + w, s.count + 1u);
+}
+
+// The spread of the 3x3 blocks' lobe estimates around block `block`.
+fn estimates_spread(g: Guide, face: vec3<f32>, block: vec2<i32>) -> Spread {
+    var spread: Spread;
+    for (var i = 0; i < 9; i++) {
+        let t = load_traced(block + vec2<i32>(i % 3, i / 3) - 1);
+        if t.radiance.w < 0.0 { continue; }
+        let w = estimate_weight(g, face, t);
+        if w > 0.0 { spread = spread_add(spread, t.radiance.rgb, w); }
+    }
+    return spread;
 }
 
 fn temporal_pixel(p: vec2<i32>) {
@@ -343,78 +389,58 @@ fn temporal_pixel(p: vec2<i32>) {
         return;
     }
     let face = face_at(p);
-    // This frame's estimate, and the 3x3 blocks' samples' mean and square
-    // (their spread, what a moved history is held to).
+    // This frame's estimate, and (of drawn samples) their spread.
     let side = DENOISE_SIDE;
     let block = p / i32(side);
     var sum = vec3<f32>(0.0);
     var weights = 0.0;
-    var around = vec3<f32>(0.0);
-    var square = vec3<f32>(0.0);
-    var around_weights = 0.0;
+    var spread: Spread;
     var confidence = 0.0;
-    var count = 0u;
     var hit = 0.0;
     var hit_weights = 0.0;
     var told = false;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            let o = block + vec2<i32>(x, y) - shared_from;
-            let i = o.y * shared_wide + o.x;
-            let sample = group_traced[i].radiance;
-            if sample.w < 0.0 { continue; }
-            let theirs = group_traced[i].g;
-            let direction = group_traced[i].direction.xyz;
-            var w = 0.0;
-            // The share of the sample's weight the estimate takes.
-            var share = 1.0;
-            if !DENOISE_LOBE {
-                // What the sample met, seen from this pixel (a miss: the same
-                // direction from anywhere).
-                var toward = direction;
-                if sample.w < MISS { toward = normalize(theirs.x + direction * sample.w - g.x); }
-                let drawn = group_traced[i].drawn;
-                if drawn <= 0.0 { continue; }
-                let ratio = min(lobe_density(g, toward, reuse_alpha(g, sample.w)) / drawn, RATIO_LIMIT);
-                w = ratio * surface_stops_weight(g.x, g.nv, face, theirs.x, theirs.nv, footprint(g))
-                    * roughness_weight(g.roughness, theirs.roughness);
-            } else {
-                // Lobe estimate: directions are light directions (or zero when
-                // shadowed/unlit), not drawn from `lobe_density(theirs, wi)`.
-                if dot(direction, direction) > 1e-6 {
-                    var toward = direction;
-                    if sample.w < MISS { toward = normalize(theirs.x + normalize(direction) * sample.w - g.x); }
-                    if dot(g.nv, toward) <= 0.0 { continue; }
-                }
-                let lobe_half_angle = atan(max(pow(min(g.roughness, theirs.roughness), 2.0), ESTIMATE_MIN_ALPHA));
-                let normal_angle = acos(clamp(dot(g.nv, theirs.nv), -1.0, 1.0));
-                let lobe_likeness = saturate(1.0 - normal_angle / (2.0 * lobe_half_angle));
-                w = surface_stops_weight(g.x, g.nv, face, theirs.x, theirs.nv, footprint(g))
-                    * roughness_weight(g.roughness, theirs.roughness)
-                    * lobe_likeness;
-                let tent = saturate(1.0 - abs(vec2<f32>(p - group_traced[i].at)) / f32(side));
-                share = tent.x * tent.y;
-            }
+    for (var i = 0; i < 9; i++) {
+        let b = block + vec2<i32>(i % 3, i / 3) - 1;
+        var t: Traced;
+        var w = 0.0;
+        if DENOISE_LOBE {
+            // The light through its own pixel's lobe, so between traced
+            // pixels it is interpolated: a tent of the block.
+            let at = vec2<i32>(denoise_traced_pixel(vec2<u32>(max(b, vec2<i32>(0))), params.frame, side, params.size));
+            let tent = saturate(1.0 - abs(vec2<f32>(p - at)) / f32(side));
+            if tent.x * tent.y <= 0.0 { continue; }
+            t = load_traced(b);
+            if t.radiance.w < 0.0 { continue; }
+            w = tent.x * tent.y * estimate_weight(g, face, t);
             if w <= 0.0 { continue; }
-            around += sample.rgb * w;
-            square += sample.rgb * sample.rgb * w;
-            around_weights += w;
-            count += 1u;
-            w *= share;
-            sum += sample.rgb * w;
-            // Only accumulate finite hit distances so DIRECT_NO_HIT / MISS
-            // never corrupts virtual-point reprojection with 65.5 km sky distance.
-            if sample.w > 0.0 && sample.w < 0.99 * MISS {
-                hit += sample.w * w;
-                hit_weights += w;
-            }
-            // Every traced direction says how far it saw, the sky included; a
-            // lobe estimate without a direction found no light and says
-            // nothing.
-            told = told || !DENOISE_LOBE || dot(direction, direction) > 1e-6;
-            weights += w;
-            confidence += w * select(1.0, saturate(group_traced[i].direction.w), DENOISE_CONFIDENCE);
+        } else {
+            let o = b - shared_from;
+            t = group_traced[o.y * shared_wide + o.x];
+            if t.radiance.w < 0.0 || t.drawn <= 0.0 { continue; }
+            // What the sample met, seen from this pixel (a miss: the same
+            // direction from anywhere).
+            var toward = t.direction.xyz;
+            if t.radiance.w < MISS { toward = normalize(t.g.x + toward * t.radiance.w - g.x); }
+            let ratio = min(lobe_density(g, toward, reuse_alpha(g, t.radiance.w)) / t.drawn, RATIO_LIMIT);
+            w = ratio * surface_stops_weight(g.x, g.nv, face, t.g.x, t.g.nv, footprint(g))
+                * roughness_weight(g.roughness, t.g.roughness);
+            if w <= 0.0 { continue; }
+            spread = spread_add(spread, t.radiance.rgb, w);
         }
+        let sample = t.radiance;
+        sum += sample.rgb * w;
+        // Only accumulate finite hit distances so DIRECT_NO_HIT / MISS
+        // never corrupts virtual-point reprojection with 65.5 km sky distance.
+        if sample.w > 0.0 && sample.w < 0.99 * MISS {
+            hit += sample.w * w;
+            hit_weights += w;
+        }
+        // Every traced direction says how far it saw, the sky included; a
+        // lobe estimate without a direction found no light and says
+        // nothing.
+        told = told || !DENOISE_LOBE || dot(t.direction.xyz, t.direction.xyz) > 1e-6;
+        weights += w;
+        confidence += w * select(1.0, saturate(t.direction.w), DENOISE_CONFIDENCE);
     }
     let fresh = weights > 1e-3;
     let current = sum / max(weights, 1e-6);
@@ -470,10 +496,13 @@ fn temporal_pixel(p: vec2<i32>) {
         length_before = denoise_history_kept(length_before, confidence / weights);
     }
     let moving = smoothstep(MOVING_FROM, MOVING_FULL, previous.travelled);
-    if had && fresh && count >= 3u && moving > 0.0 {
+    if DENOISE_LOBE && had && fresh && moving > 0.0 {
+        spread = estimates_spread(g, face, block);
+    }
+    if had && fresh && moving > 0.0 && spread.count >= 3u {
         // Held to this frame's spread.
-        let mean = around / around_weights;
-        let variance = max(square / around_weights - mean * mean, vec3<f32>(0.0));
+        let mean = spread.mean / spread.weight;
+        let variance = max(spread.square / spread.weight - mean * mean, vec3<f32>(0.0));
         let gamma = mix(1.0, 6.0, smoothstep(0.05, 0.4, g.roughness));
         let reach = gamma * sqrt(variance) + 0.02 * mean;
         let held = clamp(radiance, mean - reach, mean + reach);
@@ -519,18 +548,17 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = vec2<i32>(id.xy);
     if any(id.xy >= params.size) { return; }
     let a = textureLoad(in_a, p, 0);
-    let b = textureLoad(in_b, p, 0);
+    let own_hit = textureLoad(in_b, p, 0).x;
     let g = guide(p);
     if g.sky {
         textureStore(out_a, p, a);
-        textureStore(out_b, p, b);
         return;
     }
     let face = face_at(p);
     // The lobe's width on screen: its spread over the hit's distance, seen
     // at the reflected image's. A lobe estimate holds the whole lobe's light
     // already.
-    let hit = select(0.0, b.x, b.x > 0.0 && b.x < 0.99 * MISS);
+    let hit = select(0.0, own_hit, own_hit > 0.0 && own_hit < 0.99 * MISS);
     let alpha = g.roughness * g.roughness;
     let lobe = select(hit * alpha / (params.pixel_scale * (g.depth + hit) + 1e-6), 0.0, DENOISE_LOBE);
     // Its result is the next frame's history, blurred again: over a history of
@@ -561,7 +589,6 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     );
     if max(reach.x, reach.y) <= 0.0 {
         textureStore(out_a, p, a);
-        textureStore(out_b, p, b);
         return;
     }
     // The B-spline of a reach that is no whole number of pixels: taps at the
@@ -587,7 +614,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
             let ring = select(side.x, 1.0, x == 0) * select(side.y, 1.0, y == 0);
             let w = ring * surface_stops_weight(g.x, g.nv, face, there.x, there.nv, footprint(g))
                 * roughness_weight(g.roughness, there.roughness)
-                * saturate(1.0 - abs(other_hit - b.x) / (0.5 * b.x + 4.0 * footprint(g) + select(0.0, 1.0e6, a.w <= 0.0)));
+                * saturate(1.0 - abs(other_hit - own_hit) / (0.5 * own_hit + 4.0 * footprint(g) + select(0.0, 1.0e6, a.w <= 0.0)));
             sum += other.rgb * w;
             lengths += other.w * w;
             weights += w;
@@ -595,11 +622,9 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if weights <= 1e-5 {
         textureStore(out_a, p, a);
-        textureStore(out_b, p, b);
         return;
     }
     // The pixel keeps its own length; one without light takes the mean.
     let samples = select(lengths / weights, a.w, a.w > 0.0);
     textureStore(out_a, p, half4(vec4<f32>(sum / weights, samples), p, 1u + iteration.x));
-    textureStore(out_b, p, b);
 }
