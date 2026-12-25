@@ -14,8 +14,8 @@
 // the mean of its light's.
 //
 // `fs_media` blends that over the scene colour in place (`dst * alpha + src`).
-// `fs_media_front` also keeps, per pixel, the sum up to the last layer and
-// where the layers stand (`helio_frame_api::media::MediaFront`), and `cs_grid`
+// `fs_media_front` also keeps, per pixel, the sum up to the first layer and up
+// to the last, and where the two stand (`helio_frame_api::media::MediaFront`), and `cs_grid`
 // writes the sum for every slice of the grid: both for what draws at its own
 // depth later (glass, particles).
 
@@ -278,10 +278,13 @@ fn distance_of(raw: f32, stretch: f32) -> f32 {
 struct Composited {
     // Light to add, and what dims the scene colour.
     @location(0) colour: vec4<f32>,
-    // The media up to the last layer: light, and what the layers let through.
-    @location(1) front: vec4<f32>,
-    // The first layer's distance and the last one's.
-    @location(2) reach: vec2<f32>,
+    // The media up to the first layer: light, and what it lets through.
+    @location(1) front_first: vec4<f32>,
+    // The same up to the last layer.
+    @location(2) front: vec4<f32>,
+    // The first layer's distance and the last one's, that one negative where
+    // more stand between them.
+    @location(3) reach: vec2<f32>,
 }
 
 // `helio_frame_api::media::FRONT_EMPTY`.
@@ -313,13 +316,19 @@ fn composite_media(in: VOut) -> Composited {
     var shown = vec3<f32>(0.0);
     var out: Composited;
     out.reach = vec2<f32>(FRONT_EMPTY);
+    out.front_first = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     for (var k = 0u; k < placed_count; k++) {
         let layer = placed[k];
         if layer.distance >= end { break; }
         // At least a millimetre: 0 is a frame without layers.
         let at = clamp(layer.distance, 0.001, FRONT_EMPTY);
-        out.reach = vec2<f32>(select(out.reach.x, at, k == 0u), at);
         walk = walk_past(walk, layer, medium_at(uv, layer.distance / stretch));
+        if k == 0u {
+            out.reach = vec2<f32>(at);
+            out.front_first = vec4<f32>(walk.light, walk.through);
+        } else {
+            out.reach.y = select(at, -at, k > 1u);
+        }
         if layer.in_scene_colour && !drawn {
             held += held_through * layer.light;
             held_through *= layer.transmittance;
