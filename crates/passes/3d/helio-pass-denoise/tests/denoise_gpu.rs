@@ -1765,7 +1765,7 @@ fn a_moving_view_keeps_a_shadow_as_sharp_as_its_penumbra() {
         let signal = Signal::visibility("test_vis_moving", TraceBlock::One, 0.05);
         let mut f = vis_fixture(gpu, signal);
         let traced = signal.traced_size(SIZE);
-        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
         let frames = MAX_HISTORY as usize * 2;
         let mut pixel = 0.0;
         for k in 0..frames {
@@ -1786,7 +1786,7 @@ fn a_moving_view_keeps_a_shadow_as_sharp_as_its_penumbra() {
                 })
                 .collect();
             support::write_half(gpu, &tex0, &data);
-            f.run(&[(signal.inputs[0], &view0)]);
+            f.run(&[(signal.input(0).name, &view0)]);
         }
         let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
         let pixels = support::read(gpu, &out[0]);

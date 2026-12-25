@@ -517,11 +517,7 @@ fn the_face_guide_is_the_surface_s_own_normal() {
     let view = camera(origin + DVec3::new(0.3, 3.0, 2.0), DVec2::ZERO);
     f.draw(&bumped, &view, origin);
     f.run(&[]);
-    let pass = f
-        .graph
-        .find_pass::<helio_pass_history::HistoryPixelsPass>()
-        .expect("the graph holds the pixels pass");
-    let faces = support::read(gpu, &pass.face_texture().expect("a frame ran"));
+    let faces = support::read(gpu, &probe(&f).face_texture().expect("a frame ran"));
     let quad = |x: i64, y: i64| {
         let inside = x >= 0 && y >= 0 && x < i64::from(SIZE[0]) && y < i64::from(SIZE[1]);
         let i = (y * i64::from(SIZE[0]) + x) as usize;
