@@ -12587,3 +12587,46 @@ render pixels are read by their old size.
 - Carrying the reservoirs and the denoiser's histories to another size.
 - Drawing into a part of larger targets, which makes a step free: it needs the
   sizes given in display pixels to be read at draw time.
+
+## A sun the roof keeps out does not take the lamps' samples
+
+The frame's light tree chooses a light by what it would bring the point with
+nothing in the way. Under a roof on a sunny day that is the sun, a thousand times
+over the room's lamps: nearly every light sample was a shadow ray to a hidden
+sun, and one in a thousand a lamp, weighed a thousand times over. The radiance
+cache's cells took those finds into their means, the gather's hits were dots, and
+the path tracer needed a thousand times the paths.
+
+### How others do it
+
+A light tree has no visibility (pbrt-v4, Estevez and Kulla 2018). MegaLights
+(Unreal 5.5) guides its light samples by which lights were visible last frame; a
+renderer with a world-space cache (Kaplanyan's and NVIDIA's hash grids) learns
+visibility a cell. Helio's radiance cache already holds the one number that
+settles it for an infinite light, which shines on all a cell covers alike: the
+direct light that arrives there.
+
+### As built
+
+- **The query says what is known** (`light_query_known`, `frame_light_samples`):
+  how much of the lights' irradiance arrives round the point, and from how many
+  samples, in eight free bits of `LightQuery::space`. A query that says nothing
+  is answered as before.
+- **The tree holds no infinite light to bring more** (`light_query_holds`): as
+  much as the finite lights while nothing is sampled, an eighth of them at the
+  least always, so a door that opens is found. The probability a density
+  question gets is the same one, so the mean is the integral's whatever is said.
+- **Who says it**: GI's cells about themselves and every hit of the probes', the
+  gather's and the reflections' rays about its cell; the gather's choice among
+  its samples before their shadow ray (`light_tree_holds`); the path tracer, that
+  it knows nothing.
+- A closed room under a sun a thousand times its lamp's light: 1.16 times the
+  room's light and 1.74 times its noise before, 1.00 and 1.13 now
+  (`a_sun_kept_out_by_the_roof_brings_a_room_no_noise`, Plugin_GI). The tree's
+  own numbers: `helio-pass-light-tree`'s `light_tree_gpu`.
+
+### What is open
+
+- Lamps behind walls are still chosen by what they would bring unhindered. A cell
+  knows the sum, not whose light it is; a lamp's light differs within a cell by
+  more than its share of the sum says.

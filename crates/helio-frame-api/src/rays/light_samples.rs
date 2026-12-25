@@ -26,6 +26,15 @@
 //! frame's choice would have given that direction, which a consumer weighs
 //! its BSDF sample against (multiple importance sampling).
 //!
+//! **What the tree cannot see.** It weighs lights by what they would bring
+//! unhindered: under a roof it chooses the sun nearly always, for nothing, and a
+//! lamp of the room so seldom that the lamp counts a thousand times over when it
+//! does. A consumer that knows how much of the lights' light arrives round the
+//! point (a cache's mean over its own samples, or that it has none yet) says so
+//! (`light_query_known`); no infinite light is then held to bring more. The
+//! choice's probability holds it too, so the estimate stays unbiased whatever is
+//! said, and a density question about the same point has to say the same.
+//!
 //! The consumer then turns each sample into an occlusion-stream ray toward
 //! the light (`light_sample_dir`, `light_sample_distance`, from the point in
 //! its space) and weights what gets through by its own BSDF:

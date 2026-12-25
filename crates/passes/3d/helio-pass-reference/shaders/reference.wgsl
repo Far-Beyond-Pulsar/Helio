@@ -312,7 +312,10 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             let two_sided = (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u;
             let pixel = path.pixel;
             let u = vec2<f32>(random(pixel, depth, 2u), random(pixel, depth, 3u));
-            query = light_query_point(at, footprint, s.normal, two_sided, u, frame_hash(frame_hash(pixel ^ frame.info.y) ^ (depth * 0x9e3779b9u)), scene_ray_space(ray));
+            // A path knows nothing of what arrives here: the suns and the lamps are
+            // each other's equals, or a room under a sun its roof keeps out would
+            // choose one of its lamps once in a thousand paths.
+            query = light_query_known(light_query_point(at, footprint, s.normal, two_sided, u, frame_hash(frame_hash(pixel ^ frame.info.y) ^ (depth * 0x9e3779b9u)), scene_ray_space(ray)), 0.0, 0u);
             owner = Owner(path.throughput, p, r, path.cone, 0u, 0u);
             want_query = true;
             // Where a BSDF ray from here leaves: its hit's density question.

@@ -744,6 +744,11 @@ fn lights(count: u32) -> Vec<Raw> {
         .collect()
 }
 
+/// `light_query_known`'s bits: 2^`light` arrives by `samples` samples.
+fn known(light: i32, samples: u32) -> u32 {
+    ((light + 14) as u32) << 16 | ((samples + 1).ilog2().min(3) + 1) << 21
+}
+
 fn points() -> Vec<Point> {
     let p = |at: Vec3, normal: Vec3, space: u32, any_side: bool| Point {
         at,
@@ -765,6 +770,20 @@ fn points() -> Vec<Point> {
         p(Vec3::new(1480.0, 8.0, -920.0), Vec3::Y, 0, true),
         // Far out, slot 2's space (its sun and its few lamps).
         p(Vec3::new(-2400.0, 2.0, -2400.0), Vec3::Y, 3, false),
+        // In the first town under a roof: little arrives, by many samples.
+        p(
+            Vec3::new(-1190.0, 0.0, 310.0),
+            Vec3::Y,
+            1 | known(-10, 255),
+            false,
+        ),
+        // The same place with nothing sampled yet.
+        p(
+            Vec3::new(-1190.0, 0.0, 310.0),
+            Vec3::Y,
+            1 | known(-10, 0),
+            false,
+        ),
     ]
 }
 
@@ -841,11 +860,29 @@ fn the_choice_is_drawn_with_the_probability_it_states() {
     let records = 3_000;
     let points = points();
     let samples = 200_000;
-    let mut h = Harness::new(gpu, lights(records), points.clone(), samples);
+    let kinds = lights(records);
+    let mut h = Harness::new(gpu, kinds.clone(), points.clone(), samples);
     let tree = h.frame();
     assert_eq!(tree.info.builds, 1);
     assert_eq!(tree.info.infinite, 3);
     check_choice(&tree, records as usize, &points, samples as usize);
+    // The two suns' share of the choice in the town: nearly all of it where
+    // nothing is said of what arrives, as much each as all lamps where nothing is
+    // sampled yet, and an eighth of that each under the roof.
+    let suns = |point: usize| -> f32 {
+        let of = &tree.probabilities[point * records as usize..][..records as usize];
+        kinds
+            .iter()
+            .zip(of)
+            .filter(|(raw, _)| raw.flags & RECORD_INFINITE != 0)
+            .map(|(_, p)| p[0])
+            .sum()
+    };
+    let (open, roof, new) = (suns(0), suns(4), suns(5));
+    println!("the suns' share: {open} in the open, {roof} under a roof, {new} not sampled yet");
+    assert!(open > 0.9, "{open}");
+    assert!((new - 2.0 / 3.0).abs() < 1e-3, "{new}");
+    assert!((roof - 0.2).abs() < 1e-3, "{roof}");
 }
 
 /// Whether node `n`'s bounds hold `lo..hi`.
