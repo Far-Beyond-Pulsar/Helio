@@ -12452,6 +12452,17 @@ trails about as it did (`moving_edges_leave_no_trails`,
 `emissive_object_over_foliage_leaves_no_trail`: 0.9 pixels a frame at most in the
 second, from 0.4). Outlines are clipped as before.
 
+**A tile reads history for its input texels once.** The change detector compares the
+input with what history showed over the same 3x3 samples, and every output pixel read
+those nine from history itself: at Performance the four pixels over an input texel read
+the same nine places. The tile reads one for each of its input texels now, where that
+texel's own surface was (before, all nine went by the pixel's nearest surface), beside
+the colour and depth it loads there already. The cubic takes 8 reads for 12 of its 16
+texels (its corners weigh 1% at most), and one in a still view, which reads texel
+centres. History costs a pixel about 9 reads in motion and 2 at rest, from 25. The suite
+measures as before: contrast in motion within 0.002, what is uncovered within 0.0003,
+the pixels a light leaves too bright or too dark within 0.03%.
+
 **A tile's samples are spread evenly over its lights, down to a mesh's
 triangle.** `DirectCandidates` walked an emitting mesh's own tree for every
 candidate of every texel: in Sponza with lamps of many triangles it was the
