@@ -3,7 +3,7 @@
 // `//!use frame_ray_surface` and `//!use frame_hash`): what a medium's tracer
 // writes where a ray meets its medium, and what a consumer scatters it by.
 
-// Where a ray met a medium, in the stream's surface row (32 bytes): what is
+// Where a ray met a medium, in the stream's surface row (its way is for what lies before it): what is
 // scattered of the light met there (0 to 1 a channel, 16 bits: a cloud's few
 // ten-thousandths of absorption decide how deep light goes), the mean cosine
 // of the scattering (Henyey-Greenstein; a medium of several lobes draws one a
@@ -18,7 +18,7 @@ struct SceneMedium {
 fn scene_medium_pack(m: SceneMedium) -> SceneSurface {
     let g = u32(i32(round(clamp(m.g, -0.999, 0.999) * 32767.0))) & 0xffffu;
     let b = u32(clamp(m.albedo.b, 0.0, 1.0) * 65535.0 + 0.5);
-    return SceneSurface(pack2x16unorm(m.albedo.rg), b | (g << 16u), 0u, 0u, scene_pack_radiance(m.emissive), 0u, 0u, 0u);
+    return SceneSurface(pack2x16unorm(m.albedo.rg), b | (g << 16u), 0u, 0u, scene_pack_radiance(m.emissive), 0u, 0u, 0u, 0u);
 }
 
 fn scene_medium_unpack(row: SceneSurface) -> SceneMedium {

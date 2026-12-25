@@ -125,6 +125,7 @@ fn the_ray_stream_rows_have_their_contract_sizes() {
              surfaces[i] = scene_surface_pack(s, n);
              let back = scene_surface_unpack(surfaces[i]);
              surfaces[i].face = scene_pack_unit(scene_surface_face(surfaces[i]) + surface_transmission(back));
+             surfaces[i].way = scene_stopped(surfaces[i].way, scene_way_through(hits[i], surfaces[i]));
          }
 ",
         &[SNIPPET, ROWS, SURFACE_SNIPPET],
@@ -269,7 +270,7 @@ fn the_light_sample_rows_have_their_contract_sizes() {
              let s = samples[i];
              let q = light_query_at(vec3<f32>(1.0), 0.0, vec3<f32>(0.0, 1.0, 0.0), false, light_sample_light(s), light_sample_point(s), SCENE_SPACE_ANY);
              if light_query_is_at(q) && light_query_at_light(q) == s.light && light_query_at_point(q) == s.point {
-                 samples[i] = light_sample_at(q, 0.5, vec3<f32>(1.0), vec3<f32>(0.0, 1.0, 0.0), 2.0, 0.0);
+                 samples[i] = light_sample_at(q, vec3<f32>(1.0), vec3<f32>(0.0, 1.0, 0.0), 2.0);
              }
          }
          @compute @workgroup_size(RAY_STREAM_GROUP)

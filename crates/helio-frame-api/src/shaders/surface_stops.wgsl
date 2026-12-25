@@ -20,12 +20,14 @@ const SURFACE_STOPS_NORMAL_SHARE: f32 = 0.125;
 const SURFACE_STOPS_PLANE_SLOPE: f32 = 0.378;
 
 // How surely point `q` (unit normal `nq`) lies on the surface of point `p`
-// (unit normal `np`; `footprint` how far off its plane it may be however
+// (unit normal `np`, the drawn face's `fp`: the plane is the face's, since a
+// normal map turns the light a point receives and not the ground it lies on;
+// `footprint` how far off its plane it may be however
 // close: a pixel's footprint, a cell's point's neighbourhood): the normal
 // and plane stops, each falling linearly to 0 at its bound.
-fn surface_stops_weight(p: vec3<f32>, np: vec3<f32>, q: vec3<f32>, nq: vec3<f32>, footprint: f32) -> f32 {
+fn surface_stops_weight(p: vec3<f32>, np: vec3<f32>, fp: vec3<f32>, q: vec3<f32>, nq: vec3<f32>, footprint: f32) -> f32 {
     let w_normal = saturate(1.0 - (1.0 - dot(np, nq)) / (2.0 * SURFACE_STOPS_NORMAL_SHARE));
-    let plane = abs(dot(np, q - p));
+    let plane = abs(dot(fp, q - p));
     let w_plane = saturate(1.0 - plane / (SURFACE_STOPS_PLANE_SLOPE * distance(p, q) + footprint));
     return w_normal * w_plane;
 }

@@ -108,6 +108,12 @@ pub const DEPTH: Contract<Texture> = guide("history_depth", wgpu::TextureFormat:
 /// surface's sharpest lobe (w: a clear coat's own where one lies over it)
 /// (`Rgba16Float`); next frame's [`PREVIOUS_NORMAL`].
 pub const NORMAL: Contract<Texture> = guide("history_normal", wgpu::TextureFormat::Rgba16Float);
+/// This frame's drawn face at each pixel (`R32Uint`, `history_face` in
+/// [`SNIPPET`]): the unit normal of the surface the depth buffer holds, frame
+/// space, which a normal map or smoothed vertex normals do not bend. What a
+/// plane test and a shadow ray's origin go by. The shading normal's where
+/// depth tells no face (a pixel alone, a silhouette).
+pub const FACE: Contract<Texture> = guide("history_face", wgpu::TextureFormat::R32Uint);
 /// Last frame's view depth (`R32Float`, positive, 0 for sky or nothing).
 pub const PREVIOUS_DEPTH: Contract<Texture> =
     guide("history_previous_depth", wgpu::TextureFormat::R32Float);
@@ -124,6 +130,7 @@ pub const PREVIOUS_NORMAL: Contract<Texture> =
 /// exact in a half float.
 pub const PIXELS: Contract<Texture> = guide("history_pixels", wgpu::TextureFormat::Rgba16Float);
 
+pub const FACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 pub const PREVIOUS_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 pub const PREVIOUS_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const PIXELS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
