@@ -12494,7 +12494,9 @@ and counts by the density of the mixture. So the mean is the integral's
 whatever the cells hold. Cells share what they find through a coarser one.
 What one sample brings over 4 times what its texel got of late, before its
 place is known, the lamps' rays' too, is taken from it and goes back to the
-cell's texels over what each kept: no light lost, none a dot.
+cell's texels over what each kept: no light lost, none a dot. The cell keeps an
+account of it. Its running mean, tried first, gave a new cell's first finds back
+three times over: rooms were too bright for a second after each move.
 
 **By whose measure a sample is too bright.** At first the cell's: 8 times what
 its texels get in the mean. Two faults, both plain in Bistro. In a dim room 8
