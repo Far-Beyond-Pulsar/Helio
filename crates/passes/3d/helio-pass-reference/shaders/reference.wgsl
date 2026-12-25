@@ -1,5 +1,6 @@
 //!use frame_ray_stream
 //!use frame_ray_surface
+//!use frame_ray_medium
 //!use frame_surface
 //!use frame_bsdf
 //!use frame_hash
@@ -35,7 +36,8 @@ struct ReferenceFrame {
     // (`SceneRay::space`); the last depth (stages - 1).
     info: vec4<u32>,
     // Without an atmosphere: the sky's radiance above the horizon (rgb) and
-    // below it. w: the depth Russian roulette starts at (sky.w).
+    // below it. w: the depth Russian roulette starts at (sky.w); the tracers
+    // that are media, bit `n` for tracer `n` (ground.w).
     sky: vec4<f32>,
     ground: vec4<f32>,
 }
@@ -170,6 +172,11 @@ fn sky_radiance_at(p: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
     return sky_radiance_eval((p - frame.eye.xyz) * 0.001, d);
 }
 
+// Whether `hit` is a point in a medium (its row a `SceneMedium`).
+fn in_medium(hit: SceneHit) -> bool {
+    return ((u32(frame.ground.w) >> scene_hit_tracer(hit)) & 1u) == 1u;
+}
+
 // The diffuse lobe's share packed into a path's flags (bits 1 to 30).
 fn first_share_bits(share: vec3<f32>) -> u32 {
     let q = vec3<u32>(clamp(share, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0 + 0.5);
@@ -278,6 +285,33 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
         path.throughput *= scene_way_through(hit, cur_surfaces[r]);
         if hit.t <= 0.0 {
             add(&path, path.throughput * sky_radiance_at(ray.origin, ray.dir), depth);
+        } else if in_medium(hit) {
+            // A point in a medium: lit from every side, and light leaves it
+            // by its phase function. No face to leave, so its rays start at
+            // the point itself.
+            let m = scene_medium_unpack(cur_surfaces[r]);
+            let at = ray.origin + ray.dir * hit.t;
+            add(&path, path.throughput * m.emissive, depth);
+            let footprint = scene_ray_footprint(cone_ray(path.cone), hit.t);
+            let pixel = path.pixel;
+            let u = vec2<f32>(random(pixel, depth, 2u), random(pixel, depth, 3u));
+            query = light_query_point(at, footprint, -ray.dir, true, u, frame_hash(frame_hash(pixel ^ frame.info.y) ^ (depth * 0x9e3779b9u)), scene_ray_space(ray));
+            owner = Owner(path.throughput, p, r, path.cone, 0u, 0u);
+            want_query = any(m.albedo > vec3<f32>(0.0));
+            prev[p] = light_pdf_query_of(query, 0u);
+            if depth < frame.info.w {
+                var throughput = path.throughput * m.albedo;
+                let most = max(throughput.r, max(throughput.g, throughput.b));
+                let survive = select(1.0, clamp(most, 0.05, 1.0), f32(depth + 1u) >= frame.sky.w);
+                if most > 0.0 && random(pixel, depth, 7u) < survive {
+                    let wi = medium_scatter(ray.dir, m.g, vec2<f32>(random(pixel, depth, 4u), random(pixel, depth, 5u)));
+                    path.throughput = throughput / survive;
+                    path.pdf = medium_phase(dot(ray.dir, wi), m.g);
+                    path.cone = scene_ray_cone(footprint, scene_ray_spread(cone_ray(path.cone)) + 2.0, RAY_MASK_ALL);
+                    next = SceneRay(at, REFERENCE_REACH, wi, exact_cone(scene_ray_space(ray)));
+                    want_next = true;
+                }
+            }
         } else if !scene_hit_inside(hit) {
             // (The inside of something solid gives no light.)
             let row = cur_surfaces[r];
@@ -392,7 +426,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
         next_rows[n] = p;
         next_rays[n] = next;
         next_hits[n] = SceneHit(0.0, 0u, 0u, 0u);
-        next_origins[n] = scene_hit_origin(cur_hits[r]);
+        next_origins[n] = select(scene_hit_origin(cur_hits[r]), 0u, in_medium(cur_hits[r]));
     }
     if live { paths[p] = path; }
 }
@@ -434,29 +468,46 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
             let ray = cur_rays[o.row];
             let hit = cur_hits[o.row];
             let row = cur_surfaces[o.row];
-            let face = scene_surface_face(row);
-            let wo = -ray.dir;
-            let s = bsdf_facing(scene_surface_unpack(row), face, wo);
             let at = ray.origin + ray.dir * hit.t;
             let dir = light_sample_dir(sample);
-            let side_o = dot(face, wo);
-            let side_i = dot(face, dir);
-            let crosses = side_o * side_i < 0.0;
-            // The power heuristic against the BSDF's density of the
-            // direction, where the path draws a BSDF sample here (not at
+            // The surface's reflectance and the density of the path's own
+            // sample along `dir`, and the side the shadow ray leaves a surface
+            // on: a point in a medium has none.
+            var scattered = vec3<f32>(0.0);
+            var density = 0.0;
+            var side = vec3<f32>(0.0);
+            if in_medium(hit) {
+                let m = scene_medium_unpack(row);
+                density = medium_phase(dot(ray.dir, dir), m.g);
+                scattered = m.albedo * density;
+            } else {
+                let face = scene_surface_face(row);
+                let wo = -ray.dir;
+                let s = bsdf_facing(scene_surface_unpack(row), face, wo);
+                let side_o = dot(face, wo);
+                let side_i = dot(face, dir);
+                let crosses = side_o * side_i < 0.0;
+                if !crosses || (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u {
+                    density = bsdf_pdf(s, wo, dir);
+                    scattered = bsdf_eval(s, wo, dir);
+                }
+                side = face * sign(side_i);
+            }
+            // The power heuristic against the density of the path's own
+            // sample of the direction, where the path draws one here (not at
             // the last depth) whose ray can meet this light (its sampler's
             // lights are met by the next stage's rays, the ones this stage's
-            // BSDF samples send) and BSDF light hits are active; else weight 1,
+            // samples send) and BSDF light hits are active; else weight 1,
             // and 1 for a delta light (density 0).
             var w = 1.0;
             if stage.x < frame.info.w && light_sample_met(sample, stage.z) && (stage.w & 2u) == 0u {
-                w = light_mis_power(light_sample_pdf(sample), bsdf_pdf(s, wo, dir));
+                w = light_mis_power(light_sample_pdf(sample), density);
             }
-            let c = o.throughput * bsdf_eval(s, wo, dir) * light_sample_radiance(sample) * w;
-            if luminance(c) > 0.0 && (!crosses || (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u) {
-                shadow = light_occlusion_ray(at, face * sign(side_i), 0.0, dir, light_sample_distance(sample), REFERENCE_REACH, exact_cone(scene_ray_space(ray)));
+            let c = o.throughput * scattered * light_sample_radiance(sample) * w;
+            if luminance(c) > 0.0 {
+                shadow = light_occlusion_ray(at, side, 0.0, dir, light_sample_distance(sample), REFERENCE_REACH, exact_cone(scene_ray_space(ray)));
                 light = vec4<u32>(bitcast<vec3<u32>>(c), o.path);
-                asked = scene_occlusion_ask(sample.light, scene_hit_origin(hit));
+                asked = scene_occlusion_ask(sample.light, select(scene_hit_origin(hit), 0u, in_medium(hit)));
                 want = true;
             }
         }

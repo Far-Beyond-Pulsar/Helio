@@ -15,7 +15,7 @@
 //! is live. One reader per buffer key serves every pass that asks.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Whether the passes added under it are members (see
 /// [`RenderGraph::set_member_gate`](crate::graph::RenderGraph::set_member_gate)):
@@ -26,6 +26,35 @@ use std::sync::Arc;
 /// a frame, before [`RenderPass::is_member`](crate::RenderPass::is_member),
 /// which a closed gate skips.
 pub type MemberGate = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The gate of passes a graph holds once for whoever asks for them (the
+/// sampling masks, the history, the light tree): open while any asker's is.
+/// Under the gate of the one that happened to ask first, they would go
+/// dormant for the others with it.
+#[derive(Clone, Default)]
+pub struct SharedGate {
+    /// The gates the askers were built under (`None`: always open).
+    askers: Arc<Mutex<Vec<Option<MemberGate>>>>,
+}
+
+impl SharedGate {
+    /// Counts what is being built in `graph` among the askers.
+    pub fn ask(&self, graph: &crate::graph::RenderGraph) {
+        self.askers.lock().unwrap().push(graph.member_gate());
+    }
+
+    /// Open while any asker's gate is, those that ask later included.
+    pub fn gate(&self) -> MemberGate {
+        let askers = self.askers.clone();
+        Arc::new(move || {
+            askers
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|gate| gate.as_ref().is_none_or(|open| open()))
+        })
+    }
+}
 
 use crate::{BufferKey, SceneBufferLiveness, SceneBufferProjection};
 

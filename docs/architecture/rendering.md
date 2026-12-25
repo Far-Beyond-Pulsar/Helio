@@ -843,6 +843,27 @@ BSDF sample, Russian roulette after a few bounces, accumulated over frames
 while the camera holds still. A technique is judged by its error against the
 reference on fixed poses.
 
+**Media on a stream.** Fog, smoke and clouds are met by the reference's rays
+as surfaces are, each by its own kind's tracer
+(`RegisterRayTracer::medium_tracer`), which answers only streams that ask
+(`Stream::through_media`) and runs after every surface's. It draws one
+distance by its medium's density (delta tracking, `medium_track`) and takes
+the row if that is nearer than what the row holds, with a `SceneMedium` in
+the surface row; an occlusion ray is stopped there. The nearest of
+independent draws is a draw from the media together, so media overlap in any
+number and any order without knowing each other, and no list of them exists:
+`stream::media(env)` only tells a consumer which tracers are media. A path
+scatters at the point by the phase function, is lit there from every side by
+the same samplers, and counts the meeting as one of its depths: what is still
+inside a thick medium after `max_depth` meetings is missing from the image.
+Its shadow rays find what the media take of a light, so its light batches
+say so (`LightBatch::through_media`) and the samplers leave the media's
+published shadow (`sun_transmittance`) out: it would count twice.
+The frame's own passes never cross media this way; they read the media's
+published volumes. Checked in `tests/reference_gpu.rs`: transmittance through
+overlapping boxes in both orders, white media in an even light, and light
+scattered once against its integral.
+
 #### What scales with what
 
 - Rays: 32 bytes a ray, 16 a hit, 36 a surface (84 a nearest ray, written
@@ -884,6 +905,8 @@ lists the snippet):
 | `//!use gbuffer_output` | `gbuffer::OUTPUT_SNIPPET` | adds `gbuffer_output(surface, tag, motion)` and `gbuffer_depth_output(.., depth)` (with `frame_surface`) |
 | `//!use frame_ray_stream` | `rays::stream::SNIPPET` | the rays, hits, packings; `scene_ray_cone(width, spread, mask)` (every space), `scene_cone_in_space(cone, space)`, `scene_ray_space(ray)`, `SCENE_SPACE_ANY`, `scene_space_of_slot`, `scene_ray_sees_space(ray, slot)`; needs nothing else |
 | `//!use frame_ray_surface` | `rays::stream::SURFACE_SNIPPET` | `SceneSurface`, `scene_surface_pack(surface, face)`, `scene_surface_unpack(row)`, `scene_surface_face(row)`, `scene_way_through(hit, surface)` (with `frame_ray_stream` and `frame_surface`) |
+| `//!use frame_ray_medium` | `rays::stream::MEDIUM_SNIPPET` | `SceneMedium` (albedo, mean cosine, emission), `scene_medium_pack(m)`, `scene_medium_unpack(row)`, `medium_phase(cosine, g)`, `medium_scatter(dir, g, u)`, `medium_seed(ray, tracer)`, `medium_unit(seed, k)` (with `frame_ray_stream`, `frame_ray_surface` and `frame_hash`) |
+| `//!use frame_ray_medium_track` | `rays::stream::MEDIUM_TRACK_SNIPPET` | `medium_track(ray, from_t, to_t, most, seed)` over the shader's own `medium_extinction(p)` (with `frame_ray_medium`) |
 | `//!use frame_light_samples` | `rays::light_samples::SNIPPET` | the rows, `light_query_point`, `light_query_uniform(q, k)`, `light_query_position_uniforms`, `light_query_space`, `light_query_sees_space`, `light_query_faces`, `light_sample_of`, `light_sample_offer(row, offer, q, sampler)`, `light_sample_found`, `light_sample_dir`, `light_sample_distance`, `light_sample_radiance`, `light_sample_pdf` (with `frame_ray_stream`) |
 
 **Rust**: `SceneRay::new(origin, t_max, dir, cone)`, `SceneRay::cone(width,
@@ -1711,8 +1734,12 @@ tracer over the streams and light batches, knowing no kind:
   (`light_samples::sample`) under one gate, open while debug view 62
   (`REFERENCE_VIEW`, the image) or 63 (`REFERENCE_DIFFUSE_VIEW`, the light
   that reached the camera's hit by a first bounce off a diffuse lobe) is
-  shown; its buffers are freed when it leaves. The light grid, shared by
-  every batch, is a member while any of its batches can be. indoor_cathedral_gi
+  shown; its buffers are freed when it leaves. What a graph holds once for
+  whoever asks (the light grid, the sampling masks, the history, the air's
+  light, the sun's transmittance maps) is a member while any asker can be
+  (`SharedGate`, `NodeBuild::for_askers`): under the gate of the first to
+  ask, the masks left with the sun and took the clouds' march with them.
+  indoor_cathedral_gi
   with the reference off: 35 passes scheduled and 55 dormant, against 80
   scheduled in the first version; the 45 that left are the reference's own
   39 (each idle at the timer's 0.003 ms floor before) and its batches' 6
@@ -12447,10 +12474,10 @@ render pixels are read by their old size.
   frame interval). Without a budget it stays at 67 %, what "Automatic" draws.
 - **A ladder, not a slider.** Histories in render pixels start again at a new
   scale, so a step has to be worth it. Eight scales from 50 to 100 %, 19 to
-  25 % of the pixels apart. Down after 32 frames of which a quarter miss the budget, straight to
-  the scale predicted to fit; up one step after 256 frames, when the next
-  step is predicted to fit in 90 % of the budget. The prediction takes all
-  time to be per pixel, which errs toward staying.
+  25 % of the pixels apart. Down after 32 frames of which a quarter miss the
+  budget, straight to the scale predicted to fit; up one step after 256
+  frames, when the next step is predicted to fit in 90 % of the budget. The
+  prediction takes all time to be per pixel, which errs toward staying.
 - **A step is the next frame's.** The graph resizes in place, as when a window
   does (`settle_render_scale`), and keeps its passes and pipelines. Targets,
   graph and camera change together, before the frame starts. Only turning the
@@ -12462,9 +12489,9 @@ render pixels are read by their old size.
   away. What a shadow map holds does not depend on the scale: its drawer
   compares in display pixels, and a step redraws no cached face.
 - **The picture stays.** TSR's histories are in output pixels and stay, and so
-  do the views history is reprojected with. Histories in render pixels (the direct light's and the
-  gather's reservoirs, the denoiser's) start again: the first frames after a
-  step are noisier, under TSR's history.
+  do the views history is reprojected with. Histories in render pixels (the
+  direct light's and the gather's reservoirs, the denoiser's) start again: the
+  first frames after a step are noisier, under TSR's history.
 
 ### What is open
 
