@@ -209,8 +209,11 @@ fn the_camera_follows_the_upscaler_that_runs() {
     assert_eq!(*given.lock().unwrap(), [0.5 / 32.0, -0.5 / 32.0]);
 }
 
-/// Keeps the sizes and the scale each frame it draws in was given.
-struct ScaleProbe(Arc<Mutex<Vec<([u32; 2], f32)>>>);
+/// The size and the render scale a frame was given.
+type FrameScale = ([u32; 2], f32);
+
+/// Keeps what each frame it draws in was given.
+struct ScaleProbe(Arc<Mutex<Vec<FrameScale>>>);
 
 impl RenderPass for ScaleProbe {
     fn name(&self) -> &'static str {
