@@ -152,6 +152,7 @@ pub type PublishBuild = Arc<dyn Fn(&mut NodeBuild<'_, '_>) -> Result<(), String>
 struct Publisher {
     publish: Option<PublishBuild>,
     added: bool,
+    askers: helio_core::SharedGate,
 }
 
 /// What the spine registers its publisher through.
@@ -201,8 +202,12 @@ fn add_request(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
             "the frame's sampling masks have no publisher (the spine publishes them)".into(),
         );
     };
+    let askers = state.askers.clone();
+    askers.ask(build.graph);
     if !std::mem::replace(&mut state.added, true) {
-        publish(build).map_err(|e| format!("the frame's sampling masks: {e}"))?;
+        build
+            .for_askers(&askers, |build| publish(build))
+            .map_err(|e| format!("the frame's sampling masks: {e}"))?;
     }
     Ok(())
 }
@@ -286,6 +291,42 @@ mod tests {
             request(&mut build).unwrap();
             request(&mut build).unwrap();
             assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        });
+    }
+
+    /// The masks are every reader's: a first reader that is off (the sun's
+    /// passes in a level without one) does not take them from the next.
+    #[test]
+    fn the_masks_run_while_any_reader_does() {
+        crate::test_env::with_env(|env| {
+            let gate = Arc::new(std::sync::Mutex::new(None));
+            let seen = gate.clone();
+            offer(
+                env,
+                Arc::new(move |build| {
+                    *seen.lock().unwrap() = build.graph.member_gate();
+                    Ok(())
+                }),
+            );
+            let mut graph = helio_core::graph::RenderGraph::new(env.device, env.queue);
+            let params = Default::default();
+            let mut build = NodeBuild {
+                graph: &mut graph,
+                env,
+                params: &params,
+                node_id: "reader",
+            };
+            let open = || gate.lock().unwrap().as_ref().expect("a shared gate")();
+            build.graph.set_member_gate(Some(Arc::new(|| false)));
+            request(&mut build).unwrap();
+            assert!(!open(), "its only reader is off");
+            assert!(
+                build.graph.member_gate().is_some_and(|gate| !gate()),
+                "the reader's own gate is back"
+            );
+            build.graph.set_member_gate(None);
+            request(&mut build).unwrap();
+            assert!(open(), "a reader that runs has no masks");
         });
     }
 }
