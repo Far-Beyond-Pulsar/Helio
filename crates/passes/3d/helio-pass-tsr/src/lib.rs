@@ -154,7 +154,7 @@ struct ControlState {
 impl Default for TsrControl {
     fn default() -> Self {
         Self(Arc::new(ControlState {
-            tuning: Mutex::new([64.0, 4.0, 0.4, 1.0]),
+            tuning: Mutex::new([64.0, 2.0, 0.4, 1.0]),
             reactivity: AtomicU32::new(0f32.to_bits()),
             resets: AtomicU32::new(0),
         }))
