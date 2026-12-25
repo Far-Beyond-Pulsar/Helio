@@ -12517,6 +12517,15 @@ through the bar, standing still for 80 to 160 frames (view 23, 480x270):
 | its brightest spot over the middle value | 1.5 to 3.5 | 1.2 to 1.3 |
 | the red wall by the door: brightest spot | 1.3 to 2.8 | 1.3 to 1.4 |
 
+**Only what is rare is a dot.** Under Bistro's awning half of the bounced light
+comes from the sunlit street in one ray of twenty, all of them over the limit:
+taken and spread, it went to the shade beside, and the awning had 0.72 of its
+light in the first frame after a stop. A cell in which more than one ray in 32
+(a texel's history) goes over the limit raises it now, up to 32 times the mean,
+and lowers it again over some 32 frames. What is taken comes back over the
+cell's age instead of always 32 frames. From a cold start the awning has 0.83
+in that frame and 0.96 after 41 (0.81 before), and the bar no more dots.
+
 What it costs: in a cell across a shadow's edge the lit side takes some of the
 shade's light. In `pixel_gather`'s lamp test the floor behind the screen gets
 0.70 to 0.81 of its integral, which is 0.2 to 0.3% of the light on the open
@@ -12530,7 +12539,7 @@ sample of no light now, as in the reference.
 | | before | now | |
 |---|---:|---:|---|
 | the sun through a 10 cm hole: a sample's spread | 75 | 2.4 | of the mean, after 90 frames of 4096 rays |
-| the same: the floor's light | | 1.02 | of the integral |
+| the same: the floor's light | | 0.97 | of the integral |
 | Bistro's bar, camera moving: spread between frames | 0.45 | 0.35 | view 23, 480x270, frames 36 to 52 |
 
 (lavapipe; not timed on a GPU yet.)
