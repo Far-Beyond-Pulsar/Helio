@@ -365,10 +365,16 @@ impl Io {
         input: Port<K>,
         access: Access,
     ) -> Port<K> {
-        self.add(label, c, access, Direction::Output, |p| {
-            p.forwards = Some(input.index);
-            p.bypass = Some(input.index);
-        })
+        let output = self.add(label, c, access, Direction::Output, |_| {});
+        self.may_forward(input, output);
+        output
+    }
+
+    /// `output`, which the pass makes itself ([`Self::publish`]), may be
+    /// `input`'s own view this frame, as [`Self::forward`]'s output may.
+    pub fn may_forward<K>(&mut self, input: Port<K>, output: Port<K>) {
+        self.ports[output.index()].forwards = Some(input.index);
+        self.bypass(input, output);
     }
 
     /// Consumers of `output` read `input`'s column when this node is off.
