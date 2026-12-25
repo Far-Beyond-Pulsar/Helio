@@ -86,6 +86,14 @@ unsafe, and it would fight every upstream merge. **Not proposed.** What the grap
 to do: fewer encoder segments where finishing does not need them, chains that stay whole, and no
 render pass whose only job is a clear (`clear_columns`; fold it into the first writer's load op).
 
+**What a barrier costs the GPU** (measured 2026-12-25, RTX Spark, a benchmark of 100 compute passes that share a
+read-write buffer or do not, one run per API): the wait itself is about 1 us, on DirectX 12 and on Vulkan alike, so
+the frame's hundred or so passes lose about 0.1 ms to it. What waiting passes lose is overlap: 100 one-workgroup
+passes that each take 130 us in turn took 0.15 ms side by side and 13 ms one after another. It is worth having only
+for passes that leave the GPU mostly empty. A pass that fills it gains little from a neighbour (`rendering.md`: joining
+the denoiser's stages measured slower), and every pass that counts into the frame statistics waits for the last one that
+did, because they share one read-write buffer. **Not planned** until a GPU trace shows idle time inside a frame.
+
 Note that tracking cost follows the number of resources in a bind group, so passes that bind the material texture
 arrays pay for every texture in them. Whether that matters is a question for the finish breakdown, not a guess.
 
@@ -94,6 +102,9 @@ arrays pay for every texture in them. Whether that matters is a question for the
 CPU: allocations and string work are microseconds (guess: under 0.1 ms together). Bind-once removes hashing and
 occasional object creation (guess: 0.1 to 0.5 ms on a heavy graph; the earlier `GpuCache` work already removed the
 worst creations). GPU: none.
+Measured since: `GpuCache::bind_group` finds a group by hash without copying what it binds. 200 lookups of 12
+resources take 0.05 ms (a release build in a container). With the copies they took 0.14 ms, and 0.44 ms while two
+other threads counted references to the same resources. What is left for bind-once is those 0.05 ms.
 
 Measure: a new per-frame counter of bind groups created and `bind` calls (`stats.rs`, must be zero on a still
 frame); CPU time of `RenderGraph::execute` and per pass `execute` from a profiler recording; images identical.
@@ -374,7 +385,9 @@ every row: 4090 and 3060 are desktop, Quest is a tile-based headset GPU. Listed 
 ### G6. Recording commands on several threads
 
 - **Today:** passes are recorded in order on the render thread; `CommandEncoder::finish` of the segments already
-  runs on worker threads. `compute_parallel_layers` only feeds debug data.
+  runs on worker threads, and one of them frees what the GPU is done with while the next frame records
+  (`EncoderFinishPool::retire`; it was 23% of the render thread on a voxel view, most of it resetting command pools).
+  `compute_parallel_layers` only feeds debug data.
 - **Takes:** one encoder per segment recorded as a job, submitted in graph order. Values published during `execute`
   and shared pass context need an ordering rule, which the port declarations give. No fork.
 - **Value:** matters only when the render thread's recording is the limit: Quest and 3060 machines medium, 4090

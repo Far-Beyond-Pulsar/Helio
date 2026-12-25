@@ -55,9 +55,9 @@ impl Renderer {
         // Drive wgpu's callback and deferred-destruction queues every frame
         // when Helio owns the device. On a device shared with the host
         // (`owns_device = false`) don't: polling takes wgpu's device-wide
-        // locks and waits behind the host's submits and presents, and wgpu
-        // already maintains the device on every `Queue::submit` (the host's
-        // and Helio's own), which delivers map callbacks and frees resources.
+        // locks and waits behind the host's submits and presents. The graph
+        // has one of its finish threads do it while the frame records, and
+        // wgpu maintains the device on every `Queue::submit` too.
         if self.owns_device {
             helio_core::cpu_scope!("Helio: device.poll");
             let _ = self.device.poll(wgpu::PollType::Poll);
