@@ -3,9 +3,9 @@
 //! for [`TsrQuality::Dynamic`](helio_settings::upscale::TsrQuality).
 //!
 //! The scale moves along a ladder of scales a fifth to a quarter of the
-//! pixels apart, not freely: a graph draws at one scale until another is
-//! built and swapped in, and a history at the internal resolution starts
-//! again there, so a step has to be worth taking. It goes down as soon as a
+//! pixels apart, not freely: the graph resizes in place and keeps drawing,
+//! but its histories at the internal resolution start again there, so a step
+//! has to be worth taking. It goes down as soon as a
 //! quarter of the recent frames miss the budget, straight to the step where
 //! they should fit, and up one step at a time, after a longer look, when the
 //! next one's pixels fit as well. Both predict with all of the time taken to
@@ -25,7 +25,8 @@ const FILL: f32 = 0.9;
 /// second and one and a half at 165 frames a second.
 const DOWN_FRAMES: usize = 32;
 const UP_FRAMES: usize = 256;
-/// A new graph's first frames, which rebuild histories and tables.
+/// The first frames at a step: they rebuild histories, and the times of the
+/// ones before it still arrive.
 const SETTLE_FRAMES: usize = 8;
 
 /// The controller of one renderer.
@@ -132,16 +133,13 @@ mod tests {
     const BUDGET: f32 = 1000.0 / 165.0;
 
     /// Runs `frames` frames of a scene that costs `fixed` ms and `full` ms
-    /// more at scale 1; the steps it took. A step swaps the graph.
+    /// more at scale 1; the steps it took.
     fn run(d: &mut DynamicResolution, frames: usize, cost: impl Fn(usize, f32) -> f32) -> Vec<f32> {
-        let mut graph = d.seen.map_or(0, |(graph, _)| graph + 1);
+        let start = d.seen.map_or(0, |(_, frame)| frame + 1);
         let mut steps = Vec::new();
         for frame in 0..frames {
             let ms = cost(frame, d.scale());
-            if let Some(scale) = d.observe((graph, frame as u64), ms, BUDGET) {
-                steps.push(scale);
-                graph += 1;
-            }
+            steps.extend(d.observe((0, start + frame as u64), ms, BUDGET));
         }
         steps
     }

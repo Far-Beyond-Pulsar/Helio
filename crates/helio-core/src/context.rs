@@ -232,6 +232,11 @@ pub struct PassContext<'a> {
     /// Render target height in pixels.
     pub height: u32,
 
+    /// The size the frame is shown at. [`Self::width`] and [`Self::height`]
+    /// are a share of it ([`Self::render_scale`]) that may change from one
+    /// frame to the next.
+    pub display: [u32; 2],
+
     /// Device reference for creating bind groups in execute() if needed (rare).
     pub device: &'a wgpu::Device,
 
@@ -278,6 +283,12 @@ pub struct PassContext<'a> {
 }
 
 impl<'a> PassContext<'a> {
+    /// The share of the display's resolution this frame renders at: what a
+    /// size on screen is converted with ([`crate::DisplayPixels::at`]).
+    pub fn render_scale(&self) -> f32 {
+        crate::RenderSize::new([self.width, self.height], self.display).scale()
+    }
+
     /// A transient buffer for the column the pass publishes on `port`, held
     /// until its last reader has recorded.
     pub fn lease_buffer(&self, port: Port<Buffer>, label: &'static str, size: u64) -> wgpu::Buffer {
@@ -666,6 +677,11 @@ pub struct PrepareContext<'a> {
     /// Render target height.
     pub height: u32,
 
+    /// The size the frame is shown at. [`Self::width`] and [`Self::height`]
+    /// are a share of it ([`Self::render_scale`]) that may change from one
+    /// frame to the next.
+    pub display: [u32; 2],
+
     /// Elapsed time since the previous frame, in seconds.
     ///
     /// Set by `RenderGraph::set_delta_time()` before each `execute()` call.
@@ -712,6 +728,12 @@ pub struct PrepareContext<'a> {
 }
 
 impl<'a> PrepareContext<'a> {
+    /// The share of the display's resolution this frame renders at: what a
+    /// size on screen is converted with ([`crate::DisplayPixels::at`]).
+    pub fn render_scale(&self) -> f32 {
+        crate::RenderSize::new([self.width, self.height], self.display).scale()
+    }
+
     /// Upload bytes into a GPU buffer, as `Queue::write_buffer` (before the
     /// frame's work): with the frame's other writes, in one upload
     /// (`FrameUploads::defer`).

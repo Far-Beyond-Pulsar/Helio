@@ -96,6 +96,7 @@ fn prepare_uploads_the_actual_camera_sample() {
             ports: helio_core::StandalonePorts::new(pass.ports()).read(),
             width: size[0],
             height: size[1],
+            display: size,
             frame_num: frame,
             resize: false,
             delta_time: time,

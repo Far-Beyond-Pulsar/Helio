@@ -12445,27 +12445,31 @@ render pixels are read by their old size.
   `renderer/dynamic_resolution.rs`, which goes by the GPU time of the frames
   drawn against the host's `set_frame_budget` (the engine gives its output's
   frame interval). Without a budget it stays at 67 %, what "Automatic" draws.
-- **A ladder, not a slider.** Sizes a setting gives in display pixels are
-  converted when a graph is built (`FeatureSettings::insert_scaled`), so a
-  scale is a graph. Eight scales from 50 to 100 %, 19 to 25 % of the pixels
-  apart. Down after 32 frames of which a quarter miss the budget, straight to
+- **A ladder, not a slider.** Histories in render pixels start again at a new
+  scale, so a step has to be worth it. Eight scales from 50 to 100 %, 19 to
+  25 % of the pixels apart. Down after 32 frames of which a quarter miss the budget, straight to
   the scale predicted to fit; up one step after 256 frames, when the next
   step is predicted to fit in 90 % of the budget. The prediction takes all
   time to be per pixel, which errs toward staying.
-- **No frame mixes two scales.** The graph that draws keeps its scale while
-  the next is built off the frame thread; targets, graph and camera change
-  together (`take_render_scale`).
-- **The picture stays.** TSR's histories are in output pixels and go to the new
-  graph (`TsrPass::inherit_persistent_state`), and so do the views history is
-  reprojected with. Histories in render pixels (the direct light's and the
+- **A step is the next frame's.** The graph resizes in place, as when a window
+  does (`settle_render_scale`), and keeps its passes and pipelines. Targets,
+  graph and camera change together, before the frame starts. Only turning the
+  upscaler on or off builds another graph.
+- **Sizes on screen are the display's.** A setting's size is a
+  `helio_core::DisplayPixels`, held as such by every pass, which converts it
+  with the frame's `render_scale()` where it uses it. In a shader that is a
+  constant in display pixels times a uniform, so one that is 0 still compiles
+  away. What a shadow map holds does not depend on the scale: its drawer
+  compares in display pixels, and a step redraws no cached face.
+- **The picture stays.** TSR's histories are in output pixels and stay, and so
+  do the views history is reprojected with. Histories in render pixels (the direct light's and the
   gather's reservoirs, the denoiser's) start again: the first frames after a
   step are noisier, under TSR's history.
 
 ### What is open
 
 - Carrying the reservoirs and the denoiser's histories to another size.
-- Drawing into a part of larger targets, which makes a step free: it needs the
-  sizes given in display pixels to be read at draw time.
+- Drawing into a part of larger targets, so a step also makes no textures.
 
 ## 12. r9: one contract for upscalers
 
@@ -12539,19 +12543,36 @@ that were not chosen cost nothing: they add no pass and no texture.
 
 ### Changing the scale
 
-Section 11's dynamic resolution builds a graph a step. Before anything is
-drawn into a part of larger textures (207 uses of `textureDimensions` in 79
-shaders, and 62 shaders that sample by UV), a step is measured: the CPU time
-of the build, the frame it is installed in, and what the histories that start
-again cost the picture. Three ways are open, from the smallest change:
+A new scale is the next frame's, in the graph that already draws. The sizes
+come from the graph's descriptor, so `RenderGraph::resize` makes the
+transient textures and the histories at the new size and no pass, shader or
+pipeline is built. The histories start over, as after a resize of the window.
+A frame waits only when a graph is being built at that moment: the scale is
+then applied when that graph is in.
 
-1. Steps stay graph builds, and the histories in render pixels are carried
-   over by resampling.
-2. Textures of each step placed on the same memory: every shader still sees a
-   texture of its own size, and a step makes no memory. wgpu does not expose
-   placed resources, so it is a patch to our fork.
-3. One set of textures at the largest scale and the live size in the view's
-   uniforms, which every screen-space shader then reads.
+That holds because no pass keeps a size in internal pixels. What a user sets,
+or what decides a hand-over, is in **display pixels** (`DisplayPixels`), and a
+pass multiplies it by the frame's `render_scale()` where it uses it. So a mesh
+gives way to its impostor at the same place on the display at every scale,
+and a step invalidates no cached shadow face.
+
+Only turning the upscaler on or off builds a graph: it adds or removes passes.
+
+Measured with the maps tier at 480x270 on a software Vulkan driver (debug
+build), for steps among the presets:
+
+| A step of the scale | A new graph | In place |
+|---|---|---|
+| Until it is drawn | 42 to 134 s, 77 frames | the same frame |
+| Its first frame | 1.6 to 1.9 s | 171 to 192 ms (123 to 189 at rest) |
+| Memory at the peak, from 548 MB | 1006 MB | 572 MB |
+| Mean error of the first frame, of 255 | 60.8 (no geometry) | 0.3 to 0.6 |
+| Mean error after 8 frames | 27 (no shadow maps) | under 0.6 |
+
+The times are a processor's, not a graphics card's; that no frame waits and
+that no pipeline is built does not depend on the device. The measurement is
+`what_a_step_of_the_render_scale_costs` in Pulsar-Native's
+`ray_tier_acceptance`.
 
 ### Steps
 
@@ -12559,6 +12580,6 @@ again cost the picture. Three ways are open, from the smallest change:
    stand-in upscaler takes TSR's place in the deferred preset by registering
    and being chosen (`graph_parity`), the camera takes its jitter
    (`render_scale`), and every preset builds the passes it built before.
-2. A step of the scale, measured, and the way above it calls for.
+2. A step of the scale, measured, and made in place. **Built**.
 3. Raw commands and device extensions, then DLSS on Vulkan.
 4. FSR.
