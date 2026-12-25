@@ -3759,7 +3759,8 @@ one copy for the probes', the cache's and the pixels' rays.
    8), over the material occlusion where that is the surface's own (the
    lighting multiplies it in itself). No floor, no division of the signal.
    *Rays* (a traced texel): the traced pixel is the denoiser's
-   (`denoise_traced_pixel`, the graph's frame number), its ray
+   (`denoise_traced_pixel`, the graph's frame number), its ray drawn by the
+   guide ("As built: Rays go where the light comes from", below) or
    cosine-distributed about the G-buffer normal by Roberts' R2 over frames
    shifted by a hash of the texel (32-bit fixed point: exact at any frame
    number), from `gi_ray_offset` off the surface, as wide as the block's
@@ -12273,3 +12274,47 @@ Aerial perspective begins at 100 m now (`AERIAL_START_KM`, the component's
 `aerial_near_fade` measures a near point's share from there: before it, a start
 of any distance still left a share of the first slice's haze on the nearest
 wall.
+
+## As built: Rays go where the light comes from
+
+After "No sample passes between pixels" Bistro's bar still had soft discs of
+light on its walls and ceiling, some while the camera stood. Renders with the
+sources coloured apart named them: spots the *sun* leaves indoors, a hand wide
+and thousands of times brighter than the room. A cosine ray finds one in
+thousands, each hit is as many times too bright, and the denoiser spreads it
+into a disc.
+
+**The guide** (`gi_guide.wgsl`, GI's README, "The guide"). All the rays that
+leave one part of a room see much the same places. A hash of 2048 world cells
+(half a radian wide from the eye, one of six sides) keeps up to 8 places each,
+learned from the cell's own rays; a ray goes to one of them or by the cosine,
+and counts by the density of the mixture. So the mean is the integral's
+whatever the cells hold. Cells share what they find through a coarser one.
+What a ray brings over 8 times its cell's mean before its place is known, the
+lamps' rays' too, is spread over the cell's rays: no light lost, none a dot.
+
+**Rays into their own surface.** The hemisphere about a normal map's normal
+dips below the drawn face. Such a ray met the floor from inside and brought
+its light back, bright lines along the cathedral floor's joints; it is a
+sample of no light now, as in the reference.
+
+| | before | now | |
+|---|---:|---:|---|
+| the sun through a 10 cm hole: a sample's spread | 75 | 2.4 | of the mean, after 90 frames of 4096 rays |
+| the same: the floor's light | | 1.02 | of the integral |
+| Bistro's bar, camera moving: spread between frames | 0.45 | 0.35 | view 23, 480x270, frames 36 to 52 |
+
+(lavapipe; not timed on a GPU yet.)
+
+Compared: Unreal's Lumen sends its screen probes' rays by last frame's
+radiance (Wright et al., SIGGRAPH 2022's Advances course); real-time path
+guiding learns lobes in a hash of world cells ("Real-Time Markov Chain Path
+Guiding for Global Illumination and Single Scattering", KIT). This is the
+second, with a place kept as a point and a width and not as a direction, so
+all the surfaces of a wide cell aim at the same spot.
+
+**The reference's indirect diffuse holds no direct light.** View 63 (the path
+tracer's bounced light) counted a glowing mesh its first bounce met, which the
+direct pass samples and view 23 leaves out: a room lit by glowing meshes read
+as if GI lost most of its light. It is left out of the diffuse image where the
+direct light holds it.
