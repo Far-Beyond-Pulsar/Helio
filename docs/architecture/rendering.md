@@ -1731,8 +1731,12 @@ tracer over the streams and light batches, knowing no kind:
   (`light_samples::sample`) under one gate, open while debug view 62
   (`REFERENCE_VIEW`, the image) or 63 (`REFERENCE_DIFFUSE_VIEW`, the light
   that reached the camera's hit by a first bounce off a diffuse lobe) is
-  shown; its buffers are freed when it leaves. The light grid, shared by
-  every batch, is a member while any of its batches can be. indoor_cathedral_gi
+  shown; its buffers are freed when it leaves. What a graph holds once for
+  whoever asks (the light grid, the sampling masks, the history, the air's
+  light, the sun's transmittance maps) is a member while any asker can be
+  (`SharedGate`, `NodeBuild::for_askers`): under the gate of the first to
+  ask, the masks left with the sun and took the clouds' march with them.
+  indoor_cathedral_gi
   with the reference off: 35 passes scheduled and 55 dormant, against 80
   scheduled in the first version; the 45 that left are the reference's own
   39 (each idle at the timer's 0.003 ms floor before) and its batches' 6

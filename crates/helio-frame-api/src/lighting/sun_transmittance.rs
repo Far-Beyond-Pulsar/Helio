@@ -180,12 +180,14 @@ impl Maps {
 
 struct Shared {
     maps: Option<Maps>,
+    askers: helio_core::SharedGate,
     casters: Vec<&'static str>,
 }
 
 fn shared<'e>(env: &'e mut BuildEnv<'_>) -> &'e mut Shared {
     env.shared(|| Shared {
         maps: None,
+        askers: Default::default(),
         casters: Vec::new(),
     })
 }
@@ -215,6 +217,8 @@ pub fn has_casters(env: &mut BuildEnv<'_>) -> bool {
 /// ahead of its own passes.
 pub fn request(build: &mut NodeBuild<'_, '_>) -> Maps {
     let state = shared(build.env);
+    let askers = state.askers.clone();
+    askers.ask(build.graph);
     if let Some(maps) = &state.maps {
         return maps.clone();
     }
@@ -223,7 +227,9 @@ pub fn request(build: &mut NodeBuild<'_, '_>) -> Maps {
     shared(build.env).maps = Some(maps.clone());
     let publisher = maps.clone();
     build.hidden(|build| {
-        build.graph.add_pass(Box::new(MapsPass::new(publisher)));
+        build.for_askers(&askers, |build| {
+            build.graph.add_pass(Box::new(MapsPass::new(publisher)));
+        });
     });
     maps
 }

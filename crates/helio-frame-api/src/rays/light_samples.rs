@@ -1718,7 +1718,7 @@ struct Samplers(Vec<LightSampler>);
 struct Tree {
     tree: Option<LightTree>,
     added: bool,
-    users: Arc<Mutex<Vec<Option<helio_core::MemberGate>>>>,
+    users: helio_core::SharedGate,
 }
 
 /// What a feature registers its kind's light sampler through.
@@ -1881,38 +1881,23 @@ fn add_tree(build: &mut NodeBuild<'_, '_>) -> Result<bool, String> {
     if samplers.is_empty() {
         return Ok(false);
     }
-    let gate = build.graph.member_gate();
     let state = build.env.shared(Tree::default);
     let Some(tree) = state.tree.clone() else {
         return Err("the frame has no light tree".to_string());
     };
-    state.users.lock().unwrap().push(gate);
+    let users = state.users.clone();
+    users.ask(build.graph);
     if !std::mem::replace(&mut state.added, true) {
-        let users = state.users.clone();
-        let any: helio_core::MemberGate = Arc::new(move || {
-            users
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|gate| gate.as_ref().is_none_or(|open| open()))
-        });
-        let outer = build.graph.set_member_gate(Some(any));
-        let mut published = Vec::with_capacity(samplers.len());
-        let mut built = Ok(());
-        for (id, sampler) in &samplers {
-            let records = LightRecords::of(*id);
-            built = (sampler.records)(build, &records, *id)
-                .map_err(|error| format!("{}'s light records: {error}", sampler.name));
-            if built.is_err() {
-                break;
+        build.for_askers(&users, |build| {
+            let mut published = Vec::with_capacity(samplers.len());
+            for (id, sampler) in &samplers {
+                let records = LightRecords::of(*id);
+                (sampler.records)(build, &records, *id)
+                    .map_err(|error| format!("{}'s light records: {error}", sampler.name))?;
+                published.push((*id, records));
             }
-            published.push((*id, records));
-        }
-        if built.is_ok() {
-            built = (tree.build)(build, &published).map_err(|e| format!("the light tree: {e}"));
-        }
-        build.graph.set_member_gate(outer);
-        built?;
+            (tree.build)(build, &published).map_err(|e| format!("the light tree: {e}"))
+        })?;
     }
     Ok(true)
 }
