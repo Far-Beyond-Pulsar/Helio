@@ -11582,8 +11582,14 @@ wgpu fork    create_blas_with_opacity
   for block compression; every other part stays unknown and the shader tests
   it as before. A wide ray's test reads a coarser mip and lets it through at
   random by the average alpha there (`ray_cut_out.wgsl`); a decided part answers
-  with the leaf itself, which is what that average stands for, so far leaves
-  keep their mean coverage and lose some grain.
+  with the leaf itself, whatever the ray's width.
+- **Far trees cast a little more shadow with them, and that is the right
+  amount.** A coarse mip averages a leaf with the hole around it, and a card cut
+  close to its leaf has no triangle where the rest of that average fell, so the
+  average is thinner than the leaf. Of what a camera sees among 4,096 trees the
+  sun reaches 47.5% by the averages, 41.7% when every ray reads the finest mip,
+  and 41.9% with micromaps (island_tree_02; tree_small_02: 55.3, 47.0 and
+  47.2%).
 - **One owner of the test.** `helio_mats::CutOutTest` is the CPU form of
   `vg_alpha.wgsl`'s: the same row, coordinates and cutoff.
 - **Nothing waits.** The mesh is traced without micromaps until they are made
@@ -11597,8 +11603,19 @@ wgpu fork    create_blas_with_opacity
 
 A micromap covers a triangle with at most 4^level parts. How fine to go is the
 trade: more parts decide more of a leaf, and cost memory and build time once a
-mesh. In the engine's own trees 76 to 88% of the leaf area is decided at level
-4, for 0.6 to 7.4 MB a tree.
+mesh. The meshes use parts of one texel and at most six levels. GPU time of
+4,096 plants on a laptop RTX GPU (Vulkan), against the shader alone, for rays
+from the camera, to the sun and of a diffuse bounce:
+
+| Plant | Decided | Camera | Sun | Bounce | Memory | Made in |
+|---|---|---|---|---|---|---|
+| island_tree_02 | 92% | -21% | -37% | -42% | 2.8 MB | 33 ms |
+| tree_small_02 | 87% | -27% | -43% | -28% | 7.4 MB | 65 ms |
+| shrub_01 | 81% | -16% | -12% | -24% | 0.6 MB | 17 ms |
+| large twig cards | 83% | -43% | -54% | -49% | under 0.1 MB | 3 ms |
+
+Cards taken as solid, the most that could be saved, give -28, -46 and -49% on
+island_tree_02. `cut_out_cost.rs` in Plugin_Meshes' feature/rays measures it.
 
 ## As built: What the review of r1 to r6 found, first part
 
