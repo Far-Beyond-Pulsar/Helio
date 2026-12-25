@@ -393,14 +393,17 @@ impl GpuProfiler {
     /// Read back GPU timestamps without touching device.poll().
     ///
     /// Queues `map_async` and immediately checks with `try_recv` — no poll
-    /// is issued. The callback fires when the **external device owner**
-    /// (e.g., GPUI) polls the device on its own cadence. If the data isn't
+    /// is issued. The callback fires when the host, a submit or a finish
+    /// thread next polls the device. If the data isn't
     /// ready this frame, the previous frame's timings are returned unchanged
     /// (GPU timestamps lag 1-2 frames in practice anyway).
     ///
-    /// **Do not call `device.poll()` from Helio when using an external device.**
-    /// Even a single `PollType::Poll` call from a non-owning thread causes
-    /// "Parent device is lost" panics on DX12/Vulkan.
+    /// The render thread does not poll a device it shares: that waits behind
+    /// the host's submits and presents. The graph's finish threads do, once a
+    /// frame (`EncoderFinishPool::retire`).
+    /// (In April 2026, on an older wgpu, a `PollType::Poll` from a thread that
+    /// did not own the device was seen to end in "Parent device is lost" on
+    /// DX12 and Vulkan. If that returns, `retire` is the first suspect.)
     pub fn read_timestamps_deferred(&mut self) -> &[GpuTimestamp] {
         self.consume_completed_mappings();
         self.start_submitted_mappings();

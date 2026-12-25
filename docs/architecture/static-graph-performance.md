@@ -374,7 +374,9 @@ every row: 4090 and 3060 are desktop, Quest is a tile-based headset GPU. Listed 
 ### G6. Recording commands on several threads
 
 - **Today:** passes are recorded in order on the render thread; `CommandEncoder::finish` of the segments already
-  runs on worker threads. `compute_parallel_layers` only feeds debug data.
+  runs on worker threads, and one of them frees what the GPU is done with while the next frame records
+  (`EncoderFinishPool::retire`; it was 23% of the render thread on a voxel view, most of it resetting command pools).
+  `compute_parallel_layers` only feeds debug data.
 - **Takes:** one encoder per segment recorded as a job, submitted in graph order. Values published during `execute`
   and shared pass context need an ordering rule, which the port declarations give. No fork.
 - **Value:** matters only when the render thread's recording is the limit: Quest and 3060 machines medium, 4090

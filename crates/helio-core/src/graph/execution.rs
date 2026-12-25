@@ -76,6 +76,15 @@ struct FinishJob {
     reply: mpsc::Sender<FinishReply>,
 }
 
+/// What a thread of the [`EncoderFinishPool`] is asked for.
+#[cfg(not(target_arch = "wasm32"))]
+enum EncoderJob {
+    Finish(FinishJob),
+    /// Free what the GPU is done with on the device
+    /// ([`EncoderFinishPool::retire`]).
+    Retire(Arc<wgpu::Device>),
+}
+
 /// Resident threads that finish command-encoder segments while the render
 /// thread keeps recording.
 ///
@@ -87,9 +96,11 @@ struct FinishJob {
 /// later passes, and the render thread only finishes the last one. Persistent
 /// threads rather than per-frame spawns, so a flamegraph shows a fixed set
 /// of thread ids.
+///
+/// The other end of a command buffer's life runs here too ([`Self::retire`]).
 #[cfg(not(target_arch = "wasm32"))]
 struct EncoderFinishPool {
-    jobs: Option<mpsc::Sender<FinishJob>>,
+    jobs: Option<mpsc::Sender<EncoderJob>>,
     workers: Vec<helio_tasks::Service>,
 }
 
@@ -101,7 +112,7 @@ impl EncoderFinishPool {
             .map(|n| n.get().saturating_sub(1))
             .unwrap_or(2)
             .clamp(1, workers.max(1));
-        let (jobs_tx, jobs_rx) = mpsc::channel::<FinishJob>();
+        let (jobs_tx, jobs_rx) = mpsc::channel::<EncoderJob>();
         let jobs_rx = Arc::new(Mutex::new(jobs_rx));
         let workers = (0..count)
             .map(|i| {
@@ -118,7 +129,15 @@ impl EncoderFinishPool {
                         // One worker waits on the queue and the others on its
                         // lock: both are waiting for work, so both are idle.
                         let job = ctx.wait(|| jobs_rx.lock().ok()?.recv().ok());
-                        let Some(job) = job else { break };
+                        let job = match job {
+                            None => break,
+                            Some(EncoderJob::Finish(job)) => job,
+                            Some(EncoderJob::Retire(device)) => {
+                                profiling::profile_scope!("RenderGraph: retire finished frames");
+                                let _ = device.poll(wgpu::PollType::Poll);
+                                continue;
+                            }
+                        };
                         // A validation error panics through wgpu's default
                         // error handler; carry it back so it surfaces on the
                         // render thread as it did when finish ran there.
@@ -151,9 +170,24 @@ impl EncoderFinishPool {
             encoder,
             reply: reply.clone(),
         };
-        match self.jobs.as_ref() {
-            Some(jobs) => jobs.send(job).map_err(|e| e.0.encoder),
-            None => Err(job.encoder),
+        let Some(jobs) = self.jobs.as_ref() else {
+            return Err(job.encoder);
+        };
+        jobs.send(EncoderJob::Finish(job)).map_err(|e| match e.0 {
+            EncoderJob::Finish(job) => job.encoder,
+            EncoderJob::Retire(_) => unreachable!("the job sent was a finish"),
+        })
+    }
+
+    /// Free what the GPU is done with, while the frame records: the command
+    /// buffers of the frames it finished are reset and let go of all they
+    /// used, and the callbacks waiting on them run. wgpu does that for
+    /// whoever calls it next, so without this the render thread does, inside
+    /// its `Queue::submit`; it was a quarter of its time. Asked at the start
+    /// of a frame, it is over by that frame's submit.
+    fn retire(&self, device: Arc<wgpu::Device>) {
+        if let Some(jobs) = self.jobs.as_ref() {
+            let _ = jobs.send(EncoderJob::Retire(device));
         }
     }
 }
@@ -1753,6 +1787,12 @@ impl RenderGraph {
                     .get_or_init(|| Arc::new(EncoderFinishPool::new(self.finish_workers))),
             )
         });
+        // A device the graph owns is polled on this thread instead, so its
+        // readbacks arrive in the frame that polls for them.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = finish_pool.as_ref().filter(|_| !self.owns_device) {
+            pool.retire(Arc::clone(&self.device));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let (finish_reply_tx, finish_reply_rx) = mpsc::channel::<FinishReply>();
         #[cfg(not(target_arch = "wasm32"))]
