@@ -12216,14 +12216,20 @@ the camera moved. Three things made them, and none was the denoiser.
 distance d by 1/d^2. The hand's breadth of vault over a chandelier's candle
 holds much of what a nave gets back from it, and a texel's ray finds it once
 in hundreds of frames, bringing hundreds of times its mean: a dot each. A few
-rays a frame now leave the lamps themselves (128, a lamp drawn by its power
-from the frame's light tree), and each texel weighs four of their hits as
+rays a frame now leave the lamps themselves (128, a lamp drawn from
+the frame's light tree by its power as it falls off toward the camera), and each texel weighs four of their hits as
 samples of its own light beside its ray's, by the balance heuristic over the
 two densities (`gather_lamps`, `lamps_weighed` in `gi_gather.wgsl`; Veach's
 bidirectional estimator cut at one vertex, as an instant radiosity's lights
 are, with the near singularity weighted away instead of clamped). The mean
 stays the integral's. In `pixel_gather`'s lamp 10 cm under a white ceiling a
 texel's estimate spreads by 0.52 of its mean, from 12.5 times.
+A bulb that is a glowing mesh (all of Bistro's) sends its rays from the ball
+round it and is sampled at what they meet, with a shadow ray. There a texel's
+own hit asks whether the lamp's rays reach it, one more ray, and only where a
+patch that near the lamp would be found by one ray of the texel's in 32: the
+rows stay few and the two ways to a point still add up to one. The test's
+bulb, a cube 2 cm wide: 0.988 of the integral.
 
 **Reuse.** The gather resampled each texel's samples over time and between
 neighbours (ReSTIR GI). At a ray a 4x4 block under a denoiser of 32 frames it
@@ -12261,7 +12267,7 @@ times what bounces there, that the path tracer lacks. It was the sky's aerial
 perspective: its volume is sunlit air and knows no roof, and a sun of 40 over a
 bar lit at some thousandths makes five metres of clear air outshine its walls.
 Aerial perspective begins at 100 m now (`AERIAL_START_KM`, the component's
-`aerial_perspective_start_m`, as Unreal's Sky Atmosphere), and
+`aerial_haze_start_m`, as Unreal's Sky Atmosphere), and
 `aerial_near_fade` measures a near point's share from there: before it, a start
 of any distance still left a share of the first slice's haze on the nearest
 wall.
