@@ -122,7 +122,8 @@ pub struct Renderer {
     pub(crate) world_origin: glam::DVec3,
     pub(crate) depth_texture: wgpu::Texture,
     /// The ray columns the last frame's ray scene filled.
-    pub(crate) ray_columns: Vec<helio_core::graph::ports::Contract<helio_core::graph::ports::Buffer>>,
+    pub(crate) ray_columns:
+        Vec<helio_core::graph::ports::Contract<helio_core::graph::ports::Buffer>>,
     pub(crate) depth_view: wgpu::TextureView,
     pub(crate) output_width: u32,
     pub(crate) output_height: u32,
@@ -755,8 +756,11 @@ impl Renderer {
     /// Submit what [`Self::submit_with_frame`] queued and no frame took.
     pub fn flush_host_work(&mut self) {
         if !self.host_work.is_empty() {
-            self.queue
-                .submit(self.host_work.drain(..).map(helio_core::FinishedCommands::wait));
+            self.queue.submit(
+                self.host_work
+                    .drain(..)
+                    .map(helio_core::FinishedCommands::wait),
+            );
         }
     }
 

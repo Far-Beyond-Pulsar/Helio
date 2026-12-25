@@ -135,11 +135,10 @@ pub use frame_input_publisher::{FrameInputContext, FrameInputPublisher};
 pub use frame_inputs::{CoordinateSpaceAllocator, RenderFrameInputs};
 pub use frame_storage::RenderFrameStorage;
 pub use graph::{
-    host, DebugPassInfo, DebugResourceInfo, Demands, EncoderFinisher, FinishSegment, FinishedCommands,
-    FrameDebugData,
-    GraphTimelineData, GraphTimelinePass, HostColumn, MemberGate, PassIdentity, PassIo, PassRead,
-    PassState, PipelineFormatCache, PipelineFormatKey, PortReads, RenderGraph, RenderSize,
-    RunState, SceneContent, StandalonePorts, SwapPlan, SwapPolicy,
+    host, DebugPassInfo, DebugResourceInfo, Demands, EncoderFinisher, FinishSegment,
+    FinishedCommands, FrameDebugData, GraphTimelineData, GraphTimelinePass, HostColumn, MemberGate,
+    PassIdentity, PassIo, PassRead, PassState, PipelineFormatCache, PipelineFormatKey, PortReads,
+    RenderGraph, RenderSize, RunState, SceneContent, StandalonePorts, SwapPlan, SwapPolicy,
 };
 pub use instance::wgpu_instance_descriptor;
 

@@ -2896,8 +2896,11 @@ impl RecordedStreams<'_> {
         };
         let done_compute = std::mem::replace(self.compute_encoder, new_encoder("Compute Graph"));
         let done_graphics = std::mem::replace(self.encoder, new_encoder("Render Graph"));
-        let mut recorded: Vec<wgpu::CommandBuffer> =
-            self.host_work.drain(..).map(FinishedCommands::wait).collect();
+        let mut recorded: Vec<wgpu::CommandBuffer> = self
+            .host_work
+            .drain(..)
+            .map(FinishedCommands::wait)
+            .collect();
         let host_buffers = recorded.len();
         recorded.extend(self.uploads.record_deferred(device));
         let uploads_recorded = recorded.len() != host_buffers;
