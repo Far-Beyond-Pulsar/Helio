@@ -1767,7 +1767,9 @@ tracer over the streams and light batches, knowing no kind:
   (`stream::trace`) and its batches' sampler passes
   (`light_samples::sample`) under one gate, open while debug view 62
   (`REFERENCE_VIEW`, the image) or 63 (`REFERENCE_DIFFUSE_VIEW`, the light
-  that reached the camera's hit by a first bounce off a diffuse lobe) is
+  that reached the camera's hit by a first bounce off a diffuse lobe, less
+  what that bounce met of a sampler's lights: direct light, the BSDF's share
+  of it) is
   shown; its buffers are freed when it leaves. What a graph holds once for
   whoever asks (the light grid, the sampling masks, the history, the air's
   light, the sun's transmittance maps) is a member while any asker can be
@@ -11626,7 +11628,7 @@ the eye itself, so every surface within the first slice took half of that slice'
 blue, albedo-independent haze (0.29, 0.58, 1.37)e-3 on everything, shade included (it showed as the "direct" view's
 whole value in shade). In-scatter grows with distance and slices are quadratic in distance, so the share is the
 squared index distance to the eye (`aerial_near_fade` in `frame_sky.wgsl`, used by the composite and the cloud
-trace). No pass, no cost (Atmosphere 0.25 ms before and after).
+trace; "Clear air indoors" measures it from where the haze begins). No pass, no cost (Atmosphere 0.25 ms before and after).
 
 Result (nave/colonnade/atrium, 4090): darkest-quarter cells' ratio to Cycles 5.2 / 2.5 / 2.1 -> 2.5 / 1.2 / 1.1;
 display-space range of cell luminance (p90/p10, EV +4) 6.5 / 5.3 -> 7.7 / 6.4 stops (Cycles 10.4 / 8.0).
@@ -12534,6 +12536,24 @@ render pixels are read by their old size.
 
 - Carrying the reservoirs and the denoiser's histories to another size.
 - Drawing into a part of larger targets, so a step also makes no textures.
+
+## As built: Clear air indoors
+
+**The haze in a room.** Over all of Bistro's bar lay an even blue light, three
+times what bounces there, that the path tracer lacks. It was the sky's aerial
+perspective: its volume is sunlit air and knows no roof, and a sun of 40 over a
+bar lit at some thousandths makes five metres of clear air outshine its walls.
+Aerial perspective begins at 100 m now (`AERIAL_START_KM`, the component's
+`aerial_haze_start_m`, as Unreal's Sky Atmosphere), and
+`aerial_near_fade` measures a near point's share from there: before it, a start
+of any distance still left a share of the first slice's haze on the nearest
+wall.
+
+**The reference's indirect diffuse holds no direct light.** View 63 (the path
+tracer's bounced light) counted a glowing mesh its first bounce met, which the
+direct pass samples and view 23 leaves out: a room lit by glowing meshes read
+as if GI lost most of its light. It is left out of the diffuse image where the
+direct light holds it.
 
 ## 12. r9: one contract for upscalers
 
