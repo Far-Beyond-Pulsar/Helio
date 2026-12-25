@@ -49,20 +49,18 @@ pub mod context;
 pub mod depth;
 pub mod entity;
 pub mod error;
-pub mod frame_demands;
 pub mod frame_input_publisher;
 mod frame_inputs;
 pub mod frame_storage;
+pub mod frame_values;
 pub mod gpu_cache;
 pub mod graph;
 pub mod instance;
 pub mod movability;
 pub mod profiling;
 pub mod radix_sort;
-pub mod registry;
-pub mod runtime;
 pub mod render_environment;
-pub mod resource_keys;
+pub mod runtime;
 pub mod scene_derivation;
 pub mod scene_input;
 pub mod scene_liveness;
@@ -109,15 +107,13 @@ macro_rules! cpu_scope {
     };
 }
 
-// Generic types owned directly by helio-core: graph scheduling, the open
-// resource registry, and render primitives (camera, mobility) that name no
+// Generic types owned directly by helio-core: graph scheduling, typed columns, and render primitives (camera, mobility) that name no
 // specific pass or scene-object type. Pass-specific GPU shapes (lights,
 // materials, geometry instances, ...) live in their owning `helio-pass-*`
 // crate, never here.
 pub use camera::GpuCameraUniforms;
 pub use cmd::{CommandRecorder, ComputeCmds, RenderCmds};
 pub use movability::Movability;
-pub use registry::{ResourceKey, ResourceRegistry, Tracked, ViewGroup};
 pub use render_environment::RenderEnvironment;
 pub use stats::{FrameStats, StatSlot, StatsSnapshot};
 pub use view::{
@@ -125,26 +121,24 @@ pub use view::{
 };
 
 // Re-export managers
-pub use crate::acceleration::{BlasSource, LayeredBlas, SHARED_BLAS_ID};
 pub use crate::acceleration::{
-    AccelerationError, BlasCounters, BlasGeometry, BlasManager, BlasMemory, BlasPolicy,
-    BlasSegment, BlasWork, StaticBuild, TlasCounters, TlasInstanceInput, TlasManager, TlasPolicy,
-    default_static_build, set_default_static_build,
+    default_static_build, set_default_static_build, AccelerationError, BlasCounters, BlasGeometry,
+    BlasManager, BlasMemory, BlasPolicy, BlasSegment, BlasWork, StaticBuild, TlasCounters,
+    TlasInstanceInput, TlasManager, TlasPolicy,
 };
+pub use crate::acceleration::{BlasSource, LayeredBlas, SHARED_BLAS_ID};
 // Re-export core types
-pub use context::{PassContext, PrepareContext};
+pub use context::{DescriptorContext, PassContext, PrepareContext};
 pub use entity::Entity;
 pub use error::{Error, Result};
-pub use frame_demands::{is_demanded, FrameDemands, FRAME_DEMANDS};
 pub use frame_input_publisher::{FrameInputContext, FrameInputPublisher};
-pub use frame_inputs::{CoordinateSpaceAllocator, CoordinateSpacesFrameData, RenderFrameInputs};
+pub use frame_inputs::{CoordinateSpaceAllocator, RenderFrameInputs};
 pub use frame_storage::RenderFrameStorage;
 pub use graph::{
-    check_routing, BindingOverrideBuilder, DebugPassInfo, DebugResourceInfo, DeclaredKind,
-    DeclaredResource, FinishSegment, FrameDebugData, GraphTimelineData, GraphTimelinePass,
-    MemberGate, PassDeclaration, PassIdentity, PipelineFormatCache, PipelineFormatKey, RenderGraph,
-    RenderSize, RoutingIssue, RoutingKind, RoutingRead, RoutingSeverity, RoutingUnit, SceneContent,
-    SwapPlan, SwapPolicy,
+    host, DebugPassInfo, DebugResourceInfo, Demands, FinishSegment, FrameDebugData,
+    GraphTimelineData, GraphTimelinePass, HostColumn, MemberGate, PassIdentity, PassIo, PassRead,
+    PassState, PipelineFormatCache, PipelineFormatKey, PortReads, RenderGraph, RenderSize,
+    RunState, SceneContent, StandalonePorts, SwapPlan, SwapPolicy,
 };
 pub use instance::wgpu_instance_descriptor;
 
@@ -273,19 +267,20 @@ pub fn texture_table_capacity(features: wgpu::Features, limits: &wgpu::Limits) -
     capacity
 }
 pub use profiling::{
-    CompletedGpuFrame, GpuSpanTicks, GpuTimingAvailability, Profiler, RenderPassTiming, RenderTimingSnapshot,
+    CompletedGpuFrame, GpuSpanTicks, GpuTimingAvailability, Profiler, RenderPassTiming,
+    RenderTimingSnapshot,
 };
 pub use scene_derivation::{
     run_scene_derivations, SceneDerivation, SceneDerivationContext, SceneDerivationFactory,
     SceneDerivationOutput,
 };
 pub use scene_input::{
-    BufferContract, BufferHandle, BufferKey, BuildHints, ContractError, FlushedRows, PayloadContract,
-    PoolContract, SceneBufferProjection, SceneInput, ScenePayloads, CAMERA_BUFFER_KEY,
-    ENTITY_GENERATIONS_KEY,
+    BufferContract, BufferHandle, BufferKey, BuildHints, ContractError, FlushedRows,
+    PayloadContract, PoolContract, SceneBufferProjection, SceneInput, ScenePayloads,
+    CAMERA_BUFFER_KEY, ENTITY_GENERATIONS_KEY,
 };
 pub use scene_liveness::SceneBufferLiveness;
-pub use shader::{populate_bind_group_entries, CachedBindGroup, ReflectedShader};
+pub use shader::CachedBindGroup;
 pub use traits::{
     AsAny, DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop, MaybeSend, MaybeSync,
     RenderPass,

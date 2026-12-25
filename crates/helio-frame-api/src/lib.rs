@@ -44,8 +44,6 @@
 //! - [`sampling`]: how a pass draws random numbers: the one hash
 //!   (`frame_hash`) and the spatiotemporal blue-noise masks the spine
 //!   publishes for every view (`frame_sample1`, `frame_sample2`).
-//! - [`static_names`]: the read lists of a pass whose reads are what a
-//!   publisher named (media, the sun's transmittance).
 //! - [`host_input`]: resources a host supplies every frame, declared by the
 //!   feature that reads them.
 //!
@@ -62,7 +60,6 @@ pub mod diagnostics;
 pub mod editor_markers;
 pub mod gbuffer;
 pub mod history;
-mod host;
 pub mod lighting;
 pub mod media;
 mod phase;
@@ -72,8 +69,6 @@ pub mod sampling;
 pub mod selection;
 pub mod view;
 
-pub use host::{host_input, host_kind, HOST_INPUTS};
-
 /// The scene buffers the frame defines, by key: any feature may read them,
 /// whoever produces them (the renderer's entity generations and camera, a
 /// lighting input's probe rows, the host's selection rows). A host's catalog
@@ -82,32 +77,14 @@ pub use host::{host_input, host_kind, HOST_INPUTS};
 pub const FRAME_BUFFERS: &[&str] = &[
     helio_core::ENTITY_GENERATIONS_KEY.as_str(),
     helio_core::CAMERA_BUFFER_KEY.as_str(),
-    lighting::ENVIRONMENT_PROBES,
+    lighting::ENVIRONMENT_PROBES.name,
     selection::OBJECT_SELECTED.name(),
     selection::OBJECT_REMOTE_SELECTED.name(),
     canvas::MASK_USERS.name(),
     canvas::LAYER_USERS[0].name(),
     canvas::LAYER_USERS[1].name(),
 ];
-pub use phase::{
-    phase_settings, Attachment, AttachmentFormat, FrameNode, Phase, PhaseList, PhaseViews, Slot,
-};
-
-/// `names` as a `'static` slice, one per distinct list: a graph's passes
-/// declare `'static` read and write lists, and a pass that reads what a
-/// publisher named ([`media`], [`lighting::sun_transmittance`]) knows its
-/// list only when it is built.
-pub fn static_names(names: &[&'static str]) -> &'static [&'static str] {
-    static LISTS: std::sync::OnceLock<std::sync::Mutex<Vec<&'static [&'static str]>>> =
-        std::sync::OnceLock::new();
-    let mut lists = LISTS.get_or_init(Default::default).lock().unwrap();
-    if let Some(list) = lists.iter().find(|list| **list == names) {
-        return list;
-    }
-    let list: &'static [&'static str] = Box::leak(names.to_vec().into_boxed_slice());
-    lists.push(list);
-    list
-}
+pub use phase::{phase_settings, Attachment, FrameNode, Phase, PhaseList, PhaseViews, Slot};
 
 /// `name` as a `'static` string, one per distinct name: a resource a node
 /// names when it is built (a ray stream's buffers) is a `'static` name in

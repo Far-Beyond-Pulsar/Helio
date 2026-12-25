@@ -13,7 +13,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use helio::{DebugDrawState, IntoGraph, PassBuildContext, RendererConfig};
-use helio_core::{GpuCameraUniforms, PassDeclaration};
+use helio_core::graph::ports::{Direction, PortDecl, Source};
+use helio_core::GpuCameraUniforms;
 use helio_graph_asset::{Connection, GraphAsset, NodeInstance, PinRef};
 use helio_presets::Preset;
 use helio_presets::{features, graphs};
@@ -121,19 +122,13 @@ impl Fixtures {
     }
 }
 
-fn passes(graph: &helio_core::RenderGraph) -> Vec<PassDeclaration> {
-    (0..graph.pass_count())
-        .filter_map(|index| graph.pass_declaration(index))
-        .collect()
+/// Every pass of a graph, in build order: its name and its ports.
+fn passes(graph: &helio_core::RenderGraph) -> Vec<(String, Vec<PortDecl>)> {
+    graph.nodes()
 }
 
 fn chain(id: &str) -> NodeInstance {
-    NodeInstance {
-        id: id.into(),
-        kind: String::new(),
-        params: Default::default(),
-        position: [0.0; 2],
-    }
+    NodeInstance::new(id, "")
 }
 
 fn start_and_output(asset: &mut GraphAsset) {
@@ -232,7 +227,12 @@ fn assert_template_matches_preset(fixtures: &Fixtures, what: &str) {
     );
     assert_eq!(preset.internal_size(), template.internal_size());
     let inputs = |g: &helio_core::RenderGraph| {
-        let mut names = g.external_input_names();
+        let mut names: Vec<String> = g
+            .columns()
+            .iter()
+            .filter(|c| c.source != Source::Passes)
+            .map(|c| c.name.clone())
+            .collect();
         names.sort_unstable();
         names
     };
@@ -304,7 +304,11 @@ fn the_graph_sets_the_frame_from_its_frame_setup_node() {
 }
 
 fn has<T: helio_core::RenderPass + 'static>(graph: &helio_core::RenderGraph) -> bool {
-    graph.find_pass::<T>().is_some()
+    let wanted = std::any::TypeId::of::<T>();
+    graph
+        .pass_identities()
+        .iter()
+        .any(|pass| pass.type_id == wanted)
 }
 
 #[test]
@@ -420,18 +424,17 @@ fn without_a_lighting_model_the_gbuffer_is_drawn_unlit() {
     for preset in Preset::ALL.into_iter().chain([absent]) {
         assert_eq!(preset.model(&nodes).id, model::UNLIT, "{}", preset.name());
         let graph = preset.build(fixtures.context());
-        let unlit = passes(&graph)
+        let (_, unlit) = passes(&graph)
             .into_iter()
-            .find(|pass| pass.type_name == "helio_spine::unlit::UnlitPass")
+            .find(|(name, _)| name == "Unlit")
             .unwrap_or_else(|| panic!("{} draws no unlit stand-in", preset.name()));
+        let albedo = helio_frame_api::gbuffer::ALBEDO.name;
         assert!(unlit
-            .reads
             .iter()
-            .any(|read| read.name == helio_frame_api::gbuffer::GROUP));
+            .any(|p| p.direction == Direction::Input && p.column == albedo));
         assert!(unlit
-            .writes
             .iter()
-            .all(|write| write.name != helio_frame_api::gbuffer::GROUP));
+            .all(|p| p.direction == Direction::Input || p.column != albedo));
     }
 
     // A registered model at its point replaces the stand-in.
@@ -535,16 +538,15 @@ fn the_tsr_node_reads_motion_vectors() {
 
     let graph =
         helio_graph_asset::compile(&asset, &registry, &mut env).expect("the graph compiles");
-    let declarations = passes(&graph);
-    let tsr = declarations
-        .iter()
-        .find(|pass| pass.type_name == "helio_pass_tsr::TsrPass")
+    let (_, tsr) = passes(&graph)
+        .into_iter()
+        .find(|(name, _)| name == "TSR")
         .expect("the tsr node's graph holds a TsrPass");
-    let reads: HashSet<&str> = tsr.reads.iter().map(|read| read.name).collect();
+    let velocity = helio_frame_api::gbuffer::VELOCITY.name;
     assert!(
-        reads.contains(helio_frame_api::gbuffer::VELOCITY),
-        "TSR reads {}: {tsr:?}",
-        helio_frame_api::gbuffer::VELOCITY
+        tsr.iter()
+            .any(|p| p.direction == Direction::Input && p.column == velocity),
+        "TSR reads {velocity}: {tsr:?}"
     );
 }
 
@@ -595,11 +597,11 @@ fn a_graph_with_the_debug_overlay_node_builds_it_over_the_hosts_state() {
 
     let graph =
         helio_graph_asset::compile(&asset, &registry, &mut env).expect("the graph compiles");
-    let pass = graph
-        .find_pass::<helio_pass_debug_overlay::DebugOverlayPass>()
+    let shared = graph
+        .offered(helio_pass_debug_overlay::DEBUG_OVERLAY)
         .expect("the node builds the overlay pass");
     assert!(
-        Arc::ptr_eq(pass.shared(), &host),
+        Arc::ptr_eq(&shared.0, &host),
         "the pass draws the host's state"
     );
     assert!(

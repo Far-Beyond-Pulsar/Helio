@@ -211,10 +211,22 @@ mod tests {
 
     #[test]
     fn the_rows_have_their_documented_sizes() {
-        assert_eq!(std::mem::size_of::<CollisionSourceRow>() as u64, SOURCE_ROW_BYTES);
-        assert_eq!(BufferContract::<CollisionSourceRow>::ROW_BYTES, SOURCE_ROW_BYTES);
-        assert_eq!(std::mem::size_of::<PlacedCollider>(), PLACED_WORDS as usize * 4);
-        assert_eq!(std::mem::offset_of!(CollisionSourceRow, effects), EFFECTS_WORD as usize * 4);
+        assert_eq!(
+            std::mem::size_of::<CollisionSourceRow>() as u64,
+            SOURCE_ROW_BYTES
+        );
+        assert_eq!(
+            BufferContract::<CollisionSourceRow>::ROW_BYTES,
+            SOURCE_ROW_BYTES
+        );
+        assert_eq!(
+            std::mem::size_of::<PlacedCollider>(),
+            PLACED_WORDS as usize * 4
+        );
+        assert_eq!(
+            std::mem::offset_of!(CollisionSourceRow, effects),
+            EFFECTS_WORD as usize * 4
+        );
         assert_eq!(std::mem::offset_of!(PlacedCollider, kind), 16 * 4);
     }
 

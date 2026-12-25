@@ -1,13 +1,16 @@
-//! The saved form of a render graph: nodes with parameters, and wires.
+//! The saved form of a render graph (format 2): nodes with parameters, the
+//! column each port is bound to, and the execution (flow) wires.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::v2::{BindingRecord, ColumnRecord};
+
 /// File extension of a render-graph asset.
 pub const EXTENSION: &str = "rendergraph";
-/// Current `format_version`.
-pub const FORMAT_VERSION: u32 = 1;
+/// Current `format_version`. Older files are converted by [`crate::migrate_v1`].
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Node parameters by key.
 pub use helio_feature_api::Params;
@@ -33,7 +36,7 @@ pub struct GraphZipTieEdge {
     pub target_pin: String,
 }
 
-/// One end of a wire.
+/// One end of a flow wire.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PinRef {
     pub node: String,
@@ -49,7 +52,7 @@ impl PinRef {
     }
 }
 
-/// A wire from an output pin to an input pin.
+/// An execution wire. Data is not wired: each port names its column.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Connection {
     pub from: PinRef,
@@ -68,6 +71,27 @@ pub struct NodeInstance {
     /// Canvas position, editor-only.
     #[serde(default)]
     pub position: [f32; 2],
+    /// The column each input port is bound to, by port label. A port left out
+    /// is wired by default when the graph is built; the empty column id keeps
+    /// it disconnected.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, BindingRecord>,
+    /// Outputs, and ports that read and write one column.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outputs: BTreeMap<String, BindingRecord>,
+}
+
+impl NodeInstance {
+    pub fn new(id: impl Into<String>, kind: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            kind: kind.into(),
+            params: Params::default(),
+            position: [0.0; 2],
+            inputs: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+        }
+    }
 }
 
 /// A labelled box drawn around a group of nodes, editor-only.
@@ -84,28 +108,13 @@ pub struct GraphComment {
     pub nodes: Vec<String>,
 }
 
-/// A pin a section shows on the outside: where a wire crosses its boundary.
+/// A flow pin a section shows on the outside: where the chain crosses its
+/// boundary.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SectionPort {
-    /// Id of the pin on the section's node, and of the matching pin on its entry
-    /// or exit inside.
+    /// Id of the pin on the section's node, and of the matching pin on its
+    /// entry or exit inside.
     pub name: String,
-    pub ty: helio_feature_api::PinType,
-    /// The resource the pin carries, empty for flow.
-    #[serde(default)]
-    pub resource: String,
-}
-
-impl SectionPort {
-    pub fn to_pin(&self) -> helio_feature_api::PinDesc {
-        helio_feature_api::PinDesc {
-            name: self.name.clone(),
-            ty: self.ty,
-            resource: self.resource.clone(),
-            history: false,
-            optional: false,
-        }
-    }
 }
 
 /// A named group of nodes shown as one node (a collapsed graph in the editor).
@@ -144,6 +153,8 @@ pub struct GraphAsset {
     pub format_version: u32,
     pub name: String,
     pub description: String,
+    /// The buffers the ports are bound to, identified by `(name, type)`.
+    pub columns: Vec<ColumnRecord>,
     pub nodes: Vec<NodeInstance>,
     pub connections: Vec<Connection>,
     #[serde(default)]
@@ -153,28 +164,6 @@ pub struct GraphAsset {
     /// Groups of nodes shown as single nodes; each is placed by a `section:<id>` node.
     #[serde(default)]
     pub sections: Vec<GraphSection>,
-    /// The pins each generated node kind of the graph had when it was written
-    /// ([`Self::cache_pins`]). A generated node's pins come from what its
-    /// passes declare, which takes a device to find (the pin probe); with this
-    /// record a wired graph validates and builds where nothing has probed (a
-    /// game, a tool), and an editor shows its wires before its probe ends.
-    /// Probed pins win over it (`NodeRegistry::with_pin_fallback`), so a wire
-    /// the passes no longer declare is reported, not trusted.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pins: BTreeMap<String, helio_feature_api::NodePins>,
-    /// Editor layout option, graph-wide: space the pins of a node with several
-    /// pin rows by the height of the smallest node, so small nodes stack beside
-    /// them at the pins' heights with straight wires. It only changes how the
-    /// editor draws and how auto layout places nodes, never what the graph
-    /// builds, so it is no part of [`Validation::build_key`](crate::Validation).
-    /// A file without the key predates the option and loads with it off (its
-    /// nodes were placed without the room); a new graph has it on.
-    #[serde(default = "no")]
-    pub space_pins: bool,
-}
-
-fn no() -> bool {
-    false
 }
 
 impl Default for GraphAsset {
@@ -183,13 +172,12 @@ impl Default for GraphAsset {
             format_version: FORMAT_VERSION,
             name: String::new(),
             description: String::new(),
+            columns: Vec::new(),
             nodes: Vec::new(),
             connections: Vec::new(),
             comments: Vec::new(),
             zip_ties: Vec::new(),
             sections: Vec::new(),
-            pins: BTreeMap::new(),
-            space_pins: true,
         }
     }
 }
@@ -214,21 +202,6 @@ impl GraphAsset {
             .collect()
     }
 
-    /// Records the probed pins of the generated node kinds the graph uses
-    /// ([`Self::pins`]), replacing the previous record. Kinds `registry` has
-    /// not probed keep what the record had, so saving a graph before its
-    /// editor's probe ends does not lose it.
-    pub fn cache_pins(&mut self, registry: &helio_feature_api::NodeRegistry) {
-        let kinds = self.kinds();
-        let mut pins = registry.probed_pins(kinds.iter().copied());
-        for (kind, cached) in &self.pins {
-            if kinds.contains(kind.as_str()) && !pins.contains_key(kind) {
-                pins.insert(kind.clone(), cached.clone());
-            }
-        }
-        self.pins = pins;
-    }
-
     /// An id not used by any node, `prefix` followed by a number.
     pub fn fresh_id(&self, prefix: &str) -> String {
         (1..)
@@ -237,16 +210,22 @@ impl GraphAsset {
             .expect("an unbounded range yields an unused id")
     }
 
+    /// Reads a file of the current format. An older one is an error here;
+    /// [`crate::migrate_v1`] reads it.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let asset: Self =
+        let value: serde_json::Value =
             serde_json::from_str(text).map_err(|e| format!("invalid render graph: {e}"))?;
-        if asset.format_version > FORMAT_VERSION {
-            return Err(format!(
-                "render graph format {} is newer than this build supports ({FORMAT_VERSION})",
-                asset.format_version
-            ));
+        let version = format_version(&value);
+        if version != FORMAT_VERSION {
+            return Err(if version > FORMAT_VERSION {
+                format!(
+                    "render graph format {version} is newer than this build supports ({FORMAT_VERSION})"
+                )
+            } else {
+                format!("render graph format {version} needs converting to {FORMAT_VERSION}")
+            });
         }
-        Ok(asset)
+        serde_json::from_value(value).map_err(|e| format!("invalid render graph: {e}"))
     }
 
     pub fn to_json(&self) -> String {
@@ -254,24 +233,34 @@ impl GraphAsset {
     }
 }
 
+/// The `format_version` a parsed file states; a file without one is current.
+pub(crate) fn format_version(value: &serde_json::Value) -> u32 {
+    value
+        .get("format_version")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(FORMAT_VERSION, |v| u32::try_from(v).unwrap_or(u32::MAX))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn round_trips_and_rejects_newer_formats() {
+    fn round_trips_and_rejects_other_formats() {
         let mut asset = GraphAsset {
             name: "x".into(),
             ..Default::default()
         };
-        asset.nodes.push(NodeInstance {
-            id: "n1".into(),
-            kind: "core.output".into(),
-            params: Params::new(),
-            position: [1.0, 2.0],
-        });
+        let mut node = NodeInstance::new("n1", "core.output");
+        node.position = [1.0, 2.0];
+        node.inputs
+            .insert("in".into(), BindingRecord::Current(String::new()));
+        asset.nodes.push(node);
         assert_eq!(GraphAsset::from_json(&asset.to_json()).unwrap(), asset);
         assert!(GraphAsset::from_json(r#"{"format_version": 99}"#).is_err());
+        assert!(GraphAsset::from_json(r#"{"format_version": 1}"#)
+            .unwrap_err()
+            .contains("converting"));
         assert_eq!(asset.fresh_id("n"), "n2");
     }
 }

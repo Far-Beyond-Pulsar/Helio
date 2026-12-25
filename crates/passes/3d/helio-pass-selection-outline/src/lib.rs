@@ -26,15 +26,68 @@
 pub mod feature;
 pub use feature::SelectionOutlineFeature;
 
-use helio_core::graph::{ResourceBuilder, ResourceSize};
-use helio_core::{PassContext, RenderPass, ResourceKey, Result as HelioResult};
-use helio_frame_api::selection::{MASK_DEPTH, MASK_OWNER};
+use helio_core::graph::host;
+use helio_core::graph::ports::{Access, Buffer, Io, Port, PortDecl, Ports, Texture};
+use helio_core::{DescriptorContext, PassContext, PortReads, RenderPass, Result as HelioResult};
+use helio_frame_api::selection::{MASK_DEPTH, MASK_OWNER, OBJECT_REMOTE_SELECTED, OBJECT_SELECTED};
+
+/// What [`SelectionMaskClearPass`] writes: the mask's two attachments.
+#[derive(Clone, Copy)]
+pub struct MaskClearPorts {
+    mask: Port<Texture>,
+    owner: Port<Texture>,
+}
+
+impl Ports for MaskClearPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            mask: io.write("selection_depth", MASK_DEPTH, Access::DepthAttachment),
+            owner: io.write("selection_owner", MASK_OWNER, Access::ColorAttachment),
+        }
+    }
+}
+
+/// What [`SelectionOutlinePass`] reads and draws over.
+#[derive(Clone, Copy)]
+pub struct OutlinePorts {
+    selected: Port<Buffer>,
+    remote: Port<Buffer>,
+    mask: Port<Texture>,
+    owner: Port<Texture>,
+    depth: Port<Texture>,
+    target: Port<Texture>,
+}
+
+impl Ports for OutlinePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            selected: io.scene(OBJECT_SELECTED),
+            remote: io.scene(OBJECT_REMOTE_SELECTED),
+            mask: io.read("selection_depth", MASK_DEPTH),
+            owner: io.read("selection_owner", MASK_OWNER),
+            depth: io.host("depth", host::DEPTH),
+            target: io.host_target("target", host::TARGET),
+        }
+    }
+}
 
 /// Clears the selection mask; records no draws. Opens
 /// [`helio_frame_api::Phase::SelectionMask`].
-#[derive(Default)]
 pub struct SelectionMaskClearPass {
+    decls: Vec<PortDecl>,
+    io: MaskClearPorts,
     editor: bool,
+}
+
+impl Default for SelectionMaskClearPass {
+    fn default() -> Self {
+        let (decls, io) = MaskClearPorts::declared(Vec::new());
+        Self {
+            decls,
+            io,
+            editor: false,
+        }
+    }
 }
 
 impl RenderPass for SelectionMaskClearPass {
@@ -42,29 +95,24 @@ impl RenderPass for SelectionMaskClearPass {
         "SelectionMaskClear"
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.write_depth(MASK_DEPTH, ResourceSize::MatchSurface);
-        builder.write_color(MASK_OWNER, helio_core::graph::ResourceFormat::R32Uint, ResourceSize::MatchSurface);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn set_editor_mode(&mut self, enabled: bool) {
         self.editor = enabled;
     }
 
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         if !self.editor {
             return None;
         }
-        let mask =
-            resources.read_texture_view(ResourceKey::new(MASK_DEPTH), "SelectionMaskClear")?;
-        let owner =
-            resources.read_texture_view(ResourceKey::new(MASK_OWNER), "SelectionMaskClear")?;
+        let mask = ctx.ports.view(self.io.mask);
+        let owner = ctx.ports.view(self.io.owner);
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
             .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
                 view: owner,
@@ -99,6 +147,8 @@ impl RenderPass for SelectionMaskClearPass {
 
 /// Draws the outline of the selection mask over the final image.
 pub struct SelectionOutlinePass {
+    decls: Vec<PortDecl>,
+    io: OutlinePorts,
     editor: bool,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -184,7 +234,10 @@ impl SelectionOutlinePass {
                 cache: None,
             },
         );
+        let (decls, io) = OutlinePorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             editor: false,
             pipeline,
             bind_group_layout,
@@ -206,18 +259,14 @@ impl RenderPass for SelectionOutlinePass {
         "SelectionOutline"
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        &["object_selected", "object_remote_selected"]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &helio_core::PrepareContext) -> HelioResult<()> {
-        let rows = ctx
-            .scene_buffers
-            .get(helio_frame_api::selection::OBJECT_SELECTED.key());
+        let rows = ctx.ports.rows(self.io.selected);
         self.liveness.update(ctx.device, ctx.queue, rows);
-        let remote = ctx
-            .scene_buffers
-            .get(helio_frame_api::selection::OBJECT_REMOTE_SELECTED.key());
+        let remote = ctx.ports.rows(self.io.remote);
         self.remote_liveness.update(ctx.device, ctx.queue, remote);
         // No selection rows published, local or remote: nothing can be selected.
         self.idle = !rows.is_some_and(|handle| self.liveness.maybe_live(handle))
@@ -225,25 +274,19 @@ impl RenderPass for SelectionOutlinePass {
         Ok(())
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(MASK_DEPTH);
-        builder.read(MASK_OWNER);
-    }
-
     fn set_editor_mode(&mut self, enabled: bool) {
         self.editor = enabled;
     }
 
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         if !self.editor || self.idle {
             return None;
         }
+        let target = ctx.ports.view(self.io.target);
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
             .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
                 view: target,
@@ -268,19 +311,11 @@ impl RenderPass for SelectionOutlinePass {
         if !self.editor || self.idle {
             return Ok(());
         }
-        let Some(mask) = ctx
-            .registry
-            .read_texture_view(ResourceKey::new(MASK_DEPTH), "SelectionOutline")
-        else {
-            return Ok(());
-        };
-        let Some(owner) = ctx
-            .registry
-            .read_texture_view(ResourceKey::new(MASK_OWNER), "SelectionOutline")
-        else {
-            return Ok(());
-        };
-        let key = (mask.clone(), ctx.depth.clone(), owner.clone());
+        let key = (
+            ctx.view(self.io.mask),
+            ctx.view(self.io.depth),
+            ctx.view(self.io.owner),
+        );
         if self.bind_group_key.as_ref() != Some(&key) {
             self.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Selection Outline BG"),

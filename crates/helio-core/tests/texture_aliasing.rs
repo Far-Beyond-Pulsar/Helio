@@ -36,12 +36,12 @@ fn smaller_alias_has_requested_attachment_extent() {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             alias_group: Some("released_hdr".into()),
         };
-        pool.allocate(&device, desc("large", 192, 108));
-        pool.release("large");
-        pool.allocate(&device, desc("small", 96, 54));
-        assert_eq!(pool.get_texture("small").unwrap().width(), 96);
-        assert_eq!(pool.get_texture("small").unwrap().height(), 54);
-        assert_ne!(pool.allocation_id("large"), pool.allocation_id("small"));
+        pool.allocate(&device, 0, desc("large", 192, 108));
+        pool.release(0);
+        pool.allocate(&device, 1, desc("small", 96, 54));
+        assert_eq!(pool.column(1).unwrap().texture.width(), 96);
+        assert_eq!(pool.column(1).unwrap().texture.height(), 54);
+        assert_ne!(pool.allocation_id(0), pool.allocation_id(1));
         let depth = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -64,7 +64,7 @@ fn smaller_alias_has_requested_attachment_extent() {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("small HDR and matching depth"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: pool.get_view("small").unwrap(),
+                    view: &pool.column(1).unwrap().view,
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
@@ -86,12 +86,9 @@ fn smaller_alias_has_requested_attachment_extent() {
         queue.submit([encoder.finish()]);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         assert!(validation.pop().await.is_none());
-        pool.release("small");
-        pool.allocate(&device, desc("small_again", 96, 54));
-        assert_eq!(
-            pool.allocation_id("small"),
-            pool.allocation_id("small_again")
-        );
+        pool.release(1);
+        pool.allocate(&device, 2, desc("small_again", 96, 54));
+        assert_eq!(pool.allocation_id(1), pool.allocation_id(2));
         assert_eq!(pool.physical_allocation_count(), 2);
     });
 }
@@ -126,17 +123,15 @@ fn released_compatible_aliases_reuse_one_physical_texture() {
             alias_group: Some("non_overlapping".to_owned()),
         };
         let mut pool = GraphTexturePool::new();
-        pool.allocate(&device, descriptor("first"));
-        let first_id = pool
-            .allocation_id("first")
-            .expect("first allocation exists");
+        pool.allocate(&device, 0, descriptor("first"));
+        let first_id = pool.allocation_id(0).expect("first allocation exists");
         assert_eq!(pool.physical_allocation_count(), 1);
 
-        pool.release("first");
-        pool.allocate(&device, descriptor("second"));
+        pool.release(0);
+        pool.allocate(&device, 1, descriptor("second"));
 
         assert_eq!(pool.resource_count(), 2);
         assert_eq!(pool.physical_allocation_count(), 1);
-        assert_eq!(pool.allocation_id("second"), Some(first_id));
+        assert_eq!(pool.allocation_id(1), Some(first_id));
     });
 }

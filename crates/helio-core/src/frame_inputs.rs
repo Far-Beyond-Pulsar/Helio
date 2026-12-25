@@ -19,17 +19,6 @@ pub struct RenderFrameInputs<'a> {
     pub xr_mode: bool,
 }
 
-/// GPU buffers containing the current and previous coordinate-space tables.
-///
-/// The owning pass publishes this view before execution; consumers only see a
-/// generic borrowed buffer pair and do not need to know which pass allocated
-/// it.
-#[derive(Clone, Copy)]
-pub struct CoordinateSpacesFrameData<'a> {
-    pub coordinate_spaces: &'a wgpu::Buffer,
-    pub coordinate_spaces_prev: &'a wgpu::Buffer,
-}
-
 /// Hands out slots in the coordinate-space table.
 ///
 /// Several producers put spaces in one table: the scene's rigid frames,

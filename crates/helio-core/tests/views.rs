@@ -9,24 +9,37 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use glam::Vec4;
+use helio_core::graph::ports::{Contract, Opt, Port, PortDecl, Value};
 use helio_core::view::{VIEW_CLIPPED, VIEW_MIRRORED};
 use helio_core::{
-    GpuCameraUniforms, PassContext, RenderGraph, RenderPass, ResourceKey, Result as HelioResult,
-    ViewBudget, ViewBuild, ViewContext, ViewDescription, ViewGraphSource, ViewKind, ViewRequest,
+    GpuCameraUniforms, PassContext, PassIo, PortReads, RenderGraph, RenderPass,
+    Result as HelioResult, ViewBudget, ViewBuild, ViewContext, ViewDescription, ViewGraphSource,
+    ViewKind, ViewRequest,
 };
 
-/// What the requester's graph published before its views ran.
-const PARENT_VALUE: ResourceKey<u32> = ResourceKey::new("views_test_parent_value");
-/// Published by a pass of the frame's work, and by a pass of the requester's
-/// own view.
-const FRAME_VALUE: ResourceKey<u32> = ResourceKey::new("views_test_frame_value");
-const VIEW_VALUE: ResourceKey<u32> = ResourceKey::new("views_test_view_value");
+const fn number(name: &'static str) -> Contract<Value<u32>> {
+    Contract::<Value<u32>>::value(name, "test.number").with_blank()
+}
 
-/// Publishes `value` under `key`, declared in `writes`.
+/// What the requester's host set before its views ran.
+const PARENT_VALUE: Contract<Value<u32>> = number("views_test_parent_value");
+/// Published once per frame by the main view (a view takes it from its
+/// requester), and by a pass of the requester's own view.
+const FRAME_VALUE: Contract<Value<u32>> = number("views_test_frame_value");
+const VIEW_VALUE: Contract<Value<u32>> = number("views_test_view_value");
+
+/// Publishes `value` on its column.
 struct Publishes {
-    key: ResourceKey<u32>,
-    writes: &'static [&'static str],
+    ports: Vec<PortDecl>,
+    out: Port<Value<u32>>,
     value: u32,
+}
+
+impl Publishes {
+    fn new(column: Contract<Value<u32>>, value: u32) -> Self {
+        let (ports, out) = support::declared(|io| io.publish("out", column));
+        Self { ports, out, value }
+    }
 }
 
 impl RenderPass for Publishes {
@@ -34,21 +47,12 @@ impl RenderPass for Publishes {
         "ViewPublisher"
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        frame.write(self.key, self.value, "ViewPublisher");
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish(self.out, self.value);
     }
 
     fn execute(&mut self, _ctx: &mut PassContext) -> HelioResult<()> {
@@ -130,11 +134,17 @@ struct Probe {
     built_for: ViewDescription,
     log: Log,
     targets: Targets,
+    ports: Vec<PortDecl>,
+    inputs: [Opt<Value<u32>>; 3],
 }
 
 impl RenderPass for Probe {
     fn name(&self) -> &'static str {
         "ViewProbe"
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
     }
 
     fn renders_views(&self) -> bool {
@@ -147,22 +157,13 @@ impl RenderPass for Probe {
         Ok(())
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.log.lock().unwrap().push(Seen {
             built_for: self.built_for,
             camera: *ctx.camera_data,
-            inherited: ctx.registry.get(PARENT_VALUE),
-            frame_value: ctx.registry.get(FRAME_VALUE),
-            view_value: ctx.registry.get(VIEW_VALUE),
+            inherited: ctx.try_value(self.inputs[0]).map(|v| *v),
+            frame_value: ctx.try_value(self.inputs[1]).map(|v| *v),
+            view_value: ctx.try_value(self.inputs[2]).map(|v| *v),
         });
         Ok(())
     }
@@ -175,7 +176,18 @@ struct Source {
 impl ViewGraphSource for Source {
     fn build(&self, build: &ViewBuild<'_>) -> Result<RenderGraph, String> {
         let mut graph = RenderGraph::new_with_external_device(build.device, build.queue);
+        graph.from_requester(PARENT_VALUE);
+        graph.from_requester(FRAME_VALUE);
+        let (ports, inputs) = support::declared(|io| {
+            [
+                io.maybe("parent", PARENT_VALUE),
+                io.maybe("frame", FRAME_VALUE),
+                io.maybe("view", VIEW_VALUE),
+            ]
+        });
         graph.add_pass(Box::new(Probe {
+            ports,
+            inputs,
             built_for: build.description,
             log: Arc::clone(&self.log),
             targets: target(build.device),
@@ -190,11 +202,16 @@ struct Requester {
     placed: Arc<AtomicBool>,
     rendered: Arc<Mutex<Vec<bool>>>,
     capture: Targets,
+    ports: Vec<PortDecl>,
 }
 
 impl RenderPass for Requester {
     fn name(&self) -> &'static str {
         "ViewRequester"
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
     }
 
     fn renders_views(&self) -> bool {
@@ -213,15 +230,6 @@ impl RenderPass for Requester {
         let ran = views.render_view(&request)?;
         self.rendered.lock().unwrap().push(ran);
         Ok(())
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
     }
 
     fn execute(&mut self, _ctx: &mut PassContext) -> HelioResult<()> {
@@ -258,24 +266,17 @@ fn captures_run_their_graphs_nest_and_stop_at_the_budget() {
             max_depth: 2,
             max_views: 8,
         });
-        graph.set_frame_work(true);
-        graph.add_pass(Box::new(Publishes {
-            key: FRAME_VALUE,
-            writes: &["views_test_frame_value"],
-            value: 7,
-        }));
-        graph.set_frame_work(false);
-        graph.add_pass(Box::new(Publishes {
-            key: VIEW_VALUE,
-            writes: &["views_test_view_value"],
-            value: 9,
-        }));
+        graph.add_pass(Box::new(Publishes::new(FRAME_VALUE, 7)));
+        graph.add_pass(Box::new(Publishes::new(VIEW_VALUE, 9)));
+        let (ports, _) = support::declared(|io| io.host("parent", PARENT_VALUE));
         graph.add_pass(Box::new(Requester {
             placed: Arc::clone(&placed),
             rendered: Arc::clone(&rendered),
             capture: target(&device),
+            ports,
         }));
         graph.lock(32, 32);
+        let parent = graph.host(PARENT_VALUE).expect("the requester reads it");
 
         let (_, frame_target, _, frame_depth) = target(&device);
         for frame in 0..2u64 {
@@ -284,10 +285,9 @@ fn captures_run_their_graphs_nest_and_stop_at_the_budget() {
             scene.frame_count = frame;
             log.lock().unwrap().clear();
             rendered.lock().unwrap().clear();
-            let mut registry = helio_core::ResourceRegistry::empty();
-            registry.write(PARENT_VALUE, 42, "test");
+            graph.set_value(parent, 42);
             graph
-                .execute_with_registry(&scene, &frame_target, &frame_depth, &mut registry)
+                .execute(&scene, &frame_target, &frame_depth)
                 .expect("the frame renders");
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
@@ -302,12 +302,12 @@ fn captures_run_their_graphs_nest_and_stop_at_the_budget() {
                 assert_eq!(
                     view.inherited,
                     Some(42),
-                    "a view reads its requester's resources"
+                    "a view reads its requester's columns"
                 );
                 assert_eq!(
                     view.frame_value,
                     Some(7),
-                    "the frame's work is every view's"
+                    "what the main view made once is every view's"
                 );
                 assert_eq!(
                     view.view_value, None,
@@ -335,10 +335,8 @@ fn captures_run_their_graphs_nest_and_stop_at_the_budget() {
         placed.store(false, Ordering::Relaxed);
         let mut scene = support::SceneInputAdapter::new(Arc::clone(&device), Arc::clone(&queue));
         scene.frame_count = 2;
-        let mut registry = helio_core::ResourceRegistry::empty();
-        registry.write(PARENT_VALUE, 42, "test");
         graph
-            .execute_with_registry(&scene, &frame_target, &frame_depth, &mut registry)
+            .execute(&scene, &frame_target, &frame_depth)
             .expect("the frame renders");
         assert_eq!(holders - Arc::strong_count(&log), 2);
     });

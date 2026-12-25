@@ -24,18 +24,18 @@ use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar, ParamDes
 use helio_frame_api::history::{self, Need, RegisterHistory};
 use helio_frame_api::lighting::{model, LightingModel, RegisterLightingModel, Shading};
 use helio_frame_api::sampling::RegisterSampling;
-use helio_frame_api::{color, host_input, FrameNode, Slot};
-use helio_pass_hiz::HiZBuildPass;
-use helio_pass_postprocess::PostProcessPass;
-use helio_pass_tsr::{TsrPass, TsrQuality};
+use helio_frame_api::{FrameNode, Slot};
+use helio_pass_hiz::{HiZBuildPass, HiZPorts};
+use helio_pass_postprocess::{PostProcessPass, PostProcessPorts};
+use helio_pass_tsr::{TsrPass, TsrPorts, TsrQuality};
 
 mod background;
 mod gbuffer_clear;
 pub mod sampling;
 mod unlit;
-pub use background::BackgroundPass;
-pub use gbuffer_clear::GBufferClearPass;
-pub use unlit::UnlitPass;
+pub use background::{BackgroundPass, BackgroundPorts};
+pub use gbuffer_clear::{GBufferClearPass, GBufferClearPorts};
+pub use unlit::{UnlitPass, UnlitPorts};
 
 /// What the spine's nodes read that is not the frame: a graph's builder sets
 /// it (Helio's presets from their renderer config).
@@ -57,11 +57,6 @@ fn settings(env: &BuildEnv<'_>) -> SpineSettings {
     env.setting::<SpineSettings>().cloned().unwrap_or_default()
 }
 
-/// Resources the renderer supplies every frame that the spine's passes read
-/// (features declare their own, `helio_frame_api::host_input`, and may
-/// supply them: the materials' texture table).
-const HOST_INPUTS: [&str; 1] = [helio_core::resource_keys::RENDER_ENVIRONMENT];
-
 fn tsr_quality(name: &str) -> TsrQuality {
     match name {
         "performance" => TsrQuality::Performance,
@@ -71,7 +66,7 @@ fn tsr_quality(name: &str) -> TsrQuality {
     }
 }
 
-/// The spine's nodes and host inputs.
+/// The spine's nodes.
 pub struct SpineFeature;
 
 impl Feature for SpineFeature {
@@ -88,9 +83,6 @@ impl Feature for SpineFeature {
         registrar.swappable::<UnlitPass>();
         registrar.swappable::<TsrPass>();
         registrar.swappable::<PostProcessPass>();
-        for name in HOST_INPUTS {
-            registrar.node(host_input(name));
-        }
         registrar.history(helio_pass_history::publisher());
         registrar.sampling(sampling::publisher());
         register_scene_prep(registrar);
@@ -108,10 +100,11 @@ fn register_scene_prep(registry: &mut FeatureRegistrar<'_>) {
         CATEGORY,
         "Clears the frame's G-buffer and depth when no object kind installed opens the G-buffer phase.",
         |build| {
-            build.graph.add_pass(Box::new(GBufferClearPass));
+            build.graph.add_pass(Box::new(GBufferClearPass::default()));
             Ok(())
         },
-    ));
+    )
+    .with_ports::<GBufferClearPorts>());
 
     registry.node(pass_node(
         "background",
@@ -119,14 +112,12 @@ fn register_scene_prep(registry: &mut FeatureRegistrar<'_>) {
         CATEGORY,
         "Clears the scene colour to the background the sky and lighting draw over.",
         |build| {
-            let pass = BackgroundPass::new(
-                build.env.scene_format(),
-                settings(build.env).background_color,
-            );
+            let pass = BackgroundPass::new(settings(build.env).background_color);
             build.graph.add_pass(Box::new(pass));
             Ok(())
         },
-    ));
+    )
+    .with_ports::<BackgroundPorts>());
 
     registry.node(
         pass_node(
@@ -141,6 +132,7 @@ fn register_scene_prep(registry: &mut FeatureRegistrar<'_>) {
                 Ok(())
             },
         )
+        .with_ports::<HiZPorts>()
         .in_slot(Slot::Visibility, 0),
     );
 }
@@ -159,7 +151,8 @@ fn register_lighting(registry: &mut FeatureRegistrar<'_>) {
             build.graph.add_pass(Box::new(pass));
             Ok(())
         },
-    ));
+    )
+    .with_ports::<UnlitPorts>());
 }
 
 fn register_post(registry: &mut FeatureRegistrar<'_>) {
@@ -186,15 +179,10 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
                     ih,
                     frame.width,
                     frame.height,
-                    frame.surface_format,
                     quality,
                 )
-                .with_color_input(color::current(build.env))
-                .with_color_alias(color::alias(build.env))
-                .with_intermediate_output()
                 .with_motion_vectors();
                 build.graph.add_pass(Box::new(tsr));
-                color::advance(build.env, helio_pass_tsr::TSR_COLOR);
                 Ok(())
             },
         )
@@ -203,7 +191,9 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
             "Quality",
             &["performance", "balanced", "quality", "native"],
             "balanced",
-        )),
+        ))
+        .with_ports::<TsrPorts>()
+        .main_only(),
     );
 
     registry.node(pass_node(
@@ -212,8 +202,6 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
         CATEGORY,
         "Bloom, exposure, tone mapping and colour grading into the output.",
         |build| {
-            let input = color::current(build.env);
-            let alias = color::alias(build.env);
             let frame = build.env.frame;
             let effects = build
                 .env
@@ -233,9 +221,6 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
                         .copied()
                         .unwrap_or_default(),
                 )
-                .with_color_input(input)
-                .with_color_alias(alias)
-                .with_glare(color::glare(build.env))
                 .with_color_grading_lut(
                     build
                         .env
@@ -245,13 +230,7 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
             ));
             Ok(())
         },
-    ));
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_colour_chain_starts_at_the_lit_scene_colour() {
-        assert_eq!(helio_frame_api::color::SCENE_COLOR, "pre_aa");
-    }
+    )
+    .with_ports::<PostProcessPorts>()
+    .main_only());
 }

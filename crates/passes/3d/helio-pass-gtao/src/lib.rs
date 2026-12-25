@@ -55,12 +55,12 @@
 use std::sync::Mutex;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::{ResourceBuilder, ResourceSize};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Access, Buffer, Io, Port, PortDecl, Ports, Texture};
+use helio_core::{PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult};
 use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar, NodeBuild};
 use helio_frame_api::history::{self, Need};
 use helio_frame_api::lighting::{indirect_occlusion, lighting_model, model};
-use helio_frame_api::{FrameNode, Slot};
+use helio_frame_api::{gbuffer, FrameNode, Slot};
 use helio_settings::Resolved;
 
 /// The most frames of history a texel keeps: the running mean's noise falls
@@ -277,8 +277,40 @@ struct View {
 /// Views a pass keeps history for at once.
 const MAX_VIEWS: usize = 4;
 
+/// What the pass reads of the frame and the term it writes.
+#[derive(Clone, Copy)]
+pub struct GtaoPorts {
+    depth: Port<Texture>,
+    normal: Port<Texture>,
+    extra: Port<Texture>,
+    surface: Port<Texture>,
+    /// The empty buffer while the frame has no reprojection (`info.x` 0: no
+    /// history).
+    reprojection: Port<Buffer>,
+    occlusion: Port<Texture>,
+}
+
+impl Ports for GtaoPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            depth: io.read("depth", gbuffer::DEPTH),
+            normal: io.read("gbuffer_normal", gbuffer::NORMAL),
+            extra: io.optional("gbuffer_extra", gbuffer::EXTRA),
+            surface: io.optional("gbuffer_surface", gbuffer::SURFACE),
+            reprojection: io.optional("history_reprojection", history::REPROJECTION),
+            occlusion: io.write(
+                "indirect_occlusion",
+                indirect_occlusion::TEXTURE,
+                Access::StorageWrite,
+            ),
+        }
+    }
+}
+
 /// Ground-truth ambient occlusion ([`crate`]).
 pub struct GtaoPass {
+    decls: Vec<PortDecl>,
+    io: GtaoPorts,
     search: (u32, u32),
     radius: f32,
     intensity: f32,
@@ -288,14 +320,9 @@ pub struct GtaoPass {
     trace_layout: wgpu::BindGroupLayout,
     resolve_layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
-    /// Bound while the frame has no reprojection (`info.x` 0: no history).
-    no_reprojection: wgpu::Buffer,
-    /// 1x1 zeros bound where the G-buffer has no surface or extra channel.
-    no_surface: wgpu::TextureView,
     views: Mutex<Vec<View>>,
     active: Option<usize>,
     cache: helio_core::gpu_cache::GpuCache,
-    has_reprojection: bool,
 }
 
 fn texture_entry(binding: u32, depth: bool) -> wgpu::BindGroupLayoutEntry {
@@ -349,19 +376,12 @@ fn view_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_
 }
 
 /// The snippets `gtao.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 2] = [
-    history::SNIPPET,
-    indirect_occlusion::SNIPPET,
-];
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 2] =
+    [history::SNIPPET, indirect_occlusion::SNIPPET];
 
 impl GtaoPass {
-    pub fn new(
-        device: &wgpu::Device,
-        search: (u32, u32),
-        radius: f32,
-        intensity: f32,
-        has_reprojection: bool,
-    ) -> Self {
+    pub fn new(device: &wgpu::Device, search: (u32, u32), radius: f32, intensity: f32) -> Self {
+        let (decls, io) = GtaoPorts::declared(Vec::new());
         let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(label),
@@ -392,7 +412,7 @@ impl GtaoPass {
             "GTAO resolve",
             &[
                 texture_entry(4, false),
-                storage_entry(5, indirect_occlusion::FORMAT.to_wgpu()),
+                storage_entry(5, indirect_occlusion::FORMAT),
             ],
         );
         let module = helio_core::shader::module_with(
@@ -428,24 +448,9 @@ impl GtaoPass {
                 mapped_at_creation: false,
             })
         };
-        let no_surface = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("GTAO no surface channel"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-            .create_view(&Default::default());
         Self {
+            decls,
+            io,
             search,
             radius,
             intensity,
@@ -455,12 +460,9 @@ impl GtaoPass {
             trace_layout,
             resolve_layout,
             params: buffer("GTAO params", PARAMS_BYTES),
-            no_reprojection: buffer("GTAO no reprojection", history::HistoryReprojection::BYTES),
-            no_surface,
             views: Mutex::new(Vec::new()),
             active: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
-            has_reprojection,
         }
     }
 }
@@ -475,36 +477,8 @@ impl RenderPass for GtaoPass {
         "GtaoPass"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            helio_frame_api::gbuffer::GROUP,
-            helio_frame_api::gbuffer::DEPTH,
-            helio_frame_api::gbuffer::SURFACE,
-            helio_frame_api::gbuffer::EXTRA,
-        ]
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.write_color_raw(
-            indirect_occlusion::TEXTURE,
-            indirect_occlusion::FORMAT.to_wgpu(),
-            ResourceSize::ScaledInternal { divisor: 1 },
-        );
-        builder.with_extra_usage(
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        if self.has_reprojection {
-            builder.read(history::REPROJECTION);
-        }
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::RenderSize) {
@@ -544,28 +518,12 @@ impl RenderPass for GtaoPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let Some(gbuffer) = ctx.registry.read::<helio_core::ViewGroup<'_, 4>>(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
-            "GtaoPass",
-        ) else {
-            return Ok(());
-        };
-        let Some(output) = ctx.resource_pool.get_view(indirect_occlusion::TEXTURE) else {
-            return Ok(());
-        };
-        let key = |name| helio_core::ResourceKey::new(name);
-        let surface = ctx
-            .registry
-            .get(key(helio_frame_api::gbuffer::SURFACE))
-            .unwrap_or(&self.no_surface);
-        let extra = ctx
-            .registry
-            .get(key(helio_frame_api::gbuffer::EXTRA))
-            .unwrap_or(&self.no_surface);
-        let reprojection = ctx
-            .registry
-            .buffer_binding(history::REPROJECTION)
-            .unwrap_or(&self.no_reprojection);
+        let output = ctx.view(self.io.occlusion);
+        let depth = ctx.view(self.io.depth);
+        let normal = ctx.view(self.io.normal);
+        let surface = ctx.view(self.io.surface);
+        let extra = ctx.view(self.io.extra);
+        let reprojection = ctx.buffer(self.io.reprojection);
         let mut views = self.views.lock().unwrap();
         let Some(targets) = self
             .active
@@ -593,10 +551,10 @@ impl RenderPass for GtaoPass {
                     binding: 0,
                     resource: self.params.as_entire_binding(),
                 },
-                view_entry(1, ctx.depth),
-                view_entry(2, gbuffer.views[1]),
-                view_entry(3, extra),
-                view_entry(4, surface),
+                view_entry(1, &depth),
+                view_entry(2, &normal),
+                view_entry(3, &extra),
+                view_entry(4, &surface),
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: reprojection.as_entire_binding(),
@@ -616,7 +574,10 @@ impl RenderPass for GtaoPass {
         );
         let resolve = group(
             &self.resolve_layout,
-            &[view_entry(4, &targets.estimate[now]), view_entry(5, output)],
+            &[
+                view_entry(4, &targets.estimate[now]),
+                view_entry(5, &output),
+            ],
         );
         let size = targets.size;
         let half = [size[0].div_ceil(2), size[1].div_ceil(2)];
@@ -645,8 +606,6 @@ impl RenderPass for GtaoPass {
         targets.primed = true;
         Ok(())
     }
-
-    fn publish<'a>(&self, _frame: &mut helio_core::ResourceRegistry<'a>) {}
 }
 
 fn enabled(env: &BuildEnv<'_>) -> Option<AoSettings> {
@@ -674,13 +633,12 @@ fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         );
         return Ok(());
     };
-    let has_reprojection = history::request(build, Need::Reprojection)?;
+    history::request(build, Need::Reprojection)?;
     build.graph.add_pass(Box::new(GtaoPass::new(
         build.env.device,
         search,
         radius,
         settings.intensity,
-        has_reprojection,
     )));
     Ok(())
 }
@@ -705,6 +663,7 @@ impl Feature for GtaoFeature {
                  the quality is off.",
                 build,
             )
+            .with_ports::<GtaoPorts>()
             .in_slot(Slot::LightingInputs, -30),
         );
     }

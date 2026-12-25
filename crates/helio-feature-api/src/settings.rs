@@ -17,7 +17,10 @@ struct Entry {
 
 impl Entry {
     fn fixed(value: Shared) -> Self {
-        Self { value, scaled: None }
+        Self {
+            value,
+            scaled: None,
+        }
     }
 }
 
@@ -37,7 +40,8 @@ impl FeatureSettings {
 
     /// Sets the value of type `T`.
     pub fn insert<T: Any + Send + Sync>(&mut self, value: T) {
-        self.0.insert(TypeId::of::<T>(), Entry::fixed(Arc::new(value)));
+        self.0
+            .insert(TypeId::of::<T>(), Entry::fixed(Arc::new(value)));
     }
 
     /// Sets the value of type `T` whose sizes on screen a person gives in
@@ -46,7 +50,10 @@ impl FeatureSettings {
     /// graph's build calls it once, for its frame, so every node of a graph
     /// reads the same sizes and none converts any; outside a build
     /// ([`Self::get`]) the value is the one at scale 1.
-    pub fn insert_scaled<T: Any + Send + Sync>(&mut self, at: impl Fn(f32) -> T + Send + Sync + 'static) {
+    pub fn insert_scaled<T: Any + Send + Sync>(
+        &mut self,
+        at: impl Fn(f32) -> T + Send + Sync + 'static,
+    ) {
         let entry = Entry {
             value: Arc::new(at(1.0)),
             scaled: Some(Arc::new(move |scale| Arc::new(at(scale)) as Shared)),
@@ -95,7 +102,10 @@ impl FeatureSettings {
     /// The values for a frame rendered at `scale` of the display's resolution.
     pub(crate) fn at_scale(&self, scale: f32) -> impl Iterator<Item = (TypeId, Shared)> + '_ {
         self.0.iter().map(move |(id, entry)| {
-            let value = entry.scaled.as_ref().map_or_else(|| Arc::clone(&entry.value), |at| at(scale));
+            let value = entry
+                .scaled
+                .as_ref()
+                .map_or_else(|| Arc::clone(&entry.value), |at| at(scale));
             (*id, value)
         })
     }
@@ -130,11 +140,16 @@ mod tests {
     #[test]
     fn a_scaled_value_is_made_for_the_frame() {
         let mut a = FeatureSettings::new().with(7u8);
-        a.insert_scaled(|scale| Foo { n: (100.0 * scale) as u32 });
+        a.insert_scaled(|scale| Foo {
+            n: (100.0 * scale) as u32,
+        });
         let at = |settings: &FeatureSettings, scale| {
             let values: HashMap<_, _> = settings.at_scale(scale).collect();
             assert_eq!(values[&TypeId::of::<u8>()].downcast_ref(), Some(&7u8));
-            values[&TypeId::of::<Foo>()].downcast_ref::<Foo>().cloned().unwrap()
+            values[&TypeId::of::<Foo>()]
+                .downcast_ref::<Foo>()
+                .cloned()
+                .unwrap()
         };
         assert_eq!(a.get::<Foo>(), Some(&Foo { n: 100 }));
         assert_eq!(at(&a, 0.5), Foo { n: 50 });

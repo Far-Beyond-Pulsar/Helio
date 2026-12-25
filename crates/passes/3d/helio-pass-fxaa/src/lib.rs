@@ -1,8 +1,7 @@
 //! Fast Approximate Anti-Aliasing (FXAA) pass.
 //!
 //! A single fullscreen post-process pass that detects and smooths edges based
-//! on luma contrast.  Reads from a linear (already-tonemapped or HDR) input
-//! and writes to `ctx.target`.
+//! on luma contrast.  Reads the scene colour and writes its next link.
 //!
 //! ## O(1) guarantee
 //! `execute()` records exactly one `draw(0..3, 0..1)`.
@@ -10,17 +9,37 @@
 pub mod feature;
 pub use feature::FxaaFeature;
 
-/// The anti-aliased scene colour FXAA writes when it has an intermediate
-/// target (the colour chain's next colour after it).
-pub const FXAA_COLOR: &str = "fxaa_color";
+use helio_core::graph::ports::{Access, Io, Port, PortDecl, Ports, Texture};
+use helio_core::{DescriptorContext, PassContext, PortReads, RenderPass, Result as HelioResult};
+use helio_frame_api::color;
 
-use helio_core::graph::ResourceBuilder;
-use helio_core::{PassContext, RenderPass, Result as HelioResult};
+/// The image FXAA reads and the one it writes: the next link of the scene
+/// colour chain, at the output resolution. A disabled node leaves the chain
+/// as it was.
+#[derive(Clone, Copy)]
+pub struct FxaaPorts {
+    color: Port<Texture>,
+    out: Port<Texture>,
+}
+
+impl Ports for FxaaPorts {
+    fn declare(io: &mut Io) -> Self {
+        let color = io.read("pre_aa", color::SCENE_COLOR);
+        io.any_extent();
+        // At the input's resolution: the upscale is the tone map's.
+        let out = io.write(
+            "fxaa_color",
+            color::SCENE_COLOR,
+            Access::ColorAttachment,
+        );
+        io.bypass(color, out);
+        Self { color, out }
+    }
+}
 
 pub struct FxaaPass {
-    color_input: &'static str,
-    color_alias: Option<&'static str>,
-    intermediate_format: Option<wgpu::TextureFormat>,
+    decls: Vec<PortDecl>,
+    io: FxaaPorts,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: Option<wgpu::BindGroup>,
@@ -30,21 +49,11 @@ pub struct FxaaPass {
 }
 
 impl FxaaPass {
-    pub fn with_color_input(mut self, key: &'static str) -> Self {
-        self.color_input = key;
-        self
-    }
-
-    /// The image the colour input may be a view of
-    /// (`helio_frame_api::color::alias`), read too so it stays alive.
-    pub fn with_color_alias(mut self, alias: Option<&'static str>) -> Self {
-        self.color_alias = alias;
-        self
-    }
     /// Create the FXAA pass.
     ///
-    /// `target_format` — the format of `ctx.target` (e.g. `Bgra8UnormSrgb`).
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    /// `format` — the scene colour format of the image written.
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let (decls, io) = FxaaPorts::declared(Vec::new());
         let shader = helio_core::shader::module(
             device,
             "FXAA Shader",
@@ -107,7 +116,7 @@ impl FxaaPass {
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
+                        format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -124,22 +133,14 @@ impl FxaaPass {
         );
 
         Self {
-            color_input: helio_frame_api::color::SCENE_COLOR,
-            color_alias: None,
-            intermediate_format: None,
+            decls,
+            io,
             pipeline,
             bind_group_layout,
             bind_group: None,
             bind_group_key: None,
             sampler,
         }
-    }
-
-    /// Keep linear HDR output available to a following post-process pass.
-    /// The format must match the format passed to `new`.
-    pub fn with_intermediate_target(mut self, format: wgpu::TextureFormat) -> Self {
-        self.intermediate_format = Some(format);
-        self
     }
 }
 
@@ -148,41 +149,18 @@ impl RenderPass for FxaaPass {
         "FXAA"
     }
 
-    fn writes_target(&self) -> bool {
-        true
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(self.color_input);
-        // The input may be a view of an earlier image
-        // (`helio_frame_api::color::alias`); keep the pool from reusing it.
-        if let Some(alias) = self.color_alias {
-            builder.read(alias);
-        }
-        if let Some(format) = self.intermediate_format {
-            builder.write_color_raw(
-                "fxaa_color",
-                format,
-                helio_core::graph::ResourceSize::MatchSurface,
-            );
-        }
-    }
-
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        let target = if self.intermediate_format.is_some() {
-            resources.get(helio_core::ResourceKey::new("fxaa_color"))?
-        } else {
-            target
-        };
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
             .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
-                view: target,
+                view: ctx.ports.view(self.io.out),
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
@@ -201,22 +179,15 @@ impl RenderPass for FxaaPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let input_view = ctx
-            .registry
-            .read(helio_core::ResourceKey::new(self.color_input), "FXAA")
-            .ok_or_else(|| {
-                helio_core::Error::InvalidPassConfig(
-                    "FXAA requires published pre_aa input".to_string(),
-                )
-            })?;
-        if self.bind_group_key.as_ref() != Some(input_view) {
+        let input_view = ctx.view(self.io.color);
+        if self.bind_group_key.as_ref() != Some(&input_view) {
             self.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("FXAA BG"),
                 layout: &self.bind_group_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(input_view),
+                        resource: wgpu::BindingResource::TextureView(&input_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -224,7 +195,7 @@ impl RenderPass for FxaaPass {
                     },
                 ],
             }));
-            self.bind_group_key = Some(input_view.clone());
+            self.bind_group_key = Some(input_view);
         }
 
         let mut rp = ctx.render_cmds().unwrap();
@@ -235,7 +206,7 @@ impl RenderPass for FxaaPass {
     }
 
     fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::RenderSize) {
-        // RenderGraph may replace `pre_aa` in the same texture-pool slot, so
+        // The graph may replace the input's texture in the same pool slot, so
         // the TextureView wrapper address is not a reliable resize generation.
         self.bind_group = None;
         self.bind_group_key = None;

@@ -8,7 +8,7 @@ use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::lighting::{claim_specular_layer, specular_layers, SpecularLayers};
 use helio_frame_api::{FrameNode, Slot};
 
-use crate::PlanarReflectionPass;
+use crate::{PlanarReflectionPass, PlanarReflectionPorts};
 
 /// Planar reflections' settings (a renderer config's `features`).
 #[derive(Clone, Debug, Default)]
@@ -44,22 +44,20 @@ impl Feature for PlanarReflectionFeature {
                     if !enabled
                         || !helio_core::REFLECTIONS_SUPPORTED
                         || specular_layers(build.env) != SpecularLayers::Read
+                        || !claim_specular_layer(build.env)
                     {
                         return Ok(());
                     }
-                    let Some(layer) = claim_specular_layer(build.env) else {
-                        return Ok(());
-                    };
                     let pass = PlanarReflectionPass::new(
                         build.env.device,
                         build.env.camera_buffer,
                         build.env.frame.surface_format,
-                    )
-                    .with_output(layer);
+                    );
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
             )
+            .with_ports::<PlanarReflectionPorts>()
             .with_unsupported_when(
                 helio_core::REFLECTIONS_SUPPORTED,
                 "reflections are not supported on this platform",
