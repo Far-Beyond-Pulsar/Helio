@@ -17,4 +17,4 @@ doctest = false
 [dependencies]
 # The same rev as the workspace's `pulsar_scenedb`, with every feature a member enables on it (the
 # inspector agent's `telemetry`): a mismatch does not compile (the assertion in scenedb_impl).
-implementation = { package = "scenedb_impl", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "996c9cb294c270a32eadef6d2bdfdff9c5b8a58d", features = ["gpu", "telemetry"] }
+implementation = { package = "scenedb_impl", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "782823010fcbceb3533dcf01de14f91b4d364841", features = ["gpu", "telemetry"] }
