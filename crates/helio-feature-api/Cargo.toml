@@ -10,3 +10,7 @@ helio-core = { workspace = true }
 wgpu = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+# A node's build is tested on wgpu's no-op device.
+wgpu = { workspace = true, features = ["noop"] }

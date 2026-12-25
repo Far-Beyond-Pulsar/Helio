@@ -582,11 +582,9 @@ impl NodeDescriptor {
     /// a [`NodeBuild::hidden`] service aside), and then runs its checks.
     pub fn run(&self, build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         let first = build.graph.pass_count();
-        let mark = build.env.hidden.len();
         (self.build)(build)?;
-        let hidden = build.env.hidden.split_off(mark);
         let added = first..build.graph.pass_count();
-        self.check_pins(build, &hidden, added.clone())?;
+        self.check_pins(build, added.clone())?;
         for check in &self.checks {
             check(build.env, build.graph, added.clone())?;
         }
@@ -598,7 +596,6 @@ impl NodeDescriptor {
     fn check_pins(
         &self,
         build: &NodeBuild<'_, '_>,
-        hidden: &[std::ops::Range<usize>],
         added: std::ops::Range<usize>,
     ) -> Result<(), String> {
         if added.is_empty() {
@@ -619,6 +616,7 @@ impl NodeDescriptor {
                 ));
             }
         }
+        let hidden = &build.env.hidden;
         for (index, (name, ports)) in build.graph.nodes().into_iter().enumerate() {
             if !added.contains(&index) || hidden.iter().any(|range| range.contains(&index)) {
                 continue;
@@ -880,6 +878,69 @@ mod tests {
         assert_eq!(labels(&Params::new()), ["color"]);
         let on = Params::from([("temporal".to_string(), Value::from(true))]);
         assert_eq!(labels(&on), ["color", "history"]);
+    }
+
+    struct GlowPass(Vec<PortDecl>);
+
+    impl helio_core::RenderPass for GlowPass {
+        fn name(&self) -> &'static str {
+            "Glow"
+        }
+
+        fn ports(&self) -> &[PortDecl] {
+            &self.0
+        }
+
+        fn execute(&mut self, _: &mut helio_core::PassContext) -> helio_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The anti-aliasing node runs the resolve's own node, which may be the
+    /// first to ask for the history: its passes are the pins of neither.
+    #[test]
+    fn a_services_passes_are_the_pins_of_no_node_around_it() {
+        let glow = |build: &mut NodeBuild<'_, '_>| {
+            let mut io = Io::default();
+            Glow::declare(&mut io);
+            build.graph.add_pass(Box::new(GlowPass(io.into_ports())));
+            Ok(())
+        };
+        let around = |inner: NodeDescriptor| {
+            NodeDescriptor::new("outer", "Outer", "Test", "", move |build| inner.run(build))
+        };
+        let asks = NodeDescriptor::new("inner", "Inner", "Test", "", move |b| b.hidden(glow));
+        let adds = NodeDescriptor::new("inner", "Inner", "Test", "", glow).with_ports::<Glow>();
+
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let (device, queue) = (Arc::new(device), Arc::new(queue));
+        let camera = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let stats = helio_core::FrameStats::new(&device);
+        let frame = FrameDesc {
+            width: 64,
+            height: 64,
+            internal_width: 64,
+            internal_height: 64,
+            surface_format: wgpu::TextureFormat::Rgba8Unorm,
+            xr: false,
+        };
+        let run = |node: NodeDescriptor| {
+            let mut env = BuildEnv::new(&device, &queue, frame, &camera, &camera, &stats, true);
+            node.run(&mut NodeBuild {
+                graph: &mut RenderGraph::new(&device, &queue),
+                env: &mut env,
+                params: &Params::new(),
+                node_id: "node",
+            })
+        };
+        assert_eq!(run(around(asks)), Ok(()));
+        // What the inner node adds itself is still the outer's to declare.
+        assert!(run(around(adds)).is_err());
     }
 
     #[test]
