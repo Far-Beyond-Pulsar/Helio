@@ -7,6 +7,7 @@ use std::time::Instant;
 use web_time::Instant;
 
 use helio_core::{RenderFrameInputs, RenderGraph, RenderPass};
+use helio_frame_api::upscale::CameraSampling;
 
 use super::builder::SceneDbHandle;
 use super::config::{RenderMode, RendererConfig};
@@ -70,13 +71,13 @@ pub struct UpscaleOptions {
     /// impostor textures are read at: 0 none, 1 the levels the output
     /// resolution would read, more sharper.
     pub texture_sharpening: f32,
-    /// TSR's history length while still, in frames at native resolution.
+    /// The upscaler's history length while still, in frames at native resolution.
     pub history_frames: f32,
-    /// TSR's history length at a pixel a frame of motion and beyond.
+    /// Its history length at a pixel a frame of motion and beyond.
     pub moving_history_frames: f32,
-    /// TSR's reconstruction filter sigma in output pixels.
+    /// Its reconstruction filter sigma in output pixels.
     pub filter_sigma: f32,
-    /// Share of TSR's sharpening applied, 0 to 1.
+    /// Share of its sharpening applied, 0 to 1.
     pub sharpening: f32,
 }
 
@@ -122,7 +123,8 @@ pub struct Renderer {
     pub(crate) world_origin: glam::DVec3,
     pub(crate) depth_texture: wgpu::Texture,
     /// The ray columns the last frame's ray scene filled.
-    pub(crate) ray_columns: Vec<helio_core::graph::ports::Contract<helio_core::graph::ports::Buffer>>,
+    pub(crate) ray_columns:
+        Vec<helio_core::graph::ports::Contract<helio_core::graph::ports::Buffer>>,
     pub(crate) depth_view: wgpu::TextureView,
     pub(crate) output_width: u32,
     pub(crate) output_height: u32,
@@ -163,7 +165,7 @@ pub struct Renderer {
     /// Whether the current renderer output is an XR eye view.
     pub(crate) xr_mode: bool,
     /// TSR quality preset, preserved across graph rebuilds.
-    pub(crate) tsr_quality: Option<helio_pass_tsr::TsrQuality>,
+    pub(crate) tsr_quality: Option<helio_settings::upscale::TsrQuality>,
     pub(crate) debug_mode: u32,
     pub(crate) editor_mode: bool,
     pub(crate) debug_state: Arc<Mutex<DebugDrawState>>,
@@ -728,7 +730,17 @@ impl Renderer {
     /// the texture level a render pixel reads, never positive.
     pub(crate) fn texture_lod_bias_bits(&self) -> u32 {
         let scale = self.render_scale.clamp(0.25, 1.0);
-        (self.upscale_options.texture_sharpening.max(0.0) * scale.log2()).to_bits()
+        let bias = scale.log2() + self.camera_sampling().texture_bias;
+        (self.upscale_options.texture_sharpening.max(0.0) * bias).to_bits()
+    }
+
+    /// How the running upscaler wants the camera to sample the scene; the
+    /// default's for a graph that jitters without one.
+    pub(crate) fn camera_sampling(&self) -> CameraSampling {
+        self.graph
+            .offered(helio_frame_api::upscale::CONTROL)
+            .map(|control| control.sampling())
+            .unwrap_or_default()
     }
 
     /// Submit `work` the host recorded for the next frame: with the frame's own

@@ -13,8 +13,9 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use helio::{DebugDrawState, IntoGraph, PassBuildContext, RendererConfig};
-use helio_core::graph::ports::{Direction, PortDecl, Source};
+use helio_core::graph::ports::{Direction, PortDecl, Ports, Source};
 use helio_core::GpuCameraUniforms;
+use helio_frame_api::upscale;
 use helio_graph_asset::{Connection, GraphAsset, NodeInstance, PinRef};
 use helio_presets::Preset;
 use helio_presets::{features, graphs};
@@ -343,6 +344,95 @@ fn presets_follow_the_config() {
     );
 }
 
+/// A plugin's upscaler, which its host chose: the test's stand-in for a
+/// vendor's.
+struct OtherUpscaler;
+
+struct OtherUpscalerPass {
+    ports: Vec<PortDecl>,
+    io: upscale::UpscalePorts,
+}
+
+impl helio_core::RenderPass for OtherUpscalerPass {
+    fn name(&self) -> &'static str {
+        "Other upscaler"
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
+    }
+
+    fn offer(&self, ports: &mut helio_core::PassIo<'_>) {
+        let sampling = upscale::CameraSampling {
+            texture_bias: -1.0,
+            ..Default::default()
+        };
+        ports.publish(self.io.control, upscale::UpscaleControl::new(sampling));
+    }
+
+    fn execute(&mut self, _ctx: &mut helio_core::PassContext) -> helio_core::Result<()> {
+        Ok(())
+    }
+}
+
+impl helio_feature_api::Feature for OtherUpscaler {
+    fn id(&self) -> &'static str {
+        "test.upscaler"
+    }
+
+    fn register(&self, registrar: &mut helio_feature_api::FeatureRegistrar<'_>) {
+        use upscale::RegisterUpscaler;
+        registrar.upscaler(upscale::Upscaler {
+            id: "test.other",
+            supports: Arc::new(|_| true),
+            build: Arc::new(|build| {
+                use helio_frame_api::history::{request, Need};
+                assert!(request(build, Need::Reprojection)?);
+                let (ports, io) = upscale::UpscalePorts::declared(Vec::new());
+                build
+                    .graph
+                    .add_pass(Box::new(OtherUpscalerPass { ports, io }));
+                Ok(())
+            }),
+        });
+        registrar.prepare(Arc::new(|env| {
+            env.insert_setting(upscale::UpscalerChoice("test.other"));
+        }));
+    }
+}
+
+/// An upscaler Helio does not know takes TSR's place in every preset by its
+/// registration and the choice alone, and its control answers where TSR's did.
+#[test]
+fn a_chosen_upscaler_takes_the_place_of_tsr() {
+    let _gpu = gpu_serial();
+    let Some(mut fixtures) = fixtures() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: another upscaler");
+        return;
+    };
+    fixtures.config = fixtures
+        .config
+        .clone()
+        .with_tsr_quality(helio::TsrQuality::Balanced);
+    let own = Preset::Deferred.build(fixtures.context());
+    let features = helio_feature_api::FeatureSet::new().with(OtherUpscaler);
+    let other = Preset::Deferred
+        .with_features(&features)
+        .build(fixtures.context());
+    assert!(!has::<helio_pass_tsr::TsrPass>(&other));
+    let bias = |graph: &helio_core::RenderGraph| {
+        let control = graph.offered(upscale::CONTROL).expect("an upscaler runs");
+        control.sampling().texture_bias
+    };
+    assert_eq!((bias(&own), bias(&other)), (0.0, -1.0));
+    // The rest of the graph is the same: the passes and what they read.
+    let own = passes(&own).into_iter().map(|(name, ports)| match &*name {
+        "TSR" => ("Other upscaler".into(), ports),
+        _ => (name, ports),
+    });
+    assert_eq!(own.collect::<Vec<_>>(), passes(&other));
+}
+
 /// A plugin's lighting model: the test's stand-in for what the lights
 /// register. `id` is the model, `point` where its one pass joins.
 struct Model {
@@ -532,9 +622,12 @@ fn the_tsr_node_reads_motion_vectors() {
     asset.nodes.push(chain("tsr"));
     let tsr = asset.nodes.last_mut().unwrap();
     tsr.kind = features::kind("tsr");
+    asset.nodes.push(chain("post_process"));
+    asset.nodes.last_mut().unwrap().kind = features::kind("post_process");
     start_and_output(&mut asset);
     wire(&mut asset, "start", "tsr");
-    wire(&mut asset, "tsr", "out");
+    wire(&mut asset, "tsr", "post_process");
+    wire(&mut asset, "post_process", "out");
 
     let graph =
         helio_graph_asset::compile(&asset, &registry, &mut env).expect("the graph compiles");

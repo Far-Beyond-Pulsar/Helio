@@ -12471,14 +12471,12 @@ render pixels are read by their old size.
 
 ### The problem
 
-TSR is the only temporal upscaler, and its name is in many places:
-`RendererConfig::tsr_quality`, `Renderer::set_tsr_quality`, the
-anti-aliasing node (`helio-presets`, which picks TSR or FXAA by hand), the
-camera's jitter (`r1_r2_jitter`, chosen in `render.rs`), the settings
-(`tsr_quality` and the four `tsr_*` tuning values) and the hosts that map one
-to the other. A second upscaler would add its own `match` to each of them.
-DLSS and FSR do the same job with the same inputs, so they need no place of
-their own in the frame.
+TSR was the only temporal upscaler, and its name was in many places: the
+anti-aliasing node (which picked TSR or FXAA by hand), the camera's jitter, the
+control the renderer tunes every frame, and three mappings of the same preset
+names. A second upscaler would have added its own `match` to each of them. DLSS
+and FSR do the same job with the same inputs, so they need no place of their
+own in the frame.
 
 ### What the others ask for
 
@@ -12498,21 +12496,26 @@ their own in the frame.
 
 `helio_frame_api::upscale`, the shape of `denoise`:
 
-- **`Upscaler`**: an id (`helio.tsr`), the name the settings show, `supports`
-  (the device and the view), `jitter(frame, scale)`, `texture_bias(scale)`,
-  the range of scales it takes, and `build`, which adds its passes. A feature
-  registers one with `registrar.upscaler(..)`.
-- **`UpscalePorts`**: the inputs and the output above, which are `TsrPorts`
-  without TSR's own control. The anti-aliasing node shows them, whatever runs.
-- **The choice** is the setting `upscaler` (`auto`, or an id) beside
-  `upscale_quality`, which is `tsr_quality` under the name that fits all of
-  them; `settings/upgrade.rs` moves saved values. `auto` takes the first
-  registered upscaler that supports the device, and TSR supports every one.
-  An id that is missing or not supported falls back to `auto` with one
-  warning.
-- **The renderer** keeps the chosen upscaler's jitter and texture bias, and
-  names none. The anti-aliasing node adds what was chosen, or its fallback.
-- **TSR's tuning** stays TSR's: the four values are its feature's settings.
+- **`Upscaler`**: an id (`helio.tsr`), `supports` (the device and the view)
+  and `build`, which adds its passes. A feature registers one with
+  `registrar.upscaler(..)`; the spine registers TSR.
+- **`UpscalePorts`**: the inputs and the output above. The anti-aliasing node
+  shows them, whatever runs.
+- **`UpscaleControl`**, which the running upscaler offers under
+  `upscale::CONTROL`: what a host controls (drop the history, trust it less, the
+  tuning, of which an upscaler reads what it has) and the **`CameraSampling`**
+  it reconstructs from, its jitter and its texture bias. The renderer reads
+  both there and names no upscaler.
+- **The choice** is `UpscalerChoice`, an id in the build's settings. Without
+  one it is the first registered upscaler that supports the graph, which is
+  TSR; so is one that is missing or not supported, with a warning.
+- **The resolution** is not the upscaler's: `helio_settings::upscale` owns the
+  presets (`TsrQuality`, their names and scales), and an upscaler reads the
+  size it is given. The setting keeps its key, `tsr_quality`: projects have
+  saved it, and no one reads a key.
+
+The project setting that fills `UpscalerChoice` comes with the first upscaler
+there is to choose besides TSR.
 
 A vendor's upscaler is a plugin outside Helio, because its files have their
 own licence and an engine without them must build and run the same. It needs
@@ -12552,9 +12555,10 @@ again cost the picture. Three ways are open, from the smallest change:
 
 ### Steps
 
-1. The contract with TSR as its first user, the settings and the hosts.
-   Done when the regression pictures are identical and nothing outside TSR's
-   crate and its registration names TSR.
+1. The contract with TSR as its first user, and the hosts. **Built**: a
+   stand-in upscaler takes TSR's place in the deferred preset by registering
+   and being chosen (`graph_parity`), the camera takes its jitter
+   (`render_scale`), and every preset builds the passes it built before.
 2. A step of the scale, measured, and the way above it calls for.
 3. Raw commands and device extensions, then DLSS on Vulkan.
 4. FSR.

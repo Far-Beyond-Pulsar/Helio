@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 helio-frame-api = { path = "../../../helio-frame-api" }
 helio-core = { workspace = true }
-# The presets' render scales (`upscale`), which a host's settings name.
+# `TsrQuality`, the resolutions a host's settings name.
 helio-settings = { workspace = true }
 wgpu       = { workspace = true }
 bytemuck   = { workspace = true, features = ["derive"] }

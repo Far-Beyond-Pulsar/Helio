@@ -4,7 +4,7 @@ use std::time::Instant;
 use web_time::Instant;
 
 use helio_core::RenderGraph;
-use helio_pass_tsr::TsrQuality;
+use helio_settings::upscale::TsrQuality;
 
 use super::dynamic_resolution::DynamicResolution;
 use super::pipeline_status::PipelineStatus;

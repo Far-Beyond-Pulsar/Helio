@@ -10,9 +10,6 @@ use crate::camera::Camera;
 use super::debug::DebugCameraUniform;
 use super::renderer_impl::Renderer;
 
-/// R1/R2 low-discrepancy jitter — matches the sequence used by TSR passes.
-use helio_core::temporal::r1_r2_jitter;
-
 impl Renderer {
     /// Render and present one app window frame. When an XR session is active,
     /// Helio renders both eyes, submits them to the headset, and mirrors the
@@ -115,10 +112,9 @@ impl Renderer {
         // from the SceneDB projection below.
         let frame_idx = self.frame_times_cursor as u64;
         let (jitter_mat, jx, jy) = if self.enable_jitter || self.camera_jitter_override.is_some() {
-            // Use R1/R2 plastic-ratio jitter to match TAA and TSR passes.
             let jitter = self
                 .camera_jitter_override
-                .unwrap_or_else(|| r1_r2_jitter(frame_idx));
+                .unwrap_or_else(|| (self.camera_sampling().jitter)(frame_idx, self.render_scale));
             let jx = jitter[0] * 2.0 / (internal_w as f32);
             let jy = jitter[1] * 2.0 / (internal_h as f32);
             let jitter_mat = glam::Mat4::from_translation(glam::Vec3::new(jx, jy, 0.0));
@@ -230,8 +226,8 @@ impl Renderer {
         helio_core::cpu_scope!("Helio::Renderer::submit_frame");
         self.last_submission = None;
         let upscale = self.upscale_options;
-        if let Some(tsr) = self.graph.offered(helio_pass_tsr::CONTROL) {
-            tsr.set_tuning(
+        if let Some(upscaler) = self.graph.offered(helio_frame_api::upscale::CONTROL) {
+            upscaler.set_tuning(
                 upscale.history_frames,
                 upscale.moving_history_frames,
                 upscale.filter_sigma,

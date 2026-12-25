@@ -1,6 +1,6 @@
 //! Dynamic resolution: the render scale that keeps the GPU inside the host's
 //! frame budget ([`Renderer::set_frame_budget`](super::Renderer::set_frame_budget)),
-//! for [`TsrQuality::Dynamic`](helio_pass_tsr::TsrQuality).
+//! for [`TsrQuality::Dynamic`](helio_settings::upscale::TsrQuality).
 //!
 //! The scale moves along a ladder of scales a fifth to a quarter of the
 //! pixels apart, not freely: a graph draws at one scale until another is
@@ -212,8 +212,7 @@ mod tests {
 
     #[test]
     fn the_presets_scales_are_steps() {
-        use helio_settings::upscale::{BALANCED, NATIVE, PERFORMANCE, QUALITY};
-        for scale in [PERFORMANCE, BALANCED, QUALITY, NATIVE] {
+        for scale in helio_settings::upscale::TsrQuality::ALL.map(|q| q.render_scale()) {
             assert_eq!(DynamicResolution::starting_at(scale).scale(), scale);
         }
     }

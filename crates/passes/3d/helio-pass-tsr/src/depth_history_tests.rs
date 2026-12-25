@@ -19,14 +19,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
             return;
         };
         let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
-        let mut pass = TsrPass::new(
-            &device,
-            64,
-            8,
-            64,
-            8,
-            TsrQuality::Native,
-        );
+        let mut pass = TsrPass::new(&device, 64, 8);
         let extent = wgpu::Extent3d {
             width: 64,
             height: 8,
@@ -514,9 +507,9 @@ fn run_depth_history_fixture(translated_origin: bool) {
                         };
                         reprojection_pass.prepare(&prepare).unwrap();
                         pass.prepare(&PrepareContext {
-                        ports: ports.read(),
-                        ..prepare
-                    })
+                            ports: ports.read(),
+                            ..prepare
+                        })
                     })
                     .unwrap();
                 }
@@ -560,9 +553,9 @@ fn run_depth_history_fixture(translated_origin: bool) {
                         };
                         reprojection_pass.prepare(&prepare).unwrap();
                         pass.prepare(&PrepareContext {
-                        ports: ports.read(),
-                        ..prepare
-                    })
+                            ports: ports.read(),
+                            ..prepare
+                        })
                     })
                     .unwrap();
                 }
