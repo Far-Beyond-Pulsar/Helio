@@ -529,6 +529,7 @@ fn sampler(scene: wgpu::Buffer) -> LightSampler {
         }),
         evaluation: light_samples::SamplerEvaluation {
             prefix: "test",
+            parts: false,
             source: SAMPLER_EVAL,
             snippets: &[],
             bindings: &[light_samples::SamplerBinding {

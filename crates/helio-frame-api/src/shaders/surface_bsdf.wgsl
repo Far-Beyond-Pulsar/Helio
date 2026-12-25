@@ -14,10 +14,6 @@
 //   bsdf_diffuse_reflectance(s, cos_o)
 //                             the diffuse lobe's reflectance of light from
 //                             every direction above (an irradiance's factor)
-//   bsdf_diffuse_light_share(s, cos_i)
-//                             the diffuse lobe's share of light arriving at
-//                             `cos_i` against light from every direction (a
-//                             closed form's factor for a light's direction)
 //   bsdf_specular_reflectance(cos_o, alpha, f0)
 //                             the specular lobe's reflectance of light from
 //                             every direction above (a prefiltered
@@ -79,20 +75,18 @@
 //   (`bsdf_albedo`). A white metal returns all it receives; the light added
 //   keeps the lobe's shape and Fresnel's colour. The factor is the view's,
 //   so `f(wo, wi) / f(wi, wo)` is the ratio of the two cosines' factors.
-// - **Diffuse**: Lambert under the specular lobe, coupled reciprocally
-//   (Kelemen and Szirmay-Kalos 2001; Kulla and Conty 2017): `albedo (1 -
-//   metallic) (1 - E_c(n.wo)) (1 - E_c(n.wi)) / (pi (1 - E_c_avg))`, `E_c`
-//   what the compensated specular lobe reflects of light from every
-//   direction at that cosine (`bsdf_reflected`), `E_c_avg` its
-//   cosine-weighted mean: the diffuse lobe returns what the specular one
-//   leaves, `albedo (1 - metallic) (1 - E_c(n.wo))`, and is symmetric in
-//   `wo` and `wi`.
+// - **Diffuse**: Lambert under the specular lobe, scaled by what that lobe
+//   leaves of light from every direction toward the eye: `albedo (1 -
+//   metallic) (1 - E_c(n.wo)) / pi`, `E_c` what the compensated specular lobe
+//   reflects at that cosine (`bsdf_reflected`). The layering of OpenPBR,
+//   MaterialX and Blender's Principled BSDF: the view's share alone, so the
+//   surface returns to the eye exactly what the two lobes have between them,
+//   a light costs no albedo of its own, and a wall in grazing sun is as bright
+//   as there. Not reciprocal, as the specular compensation is not.
 // - **Wrapped diffuse** (`SURFACE_FLAG_SUBSURFACE`): `(cos_i + w) / (1 +
 //   2w)`, normalised over the hemisphere it lights (`w = 0.2 + 0.4 (1 -
 //   roughness)`), the albedo mixed half with `subsurface_color`, times the
-//   view's share `1 - E_c(n.wo)` alone: it takes light from below the
-//   horizon, where the specular lobe has no albedo to share, and is not
-//   reciprocal in any case.
+//   same share `1 - E_c(n.wo)`.
 // - **Through a thin two-sided surface** (`SURFACE_FLAG_TWO_SIDED`): light
 //   from behind passes as `subsurface_color / pi` (Lambert on the far side),
 //   or, for its directional share (`surface_transmission_directional`), as
@@ -290,17 +284,6 @@ fn bsdf_reflected(e: vec2<f32>, f0: vec3<f32>) -> vec3<f32> {
     return bsdf_specular_albedo(e, f0) * bsdf_compensation(e, f0);
 }
 
-// `1 / (1 - E_c_avg)`, the reciprocal diffuse lobe's normalisation, from the
-// cosine-weighted means of `E`, `B` and `B / E` (`bsdf_albedo_average_fit`):
-// `E_c = (1 - f0) E_s + f0 E_s / E` and `E_s / E = f0 (1 - B / E) + f90 B /
-// E`, each linear in a mean.
-fn bsdf_diffuse_normalisation(alpha: vec2<f32>, f0: vec3<f32>) -> vec3<f32> {
-    let m = bsdf_albedo_average_aniso_fit(alpha);
-    let f90 = bsdf_f90(f0);
-    let mean = (1.0 - f0) * (f0 * (m.x - m.y) + f90 * m.y) + f0 * (f0 * (1.0 - m.z) + f90 * m.z);
-    return 1.0 / max(1.0 - mean, vec3<f32>(1e-4));
-}
-
 // What the specular lobe (compensated) reflects of light from every
 // direction above, seen from `cos_o`, for width `alpha` (roughness^2) and
 // reflectance `f0`: what a prefiltered environment's radiance is
@@ -338,20 +321,6 @@ fn bsdf_directional_albedo(s: SurfaceData, cos_o: f32) -> vec3<f32> {
     let e = bsdf_albedo(cos_o, bsdf_alphas(s));
     let spec = bsdf_reflected(e, s.specular_f0);
     return (bsdf_diffuse_albedo(s) * (1.0 - spec) + spec) * bsdf_layers_keep(s, cos_o) + bsdf_layers_albedo(s, cos_o);
-}
-
-// The diffuse lobe's share of light arriving at `cos_i` (n.wi) against
-// light from every direction: `(1 - E_c(cos_i)) / (1 - E_c_avg)`, 1 on
-// average over cosine-distributed light; 1 for a wrapped lobe.
-// `bsdf_diffuse_reflectance(s, cos_o) * share * cos_i / pi` is
-// `bsdf_eval`'s diffuse lobe.
-fn bsdf_diffuse_light_share(s: SurfaceData, cos_i: f32) -> vec3<f32> {
-    if (s.flags & SURFACE_FLAG_SUBSURFACE) != 0u {
-        return vec3<f32>(1.0);
-    }
-    let alpha = bsdf_alphas(s);
-    let e = bsdf_albedo(cos_i, alpha);
-    return (1.0 - bsdf_reflected(e, s.specular_f0)) * bsdf_diffuse_normalisation(alpha, s.specular_f0);
 }
 
 // A crown, not a leaf.
@@ -422,7 +391,7 @@ struct BsdfPrepared {
     // The specular lobe's multiple-scattering factor at `wo`.
     compensation: vec3<f32>,
     // The diffuse lobe's factors but the light's: `bsdf_diffuse_reflectance`
-    // over pi, times the normalisation for the reciprocal lobe.
+    // over pi.
     diffuse: vec3<f32>,
     // The normal of the face a clear coat lies on.
     coat_n: vec3<f32>,
@@ -470,10 +439,7 @@ fn bsdf_prepare_base(s: SurfaceData, wo: vec3<f32>) -> BsdfPrepared {
     let alpha = bsdf_alphas(s);
     let e = bsdf_albedo_dir(lo, alpha);
     let reflected = bsdf_reflected(e, s.specular_f0);
-    var diffuse = bsdf_diffuse_albedo(s) * (1.0 - reflected) / BSDF_PI;
-    if (s.flags & SURFACE_FLAG_SUBSURFACE) == 0u {
-        diffuse *= bsdf_diffuse_normalisation(alpha, s.specular_f0);
-    }
+    let diffuse = bsdf_diffuse_albedo(s) * (1.0 - reflected) / BSDF_PI;
     return BsdfPrepared(s, frame, wo, lo, alpha, bsdf_compensation(e, s.specular_f0), diffuse, s.normal, 1.0, bsdf_through_colour(s, reflected));
 }
 
@@ -608,23 +574,8 @@ fn bsdf_eval_prepared(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
     return bsdf_eval_base(p, wi);
 }
 
-// How much of light from `wi` the surface shows, for choosing among many lights:
-// the luminance of `bsdf_eval_prepared` without the share the specular lobe
-// takes from the diffuse one on the light's side (`bsdf_reflected`), whose fit
-// costs a third of the lobes. Above 0 wherever `bsdf_eval_prepared` is, so an
-// estimate that divides by it stays unbiased. Layers are weighed whole.
-fn bsdf_weight(p: BsdfPrepared, wi: vec3<f32>) -> f32 {
-    if bsdf_has_layers(p.s) { return bsdf_luminance(bsdf_eval_prepared(p, wi)); }
-    return bsdf_luminance(bsdf_base_lobes(p, wi, false));
-}
-
 // `bsdf_eval_prepared` below its layers.
 fn bsdf_eval_base(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
-    return bsdf_base_lobes(p, wi, true);
-}
-
-// The base's lobes; `reciprocal`: with the diffuse lobe's light side.
-fn bsdf_base_lobes(p: BsdfPrepared, wi: vec3<f32>, reciprocal: bool) -> vec3<f32> {
     let s = p.s;
     let li = bsdf_to_local(p.frame, wi);
     let cos_i = li.z;
@@ -645,11 +596,7 @@ fn bsdf_base_lobes(p: BsdfPrepared, wi: vec3<f32>, reciprocal: bool) -> vec3<f32
         let w = bsdf_wrap(s);
         return p.diffuse * ((cos_i + w) / (1.0 + 2.0 * w)) + specular + through;
     }
-    // The reciprocal lobe's light side: what the specular lobe leaves of
-    // light arriving from `wi`, scaled on a crown's front by `surface_crown_spread`.
-    var left = vec3<f32>(1.0);
-    if reciprocal { left -= bsdf_reflected(bsdf_albedo_dir(li, p.alpha), s.specular_f0); }
-    return p.diffuse * left * (cos_i * surface_crown_spread(s)) + specular + through;
+    return p.diffuse * (cos_i * surface_crown_spread(s)) + specular + through;
 }
 
 // `bsdf_eval_prepared` without its specular lobe and layers as a reflectance times a
@@ -673,9 +620,7 @@ fn bsdf_body_light(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
             let w = bsdf_wrap(p.s);
             front = vec3<f32>((cos_i + w) / (1.0 + 2.0 * w));
         } else {
-            let e = bsdf_albedo_dir(bsdf_to_local(p.frame, wi), p.alpha);
-            front = (1.0 - bsdf_reflected(e, p.s.specular_f0)) * bsdf_diffuse_normalisation(p.alpha, p.s.specular_f0)
-                * (cos_i * surface_crown_spread(p.s));
+            front = vec3<f32>(cos_i * surface_crown_spread(p.s));
         }
     }
     let colour = p.through;
@@ -1131,50 +1076,6 @@ fn bsdf_albedo_aniso_fit(lo: vec3<f32>, alpha: vec2<f32>) -> vec2<f32> {
     ab1 += g2 * s1 * (2.1704473e-1);
     ab1 += g3 * (-1.0157042e-2);
     return vec2<f32>(clamp(bo.x + dr * ae0 + (bp.x - bo.x) * ae1, 1e-4, 1.0), clamp(bo.y + dr * ab0 + (bp.y - bo.y) * ab1, 0.0, 1.0));
-}
-
-fn bsdf_albedo_average_fit(alpha: f32) -> vec3<f32> {
-    let r = sqrt(max(alpha, BSDF_MIN_ALPHA));
-    return vec3<f32>(1.0002542e0, 4.6559487e-2, 4.6985175e-2) + r * (vec3<f32>(-6.7448174e-3, 3.0418068e-2, 1.3577564e-2) + r * (vec3<f32>(6.2386364e-2, -2.169039e-1, -1.5259889e-2) + r * (vec3<f32>(-5.392124e-1, -3.95758e-1, -1.017293e0) + r * (vec3<f32>(-2.6468532e0, 1.6996605e0, 2.5629537e0) + r * (vec3<f32>(4.0279646e0, -1.759829e0, -2.3310714e0) + r * (vec3<f32>(-1.4887158e0, 5.987317e-1, 7.453129e-1)))))));
-}
-
-fn bsdf_albedo_average_aniso_fit(alpha: vec2<f32>) -> vec3<f32> {
-    let ax = max(alpha.x, BSDF_MIN_ALPHA);
-    let ay = max(alpha.y, BSDF_MIN_ALPHA);
-    let base = bsdf_albedo_average_fit(sqrt(ax * ay));
-    if ax == ay {
-        return base;
-    }
-    let rx = sqrt(ax);
-    let ry = sqrt(ay);
-    let d_a = abs(rx - ry) / (rx + ry);
-    let r = (sqrt(rx * ry) - 0.5225) * 2.094241;
-    let d = d_a * 2.0 - 1.0;
-    let r1 = r;
-    let r2 = r1 * r;
-    let r3 = r2 * r;
-    let r4 = r3 * r;
-    let d1 = d;
-    let d2 = d1 * d;
-    let d3 = d2 * d;
-    let d4 = d3 * d;
-    var am = vec3<f32>(0.0);
-    am += vec3<f32>(-8.4014815e-1, -2.5471877e-2, -1.7696513e-2);
-    am += d1 * vec3<f32>(-1.274858e-1, 6.0133226e-3, 2.2689162e-3);
-    am += d2 * vec3<f32>(1.8155947e-1, 7.143601e-3, 5.711738e-3);
-    am += d3 * vec3<f32>(-1.3351879e0, 3.812146e-2, 7.057097e-2);
-    am += d4 * vec3<f32>(-1.6590209e0, 2.5125027e-2, 4.1928343e-2);
-    am += r1 * vec3<f32>(-1.279583e0, 4.272917e-2, 5.9508525e-2);
-    am += r1 * d1 * vec3<f32>(1.4968868e0, -8.789458e-3, -4.903267e-2);
-    am += r1 * d2 * vec3<f32>(2.023036e-2, 6.685566e-2, 7.111095e-2);
-    am += r1 * d3 * vec3<f32>(-3.4158912e0, 1.0788678e-1, 1.8470338e-1);
-    am += r2 * vec3<f32>(1.2721336e0, -1.5848909e-2, -3.4996938e-2);
-    am += r2 * d1 * vec3<f32>(3.7333908e0, -1.0447858e-1, -2.0309763e-1);
-    am += r2 * d2 * vec3<f32>(-2.1929577e-1, 6.856059e-2, 9.582107e-2);
-    am += r3 * vec3<f32>(3.1830137e0, -1.8092072e-1, -2.7810106e-1);
-    am += r3 * d1 * vec3<f32>(2.5903027e0, -1.1370761e-1, -1.8411136e-1);
-    am += r4 * vec3<f32>(1.5635473e0, -9.373746e-2, -1.6771285e-1);
-    return base + (d_a * d_a) * am;
 }
 // END helio-bsdf-fit
 

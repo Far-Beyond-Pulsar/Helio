@@ -470,19 +470,16 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
             let row = cur_surfaces[o.row];
             let at = ray.origin + ray.dir * hit.t;
             let dir = light_sample_dir(sample);
-            let distance = light_sample_distance(sample);
             // The surface's reflectance and the density of the path's own
-            // sample along `dir`, and how the shadow ray leaves: off a
-            // surface, or from the point in the medium itself.
+            // sample along `dir`, and the side the shadow ray leaves a surface
+            // on: a point in a medium has none.
             var scattered = vec3<f32>(0.0);
             var density = 0.0;
-            var off = vec3<f32>(0.0);
-            var end = 0.0;
+            var side = vec3<f32>(0.0);
             if in_medium(hit) {
                 let m = scene_medium_unpack(row);
                 density = medium_phase(dot(ray.dir, dir), m.g);
                 scattered = m.albedo * density;
-                end = scene_surface_offset(at, 0.0);
             } else {
                 let face = scene_surface_face(row);
                 let wo = -ray.dir;
@@ -494,9 +491,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
                     density = bsdf_pdf(s, wo, dir);
                     scattered = bsdf_eval(s, wo, dir);
                 }
-                let step = scene_surface_offset(at, 0.0);
-                off = face * (sign(side_i) * step);
-                end = 2.0 * step;
+                side = face * sign(side_i);
             }
             // The power heuristic against the density of the path's own
             // sample of the direction, where the path draws one here (not at
@@ -510,8 +505,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
             }
             let c = o.throughput * scattered * light_sample_radiance(sample) * w;
             if luminance(c) > 0.0 {
-                let reach = select(max(distance - end, 1e-4), REFERENCE_REACH, distance >= LIGHT_SAMPLE_FAR);
-                shadow = SceneRay(at + off, reach, dir, exact_cone(scene_ray_space(ray)));
+                shadow = light_occlusion_ray(at, side, 0.0, dir, light_sample_distance(sample), REFERENCE_REACH, exact_cone(scene_ray_space(ray)));
                 light = vec4<u32>(bitcast<vec3<u32>>(c), o.path);
                 asked = scene_occlusion_ask(sample.light, select(scene_hit_origin(hit), 0u, in_medium(hit)));
                 want = true;

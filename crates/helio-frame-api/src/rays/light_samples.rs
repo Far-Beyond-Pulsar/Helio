@@ -936,6 +936,14 @@ pub struct SamplerEvaluation {
     /// Function prefix: `<prefix>_draw(q, light)`, `<prefix>_at(q, light, point)`,
     /// `<prefix>_density(q, light, point)`.
     pub prefix: &'static str,
+    /// Whether a light of this sampler has parts a consumer can choose once
+    /// for many receivers (an emitting mesh's triangles). `source` then also
+    /// defines `<prefix>_part(b: LightTreeBox, space_flags, draw, light) ->
+    /// LightPart`, one part for every receiver in a box, and
+    /// `<prefix>_draw_part(q, light, part)`, `<prefix>_draw` on that part
+    /// alone: its density and radiance are the part's, without the
+    /// probability it was chosen with.
+    pub parts: bool,
     /// WGSL source defining `<prefix>_draw`, `<prefix>_at`, `<prefix>_density`
     /// using the binding names declared in `bindings` (without `@group`/`@binding`
     /// attributes, which [`evaluation`] assigns).
@@ -1105,6 +1113,7 @@ fn intern_evaluation_wgsl(
         id: u32,
         name: &'static str,
         prefix: &'static str,
+        parts: bool,
         source: &'static str,
         bindings: Vec<BindingKey>,
     }
@@ -1124,6 +1133,7 @@ fn intern_evaluation_wgsl(
                 id: id.0,
                 name,
                 prefix: eval.prefix,
+                parts: eval.parts,
                 source: eval.source,
                 bindings: eval
                     .bindings
@@ -1197,6 +1207,42 @@ fn intern_evaluation_wgsl(
         );
     }
     let _ = writeln!(text, "        default: {{ return light_draw_none(); }}");
+    let _ = writeln!(text, "    }}");
+    let _ = writeln!(text, "}}");
+
+    // One part of a light for a box of receivers, and a draw on it: a light
+    // without parts is its only one.
+    let _ = writeln!(
+        text,
+        "fn light_evaluate_part(b: LightTreeBox, space_flags: u32, draw: ptr<function, LightBoxDraw>, light: u32) -> LightPart {{"
+    );
+    let _ = writeln!(text, "    switch light_id_sampler(light) {{");
+    for (id, _, eval) in samplers.iter().filter(|(_, _, eval)| eval.parts) {
+        let _ = writeln!(
+            text,
+            "        case {}u: {{ return {}_part(b, space_flags, draw, light); }}",
+            id.0, eval.prefix
+        );
+    }
+    let _ = writeln!(text, "        default: {{ return LightPart(0u, 1.0); }}");
+    let _ = writeln!(text, "    }}");
+    let _ = writeln!(text, "}}");
+    let _ = writeln!(
+        text,
+        "fn light_evaluate_draw_part(q: LightQuery, light: u32, part: u32) -> LightDraw {{"
+    );
+    let _ = writeln!(text, "    switch light_id_sampler(light) {{");
+    for (id, _, eval) in samplers.iter().filter(|(_, _, eval)| eval.parts) {
+        let _ = writeln!(
+            text,
+            "        case {}u: {{ return {}_draw_part(q, light, part); }}",
+            id.0, eval.prefix
+        );
+    }
+    let _ = writeln!(
+        text,
+        "        default: {{ return light_evaluate_draw(q, light); }}"
+    );
     let _ = writeln!(text, "    }}");
     let _ = writeln!(text, "}}");
 
@@ -2041,6 +2087,7 @@ mod tests {
             records: Arc::new(|_, _, _| Ok(())),
             evaluation: SamplerEvaluation {
                 prefix: name,
+                parts: false,
                 source: match name {
                     "first" => {
                         "fn first_draw(q: LightQuery, light: u32) -> LightDraw { return light_draw_none(); }\n\

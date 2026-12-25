@@ -1442,6 +1442,7 @@ impl RenderPass for LightSamplePass {
 pub fn validation_sources() -> Vec<(String, String)> {
     let sampler = light_samples::SamplerEvaluation {
         prefix: "noop",
+        parts: false,
         source: "fn noop_draw(q: LightQuery, light: u32) -> LightDraw { return light_draw_none(); }\n\
                  fn noop_at(q: LightQuery, light: u32, point: u32) -> LightDraw { return light_draw_none(); }\n\
                  fn noop_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.0; }\n",

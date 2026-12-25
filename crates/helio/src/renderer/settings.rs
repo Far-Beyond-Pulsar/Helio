@@ -18,6 +18,7 @@ pub fn tsr_quality(settings: &Resolved) -> Option<TsrQuality> {
         "performance" => Some(TsrQuality::Performance),
         "quality" => Some(TsrQuality::Quality),
         "native" => Some(TsrQuality::Native),
+        "dynamic" => Some(TsrQuality::Dynamic),
         _ => Some(TsrQuality::Balanced),
     }
 }
@@ -106,6 +107,7 @@ mod tests {
     fn a_preset_renders_at_the_scale_its_setting_says() {
         for choice in [
             "auto",
+            "dynamic",
             "off",
             "performance",
             "balanced",
