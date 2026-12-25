@@ -390,7 +390,7 @@ pub fn batched<R>(build: impl FnOnce() -> R) -> R {
         );
     }
     if outermost && total > 0 {
-        crate::graph::save_driver_caches();
+        crate::graph::PipelineFormatCache::save_all();
     }
     let result = match finished {
         Ok(result) => result,

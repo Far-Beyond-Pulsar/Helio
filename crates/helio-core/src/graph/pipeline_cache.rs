@@ -22,7 +22,7 @@
 //!
 //! What the driver compiled is kept between runs in the device's driver cache
 //! file (`PULSAR_PIPELINE_CACHE`), saved when a build ends
-//! ([`save_driver_caches`]) and when a graph is dropped. It is written only when
+//! ([`PipelineFormatCache::save_all`]) and when a graph is dropped. It is written only when
 //! it changed, is never larger than [`MAX_CACHE_FILE_BYTES`], and leaves no
 //! staging files behind.
 
@@ -239,35 +239,6 @@ fn remove_stale_staging(path: &Path) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-}
-
-/// Saves every live device's driver cache that changed, on the host's compute
-/// pool: a build that just ended does not wait for the disk, and a process
-/// that is killed later keeps what it compiled.
-pub(crate) fn save_driver_caches() {
-    let live: Vec<_> = crate::runtime::shared()
-        .driver_caches
-        .lock()
-        .expect("driver pipeline cache registry poisoned")
-        .values()
-        .filter_map(|record| {
-            Some((
-                record.cache.upgrade()?,
-                record.path.clone()?,
-                Arc::clone(&record.saved),
-            ))
-        })
-        .collect();
-    if live.is_empty() {
-        return;
-    }
-    helio_tasks::compute(move || {
-        for (cache, path, saved) in &live {
-            if let Some(data) = cache.get_data() {
-                let _ = save_cache_file(path, &data, saved, MAX_CACHE_FILE_BYTES);
-            }
-        }
-    });
 }
 
 /// A cache with what an earlier run saved, or an empty one when that was saved
@@ -622,6 +593,35 @@ impl PipelineFormatCache {
 
     pub fn has_driver_cache(&self) -> bool {
         self.driver_cache.is_some()
+    }
+
+    /// Saves every live device's driver cache that changed, on the host's compute
+    /// pool: a build that just ended does not wait for the disk, and a process
+    /// that is killed later keeps what it compiled.
+    pub(crate) fn save_all() {
+        let live: Vec<_> = crate::runtime::shared()
+            .driver_caches
+            .lock()
+            .expect("driver pipeline cache registry poisoned")
+            .values()
+            .filter_map(|record| {
+                Some((
+                    record.cache.upgrade()?,
+                    record.path.clone()?,
+                    Arc::clone(&record.saved),
+                ))
+            })
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        helio_tasks::compute(move || {
+            for (cache, path, saved) in &live {
+                if let Some(data) = cache.get_data() {
+                    let _ = save_cache_file(path, &data, saved, MAX_CACHE_FILE_BYTES);
+                }
+            }
+        });
     }
 
     /// Persists the opaque driver blob atomically, when it changed. The blob is
