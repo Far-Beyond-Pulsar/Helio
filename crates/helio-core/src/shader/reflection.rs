@@ -184,133 +184,6 @@ pub enum ReflectionError {
     Parse(String),
     #[error("WGSL validation failed: {0}")]
     Validation(String),
-    #[error("reflected binding '{0}' has no published resource")]
-    MissingResource(String),
-    #[error("reflected binding '{0}' uses an unsupported resource type")]
-    UnsupportedBinding(String),
-}
-
-/// Builds bind-group entries by matching reflected shader globals to the
-/// generic per-frame binding projection.
-pub fn populate_bind_group_entries<'a>(
-    bindings: &[ReflectedBinding],
-    group: u32,
-    overrides: &crate::graph::BindingOverrideBuilder,
-    resources: &crate::ResourceRegistry<'a>,
-) -> Result<Vec<wgpu::BindGroupEntry<'a>>, ReflectionError> {
-    collect_bind_group_entries(bindings, group, overrides, resources)
-}
-
-fn collect_bind_group_entries<'a, C: FromIterator<wgpu::BindGroupEntry<'a>>>(
-    bindings: &[ReflectedBinding],
-    group: u32,
-    overrides: &crate::graph::BindingOverrideBuilder,
-    resources: &crate::ResourceRegistry<'a>,
-) -> Result<C, ReflectionError> {
-    bindings
-        .iter()
-        .filter(|binding| binding.group == group)
-        .map(|binding| {
-            if binding.layout == ReflectedLayout::Other
-                || binding
-                    .layout
-                    .to_layout_entry(binding.binding, wgpu::ShaderStages::all())
-                    .is_none()
-            {
-                return Err(ReflectionError::UnsupportedBinding(binding.name.clone()));
-            }
-            let resource_name = overrides.resolve(&binding.name);
-            let resource = resources
-                .binding(resource_name.as_ref())
-                .ok_or_else(|| ReflectionError::MissingResource(resource_name.into_owned()))?;
-            Ok(wgpu::BindGroupEntry {
-                binding: binding.binding,
-                resource,
-            })
-        })
-        .collect()
-}
-
-/// A reflected shader declaration used by the executor's opt-in generic path.
-/// The source is kept by the pass (normally an `include_str!`), while the
-/// executor owns the derived layouts and per-frame bind groups.
-#[derive(Debug, Clone, Copy)]
-pub struct ReflectedShader<'a> {
-    pub source: &'a str,
-    pub visibility: wgpu::ShaderStages,
-}
-
-/// Executor-owned reflection products for one opt-in pass. Bind-group layouts
-/// and the pipeline layout are created once when the graph is locked and stay
-/// alive for every bind group and pipeline that uses them.
-pub struct ReflectedPipeline {
-    pub bindings: Vec<ReflectedBinding>,
-    pub layouts: Vec<wgpu::BindGroupLayout>,
-    pub pipeline_layout: wgpu::PipelineLayout,
-    pub directives: crate::shader::PipelineDirectives,
-    pub overrides: crate::graph::BindingOverrideBuilder,
-}
-
-impl ReflectedPipeline {
-    pub fn primitive_state(&self) -> wgpu::PrimitiveState {
-        self.directives.primitive_state()
-    }
-
-    pub fn blend_state(&self) -> Option<wgpu::BlendState> {
-        self.directives.blend_state()
-    }
-
-    pub fn depth_stencil_state(
-        &self,
-        format: wgpu::TextureFormat,
-    ) -> Option<wgpu::DepthStencilState> {
-        self.directives.depth_stencil_state(format)
-    }
-}
-
-pub fn create_reflected_pipeline(
-    device: &wgpu::Device,
-    label: &str,
-    shader: ReflectedShader<'_>,
-) -> Result<ReflectedPipeline, ReflectionError> {
-    let source = crate::shader::resolve(shader.source);
-    let bindings = reflect(&source)?;
-    let directives = crate::shader::parse_directives(&source)
-        .map_err(|error| ReflectionError::Parse(error.to_string()))?;
-    let layouts = create_bind_group_layouts(device, label, &bindings, shader.visibility);
-    let layout_refs: Vec<&wgpu::BindGroupLayout> = layouts.iter().collect();
-    let pipeline_layout = create_pipeline_layout(device, label, &layout_refs);
-    Ok(ReflectedPipeline {
-        bindings,
-        layouts,
-        pipeline_layout,
-        directives,
-        overrides: crate::graph::BindingOverrideBuilder::new(),
-    })
-}
-
-/// Creates bind groups using layouts prepared at graph-lock time.
-pub fn create_reflected_bind_groups_with_layouts<'a>(
-    label: &str,
-    bindings: &[ReflectedBinding],
-    layouts: &[wgpu::BindGroupLayout],
-    overrides: &crate::graph::BindingOverrideBuilder,
-    resources: &crate::ResourceRegistry<'a>,
-    device: &wgpu::Device,
-) -> Result<Vec<wgpu::BindGroup>, ReflectionError> {
-    layouts
-        .iter()
-        .enumerate()
-        .map(|(group, layout)| {
-            let entries =
-                populate_bind_group_entries(bindings, group as u32, overrides, resources)?;
-            Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&format!("{label} Group {group}")),
-                layout,
-                entries: &entries,
-            }))
-        })
-        .collect()
 }
 
 /// What one bind-group entry binds, by resource identity: equal keys mean
@@ -470,110 +343,6 @@ impl CachedBindGroup {
     }
 }
 
-/// A reflected bind group kept across frames, with what it was built from.
-pub struct CachedReflectedGroup {
-    layout: wgpu::BindGroupLayout,
-    key: Vec<(u32, BindingIdentity)>,
-    group: wgpu::BindGroup,
-}
-
-/// [`create_reflected_bind_groups_with_layouts`], reusing each group from
-/// `cache` while its layout and bound resources are unchanged (Helio#307).
-///
-/// Resolving the entries each frame is a few registry lookups; creating a
-/// bind group is wgpu-side validation and a descriptor allocation, and the
-/// graph used to do that for every reflected group of every pass on every
-/// frame. `cache` holds one slot per group and is resized to fit.
-pub fn reuse_or_create_reflected_bind_groups<'a>(
-    label: &str,
-    bindings: &[ReflectedBinding],
-    layouts: &[wgpu::BindGroupLayout],
-    overrides: &crate::graph::BindingOverrideBuilder,
-    resources: &crate::ResourceRegistry<'a>,
-    device: &wgpu::Device,
-    cache: &mut Vec<Option<CachedReflectedGroup>>,
-) -> Result<Vec<wgpu::BindGroup>, ReflectionError> {
-    let mut groups = Vec::new();
-    reuse_or_create_reflected_bind_groups_into(
-        label,
-        bindings,
-        layouts,
-        overrides,
-        resources,
-        device,
-        cache,
-        &mut groups,
-    )?;
-    Ok(groups)
-}
-
-pub(crate) fn reuse_or_create_reflected_bind_groups_into<'a>(
-    label: &str,
-    bindings: &[ReflectedBinding],
-    layouts: &[wgpu::BindGroupLayout],
-    overrides: &crate::graph::BindingOverrideBuilder,
-    resources: &crate::ResourceRegistry<'a>,
-    device: &wgpu::Device,
-    cache: &mut Vec<Option<CachedReflectedGroup>>,
-    groups: &mut Vec<wgpu::BindGroup>,
-) -> Result<(), ReflectionError> {
-    groups.clear();
-    cache.truncate(layouts.len());
-    cache.resize_with(layouts.len(), || None);
-    for (group, layout) in layouts.iter().enumerate() {
-        let entries: smallvec::SmallVec<[wgpu::BindGroupEntry<'a>; 16]> =
-            collect_bind_group_entries(bindings, group as u32, overrides, resources)?;
-        if let Some(cached) = cache[group].as_ref() {
-            if cached.layout == *layout && binding_key_matches(&cached.key, &entries) {
-                groups.push(cached.group.clone());
-                continue;
-            }
-        }
-        let key: Option<Vec<_>> = entries.iter().map(binding_identity).collect();
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&format!("{label} Group {group}")),
-            layout,
-            entries: &entries,
-        });
-        cache[group] = key.map(|key| CachedReflectedGroup {
-            layout: layout.clone(),
-            key,
-            group: bind_group.clone(),
-        });
-        groups.push(bind_group);
-    }
-    Ok(())
-}
-
-/// Creates all bind groups for a reflected shader from the generic resource
-/// projection. Layouts and groups are returned together so callers can keep
-/// the layouts alive for pipelines and reuse the groups until their resource
-/// generation changes.
-pub fn create_reflected_bind_groups<'a>(
-    device: &wgpu::Device,
-    label: &str,
-    bindings: &[ReflectedBinding],
-    overrides: &crate::graph::BindingOverrideBuilder,
-    resources: &crate::ResourceRegistry<'a>,
-    visibility: wgpu::ShaderStages,
-) -> Result<(Vec<wgpu::BindGroupLayout>, Vec<wgpu::BindGroup>), ReflectionError> {
-    let layouts = create_bind_group_layouts(device, label, bindings, visibility);
-    let groups = layouts
-        .iter()
-        .enumerate()
-        .map(|(group, layout)| {
-            let entries =
-                populate_bind_group_entries(bindings, group as u32, overrides, resources)?;
-            Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&format!("{label} Group {group}")),
-                layout,
-                entries: &entries,
-            }))
-        })
-        .collect::<Result<Vec<_>, ReflectionError>>()?;
-    Ok((layouts, groups))
-}
-
 /// Reflects resource globals from a WGSL module after Helio include expansion.
 /// Binding names are retained for the default name-matching contract; callers
 /// can apply `BindingOverrideBuilder` for exceptional mappings.
@@ -659,9 +428,17 @@ fn layout_matches(expected: ReflectedLayout, actual: wgpu::BindingType) -> bool 
             (d, arrayed, view),
             (naga::ImageDimension::D1, false, TextureViewDimension::D1)
                 | (naga::ImageDimension::D2, false, TextureViewDimension::D2)
-                | (naga::ImageDimension::D2, true, TextureViewDimension::D2Array)
+                | (
+                    naga::ImageDimension::D2,
+                    true,
+                    TextureViewDimension::D2Array
+                )
                 | (naga::ImageDimension::D3, _, TextureViewDimension::D3)
-                | (naga::ImageDimension::Cube, false, TextureViewDimension::Cube)
+                | (
+                    naga::ImageDimension::Cube,
+                    false,
+                    TextureViewDimension::Cube
+                )
                 | (
                     naga::ImageDimension::Cube,
                     true,
@@ -690,9 +467,7 @@ fn layout_matches(expected: ReflectedLayout, actual: wgpu::BindingType) -> bool 
         ) => true,
         (
             ReflectedLayout::Sampler { comparison: false },
-            BindingType::Sampler(
-                SamplerBindingType::Filtering | SamplerBindingType::NonFiltering,
-            ),
+            BindingType::Sampler(SamplerBindingType::Filtering | SamplerBindingType::NonFiltering),
         ) => true,
         (
             ReflectedLayout::SampledTexture {
@@ -928,7 +703,6 @@ pub fn create_pipeline_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::BindingOverrideBuilder;
     #[test]
     fn reflects_named_resources_in_binding_order() {
         let bindings = reflect(r#"
@@ -987,63 +761,6 @@ mod tests {
         );
         assert_eq!(used("second"), vec![(2, write), (3, read)]);
         assert!(reflect_entry(source, "third").is_err());
-    }
-
-    #[test]
-    fn reflected_entries_report_missing_resources() {
-        let bindings = reflect(
-            r#"
-            @group(0) @binding(0) var t_color: texture_2d<f32>;
-            @fragment fn main() -> @location(0) vec4<f32> {
-                return textureLoad(t_color, vec2<i32>(0), 0);
-            }
-        "#,
-        )
-        .unwrap();
-        let resources = crate::ResourceRegistry::empty();
-        let result =
-            populate_bind_group_entries(&bindings, 0, &BindingOverrideBuilder::new(), &resources);
-        assert!(matches!(result, Err(ReflectionError::MissingResource(name)) if name == "color"));
-    }
-
-    #[test]
-    fn unsupported_reflected_bindings_are_typed_errors() {
-        let bindings = [ReflectedBinding {
-            name: "external".into(),
-            group: 0,
-            binding: 0,
-            kind: BindingKind::Other,
-            layout: ReflectedLayout::Other,
-        }];
-        let result = populate_bind_group_entries(
-            &bindings,
-            0,
-            &BindingOverrideBuilder::new(),
-            &crate::ResourceRegistry::empty(),
-        );
-        assert!(
-            matches!(result, Err(ReflectionError::UnsupportedBinding(name)) if name == "external")
-        );
-    }
-
-    #[test]
-    fn bindless_array_shape_remains_an_explicit_unsupported_binding() {
-        let bindings = [ReflectedBinding {
-            name: "textures".into(),
-            group: 0,
-            binding: 0,
-            kind: BindingKind::Other,
-            layout: ReflectedLayout::Other,
-        }];
-        let result = populate_bind_group_entries(
-            &bindings,
-            0,
-            &BindingOverrideBuilder::new(),
-            &crate::ResourceRegistry::empty(),
-        );
-        assert!(
-            matches!(result, Err(ReflectionError::UnsupportedBinding(name)) if name == "textures")
-        );
     }
 
     #[test]

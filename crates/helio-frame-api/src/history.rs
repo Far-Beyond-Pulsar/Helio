@@ -55,11 +55,16 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::ResourceFormat;
+use helio_core::graph::ports::{Buffer, Contract, Layout, Tag, Texture, TextureType};
 use helio_core::shader::ShaderSnippet;
 use helio_feature_api::{pass_node, BuildEnv, FeatureRegistrar, NodeBuild};
 
 use crate::{FrameNode, Slot};
+
+/// The publisher's textures: history, so nothing else is wired into them.
+const fn guide(name: &'static str, format: wgpu::TextureFormat) -> Contract<Texture> {
+    Contract::texture(name, TextureType::internal(format).tag(Tag::History))
+}
 
 /// Marker opting a shader into [`SNIPPET`].
 pub const MARKER: &str = "//!use frame_history";
@@ -87,21 +92,29 @@ pub const SURFACE_SEEN_SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(SURFACE_SEEN_MARKER, "shaders/surface_stops_seen.wgsl");
 
 /// The view's reprojection: a uniform buffer holding one [`HistoryReprojection`].
-pub const REPROJECTION: &str = "history_reprojection";
+pub const REPROJECTION: Contract<Buffer> = Contract::buffer(
+    "history_reprojection",
+    Layout {
+        id: "helio.history.reprojection",
+        stride: HistoryReprojection::BYTES,
+    },
+);
 /// This frame's view depth (`R32Float`, positive, 0 for sky or nothing):
 /// the guides every temporal pass and the denoiser read at a pixel, written
 /// once a frame by the publisher. Next frame they are [`PREVIOUS_DEPTH`]
 /// (the textures swap; nothing is copied).
-pub const DEPTH: &str = "history_depth";
+pub const DEPTH: Contract<Texture> = guide("history_depth", wgpu::TextureFormat::R32Float);
 /// This frame's shading normal (xyz, frame space) and the roughness of the
 /// surface's sharpest lobe (w: a clear coat's own where one lies over it)
 /// (`Rgba16Float`); next frame's [`PREVIOUS_NORMAL`].
-pub const NORMAL: &str = "history_normal";
+pub const NORMAL: Contract<Texture> = guide("history_normal", wgpu::TextureFormat::Rgba16Float);
 /// Last frame's view depth (`R32Float`, positive, 0 for sky or nothing).
-pub const PREVIOUS_DEPTH: &str = "history_previous_depth";
+pub const PREVIOUS_DEPTH: Contract<Texture> =
+    guide("history_previous_depth", wgpu::TextureFormat::R32Float);
 /// Last frame's shading normal (xyz, frame space) and roughness (w)
 /// (`Rgba16Float`).
-pub const PREVIOUS_NORMAL: &str = "history_previous_normal";
+pub const PREVIOUS_NORMAL: Contract<Texture> =
+    guide("history_previous_normal", wgpu::TextureFormat::Rgba16Float);
 /// Where each pixel's history is (`Rgba16Float`): xy its surface's position in
 /// the previous frame, less the jitter's step between the frames, minus its own
 /// centre, in pixels (the previous position is `p + 0.5 + xy`; the jitter's
@@ -109,11 +122,11 @@ pub const PREVIOUS_NORMAL: &str = "history_previous_normal";
 /// the position with it held this one: a silhouette's); z the [`TAP_BITS`] of the 2x2 texels around that
 /// position that held the same surface; w the [`pixel_flags`]. Integers are
 /// exact in a half float.
-pub const PIXELS: &str = "history_pixels";
+pub const PIXELS: Contract<Texture> = guide("history_pixels", wgpu::TextureFormat::Rgba16Float);
 
-pub const PREVIOUS_DEPTH_FORMAT: ResourceFormat = ResourceFormat::R32Float;
-pub const PREVIOUS_NORMAL_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
-pub const PIXELS_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
+pub const PREVIOUS_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+pub const PREVIOUS_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub const PIXELS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// The lit scene-linear colour the view's last frame had once the lighting
 /// had run, before what composites over it (the sky, media, transparency)
@@ -121,8 +134,9 @@ pub const PIXELS_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
 /// [`PREVIOUS_DEPTH`] describes; finite and not negative). Published only on
 /// a frame whose view kept one the frame before; a reader declares the read
 /// optional.
-pub const PREVIOUS_LIT: &str = "history_previous_lit";
-pub const PREVIOUS_LIT_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
+pub const PREVIOUS_LIT: Contract<Texture> =
+    guide("history_previous_lit", wgpu::TextureFormat::Rgba16Float);
+pub const PREVIOUS_LIT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// [`PIXELS`]' z: tap `i` of the 2x2 at `floor(previous - 0.5) + (i & 1, i
 /// >> 1)` held the same surface (bit `i`).
@@ -333,6 +347,11 @@ const KEEP_LIT_ORDER: i32 = -1000;
 /// built before asked for [`Need::Lit`]; call it right after the lighting. A
 /// lighting debug view keeps none: its image is not light.
 pub fn keep_lit(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
+    build.hidden(|build| add_keep_lit(build))
+}
+
+/// [`keep_lit`]'s passes: the requesting node's pins are not theirs.
+fn add_keep_lit(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
     let debug = crate::lighting::lighting_settings(build.env).debug_mode != 0;
     let state = build.env.shared(Publisher::default);
     if debug || !state.lit || state.kept {
@@ -366,6 +385,11 @@ pub fn offer(env: &mut BuildEnv<'_>, publisher: HistoryPublisher) {
 /// adding the passes that read it. Returns whether a publisher answers; a
 /// reader without one runs without history.
 pub fn request(build: &mut NodeBuild<'_, '_>, need: Need) -> Result<bool, String> {
+    build.hidden(|build| add_request(build, need))
+}
+
+/// [`request`]'s passes: the requesting node's pins are not theirs.
+fn add_request(build: &mut NodeBuild<'_, '_>, need: Need) -> Result<bool, String> {
     let state = build.env.shared(Publisher::default);
     let Some(publisher) = state.publisher.clone() else {
         return Ok(false);

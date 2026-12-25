@@ -12,7 +12,7 @@ use glam::{DVec2, DVec3};
 use helio_frame_api::denoise::{self, Signal, TraceBlock};
 use helio_frame_api::history;
 use helio_frame_api::sampling::hash;
-use helio_pass_denoise::{DenoisePass, DenoiseSettings};
+use helio_pass_denoise::{DenoiseProbe, DenoiseSettings, RadianceProbe};
 use support::{Fixture, Quad, Scene, View};
 
 const SIZE: [u32; 2] = [160, 112];
@@ -150,7 +150,7 @@ impl Producer {
         let size = signal.traced_size(SIZE);
         let textures = [0, 1].map(|i| {
             gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(signal.inputs[i]),
+                label: Some(signal.input(i).name),
                 size: wgpu::Extent3d {
                     width: size[0],
                     height: size[1],
@@ -159,7 +159,7 @@ impl Producer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: signal.format(i).to_wgpu(),
+                format: signal.format(i),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
@@ -219,8 +219,8 @@ impl Producer {
 
     fn seeds(&self) -> [(&'static str, &wgpu::TextureView); 2] {
         [
-            (self.signal.inputs[0], &self.views[0]),
-            (self.signal.inputs[1], &self.views[1]),
+            (self.signal.input(0).name, &self.views[0]),
+            (self.signal.input(1).name, &self.views[1]),
         ]
     }
 }
@@ -234,6 +234,7 @@ fn fixture_set(gpu: &'static support::Gpu, signal: Signal, settings: DenoiseSett
     Fixture::new(
         gpu,
         SIZE,
+        vec![signal.input(0), signal.input(1)],
         move |env| {
             history::offer(env, helio_pass_history::publisher());
             denoise::offer(env, helio_pass_denoise::denoiser());
@@ -245,7 +246,7 @@ fn fixture_set(gpu: &'static support::Gpu, signal: Signal, settings: DenoiseSett
         move |build| {
             let filtered = denoise::filter(build, &signal)?;
             assert_eq!(filtered.denoiser, Some("helio"));
-            assert_eq!(filtered.textures, signal.outputs);
+            assert_eq!(filtered.textures.map(|c| c.name), [0, 1].map(|i| signal.output(i).name));
             Ok(())
         },
     )
@@ -266,10 +267,26 @@ fn frame(
     f.run(&p.seeds());
 }
 
-fn pass(f: &Fixture) -> &DenoisePass {
+/// The signal whose denoiser the fixture's graph holds (one a fixture),
+/// from the name of its `probe` port's column.
+fn signal_name(f: &Fixture) -> &'static str {
     f.graph
-        .find_pass::<DenoisePass>()
+        .nodes()
+        .into_iter()
+        .flat_map(|(_, ports)| ports)
+        .find(|port| port.label == "probe")
+        .and_then(|port| port.column.strip_suffix("_denoise_probe"))
         .expect("the denoiser built")
+}
+
+fn pass(f: &Fixture) -> std::sync::Arc<DenoiseProbe> {
+    let probe = helio_pass_denoise::probe(signal_name(f));
+    f.graph.offered(probe).expect("the denoiser built")
+}
+
+fn radiance(f: &Fixture) -> std::sync::Arc<RadianceProbe> {
+    let probe = helio_pass_denoise::radiance_probe(signal_name(f));
+    f.graph.offered(probe).expect("the radiance denoiser built")
 }
 
 /// The history's length at each pixel.
@@ -1197,6 +1214,7 @@ fn the_stages_cost_at_1080p() {
         let mut f = Fixture::new(
             gpu,
             size,
+        vec![signal.input(0), signal.input(1)],
             |env| {
                 history::offer(env, helio_pass_history::publisher());
                 denoise::offer(env, helio_pass_denoise::denoiser());
@@ -1225,7 +1243,7 @@ fn the_stages_cost_at_1080p() {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: signal.format(i).to_wgpu(),
+                format: signal.format(i),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
@@ -1246,7 +1264,7 @@ fn the_stages_cost_at_1080p() {
         let views = textures
             .each_ref()
             .map(|t| t.create_view(&Default::default()));
-        let seeds = [(signal.inputs[0], &views[0]), (signal.inputs[1], &views[1])];
+        let seeds = [(signal.input(0).name, &views[0]), (signal.input(1).name, &views[1])];
         let done = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut samples: std::collections::BTreeMap<&'static str, Vec<f64>> = Default::default();
         for i in 0..300 {
@@ -1301,6 +1319,7 @@ fn vis_fixture_of(
     Fixture::new(
         gpu,
         size,
+        vec![signal.input(0), signal.input(1)],
         |env| {
             history::offer(env, helio_pass_history::publisher());
             denoise::offer(env, denoiser);
@@ -1312,7 +1331,7 @@ fn vis_fixture_of(
         move |build| {
             let filtered = denoise::filter(build, &signal)?;
             assert_eq!(filtered.denoiser, Some("helio"));
-            assert_eq!(filtered.textures, signal.outputs);
+            assert_eq!(filtered.textures.map(|c| c.name), [0, 1].map(|i| signal.output(i).name));
             Ok(())
         },
     )
@@ -1372,7 +1391,7 @@ fn visibility_keeps_the_colour_of_what_the_light_came_through() {
         let signal = Signal::visibility("test_vis_colour", block, 0.05);
         let mut f = vis_fixture(gpu, signal);
         let traced = signal.traced_size(SIZE);
-        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
         for _ in 0..(MAX_HISTORY as usize * 2) {
             f.draw(&scene, &view, DVec3::ZERO);
             let data: Vec<[f32; 4]> = (0..traced[0] * traced[1])
@@ -1382,7 +1401,7 @@ fn visibility_keeps_the_colour_of_what_the_light_came_through() {
                 })
                 .collect();
             support::write_half(gpu, &tex0, &data);
-            f.run(&[(signal.inputs[0], &view0)]);
+            f.run(&[(signal.input(0).name, &view0)]);
         }
         let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
         let mut sum = [0.0f64; 3];
@@ -1425,11 +1444,11 @@ fn visibility_no_pixel_holds_reads_as_unoccluded() {
     let signal = Signal::visibility("test_vis_none", TraceBlock::One, 0.05);
     let mut f = vis_fixture(gpu, signal);
     let traced = signal.traced_size(SIZE);
-    let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+    let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
     f.draw(&scene, &view, DVec3::ZERO);
     let none = vec![NO_VISIBILITY; (traced[0] * traced[1]) as usize];
     support::write_half(gpu, &tex0, &none);
-    f.run(&[(signal.inputs[0], &view0)]);
+    f.run(&[(signal.input(0).name, &view0)]);
     let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
     for (px, hit) in support::read(gpu, &out[0]).iter().zip(hits(&f)) {
         if hit {
@@ -1457,7 +1476,7 @@ fn visibility_tiles_change_nothing_the_filter_shows() {
     let blocker = |x: u32, y: u32| if (x + y) % 2 == 0 { 4.0 } else { 16.0 };
     let run = |denoiser| {
         let mut f = vis_fixture_of(gpu, signal, SIZE, denoiser);
-        let (tex0, view0) = make_half_tex(gpu, SIZE, signal.inputs[0]);
+        let (tex0, view0) = make_half_tex(gpu, SIZE, signal.input(0).name);
         for _ in 0..12 {
             f.draw(&scene, &view, DVec3::ZERO);
             let data: Vec<[f32; 4]> = (0..SIZE[0] * SIZE[1])
@@ -1478,7 +1497,7 @@ fn visibility_tiles_change_nothing_the_filter_shows() {
                 })
                 .collect();
             support::write_half(gpu, &tex0, &data);
-            f.run(&[(signal.inputs[0], &view0)]);
+            f.run(&[(signal.input(0).name, &view0)]);
         }
         let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
         (support::read(gpu, &out[0]), lengths(&f), hits(&f))
@@ -1517,8 +1536,8 @@ fn a_young_shadow_is_filled_in_over_its_own_penumbra() {
         let signal = Signal::visibility("test_vis_penumbra", TraceBlock::One, static_alpha);
         let mut f = vis_fixture(gpu, signal);
         let traced = signal.traced_size(SIZE);
-        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
-        let (tex1, view1) = make_half_tex(gpu, [1, 1], signal.inputs[1]);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
+        let (tex1, view1) = make_half_tex(gpu, [1, 1], signal.input(1).name);
         if let Some(s) = live_scale {
             support::write_half(gpu, &tex1, &[[s, 1.0, 0.0, 0.0]]);
         }
@@ -1537,9 +1556,9 @@ fn a_young_shadow_is_filled_in_over_its_own_penumbra() {
             }
             support::write_half(gpu, &tex0, &data);
             if live_scale.is_some() {
-                f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+                f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
             } else {
-                f.run(&[(signal.inputs[0], &view0)]);
+                f.run(&[(signal.input(0).name, &view0)]);
             }
         }
         let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
@@ -1599,7 +1618,7 @@ fn a_settled_shadow_is_as_wide_as_it_is_drawn() {
         let signal = Signal::visibility("test_vis_width", TraceBlock::One, 0.05);
         let mut f = vis_fixture(gpu, signal);
         let traced = signal.traced_size(SIZE);
-        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
         for _ in 0..(MAX_HISTORY as usize * 2) {
             f.draw(&scene, &view, DVec3::ZERO);
             let x_of = |i: usize| f.texels[i].hit.expect("the wall fills the view").point.x;
@@ -1615,7 +1634,7 @@ fn a_settled_shadow_is_as_wide_as_it_is_drawn() {
                 })
                 .collect();
             support::write_half(gpu, &tex0, &data);
-            f.run(&[(signal.inputs[0], &view0)]);
+            f.run(&[(signal.input(0).name, &view0)]);
         }
         let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
         let pixels = support::read(gpu, &out[0]);
@@ -1646,7 +1665,7 @@ fn visibility_culled_pixels_and_miss_do_not_bleed_dark_into_lit_neighbors() {
         let signal = Signal::visibility("test_vis_culled", block, 0.25);
         let mut f = vis_fixture(gpu, signal);
         let traced = signal.traced_size(SIZE);
-        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
         let half_x = traced[0] / 2;
         for _ in 0..8 {
             f.draw(&scene, &view, DVec3::ZERO);
@@ -1661,7 +1680,7 @@ fn visibility_culled_pixels_and_miss_do_not_bleed_dark_into_lit_neighbors() {
                 }
             }
             support::write_half(gpu, &tex0, &data);
-            f.run(&[(signal.inputs[0], &view0)]);
+            f.run(&[(signal.input(0).name, &view0)]);
         }
         let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
         let pixels = support::read(gpu, &out[0]);
@@ -1696,13 +1715,13 @@ fn visibility_step_change_converges_without_32_frame_smear() {
         let signal = Signal::visibility("test_vis_step", block, 0.05);
         let mut f = vis_fixture(gpu, signal);
         let traced = signal.traced_size(SIZE);
-        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
         let count = (traced[0] * traced[1]) as usize;
         let run_uniform = |f: &mut Fixture, vis: f32, dist: f32| {
             f.draw(&scene, &view, DVec3::ZERO);
             let data = vec![grey(vis, dist); count];
             support::write_half(gpu, &tex0, &data);
-            f.run(&[(signal.inputs[0], &view0)]);
+            f.run(&[(signal.input(0).name, &view0)]);
         };
         converge(&mut f, |f| run_uniform(f, 0.0, 12.0));
         // Step from fully occluded to fully unoccluded for 2 frames.
@@ -1747,7 +1766,7 @@ fn visibility_bernoulli_penumbra_accumulates_without_binary_collapse() {
             let signal = Signal::visibility("test_vis_bernoulli", block, 0.05);
             let mut f = vis_fixture(gpu, signal);
             let traced = signal.traced_size(SIZE);
-            let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
+            let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
             for _ in 0..(MAX_HISTORY as usize * 2) {
                 f.draw(&scene, &view, DVec3::ZERO);
                 let mut data = Vec::with_capacity((traced[0] * traced[1]) as usize);
@@ -1759,7 +1778,7 @@ fn visibility_bernoulli_penumbra_accumulates_without_binary_collapse() {
                     }
                 }
                 support::write_half(gpu, &tex0, &data);
-                f.run(&[(signal.inputs[0], &view0)]);
+                f.run(&[(signal.input(0).name, &view0)]);
             }
             let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
             let pixels = support::read(gpu, &out[0]);
@@ -1811,6 +1830,7 @@ fn radiance_lobe_form_filters_neighbours_and_honors_confidence() {
     let mut f = Fixture::new(
         gpu,
         SIZE,
+        vec![signal.input(0), signal.input(1)],
         |env| {
             history::offer(env, helio_pass_history::publisher());
             denoise::offer(env, helio_pass_denoise::denoiser());
@@ -1822,13 +1842,13 @@ fn radiance_lobe_form_filters_neighbours_and_honors_confidence() {
         move |build| {
             let filtered = denoise::filter(build, &signal)?;
             assert_eq!(filtered.denoiser, Some("helio"));
-            assert_eq!(filtered.textures, signal.outputs);
+            assert_eq!(filtered.textures.map(|c| c.name), [0, 1].map(|i| signal.output(i).name));
             Ok(())
         },
     );
     let traced = signal.traced_size(SIZE);
-    let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
-    let (tex1, view1) = make_half_tex(gpu, traced, signal.inputs[1]);
+    let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
+    let (tex1, view1) = make_half_tex(gpu, traced, signal.input(1).name);
     let texels = (traced[0] * traced[1]) as usize;
     // Grazing off-peak direction (+X,+Z normalized) where GGX lobe density is near zero,
     // yet in the wall's upper hemisphere (`normal = +Z`).
@@ -1844,13 +1864,10 @@ fn radiance_lobe_form_filters_neighbours_and_honors_confidence() {
     for _ in 0..12 {
         f.draw(&scene, &view, DVec3::ZERO);
         write_frame(0.2, 1.0, [dir.x as f32, dir.y as f32, dir.z as f32]);
-        f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+        f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
     }
     let out_settled = {
-        let rad_pass = f
-            .graph
-            .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
-            .expect("radiance denoiser built");
+        let rad_pass = radiance(&f);
         support::read(gpu, &rad_pass.textures().unwrap()[0])
     };
     let mut settled_mean = 0.0f64;
@@ -1870,12 +1887,9 @@ fn radiance_lobe_form_filters_neighbours_and_honors_confidence() {
     // Next frame: jump to 1.0 with confidence = 0.0 -> history resets immediately.
     f.draw(&scene, &view, DVec3::ZERO);
     write_frame(1.0, 0.0, [dir.x as f32, dir.y as f32, dir.z as f32]);
-    f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+    f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
     let out_reset = {
-        let rad_pass = f
-            .graph
-            .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
-            .expect("radiance denoiser built");
+        let rad_pass = radiance(&f);
         support::read(gpu, &rad_pass.textures().unwrap()[0])
     };
     let mut reset_mean = 0.0f64;
@@ -1911,7 +1925,7 @@ fn one_visibility_pass_keeps_the_mean_and_more_grain() {
             ..Default::default()
         };
         let mut f = fixture_set(gpu, signal, settings);
-        let (tex0, view0) = make_half_tex(gpu, SIZE, signal.inputs[0]);
+        let (tex0, view0) = make_half_tex(gpu, SIZE, signal.input(0).name);
         for _ in 0..4 {
             f.draw(&scene, &view, DVec3::ZERO);
             let data: Vec<[f32; 4]> = (0..SIZE[0] * SIZE[1])
@@ -1921,7 +1935,7 @@ fn one_visibility_pass_keeps_the_mean_and_more_grain() {
                 })
                 .collect();
             support::write_half(gpu, &tex0, &data);
-            f.run(&[(signal.inputs[0], &view0)]);
+            f.run(&[(signal.input(0).name, &view0)]);
         }
         let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
         let lit: Vec<f64> = support::read(gpu, &out[0])
@@ -1958,19 +1972,16 @@ fn a_reflection_past_the_roughness_limit_is_not_filtered() {
         };
         let mut f = fixture_set(gpu, signal, settings);
         f.roughness = roughness;
-        let (tex0, view0) = make_half_tex(gpu, SIZE, signal.inputs[0]);
-        let (tex1, view1) = make_half_tex(gpu, SIZE, signal.inputs[1]);
+        let (tex0, view0) = make_half_tex(gpu, SIZE, signal.input(0).name);
+        let (tex1, view1) = make_half_tex(gpu, SIZE, signal.input(1).name);
         let texels = (SIZE[0] * SIZE[1]) as usize;
         support::write_half(gpu, &tex0, &vec![[0.5, 0.5, 0.5, 2.0]; texels]);
         support::write_half(gpu, &tex1, &vec![[0.0, 0.0, 1.0, 1.0]; texels]);
         for _ in 0..4 {
             f.draw(&scene, &view, DVec3::ZERO);
-            f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+            f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
         }
-        let pass = f
-            .graph
-            .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
-            .expect("radiance denoiser built");
+        let pass = radiance(&f);
         support::read(gpu, &pass.textures().unwrap()[0])
     };
     assert_eq!(run(0.4, 0.5), run(0.4, 1.0), "a surface under the limit");
@@ -1990,8 +2001,8 @@ fn a_lobe_estimate_keeps_its_edge() {
         let signal = Signal::radiance_lobe("test_lobe_edge", block).with_confidence();
         let mut f = fixture(gpu, signal);
         let traced = signal.traced_size(SIZE);
-        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
-        let (tex1, view1) = make_half_tex(gpu, traced, signal.inputs[1]);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
+        let (tex1, view1) = make_half_tex(gpu, traced, signal.input(1).name);
         for _ in 0..8 * MAX_HISTORY as usize {
             f.draw(&scene, &view, DVec3::ZERO);
             let s0: Vec<[f32; 4]> = (0..traced[0] * traced[1])
@@ -2005,12 +2016,9 @@ fn a_lobe_estimate_keeps_its_edge() {
             let s1 = vec![[0.0, 0.0, 1.0, 1.0]; s0.len()];
             support::write_half(gpu, &tex0, &s0);
             support::write_half(gpu, &tex1, &s1);
-            f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+            f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
         }
-        let pass = f
-            .graph
-            .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
-            .expect("radiance denoiser built");
+        let pass = radiance(&f);
         let out = support::read(gpu, &pass.textures().unwrap()[0]);
         let columns = out
             .iter()
@@ -2036,8 +2044,8 @@ fn a_still_view_s_jitter_does_not_blur_its_history() {
     let signal = Signal::radiance_lobe("test_jitter_edge", TraceBlock::One).with_confidence();
     let mut f = fixture(gpu, signal);
     let traced = signal.traced_size(SIZE);
-    let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
-    let (tex1, view1) = make_half_tex(gpu, traced, signal.inputs[1]);
+    let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
+    let (tex1, view1) = make_half_tex(gpu, traced, signal.input(1).name);
     support::write_half(
         gpu,
         &tex1,
@@ -2057,12 +2065,9 @@ fn a_still_view_s_jitter_does_not_blur_its_history() {
             })
             .collect();
         support::write_half(gpu, &tex0, &s0);
-        f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+        f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
     }
-    let pass = f
-        .graph
-        .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
-        .expect("radiance denoiser built");
+    let pass = radiance(&f);
     let out = support::read(gpu, &pass.textures().unwrap()[0]);
     let width = edge_width(&out);
     println!("an edge under the jitter: {width:.3} pixels wide");
@@ -2087,8 +2092,8 @@ fn a_mirror_keeps_an_edge_within_its_pixels() {
         let mut f = fixture(gpu, signal);
         f.roughness = 0.0;
         let traced = signal.traced_size(SIZE);
-        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
-        let (tex1, view1) = make_half_tex(gpu, traced, signal.inputs[1]);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
+        let (tex1, view1) = make_half_tex(gpu, traced, signal.input(1).name);
         for frame in 0..8 * MAX_HISTORY as u64 {
             let [x, y] = helio_core::temporal::r1_r2_jitter(frame).map(f64::from);
             let mut view = front_view().with_jitter(glam::DVec2::new(x, y));
@@ -2106,12 +2111,9 @@ fn a_mirror_keeps_an_edge_within_its_pixels() {
             }
             support::write_half(gpu, &tex0, &s0);
             support::write_half(gpu, &tex1, &s1);
-            f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+            f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
         }
-        let pass = f
-            .graph
-            .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
-            .expect("radiance denoiser built");
+        let pass = radiance(&f);
         let out = support::read(gpu, &pass.textures().unwrap()[0]);
         let width = edge_width(&out);
         let side = f64::from(block.side());
@@ -2155,8 +2157,8 @@ fn a_settled_reflection_is_as_wide_as_its_lobe() {
         let signal = Signal::radiance("test_reflection_edge", TraceBlock::One);
         let mut f = fixture(gpu, signal);
         let traced = signal.traced_size(SIZE);
-        let (tex0, view0) = make_half_tex(gpu, traced, signal.inputs[0]);
-        let (tex1, view1) = make_half_tex(gpu, traced, signal.inputs[1]);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
+        let (tex1, view1) = make_half_tex(gpu, traced, signal.input(1).name);
         let s0: Vec<[f32; 4]> = (0..traced[0] * traced[1])
             .map(|i| {
                 let y = if ((i % traced[0]) as usize) < EDGE {
@@ -2171,12 +2173,9 @@ fn a_settled_reflection_is_as_wide_as_its_lobe() {
         support::write_half(gpu, &tex1, &vec![[0.0, 0.0, 1.0, 1.0]; s0.len()]);
         for _ in 0..8 * MAX_HISTORY as usize {
             f.draw(&scene, &view, DVec3::ZERO);
-            f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
+            f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
         }
-        let pass = f
-            .graph
-            .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
-            .expect("radiance denoiser built");
+        let pass = radiance(&f);
         let out = support::read(gpu, &pass.textures().unwrap()[0]);
         let width = edge_width(&out);
         let expected = (radius * radius * (1.0 / 16.0 + 1.0 / 4.0) / 2.0 + 2.0 / 3.0).sqrt();
@@ -2205,18 +2204,15 @@ fn an_unlit_frame_keeps_the_hit_distance() {
     for (signal, other, kept) in [(lobe, unlit, true), (traced, sky, false)] {
         let mut f = fixture(gpu, signal);
         let size = signal.traced_size(SIZE);
-        let (tex0, view0) = make_half_tex(gpu, size, signal.inputs[0]);
-        let (tex1, view1) = make_half_tex(gpu, size, signal.inputs[1]);
+        let (tex0, view0) = make_half_tex(gpu, size, signal.input(0).name);
+        let (tex1, view1) = make_half_tex(gpu, size, signal.input(1).name);
         let mut run = |sample: ([f32; 4], [f32; 4])| {
             f.draw(&scene, &view, DVec3::ZERO);
             let texels = (size[0] * size[1]) as usize;
             support::write_half(gpu, &tex0, &vec![sample.0; texels]);
             support::write_half(gpu, &tex1, &vec![sample.1; texels]);
-            f.run(&[(signal.inputs[0], &view0), (signal.inputs[1], &view1)]);
-            let pass = f
-                .graph
-                .find_pass::<helio_pass_denoise::RadianceDenoisePass>()
-                .expect("radiance denoiser built");
+            f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
+            let pass = radiance(&f);
             let distances = support::read(gpu, &pass.textures().unwrap()[1]);
             let seen = distances.iter().zip(hits(&f)).filter(|(_, hit)| *hit);
             seen.map(|(t, _)| t[0]).fold((f32::MAX, 0f32), |range, d| {

@@ -1,23 +1,46 @@
 //! Add current-frame SSR to an existing linear HDR lighting target.
-use helio_core::{graph::ResourceBuilder, PassContext, RenderPass, ResourceKey, Result};
+use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Texture};
+use helio_core::{gpu_cache::GpuCache, PassContext, PortReads, RenderPass, Result};
+use helio_frame_api::{color, gbuffer, lighting};
+
+/// What composition reads, the indirect-specular layers it adds and the lit
+/// colour it adds them to.
+#[derive(Clone, Copy)]
+pub struct SsrCompositePorts {
+    normal: Port<Texture>,
+    orm: Port<Texture>,
+    emissive: Port<Texture>,
+    depth: Port<Texture>,
+    layers: Port<Texture>,
+    color: Port<Texture>,
+}
+
+impl Ports for SsrCompositePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            normal: io.read("gbuffer_normal", gbuffer::NORMAL),
+            orm: io.read("gbuffer_orm", gbuffer::ORM),
+            emissive: io.read("gbuffer_emissive", gbuffer::EMISSIVE),
+            depth: io.read("depth", gbuffer::DEPTH),
+            layers: io.list("specular_layers", lighting::INDIRECT_SPECULAR_LAYERS),
+            color: io.draw("lit", color::SCENE_COLOR),
+        }
+    }
+}
 
 pub struct SsrCompositePass {
+    decls: Vec<PortDecl>,
+    io: SsrCompositePorts,
     pipeline: wgpu::RenderPipeline,
     camera: wgpu::BindGroup,
     layout: wgpu::BindGroupLayout,
-    textures: Option<([wgpu::TextureView; 5], wgpu::BindGroup)>,
-    /// The indirect-specular layer it adds.
-    layer: &'static str,
+    groups: GpuCache,
 }
 impl SsrCompositePass {
-    /// Adds `layer` (an indirect-specular layer, as a trace writes it) to the
-    /// lit colour.
-    pub fn new(
-        device: &wgpu::Device,
-        camera: &wgpu::Buffer,
-        format: wgpu::TextureFormat,
-        layer: &'static str,
-    ) -> Self {
+    /// Adds the frame's indirect-specular layers (as a trace writes them) to
+    /// the lit colour.
+    pub fn new(device: &wgpu::Device, camera: &wgpu::Buffer, format: wgpu::TextureFormat) -> Self {
+        let (decls, io) = SsrCompositePorts::declared(Vec::new());
         let mut camera_entry = super::buffer_uniform_entry(0);
         camera_entry.visibility = wgpu::ShaderStages::FRAGMENT;
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -95,11 +118,12 @@ impl SsrCompositePass {
             },
         );
         Self {
+            decls,
+            io,
             pipeline,
             camera,
             layout,
-            textures: None,
-            layer,
+            groups: GpuCache::new(),
         }
     }
 }
@@ -107,67 +131,46 @@ impl RenderPass for SsrCompositePass {
     fn name(&self) -> &'static str {
         "SsrCompositePass"
     }
-    fn writes(&self) -> &'static [&'static str] {
-        &[helio_frame_api::color::SCENE_COLOR]
-    }
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(helio_frame_api::gbuffer::GROUP);
-        builder.read(helio_frame_api::gbuffer::DEPTH);
-        builder.read(self.layer);
-        builder.read(helio_frame_api::color::SCENE_COLOR);
-    }
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _: &'a wgpu::TextureView,
-        _: &'a wgpu::TextureView,
-        _: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
-        let Some(gbuffer) = ctx.registry.read::<helio_core::ViewGroup<'_, 4>>(
-            ResourceKey::new(helio_frame_api::gbuffer::GROUP),
-            self.name(),
-        ) else {
+        let layers: Vec<wgpu::TextureView> =
+            ctx.ports.read().views(self.io.layers).cloned().collect();
+        if layers.is_empty() {
             return Ok(());
-        };
-        let Some(output) = ctx
-            .registry
-            .get(ResourceKey::new(helio_frame_api::color::SCENE_COLOR))
-        else {
-            return Ok(());
-        };
-        let Some(reflection) = ctx.resource_pool.get_view(self.layer) else {
-            return Ok(());
-        };
-        let views = [
-            gbuffer.views[1],
-            gbuffer.views[2],
-            gbuffer.views[3],
-            ctx.depth,
-            reflection,
-        ];
-        let key = views.map(Clone::clone);
-        if !self.textures.as_ref().is_some_and(|(old, _)| old == &key) {
-            let entries: Vec<_> = views
-                .iter()
-                .enumerate()
-                .map(|(i, v)| super::texture_view_entry(i as u32, v))
-                .collect();
-            let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("SSR composition inputs"),
-                layout: &self.layout,
-                entries: &entries,
-            });
-            self.textures = Some((key, group));
         }
+        let normal = ctx.view(self.io.normal);
+        let orm = ctx.view(self.io.orm);
+        let emissive = ctx.view(self.io.emissive);
+        let depth = ctx.view(self.io.depth);
+        let output = ctx.view(self.io.color);
+        self.groups.end_frame();
+        let groups: Vec<_> = layers
+            .iter()
+            .map(|layer| {
+                let entries: Vec<_> = [&normal, &orm, &emissive, &depth, layer]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| super::texture_view_entry(i as u32, v))
+                    .collect();
+                self.groups.bind_group(
+                    ctx.device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some("SSR composition inputs"),
+                        layout: &self.layout,
+                        entries: &entries,
+                    },
+                )
+            })
+            .collect();
         // The traced image is separate from this load/add attachment: no sampled
         // feedback loop with the current lighting target.
         let mut cmds = ctx.graphics_cmds();
         let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("SSR additive composition"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output,
+                view: &output,
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
@@ -182,8 +185,10 @@ impl RenderPass for SsrCompositePass {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.camera, &[]);
-        pass.set_bind_group(1, &self.textures.as_ref().unwrap().1, &[]);
-        pass.draw(0..3, 0..1);
+        for group in &groups {
+            pass.set_bind_group(1, group, &[]);
+            pass.draw(0..3, 0..1);
+        }
         Ok(())
     }
 }
@@ -217,12 +222,7 @@ mod tests {
                 contents: bytemuck::cast_slice(&[camera, camera]),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-            let pass = SsrCompositePass::new(
-                &device,
-                &camera,
-                wgpu::TextureFormat::Rgba8Unorm,
-                "indirect_specular_0",
-            );
+            let pass = SsrCompositePass::new(&device, &camera, wgpu::TextureFormat::Rgba8Unorm);
             let size = wgpu::Extent3d {
                 width: 3,
                 height: 1,

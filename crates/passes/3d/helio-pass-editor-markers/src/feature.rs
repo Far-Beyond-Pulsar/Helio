@@ -3,7 +3,7 @@
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Slot};
 
-use crate::EditorMarkersPass;
+use crate::{EditorMarkersPass, EditorMarkersPorts};
 
 /// The editor's markers ([`crate`]).
 pub struct EditorMarkersFeature;
@@ -36,6 +36,7 @@ impl Feature for EditorMarkersFeature {
             )
             // Over the selection outline (slot 5), under the sprites, the
             // performance overlay and the debug lines.
+            .with_ports::<EditorMarkersPorts>()
             .editor_only()
             .in_slot(Slot::Display, 6),
         );

@@ -5,18 +5,14 @@
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
-use helio_core::graph::{ResourceBuilder, ResourceSize};
+use helio_core::graph::ports::{Access, Io, Opt, Port, PortDecl, Ports, Texture, Value};
 use helio_core::{
-    BufferHandle, BufferKey, GpuCameraUniforms, PassContext, RenderPass, ResourceKey,
-    ResourceRegistry, SceneBufferProjection, SceneInput,
+    BufferHandle, BufferKey, GpuCameraUniforms, PassContext, PortReads, RenderPass,
+    SceneBufferProjection, SceneInput,
 };
 use helio_frame_api::color::SCENE_COLOR;
-use helio_frame_api::media::{
-    self, FrameMedia, MediaLayer, MediaResources, MediaSurface, MAX_LAYERS,
-};
-use helio_pass_media_composite::{
-    MediaCompositePass, MEDIA_FRONT, MEDIA_FRONT_REACH, MEDIA_GRID, MEDIA_GRID_PARAMETERS,
-};
+use helio_frame_api::media::{self, LayerRows, Media, MediaFront, MediaGrid, MediaLayer};
+use helio_pass_media_composite::MediaCompositePass;
 
 const SIDE: u32 = 8;
 const PIXEL: u32 = 4;
@@ -31,13 +27,6 @@ const FOG_LIGHT: [f32; 3] = [0.3, 0.2, 0.1];
 const ROWS: &[&str] = &["media_composite_test_rows"];
 const SCENE: [f32; 3] = [0.5, 0.25, 1.0];
 const SKY: f32 = f32::INFINITY;
-
-const LAYERS: [(&str, &str); MAX_LAYERS] = [
-    ("test_layer_0", "test_info_0"),
-    ("test_layer_1", "test_info_1"),
-    ("test_layer_2", "test_info_2"),
-    ("test_layer_3", "test_info_3"),
-];
 
 /// A layer that is the same everywhere, or everywhere right of an edge.
 #[derive(Clone, Copy)]
@@ -301,38 +290,60 @@ impl SceneInput for Scene {
     }
 }
 
-/// Stands for every pass before the composite: the scene colour, and each
-/// medium's resources.
+#[derive(Clone, Copy)]
+struct SourcePorts {
+    color: Port<Texture>,
+    medium: Port<Value<MediaGrid>>,
+    surface: Port<Texture>,
+    opening: Port<Texture>,
+}
+
+impl Ports for SourcePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            color: io.write("color", SCENE_COLOR, Access::ColorAttachment),
+            medium: io.publish("medium", media::GRID),
+            surface: io.publish("surface", media::SURFACE),
+            opening: io.publish("opening", media::OPENING),
+        }
+    }
+}
+
+/// Stands for every pass before the composite: the scene colour, the soft
+/// medium, the surface and the opening.
 struct Sources {
+    decls: Vec<PortDecl>,
+    io: SourcePorts,
     colour: [f32; 3],
-    views: Vec<(&'static str, wgpu::TextureView)>,
-    parameters: wgpu::Buffer,
-    fog: bool,
+    medium: Option<MediaGrid>,
+    surface: Option<wgpu::TextureView>,
+    opening: Option<wgpu::TextureView>,
 }
 
 impl RenderPass for Sources {
     fn name(&self) -> &'static str {
         "Sources"
     }
-    fn writes(&self) -> &'static [&'static str] {
-        let mut names = vec![SCENE_COLOR, "test_parameters"];
-        names.extend(self.views.iter().map(|(name, _)| *name));
-        helio_frame_api::static_names(&names)
-    }
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.write_color_raw(SCENE_COLOR, FORMAT, ResourceSize::MatchSurface);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
-        let view: &wgpu::TextureView = ctx
-            .registry
-            .get(ResourceKey::new(SCENE_COLOR))
-            .expect("the scene colour");
+        if let Some(medium) = &self.medium {
+            ctx.publish_value(self.io.medium, medium.clone());
+        }
+        if let Some(view) = &self.surface {
+            ctx.publish_view(self.io.surface, view);
+        }
+        if let Some(view) = &self.opening {
+            ctx.publish_view(self.io.opening, view);
+        }
+        let view = ctx.view(self.io.color);
         let [r, g, b] = self.colour.map(f64::from);
         ctx.graphics_cmds()
             .begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Test Scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
+                    view: &view,
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
@@ -347,17 +358,54 @@ impl RenderPass for Sources {
             });
         Ok(())
     }
-    fn publish<'a>(&self, frame: &mut ResourceRegistry<'a>) {
-        // SAFETY: the pass owns them and outlives the frame's registry.
-        for (name, view) in &self.views {
-            let view =
-                unsafe { std::mem::transmute::<&wgpu::TextureView, &'a wgpu::TextureView>(view) };
-            frame.write_texture_view(ResourceKey::new(name), view, "Sources");
+}
+
+#[derive(Clone, Copy)]
+struct LayerPorts {
+    layer: Port<Value<MediaLayer>>,
+}
+
+impl Ports for LayerPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            layer: io.entry("layer", media::LAYER),
         }
-        if self.fog {
-            let parameters =
-                unsafe { std::mem::transmute::<&wgpu::Buffer, &'a wgpu::Buffer>(&self.parameters) };
-            frame.write_buffer(ResourceKey::new("test_parameters"), parameters, "Sources");
+    }
+}
+
+/// One medium's layer.
+struct LayerSource {
+    decls: Vec<PortDecl>,
+    io: LayerPorts,
+    layer: MediaLayer,
+}
+
+impl RenderPass for LayerSource {
+    fn name(&self) -> &'static str {
+        "LayerSource"
+    }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+    fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
+        ctx.publish_value(self.io.layer, self.layer.clone());
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReadPorts {
+    image: Port<Texture>,
+    medium: Opt<Value<MediaGrid>>,
+    front: Opt<Value<MediaFront>>,
+}
+
+impl Ports for ReadPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            image: io.read("image", SCENE_COLOR),
+            medium: io.maybe("medium", media::GRID),
+            front: io.maybe("front", media::FRONT),
         }
     }
 }
@@ -365,6 +413,8 @@ impl RenderPass for Sources {
 /// Copies the picture, the grid's column at the test pixel, and the medium in
 /// front of every slice there and at the pixel up and left of it, into a buffer.
 struct Read {
+    decls: Vec<PortDecl>,
+    io: ReadPorts,
     picture: wgpu::ComputePipeline,
     column: wgpu::ComputePipeline,
     before: wgpu::ComputePipeline,
@@ -412,21 +462,13 @@ impl RenderPass for Read {
     fn name(&self) -> &'static str {
         "Read"
     }
-    fn reads(&self) -> &'static [&'static str] {
-        &[SCENE_COLOR]
-    }
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(SCENE_COLOR);
-        builder.read_optional(MEDIA_GRID);
-        builder.read_optional(MEDIA_GRID_PARAMETERS);
-        builder.read_optional(MEDIA_FRONT);
-        builder.read_optional(MEDIA_FRONT_REACH);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
-        let view = |name| {
-            ctx.registry
-                .get::<&wgpu::TextureView>(ResourceKey::new(name))
-        };
+        let picture = ctx.view(self.io.image);
+        let medium = ctx.try_value(self.io.medium);
+        let front = ctx.try_value(self.io.front);
         let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
         let out = entry(1, self.out.as_entire_binding());
         let group = |pipeline: &wgpu::ComputePipeline, entries: &[wgpu::BindGroupEntry<'_>]| {
@@ -436,21 +478,23 @@ impl RenderPass for Read {
                 entries,
             })
         };
-        let image = wgpu::BindingResource::TextureView(view(SCENE_COLOR).expect("the picture"));
+        let image = wgpu::BindingResource::TextureView(&picture);
         let mut groups = vec![(
             &self.picture,
             group(&self.picture, &[entry(0, image), out.clone()]),
         )];
-        let parameters = ctx
-            .registry
-            .get::<&wgpu::Buffer>(ResourceKey::new(MEDIA_GRID_PARAMETERS));
-        if let (Some(grid), Some(parameters)) = (view(MEDIA_GRID), parameters) {
-            let grid = entry(2, wgpu::BindingResource::TextureView(grid));
-            let parameters = entry(3, parameters.as_entire_binding());
+        if let Some(medium) = &medium {
+            let grid = entry(2, wgpu::BindingResource::TextureView(&medium.grid));
+            let parameters = entry(3, medium.parameters.as_entire_binding());
+            let soft = match &front {
+                Some(front) => front.soft.as_ref(),
+                // With no layer the grid handed on is the soft medium's.
+                None => Some(&medium.grid),
+            };
             let views = [
-                (4, view("test_grid").unwrap_or(&self.no_soft)),
-                (5, view(MEDIA_FRONT).unwrap_or(&self.no_front)),
-                (6, view(MEDIA_FRONT_REACH).unwrap_or(&self.no_front)),
+                (4, soft.unwrap_or(&self.no_soft)),
+                (5, front.as_ref().map_or(&self.no_front, |f| &f.light)),
+                (6, front.as_ref().map_or(&self.no_front, |f| &f.reach)),
             ];
             let mut entries = vec![out.clone(), grid.clone(), parameters.clone()];
             entries.extend(views.map(|(b, v)| entry(b, wgpu::BindingResource::TextureView(v))));
@@ -500,59 +544,45 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
             vec![info; count as usize],
         )
     };
-    let mut views = Vec::new();
-    for ((colour, info), layer) in LAYERS.iter().zip(&setup.layers) {
-        let (size, texels, distances) = layer_texels(layer);
-        views.push((*colour, filled(gpu, size, FORMAT, &texels)));
-        let format = wgpu::TextureFormat::Rgba32Float;
-        views.push((*info, filled(gpu, size, format, &distances)));
-    }
-    if setup.fog {
+    let layers: Vec<MediaLayer> = setup
+        .layers
+        .iter()
+        .map(|layer| {
+            let (size, texels, distances) = layer_texels(layer);
+            MediaLayer {
+                colour: filled(gpu, size, FORMAT, &texels),
+                info: filled(gpu, size, wgpu::TextureFormat::Rgba32Float, &distances),
+                metres: layer.metres,
+                in_scene_colour: layer.in_scene_colour,
+            }
+        })
+        .collect();
+    let soft = setup.fog.then(|| {
         let texels: Vec<[u16; 4]> = (0..SLICES)
             .flat_map(|z| {
                 let (s, t) = fog(face(z));
                 [[s[0], s[1], s[2], t].map(half); (SIDE * SIDE) as usize]
             })
             .collect();
-        views.push((
-            "test_grid",
-            filled(gpu, [SIDE, SIDE, SLICES], FORMAT, &texels),
-        ));
-    }
-    if let Some(surface) = setup.surface {
-        views.push(("test_surface", depth_view(gpu, Some(surface))));
-    }
-    if let Some(opening) = setup.opening {
+        filled(gpu, [SIDE, SIDE, SLICES], FORMAT, &texels)
+    });
+    let surface = setup.surface.map(|d| depth_view(gpu, Some(d)));
+    let opening = setup.opening.map(|opening| {
         let raw = (NEAR / (opening / stretch())).to_bits();
         let texels = vec![[1, raw]; (SIDE * SIDE) as usize];
-        let format = wgpu::TextureFormat::Rg32Uint;
-        views.push((
-            "test_opening",
-            filled(gpu, [SIDE, SIDE, 1], format, &texels),
-        ));
-    }
-    let media = FrameMedia {
-        medium: setup.fog.then_some(MediaResources {
-            grid: "test_grid",
-            parameters: "test_parameters",
-            rows: ROWS,
-        }),
-        layers: LAYERS
+        filled(gpu, [SIDE, SIDE, 1], wgpu::TextureFormat::Rg32Uint, &texels)
+    });
+    let media = Media {
+        soft: setup.fog.then_some(ROWS).into_iter().collect(),
+        layers: setup
+            .layers
             .iter()
-            .zip(&setup.layers)
-            .map(|((colour, info), layer)| MediaLayer {
-                colour,
-                info,
-                metres: layer.metres,
-                in_scene_colour: layer.in_scene_colour,
+            .map(|layer| LayerRows {
                 rows: ROWS,
+                in_scene_colour: layer.in_scene_colour,
             })
             .collect(),
-        surface: setup.surface.map(|_| MediaSurface {
-            depth: "test_surface",
-            rows: ROWS,
-        }),
-        opening: setup.opening.map(|_| "test_opening"),
+        surface: setup.surface.map(|_| ROWS),
     };
 
     let (device, queue) = gpu;
@@ -609,20 +639,25 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
     };
     let out = buffer(&vec![0; 16 * (66 + 128)], wgpu::BufferUsages::STORAGE);
     let mut graph = helio_core::RenderGraph::new_with_external_device(device, queue);
+    let parameters = buffer(bytemuck::bytes_of(&parameters), wgpu::BufferUsages::UNIFORM);
+    let (decls, io) = SourcePorts::declared(Vec::new());
     graph.add_pass(Box::new(Sources {
+        decls,
+        io,
         colour: setup.colour,
-        views,
-        parameters: buffer(bytemuck::bytes_of(&parameters), wgpu::BufferUsages::UNIFORM),
-        fog: setup.fog,
+        medium: soft.map(|grid| MediaGrid { grid, parameters }),
+        surface,
+        opening,
     }));
-    graph.add_pass(Box::new(MediaCompositePass::new(
-        device,
-        FORMAT,
-        SCENE_COLOR,
-        None,
-        media,
-    )));
+    for layer in layers {
+        let (decls, io) = LayerPorts::declared(Vec::new());
+        graph.add_pass(Box::new(LayerSource { decls, io, layer }));
+    }
+    graph.add_pass(Box::new(MediaCompositePass::new(device, FORMAT, media)));
+    let (decls, io) = ReadPorts::declared(Vec::new());
     graph.add_pass(Box::new(Read {
+        decls,
+        io,
         picture: pipeline("picture"),
         column: pipeline("column"),
         before: pipeline("before"),
@@ -648,6 +683,7 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
         out: out.clone(),
     }));
     graph.lock(SIDE, SIDE);
+    graph.validate_dependencies().expect("wired");
     let depth = depth_view(gpu, (setup.scene != SKY).then_some(setup.scene));
     let target = texture(
         device,

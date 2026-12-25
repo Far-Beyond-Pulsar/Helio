@@ -127,55 +127,11 @@ pub(crate) fn driver_cache_for_device(device: &wgpu::Device) -> Option<Arc<wgpu:
     shared_driver_cache(device, path).0
 }
 
-/// Explicit shader-variable to resource-name override used by reflected
-/// binding generation. Normal bindings use the shader variable name directly.
-#[derive(Clone, Default)]
-pub struct BindingOverrideBuilder {
-    entries: HashMap<&'static str, &'static str>,
-}
-
-impl BindingOverrideBuilder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn map(&mut self, shader_variable: &'static str, resource_name: &'static str) {
-        assert!(
-            self.entries
-                .insert(shader_variable, resource_name)
-                .is_none(),
-            "duplicate binding override for '{shader_variable}'"
-        );
-    }
-
-    pub fn resolve<'a>(&self, shader_variable: &'a str) -> std::borrow::Cow<'a, str> {
-        if let Some(resource) = self.entries.get(shader_variable).copied() {
-            return std::borrow::Cow::Borrowed(resource);
-        }
-        // Shader authors commonly prefix resource variables with their
-        // binding kind (`t_`, `s_`, `b_`, or `u_`). Strip only that explicit
-        // vocabulary; arbitrary names remain untouched.
-        if shader_variable.len() > 2 && matches!(&shader_variable[..2], "t_" | "s_" | "b_" | "u_") {
-            return std::borrow::Cow::Borrowed(&shader_variable[2..]);
-        }
-        std::borrow::Cow::Borrowed(shader_variable)
-    }
-}
-
 #[cfg(test)]
 mod binding_tests {
-    use super::{BindingOverrideBuilder, PipelineFormatCache};
+    use super::PipelineFormatCache;
 
     fn assert_sync<T: Sync>() {}
-
-    #[test]
-    fn overrides_are_explicit_and_default_to_name_matching() {
-        let mut bindings = BindingOverrideBuilder::new();
-        bindings.map("t_history", "taa_history");
-        assert_eq!(bindings.resolve("t_history").as_ref(), "taa_history");
-        assert_eq!(bindings.resolve("depth").as_ref(), "depth");
-        assert_eq!(bindings.resolve("t_pre_aa").as_ref(), "pre_aa");
-    }
 
     #[test]
     fn pipeline_cache_is_safe_to_share_with_recording_workers() {

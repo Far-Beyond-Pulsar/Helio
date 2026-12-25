@@ -1,7 +1,6 @@
 //! Generic per-frame environment parameters shared by many shading passes.
 //!
-//! Published by the `Renderer` under the well-known `"render_environment"`
-//! [`crate::ResourceKey`]. Deliberately holds only values that describe the
+//! Set by the renderer on the [`ENVIRONMENT`] column. Deliberately holds only values that describe the
 //! frame in general (clear color, ambient fallback, an optional hardware
 //! ray-tracing acceleration structure) — nothing here names a specific pass
 //! or scene-object type. A technique-specific environment parameter (for
@@ -13,11 +12,19 @@
 /// The material rows themselves are SceneDB component data. This value only
 /// describes the backend descriptor bindings needed to sample any referenced
 /// textures; it is not a scene container or an ownership model for materials.
-#[derive(Clone, Copy)]
-pub struct RenderEnvironment<'a> {
+#[derive(Clone, Default)]
+pub struct RenderEnvironment {
     pub clear_color: [f32; 4],
     pub ambient_color: [f32; 3],
     pub ambient_intensity: f32,
     /// Hardware ray tracing TLAS, if available. None on non-RT hardware or WASM.
-    pub tlas: Option<&'a wgpu::Tlas>,
+    pub tlas: Option<wgpu::Tlas>,
 }
+
+pub const ENVIRONMENT: crate::graph::ports::Contract<
+    crate::graph::ports::Value<RenderEnvironment>,
+> = crate::graph::ports::Contract::<crate::graph::ports::Value<RenderEnvironment>>::value(
+    "render_environment",
+    "helio.render_environment",
+)
+.with_blank();

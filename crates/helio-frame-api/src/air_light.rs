@@ -23,10 +23,11 @@
 //!   The first source that builds in a graph is the one used.
 //!
 //! No side names another, and any may be missing: without a publisher
-//! [`request`] answers `None` and the medium binds [`stand_in`].
+//! [`request`] answers `None`; a reader declares [`VOLUME`] optional.
 
 use std::sync::{Arc, Mutex};
 
+use helio_core::graph::ports::{Contract, Extent, Layers, Texture, TextureType};
 use helio_core::shader::ShaderSnippet;
 use helio_feature_api::{BuildEnv, FeatureRegistrar, NodeBuild};
 
@@ -38,7 +39,13 @@ pub const MARKER: &str = "//!use frame_air_light";
 pub const SNIPPET: ShaderSnippet = helio_core::wgsl_snippet!(MARKER, "shaders/air_light.wgsl");
 
 /// Graph key of the volume ([`FORMAT`], [`SIZE`]): `rgb` the mean radiance.
-pub const VOLUME: &str = "air_light";
+pub const VOLUME: Contract<Texture> = {
+    let mut ty = TextureType::internal(wgpu::TextureFormat::Rgba16Float)
+        .extent(Extent::Absolute(SIZE[0], SIZE[1]));
+    ty.dim = wgpu::TextureViewDimension::D3;
+    ty.layers = Layers::Setting("air_light");
+    Contract::texture("air_light", ty)
+};
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Its cells, and every source's.
 pub const SIZE: [u32; 3] = [48, 27, 32];
@@ -77,7 +84,7 @@ impl Readers {
 /// Adds the pass that fills [`VOLUME`], mixed towards the source's volume if
 /// there is one.
 pub type AirLightPublisher = Arc<
-    dyn Fn(&mut NodeBuild<'_, '_>, &Readers, Option<&'static str>) -> Result<(), String>
+    dyn Fn(&mut NodeBuild<'_, '_>, &Readers, Option<Contract<Texture>>) -> Result<(), String>
         + Send
         + Sync,
 >;
@@ -85,7 +92,9 @@ pub type AirLightPublisher = Arc<
 /// Adds a source's pass and names its volume, or `None` where it builds none
 /// in this graph.
 pub type AirLightSource = Arc<
-    dyn Fn(&mut NodeBuild<'_, '_>, &Readers) -> Result<Option<&'static str>, String> + Send + Sync,
+    dyn Fn(&mut NodeBuild<'_, '_>, &Readers) -> Result<Option<Contract<Texture>>, String>
+        + Send
+        + Sync,
 >;
 
 #[derive(Default)]
@@ -142,7 +151,15 @@ pub fn offer_source(env: &mut BuildEnv<'_>, source: AirLightSource) {
 pub fn request(
     build: &mut NodeBuild<'_, '_>,
     rows: &[&'static str],
-) -> Result<Option<&'static str>, String> {
+) -> Result<Option<Contract<Texture>>, String> {
+    build.hidden(|build| add_request(build, rows))
+}
+
+/// [`request`]'s passes: the requesting node's pins are not theirs.
+fn add_request(
+    build: &mut NodeBuild<'_, '_>,
+    rows: &[&'static str],
+) -> Result<Option<Contract<Texture>>, String> {
     let state = build.env.shared(State::default);
     let Some(publisher) = state.publisher.clone() else {
         return Ok(None);
@@ -166,11 +183,6 @@ pub fn request(
 /// A volume of [`SIZE`] for a publisher or a source to write.
 pub fn volume(device: &wgpu::Device, label: &str) -> wgpu::TextureView {
     create(device, label, SIZE, wgpu::TextureUsages::STORAGE_BINDING)
-}
-
-/// What a reader binds in the frames nothing published: one cell of no light.
-pub fn stand_in(device: &wgpu::Device) -> wgpu::TextureView {
-    create(device, "No Air Light", [1; 3], wgpu::TextureUsages::empty())
 }
 
 fn create(

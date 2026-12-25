@@ -1,6 +1,6 @@
 //! The frame's participating media over the scene colour, in depth order: the
 //! froxel grid's soft media and every layer (clouds, smoke, light shafts)
-//! published through [`helio_frame_api::media`].
+//! wired to it ([`helio_frame_api::media`]).
 //!
 //! Last at [`Slot::Media`], in place on the scene colour (`dst * alpha + src`,
 //! no copy of the image), before transparency, anti-aliasing, exposure, bloom
@@ -8,30 +8,21 @@
 //!
 //! What draws at its own depth afterwards sees the media through the grid.
 //! While a layer is there this pass writes the grid again with the layers in
-//! it ([`MEDIA_GRID`]), and the layers in front of each pixel at the picture's
-//! resolution ([`MEDIA_FRONT`]); otherwise it hands the soft media's grid on.
+//! it ([`media::GRID`]), and the layers in front of each pixel at the picture's
+//! resolution ([`media::FRONT`]); otherwise it hands the soft media's grid on.
 //!
 //! A member only while the scene holds a medium the scene colour does not
 //! already hold in full.
 
 use helio_core::gpu_cache::GpuCache;
-use helio_core::graph::{ResourceBuilder, SceneContent};
-use helio_core::{
-    DebugViewDescriptor, PassContext, PrepareContext, RenderPass, ResourceKey,
-    Result as HelioResult,
-};
+use helio_core::graph::ports::{Access, Io, Opt, Port, PortDecl, Ports, Texture, Value};
+use helio_core::graph::SceneContent;
+use helio_core::{DebugViewDescriptor, PassContext, PortReads, RenderPass, Result as HelioResult};
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
-use helio_frame_api::media::{self, FrameMedia, MediaFront, MediaResources, MAX_LAYERS};
-use helio_frame_api::{color, gbuffer, static_names, FrameNode, Slot};
+use helio_frame_api::media::{self, Media, MediaFront, MediaGrid, MediaLayer, MAX_LAYERS};
+use helio_frame_api::{color, depth, FrameNode, Slot};
+use std::sync::Arc;
 
-/// The frame's medium with its layers in it, for what draws at its own depth.
-pub const MEDIA_GRID: &str = "media_grid";
-/// Its parameters.
-pub const MEDIA_GRID_PARAMETERS: &str = "media_grid_parameters";
-/// The media in front of each pixel ([`MediaFront`]): their light, and where
-/// the layers stand.
-pub const MEDIA_FRONT: &str = "media_front";
-pub const MEDIA_FRONT_REACH: &str = "media_front_reach";
 const FRONT_FORMATS: [wgpu::TextureFormat; 2] = [
     wgpu::TextureFormat::Rgba16Float,
     wgpu::TextureFormat::Rg16Float,
@@ -105,10 +96,45 @@ struct Front {
     reach: wgpu::TextureView,
 }
 
+/// The composite's pins.
+#[derive(Clone, Copy)]
+pub struct CompositePorts {
+    color: Port<Texture>,
+    depth: Port<Texture>,
+    /// The soft media's grid, without the layers.
+    medium: Port<Value<MediaGrid>>,
+    /// The grid with the layers in it, or `medium`'s own.
+    grid: Port<Value<MediaGrid>>,
+    front: Port<Value<MediaFront>>,
+    layers: Port<Value<MediaLayer>>,
+    surface: Opt<Texture>,
+    opening: Opt<Texture>,
+}
+
+impl Ports for CompositePorts {
+    fn declare(io: &mut Io) -> Self {
+        let color = io.modify("color", color::SCENE_COLOR, Access::ColorAttachment);
+        let depth = io.read("depth", depth::DEPTH);
+        let medium = io.optional("medium", media::GRID);
+        let grid = io.forward("medium_out", media::GRID, medium, Access::Cpu);
+        Self {
+            color,
+            depth,
+            medium,
+            grid,
+            front: io.publish("front", media::FRONT),
+            layers: io.list("layers", media::LAYER),
+            surface: io.maybe("surface", media::SURFACE),
+            opening: io.maybe("opening", media::OPENING),
+        }
+    }
+}
+
 pub struct MediaCompositePass {
-    target: &'static str,
-    alias: Option<&'static str>,
-    media: FrameMedia,
+    decls: Vec<PortDecl>,
+    io: CompositePorts,
+    /// The media the graph was built with: what keeps the pass a member.
+    media: Media,
 
     composite: wgpu::RenderPipeline,
     /// The same, writing [`Front`] beside it.
@@ -128,24 +154,13 @@ pub struct MediaCompositePass {
     grid: Option<Grid>,
     grid_parameters: wgpu::Buffer,
     front: Option<Front>,
-    /// Whether this frame's [`MEDIA_GRID`] is this pass's own, and
-    /// [`MEDIA_FRONT`] there.
-    grid_written: bool,
-    /// Per layer, whether the scene can hold it this frame.
-    live: [bool; MAX_LAYERS],
     debug_mode: u32,
     cache: GpuCache,
 }
 
 impl MediaCompositePass {
-    /// Composites `media` into `target` (of `format`), which may be a view of `alias`.
-    pub fn new(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        target: &'static str,
-        alias: Option<&'static str>,
-        media: FrameMedia,
-    ) -> Self {
+    /// Composites the media into the scene colour (of `format`).
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, media: Media) -> Self {
         assert!(media.layers.len() <= MAX_LAYERS);
         let both = wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
         let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
@@ -316,9 +331,10 @@ impl MediaCompositePass {
             })
         };
         let uniform = wgpu::BufferUsages::UNIFORM;
+        let (decls, io) = CompositePorts::declared(Vec::new());
         Self {
-            target,
-            alias,
+            decls,
+            io,
             media,
             composite,
             composite_front,
@@ -354,39 +370,9 @@ impl MediaCompositePass {
                 uniform | wgpu::BufferUsages::STORAGE,
             ),
             front: None,
-            grid_written: false,
-            live: [false; MAX_LAYERS],
             debug_mode: 0,
             cache: GpuCache::new(),
         }
-    }
-
-    /// The medium what draws after this pass reads.
-    pub fn resources(&self) -> MediaResources {
-        MediaResources {
-            grid: MEDIA_GRID,
-            parameters: MEDIA_GRID_PARAMETERS,
-            rows: &[],
-        }
-    }
-
-    /// The layers in front of each pixel, for what draws after this pass.
-    pub fn front(&self) -> MediaFront {
-        MediaFront {
-            light: MEDIA_FRONT,
-            reach: MEDIA_FRONT_REACH,
-            soft: self.media.medium.map(|medium| medium.grid),
-        }
-    }
-
-    /// The scene buffers any of the frame's media live in.
-    fn rows(&self) -> Vec<&'static str> {
-        let media = &self.media;
-        let mut rows: Vec<&'static str> =
-            media.medium.iter().flat_map(|m| m.rows).copied().collect();
-        rows.extend(media.layers.iter().flat_map(|l| l.rows));
-        rows.extend(media.surface.iter().flat_map(|s| s.rows));
-        rows
     }
 
     fn ensure_grid(&mut self, device: &wgpu::Device, size: [u32; 3]) {
@@ -446,28 +432,8 @@ impl RenderPass for MediaCompositePass {
         "MediaComposite"
     }
 
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        static_names(&self.rows())
-    }
-
-    fn reads(&self) -> &'static [&'static str] {
-        let media = &self.media;
-        let mut reads = vec![self.target, gbuffer::DEPTH];
-        reads.extend(self.alias);
-        reads.extend(media.medium.iter().flat_map(|m| [m.grid, m.parameters]));
-        reads.extend(media.layers.iter().flat_map(|l| [l.colour, l.info]));
-        reads.extend(media.surface.iter().map(|s| s.depth));
-        static_names(&reads)
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        static_names(&[
-            self.target,
-            MEDIA_GRID,
-            MEDIA_GRID_PARAMETERS,
-            MEDIA_FRONT,
-            MEDIA_FRONT_REACH,
-        ])
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn debug_views(&self) -> &'static [DebugViewDescriptor] {
@@ -483,90 +449,48 @@ impl RenderPass for MediaCompositePass {
     }
 
     fn is_member(&mut self, scene: &mut SceneContent<'_>) -> bool {
-        let mut any = |rows: &[&'static str]| {
+        let mut any = |rows: media::Rows| {
             // Every buffer is asked: a reader answers only while it is asked.
             rows.iter()
                 .fold(false, |live, key| scene.holds_rows(key) | live)
         };
-        let medium = self.media.medium.is_some_and(|m| any(m.rows));
-        let surface = self.media.surface.is_some_and(|s| any(s.rows));
-        self.live = [false; MAX_LAYERS];
-        let mut outside = false;
-        for (live, layer) in self.live.iter_mut().zip(&self.media.layers) {
-            *live = any(layer.rows);
-            // A layer the scene colour holds is only missing over a surface
-            // drawn on top of it.
-            outside |= *live && (surface || !layer.in_scene_colour);
-        }
-        medium || outside || debug_view_of(self.debug_mode) != 0
+        let soft = self.media.soft.iter().fold(false, |live, &r| any(r) | live);
+        let surface = self.media.surface.is_some_and(&mut any);
+        // A layer the scene colour holds is only missing over a surface drawn
+        // on top of it.
+        let outside = self.media.layers.iter().fold(false, |outside, layer| {
+            any(layer.rows) && (surface || !layer.in_scene_colour) || outside
+        });
+        soft || outside || debug_view_of(self.debug_mode) != 0
     }
 
     fn on_leave(&mut self, _device: &wgpu::Device) {
         self.grid = None;
         self.front = None;
-        self.grid_written = false;
         self.cache = GpuCache::new();
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        let media = &self.media;
-        builder.read(self.target);
-        if let Some(alias) = self.alias {
-            builder.read(alias);
-        }
-        if let Some(m) = &media.medium {
-            builder.read_optional(m.grid);
-            builder.read_optional(m.parameters);
-        }
-        for layer in &media.layers {
-            builder.read_optional(layer.colour);
-            builder.read_optional(layer.info);
-        }
-        if let Some(surface) = &media.surface {
-            builder.read_optional(surface.depth);
-        }
-        if let Some(opening) = media.opening {
-            builder.read_optional(opening);
-        }
-    }
-
-    fn prepare(&mut self, _ctx: &PrepareContext) -> HelioResult<()> {
-        self.grid_written = false;
-        Ok(())
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        // The pass records its own passes on the graphics stream.
-        None
-    }
-
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let registry = ctx.registry;
-        let view = |name| registry.get::<&wgpu::TextureView>(ResourceKey::new(name));
-        let target = view(self.target).ok_or_else(|| {
-            helio_core::Error::InvalidPassConfig(format!(
-                "MediaComposite requires the scene colour `{}`",
-                self.target
-            ))
-        })?;
+        let target = ctx.view(self.io.color);
+        let medium = ctx
+            .written(self.io.medium)
+            .then(|| ctx.value(self.io.medium));
+        let mut layers: [Option<Arc<MediaLayer>>; MAX_LAYERS] = Default::default();
+        for (slot, layer) in layers
+            .iter_mut()
+            .zip(ctx.ports.read().values(self.io.layers))
+        {
+            *slot = Some(layer);
+        }
 
         let mut params = Params {
             debug_view: debug_view_of(self.debug_mode),
             ..Default::default()
         };
-        let mut layers = [None; MAX_LAYERS];
-        for (k, layer) in self.media.layers.iter().enumerate() {
-            let (true, Some(colour), Some(info)) =
-                (self.live[k], view(layer.colour), view(layer.info))
-            else {
+        for (k, layer) in layers.iter().enumerate() {
+            let Some(layer) = layer else {
                 continue;
             };
-            layers[k] = Some((colour, info));
             params.layers[k] = LayerParams {
                 metres: layer.metres,
                 in_scene_colour: layer.in_scene_colour.into(),
@@ -580,25 +504,22 @@ impl RenderPass for MediaCompositePass {
             .layers
             .iter()
             .any(|layer| layer.present != 0 && layer.in_scene_colour == 0);
-        let soft = self.media.medium.and_then(|m| {
-            let parameters = registry.get::<&wgpu::Buffer>(ResourceKey::new(m.parameters))?;
-            Some((view(m.grid)?, parameters))
-        });
-        if soft.is_none() && layers.iter().all(Option::is_none) && params.debug_view == 0 {
+        if !layered && medium.is_some() {
+            ctx.forward(self.io.grid, self.io.medium);
+        }
+        if medium.is_none() && layers.iter().all(Option::is_none) && params.debug_view == 0 {
             return Ok(());
         }
-        let surface = self.media.surface.and_then(|s| view(s.depth));
-        let opening = self
-            .media
-            .opening
-            .and_then(|name| registry.texture_view(ResourceKey::new(name)));
+        let surface = ctx.try_view(self.io.surface);
+        let opening = ctx.try_view(self.io.opening);
+        let depth = ctx.view(self.io.depth);
         ctx.queue
             .write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
 
         if layered {
-            let size = match soft {
-                Some((grid, _)) => {
-                    let size = grid.texture().size();
+            let size = match &medium {
+                Some(medium) => {
+                    let size = medium.grid.texture().size();
                     [size.width, size.height, size.depth_or_array_layers]
                 }
                 None => [
@@ -612,22 +533,28 @@ impl RenderPass for MediaCompositePass {
             self.ensure_front(ctx.device, [size.width, size.height]);
         }
 
-        let (medium, parameters) = soft.unwrap_or((&self.no_medium, &self.no_parameters));
+        let (grid_view, parameters) = medium
+            .as_deref()
+            .map_or((&self.no_medium, &self.no_parameters), |m| {
+                (&m.grid, &m.parameters)
+            });
         self.cache.end_frame();
         let bind = |binding, resource| wgpu::BindGroupEntry { binding, resource };
         let texture = |view| wgpu::BindingResource::TextureView(view);
         let mut entries = vec![
             bind(0, ctx.camera.as_entire_binding()),
             bind(1, self.params.as_entire_binding()),
-            bind(2, texture(ctx.depth)),
-            bind(3, texture(surface.unwrap_or(&self.no_depth))),
-            bind(4, texture(opening.unwrap_or(&self.no_opening))),
-            bind(5, texture(medium)),
+            bind(2, texture(&depth)),
+            bind(3, texture(surface.as_ref().unwrap_or(&self.no_depth))),
+            bind(4, texture(opening.as_ref().unwrap_or(&self.no_opening))),
+            bind(5, texture(grid_view)),
             bind(6, wgpu::BindingResource::Sampler(&self.sampler)),
             bind(7, parameters.as_entire_binding()),
         ];
-        for (k, layer) in (0..).zip(layers) {
-            let (colour, info) = layer.unwrap_or((&self.no_layer, &self.no_layer));
+        for (k, layer) in (0..).zip(&layers) {
+            let (colour, info) = layer
+                .as_deref()
+                .map_or((&self.no_layer, &self.no_layer), |l| (&l.colour, &l.info));
             entries.push(bind(8 + 2 * k, texture(colour)));
             entries.push(bind(9 + 2 * k, texture(info)));
         }
@@ -675,7 +602,7 @@ impl RenderPass for MediaCompositePass {
                     },
                 })
             };
-            let mut attachments = vec![attachment(target, wgpu::LoadOp::Load)];
+            let mut attachments = vec![attachment(&target, wgpu::LoadOp::Load)];
             let front = self.front.as_ref().filter(|_| layered);
             if let Some(front) = front {
                 let every_pixel = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
@@ -698,49 +625,20 @@ impl RenderPass for MediaCompositePass {
             pass.draw(0..3, 0..1);
         }
         drop(cmds);
-        self.grid_written = layered;
+        if let (true, Some(grid), Some(front)) = (layered, &self.grid, &self.front) {
+            let value = MediaGrid {
+                grid: grid.view.clone(),
+                parameters: self.grid_parameters.clone(),
+            };
+            let value_front = MediaFront {
+                light: front.light.clone(),
+                reach: front.reach.clone(),
+                soft: medium.as_deref().map(|m| m.grid.clone()),
+            };
+            ctx.publish_value(self.io.grid, value);
+            ctx.publish_value(self.io.front, value_front);
+        }
         Ok(())
-    }
-
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        // SAFETY: this pass owns what it publishes and outlives the frame's
-        // registry, as every pass-owned publication.
-        let own = |view: &wgpu::TextureView| unsafe {
-            std::mem::transmute::<&wgpu::TextureView, &'a wgpu::TextureView>(view)
-        };
-        let (grid, parameters) = if self.grid_written {
-            let (Some(grid), Some(front)) = (&self.grid, &self.front) else {
-                return;
-            };
-            for (name, view) in [
-                (MEDIA_FRONT, &front.light),
-                (MEDIA_FRONT_REACH, &front.reach),
-            ] {
-                frame.write_texture_view(ResourceKey::new(name), own(view), "MediaComposite");
-            }
-            // SAFETY: as `own`.
-            let parameters = unsafe {
-                std::mem::transmute::<&wgpu::Buffer, &'a wgpu::Buffer>(&self.grid_parameters)
-            };
-            (own(&grid.view), parameters)
-        } else {
-            let Some(soft) = self.media.medium else {
-                return;
-            };
-            let (Some(grid), Some(parameters)) = (
-                frame.get::<&wgpu::TextureView>(ResourceKey::new(soft.grid)),
-                frame.get::<&wgpu::Buffer>(ResourceKey::new(soft.parameters)),
-            ) else {
-                return;
-            };
-            (grid, parameters)
-        };
-        frame.write_texture_view(ResourceKey::new(MEDIA_GRID), grid, "MediaComposite");
-        frame.write_buffer(
-            ResourceKey::new(MEDIA_GRID_PARAMETERS),
-            parameters,
-            "MediaComposite",
-        );
     }
 }
 
@@ -765,24 +663,16 @@ impl Feature for MediaCompositeFeature {
                  when none does.",
                 |build| {
                     let media = media::composite(build.env);
-                    if media.medium.is_none() && media.layers.is_empty() {
+                    if media.is_empty() {
                         return Ok(());
                     }
-                    let target = color::current(build.env);
-                    let alias = color::alias(build.env);
-                    let pass = MediaCompositePass::new(
-                        build.env.device,
-                        build.env.scene_format(),
-                        target,
-                        alias,
-                        media,
-                    );
-                    media::publish(build.env, pass.resources());
-                    media::publish_front(build.env, pass.front());
+                    let pass =
+                        MediaCompositePass::new(build.env.device, build.env.scene_format(), media);
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
             )
+            .with_ports::<CompositePorts>()
             .in_slot(Slot::Media, MEDIA_COMPOSITE_ORDER),
         );
     }

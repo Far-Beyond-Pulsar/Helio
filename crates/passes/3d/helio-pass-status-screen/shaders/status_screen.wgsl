@@ -1,10 +1,11 @@
-// The status screen: one fullscreen pass that draws a near-black field and one
-// red dialog from a rounded-rectangle signed distance field, in physical
-// pixels, so it is the same at any size and DPI. No images, no glow.
+// The status screen: one fullscreen pass that draws a neutral field and one
+// card from a rounded-rectangle signed distance field, in physical pixels, so
+// it is the same at any size and DPI. No images, no glow.
 //
 // Layers, back to front: the void with a soft vignette, the contact shadow,
-// the panel (fill, 1px edge, top rim light), chips and rules, text from the
-// engine's 8x8 glyph atlas, the icon, and grain last to stop banding.
+// the card (flat fill, 1px edge, top rim light, a failure's accent line),
+// chips, rules and progress bars, text from the font's distance field
+// (`src/font.rs`), the icon, and grain last to stop banding.
 //
 // The structs below are the layout of `src/abi.rs`; `tests/abi.rs` compares
 // them. Colours are sRGB (the design's), converted for an sRGB target at the end.
@@ -15,14 +16,13 @@ struct Params {
     flags: u32,
     dialog: vec4<f32>,
     shape: vec4<f32>,
-    glyphs: vec4<u32>,
     counts: vec4<u32>,
-    text: vec4<f32>,
+    font: vec4<f32>,
     icon: vec4<f32>,
     void_color: vec4<f32>,
     shadow: vec4<f32>,
-    panel_a: vec4<f32>,
-    panel_b: vec4<f32>,
+    panel: vec4<f32>,
+    accent: vec4<f32>,
     edge: vec4<f32>,
     rim: vec4<f32>,
     chip_border: vec4<f32>,
@@ -36,6 +36,11 @@ struct Line {
     text: vec4<u32>,
 }
 
+struct Quad {
+    bounds: vec4<f32>,
+    atlas: vec4<f32>,
+}
+
 struct Rect {
     bounds: vec4<f32>,
     color: vec4<f32>,
@@ -45,7 +50,7 @@ struct Rect {
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> lines: array<Line>;
 @group(0) @binding(2) var<storage, read> rects: array<Rect>;
-@group(0) @binding(3) var<storage, read> chars: array<u32>;
+@group(0) @binding(3) var<storage, read> quads: array<Quad>;
 @group(0) @binding(4) var font_tex: texture_2d<f32>;
 @group(0) @binding(5) var font_sampler: sampler;
 
@@ -89,46 +94,30 @@ fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return length(pa - ba * h);
 }
 
-// Coverage of the glyph in `code` at `uv` (0..1 over its cell). Sampled
-// bilinearly inside the cell only, so neighbours in the atlas never bleed.
-fn glyph_coverage(code: u32, uv: vec2<f32>) -> f32 {
-    if code < params.glyphs.x {
-        return 0.0;
-    }
-    let index = code - params.glyphs.x;
-    let texels = f32(params.glyphs.z);
-    let cell = vec2<f32>(f32(index % params.glyphs.y), f32(index / params.glyphs.y)) * texels;
-    let inside = clamp(uv * texels, vec2<f32>(0.5), vec2<f32>(texels - 0.5));
-    let size = vec2<f32>(textureDimensions(font_tex));
-    return textureSampleLevel(font_tex, font_sampler, (cell + inside) / size, 0.0).r;
-}
-
+// Coverage of one line's text at `p`, from the distance field.
 fn text_alpha(p: vec2<f32>, line: Line) -> f32 {
-    let advance = line.place.z;
-    let height = line.place.w;
-    let rel = p - line.place.xy;
-    if rel.y < 0.0 || rel.y >= height || rel.x < 0.0 {
+    let size = line.place.w;
+    let lo = line.place.xy - vec2<f32>(0.3, 0.25) * size;
+    let hi = line.place.xy + vec2<f32>(line.place.z + 0.3 * size, 1.35 * size);
+    if p.x < lo.x || p.y < lo.y || p.x > hi.x || p.y > hi.y {
         return 0.0;
     }
-    let index = u32(floor(rel.x / advance));
-    if index >= line.text.y {
-        return 0.0;
+    var alpha = 0.0;
+    for (var i = line.text.x; i < line.text.x + line.text.y; i = i + 1u) {
+        let quad = quads[i];
+        let rel = p - quad.bounds.xy;
+        if rel.x < 0.0 || rel.y < 0.0 || rel.x >= quad.bounds.z || rel.y >= quad.bounds.w {
+            continue;
+        }
+        // Atlas texels per pixel.
+        let scale = quad.atlas.zw / quad.bounds.zw;
+        let uv = (quad.atlas.xy + rel * scale) / params.font.xy;
+        let field = textureSampleLevel(font_tex, font_sampler, uv, 0.0).r;
+        // The distance to the edge in pixels, inside positive.
+        let distance = (field - 0.5) * 2.0 * params.font.z / scale.x;
+        alpha = max(alpha, clamp(distance + 0.5, 0.0, 1.0));
     }
-    let width = height * params.text.x;
-    let gx = rel.x - f32(index) * advance - (advance - width) * 0.5;
-    if gx < 0.0 || gx >= width {
-        return 0.0;
-    }
-    let code = chars[line.text.x + index] & 0xffu;
-    let c = glyph_coverage(code, vec2<f32>(gx / width, rel.y / height));
-    // Bilinear coverage rises by one per texel: the edge is as wide as a
-    // pixel is in texels.
-    let texel_px = f32(params.glyphs.z) / min(width, height);
-    let threshold = select(params.text.y, params.text.z, (line.text.z & 1u) != 0u);
-    // The edge never reaches empty (0) or full (1) coverage, so the blank
-    // cells of a small run stay blank.
-    let w = clamp(0.5 * texel_px, 0.05, 0.9 * threshold);
-    return smoothstep(threshold - w, threshold + w, c);
+    return alpha;
 }
 
 // The icon, drawn in a 48 unit square like the design's SVG.
@@ -196,13 +185,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     if d < 1.0 {
-        // The panel: a 168 degree gradient.
-        let dir = vec2<f32>(sin(2.9321531), -cos(2.9321531));
-        let span = abs(params.dialog.z * dir.x) + abs(params.dialog.w * dir.y);
-        let t = clamp(dot(local, dir) / span + 0.5, 0.0, 1.0);
-        let panel = mix(params.panel_a.rgb, params.panel_b.rgb, t);
         let fill = coverage(d);
-        var surface = panel;
+        var surface = params.panel.rgb;
 
         // The 1px edge, inside the shape.
         let inner = coverage(d + border);
@@ -213,7 +197,11 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let lowered = coverage(sd_round_box(local - vec2<f32>(0.0, 1.0), half_size, radius) + border);
         surface = over(surface, params.rim, padding * (1.0 - lowered));
 
-        // Rectangles: chips, rules, dots.
+        // The accent line along the top, clipped to the card's corners.
+        let accent_height = max(round(0.2 * params.unit), 2.0);
+        surface = over(surface, params.accent, coverage(p.y - (params.dialog.y + accent_height)));
+
+        // Rectangles: chips, rules, dots, progress segments.
         for (var i = 0u; i < params.counts.y; i = i + 1u) {
             let r = rects[i];
             if p.x < r.bounds.x - 2.0 || p.y < r.bounds.y - 2.0

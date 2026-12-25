@@ -9,7 +9,7 @@ use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar, NodeBuil
 use helio_frame_api::lighting::{claim_specular_layer, specular_layers, SpecularLayers};
 use helio_frame_api::{FrameNode, Slot};
 
-use crate::{SsrCompositePass, SsrPass};
+use crate::{SsrCompositePass, SsrCompositePorts, SsrPass, SsrPorts};
 
 const CATEGORY: &str = "Passes: Lighting";
 const UNSUPPORTED: &str = "reflections are not supported on this platform";
@@ -27,10 +27,12 @@ fn enabled(env: &BuildEnv<'_>) -> bool {
             .is_some_and(|settings| settings.enabled)
 }
 
-/// Adds the trace into the next free layer; the layer, or `None` when every
-/// layer is taken.
-fn add_trace(build: &mut NodeBuild<'_, '_>) -> Option<&'static str> {
-    let layer = claim_specular_layer(build.env)?;
+/// Adds the trace, an indirect-specular layer of the frame. `false` where
+/// every layer is taken.
+fn add_trace(build: &mut NodeBuild<'_, '_>) -> bool {
+    if !claim_specular_layer(build.env) {
+        return false;
+    }
     let (iw, ih) = build.env.internal_size();
     let pass = SsrPass::new_with_ray_queries(
         build.env.device,
@@ -39,10 +41,9 @@ fn add_trace(build: &mut NodeBuild<'_, '_>) -> Option<&'static str> {
         iw,
         ih,
         helio_feature_api::ray_queries_supported(build.env),
-    )
-    .with_output(layer);
+    );
     build.graph.add_pass(Box::new(pass));
-    Some(layer)
+    true
 }
 
 /// Screen-space reflections ([`crate`]).
@@ -74,6 +75,7 @@ impl Feature for SsrFeature {
                     Ok(())
                 },
             )
+            .with_ports::<SsrPorts>()
             .with_unsupported_when(supported, UNSUPPORTED)
             .in_slot(Slot::LightingInputs, -20),
         );
@@ -90,19 +92,20 @@ impl Feature for SsrFeature {
                     {
                         return Ok(());
                     }
-                    let Some(layer) = add_trace(build) else {
+                    if !add_trace(build) {
                         return Ok(());
-                    };
+                    }
                     let pass = SsrCompositePass::new(
                         build.env.device,
                         build.env.camera_buffer,
                         build.env.scene_format(),
-                        layer,
                     );
                     build.graph.add_pass(Box::new(pass));
                     Ok(())
                 },
             )
+            .with_ports::<SsrPorts>()
+            .with_ports::<SsrCompositePorts>()
             .with_unsupported_when(supported, UNSUPPORTED)
             .in_slot(Slot::Lighting, -10),
         );

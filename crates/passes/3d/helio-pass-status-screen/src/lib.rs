@@ -2,28 +2,58 @@
 //! pipeline is invalid.
 //!
 //! One fullscreen pass over the output frame. A fragment shader draws a
-//! near-black field and one red dialog from a rounded-rectangle signed
+//! neutral field and one card from a rounded-rectangle signed
 //! distance field in physical pixels (resolution and DPI independent,
-//! anti-aliased analytically), then the text, from the engine's own 8x8 glyph
-//! atlas (`helio_pass_debug_overlay`), and grain. There is no glow, no bloom
+//! anti-aliased analytically), then the text, from a distance field of the
+//! editor's UI font ([`font`]), and grain. There is no glow, no bloom
 //! and no image.
 //!
 //! The text is laid out on the CPU once per frame size ([`layout::compute`])
 //! and uploaded as a handful of runs and rectangles; a frame costs one draw.
+//! While a pipeline builds, the layout is made again when the build's counts
+//! change ([`StatusScreenPass::with_progress`]).
 
 pub mod abi;
 pub mod content;
+pub mod font;
+mod font_data;
 pub mod layout;
 pub mod theme;
 
 pub use content::{Detail, Severity, StatusContent, Tone};
 pub use layout::Layout;
 
-use helio_core::{PassContext, PrepareContext, RenderPass, RenderSize, Result as HelioResult};
+use helio_core::graph::host;
+use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Texture};
+use helio_core::shader::BuildMonitor;
+use helio_core::{
+    PassContext, PortReads, PrepareContext, RenderPass, RenderSize, Result as HelioResult,
+};
+
+/// What the pass writes: the whole frame target, so the host need not clear
+/// it first.
+#[derive(Clone, Copy)]
+pub struct StatusScreenPorts {
+    target: Port<Texture>,
+}
+
+impl Ports for StatusScreenPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            target: io.host_write("target", host::TARGET),
+        }
+    }
+}
 
 /// The pass: draws the status screen over the whole output.
 pub struct StatusScreenPass {
+    decls: Vec<PortDecl>,
+    io: StatusScreenPorts,
     content: StatusContent,
+    /// Where the build this screen reports is published.
+    monitor: Option<BuildMonitor>,
+    /// The host shows the progress itself: draw the field alone.
+    background_only: bool,
     size: [u32; 2],
     srgb_target: bool,
     layout: Option<Layout>,
@@ -33,7 +63,7 @@ pub struct StatusScreenPass {
     params: wgpu::Buffer,
     lines: wgpu::Buffer,
     rects: wgpu::Buffer,
-    chars: wgpu::Buffer,
+    quads: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     _atlas: wgpu::Texture,
 }
@@ -153,12 +183,12 @@ impl StatusScreenPass {
             abi::MAX_RECTS * std::mem::size_of::<abi::Rect>(),
             wgpu::BufferUsages::STORAGE,
         );
-        let chars = buffer(
-            "StatusScreen Chars",
-            abi::MAX_CHARS * std::mem::size_of::<u32>(),
+        let quads = buffer(
+            "StatusScreen Glyphs",
+            abi::MAX_QUADS * std::mem::size_of::<abi::Quad>(),
             wgpu::BufferUsages::STORAGE,
         );
-        let atlas = helio_pass_debug_overlay::create_font_texture(device, queue);
+        let atlas = font::create_texture(device, queue);
         let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("StatusScreen Font Sampler"),
@@ -184,7 +214,7 @@ impl StatusScreenPass {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: chars.as_entire_binding(),
+                    resource: quads.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
@@ -197,8 +227,13 @@ impl StatusScreenPass {
             ],
         });
 
+        let (decls, io) = StatusScreenPorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             content,
+            monitor: None,
+            background_only: false,
             size: [size[0].max(1), size[1].max(1)],
             srgb_target: target_format.has_srgb_suffix(),
             layout: None,
@@ -207,10 +242,17 @@ impl StatusScreenPass {
             params,
             lines,
             rects,
-            chars,
+            quads,
             bind_group,
             _atlas: atlas,
         }
+    }
+
+    /// Shows the build `monitor` publishes, and draws only the field while
+    /// the host presents it.
+    pub fn with_progress(mut self, monitor: BuildMonitor) -> Self {
+        self.monitor = Some(monitor);
+        self
     }
 
     /// The layout the pass drew last (`None` before its first frame).
@@ -229,20 +271,30 @@ impl RenderPass for StatusScreenPass {
         "StatusScreen"
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        if let Some(monitor) = &self.monitor {
+            let background_only = monitor.presented_by_host();
+            // Between a build ending and its graph being installed the monitor
+            // is empty: the last counts stay up.
+            let progress = monitor.snapshot().or_else(|| self.content.progress.clone());
+            if background_only != self.background_only || progress != self.content.progress {
+                self.background_only = background_only;
+                self.content.progress = progress;
+                self.dirty = true;
+            }
+        }
         if !self.dirty {
             return Ok(());
         }
-        let layout = layout::compute(&self.content, self.size[0], self.size[1]);
+        let layout = if self.background_only {
+            layout::background(self.size[0], self.size[1])
+        } else {
+            layout::compute(&self.content, self.size[0], self.size[1])
+        };
         ctx.write_buffer(
             &self.params,
             0,
@@ -250,15 +302,16 @@ impl RenderPass for StatusScreenPass {
         );
         ctx.write_buffer(&self.lines, 0, bytemuck::cast_slice(&layout.lines));
         ctx.write_buffer(&self.rects, 0, bytemuck::cast_slice(&layout.rects));
-        ctx.write_buffer(&self.chars, 0, bytemuck::cast_slice(&layout.chars));
+        ctx.write_buffer(&self.quads, 0, bytemuck::cast_slice(&layout.quads));
         self.layout = Some(layout);
         self.dirty = false;
         Ok(())
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let target = ctx.view(self.io.target);
         let attachments = [Some(wgpu::RenderPassColorAttachment {
-            view: ctx.target,
+            view: &target,
             resolve_target: None,
             depth_slice: None,
             ops: wgpu::Operations {
@@ -289,15 +342,5 @@ impl RenderPass for StatusScreenPass {
             self.size = size;
             self.dirty = true;
         }
-    }
-
-    /// Every pixel of the output is written, so the host need not clear it.
-    fn initializes_target(&self) -> bool {
-        true
-    }
-
-    /// This pass is the frame's image.
-    fn writes_target(&self) -> bool {
-        true
     }
 }

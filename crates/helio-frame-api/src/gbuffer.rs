@@ -1,19 +1,22 @@
 //! The G-buffer layout: what every drawer of [`crate::Phase::GBuffer`] writes
 //! and the lighting model reads.
 //!
-//! The first four targets are one group (`gbuffer`, read together as a
-//! `ViewGroup<4>`); the rest are read one by one. A drawer that has nothing
-//! for a target still binds it with the same format, so drawers fuse.
+//! Eight columns. A drawer draws into all of them ([`GBufferTargets`]); a
+//! drawer that has nothing for a target still binds it, so drawers fuse. A
+//! reader of the surface's four material targets declares
+//! [`GBufferReads`], and the others one by one.
 
-use helio_core::graph::ResourceFormat;
+use helio_core::graph::ports::{Contract, Io, Port, Tag, Texture, TextureType};
 use helio_feature_api::BuildEnv;
 
-/// The bundled albedo/normal/ORM/emissive group, as readers name it.
-pub const GROUP: &str = "gbuffer";
-pub const ALBEDO: &str = "gbuffer_albedo";
-pub const NORMAL: &str = "gbuffer_normal";
-pub const ORM: &str = "gbuffer_orm";
-pub const EMISSIVE: &str = "gbuffer_emissive";
+const fn target(name: &'static str, format: wgpu::TextureFormat) -> Contract<Texture> {
+    Contract::texture(name, TextureType::internal(format))
+}
+
+pub const ALBEDO: Contract<Texture> = target("gbuffer_albedo", ALBEDO_FORMAT);
+pub const NORMAL: Contract<Texture> = target("gbuffer_normal", NORMAL_FORMAT);
+pub const ORM: Contract<Texture> = target("gbuffer_orm", ORM_FORMAT);
+pub const EMISSIVE: Contract<Texture> = target("gbuffer_emissive", EMISSIVE_FORMAT);
 /// The surface channel (`Rg16Float`): `x < 0` holds the frame's surface tags
 /// (the prelude's `GBUFFER_TAG_*` kinds, plain, own occlusion or traced, in
 /// `y`, and the view that drew the surface in `x`, see `gbuffer_view_tag`
@@ -25,10 +28,13 @@ pub const EMISSIVE: &str = "gbuffer_emissive";
 /// per-pixel extension shares this channel under a declared owner rather
 /// than adding a target (Another engine packs its shading models' data into shared
 /// custom-data channels the same way).
-pub const SURFACE: &str = "gbuffer_surface";
+pub const SURFACE: Contract<Texture> = Contract::texture(
+    "gbuffer_surface",
+    TextureType::internal(SURFACE_FORMAT).tag(Tag::SurfaceId),
+);
 
-pub const SSS: &str = "gbuffer_sss";
-pub const EXTRA: &str = "gbuffer_extra";
+pub const SSS: Contract<Texture> = target("gbuffer_sss", SSS_FORMAT);
+pub const EXTRA: Contract<Texture> = target("gbuffer_extra", EXTRA_FORMAT);
 /// Per-texel motion vectors, written by every G-buffer drawer.
 ///
 /// `xy` is the texel's motion since last frame in pixels: its raster position
@@ -42,34 +48,93 @@ pub const EXTRA: &str = "gbuffer_extra";
 /// writer's camera-relative matrices round (UE's velocity buffer holds only
 /// dynamic geometry the same way). `z` is the FP16 view-depth residual and
 /// `w` = 2 marks a valid correction for precise ray-query receiver origins.
-pub const VELOCITY: &str = "gbuffer_velocity";
+pub const VELOCITY: Contract<Texture> = Contract::texture(
+    "gbuffer_velocity",
+    TextureType::internal(VELOCITY_FORMAT).tag(Tag::Velocity),
+);
 /// The scene depth (see [`crate::depth`] for the rest of the frame's depth
 /// resources).
-pub const DEPTH: &str = helio_core::resource_keys::DEPTH;
+pub const DEPTH: Contract<Texture> = helio_core::host::DEPTH;
 
-pub const ALBEDO_FORMAT: ResourceFormat = ResourceFormat::Rgba8Unorm;
-pub const NORMAL_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
-pub const ORM_FORMAT: ResourceFormat = ResourceFormat::Rgba8Unorm;
-pub const EMISSIVE_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
-pub const SURFACE_FORMAT: ResourceFormat = ResourceFormat::Rg16Float;
-pub const SSS_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
-pub const EXTRA_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
-pub const VELOCITY_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
+pub const ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub const ORM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub const EMISSIVE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub const SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+pub const SSS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub const EXTRA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Every target a drawer of [`crate::Phase::GBuffer`] binds, in fragment
-/// location order (`@location(0)` to `@location(7)`), with its format. A
-/// drawer builds its pipeline's colour targets from this (or
-/// [`TARGET_FORMATS`]), never from its own list.
-pub const TARGETS: [(&str, ResourceFormat); 8] = [
-    (ALBEDO, ALBEDO_FORMAT),
-    (NORMAL, NORMAL_FORMAT),
-    (ORM, ORM_FORMAT),
-    (EMISSIVE, EMISSIVE_FORMAT),
-    (SURFACE, SURFACE_FORMAT),
-    (SSS, SSS_FORMAT),
-    (EXTRA, EXTRA_FORMAT),
-    (VELOCITY, VELOCITY_FORMAT),
-];
+/// location order (`@location(0)` to `@location(7)`). A drawer builds its
+/// pipeline's colour targets from [`TARGET_FORMATS`], never from its own list.
+pub const TARGETS: [Contract<Texture>; 8] =
+    [ALBEDO, NORMAL, ORM, EMISSIVE, SURFACE, SSS, EXTRA, VELOCITY];
+
+/// A drawer's ports: every target, drawn over (the first drawer of a frame
+/// clears it, [`TARGET_CLEARS`]).
+#[derive(Clone, Copy, Debug)]
+pub struct GBufferTargets {
+    pub albedo: Port<Texture>,
+    pub normal: Port<Texture>,
+    pub orm: Port<Texture>,
+    pub emissive: Port<Texture>,
+    pub surface: Port<Texture>,
+    pub sss: Port<Texture>,
+    pub extra: Port<Texture>,
+    pub velocity: Port<Texture>,
+}
+
+impl GBufferTargets {
+    pub fn declare(io: &mut Io) -> Self {
+        let [albedo, normal, orm, emissive, surface, sss, extra, velocity] =
+            TARGETS.map(|c| io.draw(c.name, c));
+        Self {
+            albedo,
+            normal,
+            orm,
+            emissive,
+            surface,
+            sss,
+            extra,
+            velocity,
+        }
+    }
+
+    /// In [`TARGETS`]' order.
+    pub fn ports(&self) -> [Port<Texture>; 8] {
+        [
+            self.albedo,
+            self.normal,
+            self.orm,
+            self.emissive,
+            self.surface,
+            self.sss,
+            self.extra,
+            self.velocity,
+        ]
+    }
+}
+
+/// The albedo, normal, ORM and emissive targets, read together.
+#[derive(Clone, Copy, Debug)]
+pub struct GBufferReads {
+    pub albedo: Port<Texture>,
+    pub normal: Port<Texture>,
+    pub orm: Port<Texture>,
+    pub emissive: Port<Texture>,
+}
+
+impl GBufferReads {
+    pub fn declare(io: &mut Io) -> Self {
+        Self {
+            albedo: io.read(ALBEDO.name, ALBEDO),
+            normal: io.read(NORMAL.name, NORMAL),
+            orm: io.read(ORM.name, ORM),
+            emissive: io.read(EMISSIVE.name, EMISSIVE),
+        }
+    }
+}
 
 /// Marker opting a shader into [`OUTPUT_SNIPPET`].
 pub const OUTPUT_MARKER: &str = "//!use gbuffer_output";
@@ -140,14 +205,14 @@ pub const BSDF_SNIPPET: helio_core::shader::ShaderSnippet =
 
 /// [`TARGETS`]' formats, in location order.
 pub const TARGET_FORMATS: [wgpu::TextureFormat; 8] = [
-    ALBEDO_FORMAT.to_wgpu(),
-    NORMAL_FORMAT.to_wgpu(),
-    ORM_FORMAT.to_wgpu(),
-    EMISSIVE_FORMAT.to_wgpu(),
-    SURFACE_FORMAT.to_wgpu(),
-    SSS_FORMAT.to_wgpu(),
-    EXTRA_FORMAT.to_wgpu(),
-    VELOCITY_FORMAT.to_wgpu(),
+    ALBEDO_FORMAT,
+    NORMAL_FORMAT,
+    ORM_FORMAT,
+    EMISSIVE_FORMAT,
+    SURFACE_FORMAT,
+    SSS_FORMAT,
+    EXTRA_FORMAT,
+    VELOCITY_FORMAT,
 ];
 
 /// A drawer's pipeline colour targets for [`TARGETS`]: every target, no
@@ -163,14 +228,6 @@ pub fn color_targets() -> [Option<wgpu::ColorTargetState>; 8] {
     })
 }
 
-/// The group's members in binding order, with their formats.
-pub const GROUP_MEMBERS: [(&str, ResourceFormat); 4] = [
-    (ALBEDO, ALBEDO_FORMAT),
-    (NORMAL, NORMAL_FORMAT),
-    (ORM, ORM_FORMAT),
-    (EMISSIVE, EMISSIVE_FORMAT),
-];
-
 /// The value a G-buffer phase opener clears [`SURFACE`] to: the plain tag
 /// (`GBUFFER_TAG_PLAIN` in the prelude), so a pixel nothing drew carries no
 /// payload. Every other target clears to zero.
@@ -181,14 +238,17 @@ pub const SURFACE_CLEAR: wgpu::Color = wgpu::Color {
     a: 0.0,
 };
 
-/// The value a G-buffer phase opener clears target `name` to.
-pub fn clear_value(name: &str) -> wgpu::Color {
-    if name == SURFACE {
-        SURFACE_CLEAR
-    } else {
-        wgpu::Color::TRANSPARENT
-    }
-}
+/// What each of [`TARGETS`] is cleared to, in order.
+pub const TARGET_CLEARS: [wgpu::Color; 8] = [
+    wgpu::Color::TRANSPARENT,
+    wgpu::Color::TRANSPARENT,
+    wgpu::Color::TRANSPARENT,
+    wgpu::Color::TRANSPARENT,
+    SURFACE_CLEAR,
+    wgpu::Color::TRANSPARENT,
+    wgpu::Color::TRANSPARENT,
+    wgpu::Color::TRANSPARENT,
+];
 
 /// What a graph's drawers write into [`SURFACE`]'s payload (`x >= 0`): an id
 /// the requesting feature's api crate declares (baked lighting's lightmap

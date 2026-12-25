@@ -46,6 +46,8 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::lighting::sky::SKY_SNIPPET,
     helio_frame_api::lighting::sky::SKY_TABLE_SNIPPET,
     helio_frame_api::lighting::sky::SKY_RADIANCE_SNIPPET,
+    helio_frame_api::lighting::sky::SURFACE_AMBIENT_SNIPPET,
+    helio_frame_api::air_light::SNIPPET,
     helio_frame_api::lighting::sun_transmittance::SNIPPET,
     helio_frame_api::media::SNIPPET,
     helio_frame_api::rays::RAY_TRANSMISSION_SNIPPET,
@@ -97,11 +99,11 @@ fn unknown_markers(source: &str) -> Vec<String> {
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 fn workspace_root() -> PathBuf {
-    // crates/helio-core -> repo root
+    // crates/helio -> repo root
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
-        .expect("helio-core should live at <root>/crates/helio-core")
+        .expect("helio-core should live at <root>/crates/helio")
         .to_path_buf()
 }
 

@@ -1,11 +1,35 @@
 use crate::rendering::PerfOverlayShared;
 use crate::{ColorCompareParams, PerfOverlayMode};
-use helio_core::{CachedBindGroup, PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::host;
+use helio_core::graph::ports::{Io, Opt, Port, PortDecl, Ports, Texture};
+use helio_core::{
+    CachedBindGroup, PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
+use helio_frame_api::color::SCENE_COLOR;
 use std::sync::{Arc, Mutex};
 
 // ── Analyzer Pass ───────────────────────────────────────────────────────────────
 
+/// What the analyzer compares: the scene colour as it stands after the pass
+/// before it, or the final image before anything wrote a scene colour.
+#[derive(Clone, Copy)]
+pub struct AnalyzerPorts {
+    color: Opt<Texture>,
+    target: Port<Texture>,
+}
+
+impl Ports for AnalyzerPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            color: io.maybe("pre_aa", SCENE_COLOR),
+            target: io.host("target", host::TARGET),
+        }
+    }
+}
+
 pub struct PerfOverlayAnalyzerPass {
+    decls: Vec<PortDecl>,
+    io: AnalyzerPorts,
     pub(crate) shared: Arc<Mutex<PerfOverlayShared>>,
     color_compare_bg: CachedBindGroup,
     blit_bg: CachedBindGroup,
@@ -13,7 +37,10 @@ pub struct PerfOverlayAnalyzerPass {
 
 impl PerfOverlayAnalyzerPass {
     pub fn new(shared: Arc<Mutex<PerfOverlayShared>>) -> Self {
+        let (decls, io) = AnalyzerPorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             shared,
             color_compare_bg: CachedBindGroup::new(),
             blit_bg: CachedBindGroup::new(),
@@ -39,13 +66,8 @@ impl RenderPass for PerfOverlayAnalyzerPass {
         true
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -71,13 +93,9 @@ impl RenderPass for PerfOverlayAnalyzerPass {
             return Ok(());
         }
 
-        let color_texture = if let Some(pre_aa) = ctx.registry.get(helio_core::ResourceKey::new(
-            helio_frame_api::color::SCENE_COLOR,
-        )) {
-            pre_aa
-        } else {
-            ctx.target
-        };
+        let color_texture = &ctx
+            .try_view(self.io.color)
+            .unwrap_or_else(|| ctx.view(self.io.target));
 
         if shared.runtime.lock().unwrap().frame_num != ctx.frame_num {
             ctx.compute_cmds()

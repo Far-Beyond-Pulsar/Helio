@@ -155,32 +155,81 @@ impl Renderer {
 
         // Target clear + per-frame uploads + graph execution + cull-stats
         // readback, all shared with the XR path.
-        self.submit_frame(target, false)?;
+        self.submit_frame(target)?;
         Ok(())
     }
 
-    /// Upload every per-frame scene buffer (billboards, water, post-process
-    /// volumes, material bindings, baked resources), assemble
-    /// [`helio_core::ResourceRegistry`], clear `target`, execute the graph and kick
-    /// off the cull-stats readback. Shared by the mono and XR render paths.
+    /// Puts what the renderer provides this frame into the graph's columns.
+    fn set_frame_columns(
+        &mut self,
+        editor_guides: helio_core::frame_values::EditorGuides,
+        rays: Option<&helio_frame_api::rays::SceneRays>,
+    ) {
+        use helio_core::frame_values::{COORDINATE_SPACES, COORDINATE_SPACES_PREV, EDITOR_GUIDES};
+        use helio_core::render_environment::ENVIRONMENT;
+        let graph = &mut self.graph;
+        if let Some(h) = graph.host(ENVIRONMENT) {
+            let ambient = self
+                .graph_config
+                .features
+                .get_or_default::<helio_frame_api::lighting::AmbientLight>();
+            graph.set_value(
+                h,
+                helio_core::RenderEnvironment {
+                    clear_color: self.clear_color,
+                    ambient_color: ambient.color,
+                    ambient_intensity: ambient.intensity,
+                    tlas: rays.map(|rays| rays.tlas.clone()),
+                },
+            );
+        }
+        if let Some(h) = graph.host(EDITOR_GUIDES) {
+            graph.set_value(h, editor_guides);
+        }
+        let (current, previous) = self.coordinate_space_table.buffers();
+        for (contract, buffer) in [
+            (COORDINATE_SPACES, current),
+            (COORDINATE_SPACES_PREV, previous),
+        ] {
+            if let Some(h) = graph.host(contract) {
+                graph.set_buffer(h, buffer);
+            }
+        }
+        // What the last frame's ray scene published and this one's did not is
+        // taken back.
+        for contract in std::mem::take(&mut self.ray_columns) {
+            if let Some(h) = graph.host(contract) {
+                graph.clear_host(h);
+            }
+        }
+        for (contract, buffer) in rays.iter().flat_map(|rays| rays.buffers.iter()) {
+            if let Some(h) = graph.host(*contract) {
+                graph.set_buffer(h, buffer);
+                self.ray_columns.push(*contract);
+            }
+        }
+        if let Some(h) = graph.host(helio_frame_api::depth::FULL_RES_DEPTH) {
+            match (&self.full_res_depth_texture, &self.full_res_depth_view) {
+                (Some(texture), Some(view)) => graph.set_texture(h, texture, view),
+                _ => graph.clear_host(h),
+            }
+        }
+    }
+
+    /// Upload the per-frame values the renderer provides to their columns,
+    /// clear `target`, execute the graph and kick off the cull-stats readback.
+    /// Shared by the mono and XR render paths.
     ///
     /// The camera must have been uploaded already (`upload_camera` /
     /// `upload_stereo_camera`) and the frontend's SceneDB flushed.
-    ///
-    /// `multiview` selects a `multiview_mask = 0b11` clear pass, required when
-    /// `target` is a two-layer array view (the OpenXR swapchain image). In
-    /// multiview mode the graph's render passes and `depth_texture` resource get
-    /// the renderer's two-layer XR depth target; otherwise they get the
-    /// single-layer desktop target. Sampling passes use `depth_sampler_view`,
-    /// which exposes layer 0 as a plain D2 view in XR.
-    fn submit_frame(&mut self, target: &wgpu::TextureView, multiview: bool) -> HelioResult<()> {
+    fn submit_frame(&mut self, target: &wgpu::TextureView) -> HelioResult<()> {
         // The frame's ray-traced scene, if its builder published one for this
         // frame (`helio_frame_api::rays`): good for this frame only.
         let rays = self.scene_payloads.take(&helio_frame_api::rays::SCENE_RAYS);
         helio_core::cpu_scope!("Helio::Renderer::submit_frame");
         self.last_submission = None;
         let upscale = self.upscale_options;
-        if let Some(tsr) = self.find_pass_mut::<helio_pass_tsr::TsrPass>() {
+        if let Some(tsr) = self.graph.offered(helio_pass_tsr::CONTROL) {
             tsr.set_tuning(
                 upscale.history_frames,
                 upscale.moving_history_frames,
@@ -188,19 +237,9 @@ impl Renderer {
                 upscale.sharpening,
             );
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let depth: &wgpu::TextureView = if multiview {
-            self.xr_depth_view.as_ref().ok_or_else(|| {
-                invalid_xr(
-                    "render_xr() called but the renderer has no multiview depth view \
-                     (was RendererConfig built with enable_xr?)",
-                )
-            })?
-        } else {
-            &self.depth_view
-        };
-        #[cfg(target_arch = "wasm32")]
-        let depth: &wgpu::TextureView = &self.depth_view;
+        // The depth is a column: its view goes with the frame.
+        let depth_view = self.depth_view.clone();
+        let depth = &depth_view;
 
         // Keep every pass's `RenderPass::set_editor_mode` in sync every
         // frame — not just once at graph construction — because a rebuild
@@ -210,10 +249,10 @@ impl Renderer {
         // (overwhelming) majority that don't override it.
         self.graph.set_editor_mode(self.editor_mode);
 
-        let mut editor_guides = helio_core::resource_keys::EditorGuides::of(false, true, true, 0.0);
+        let mut editor_guides = helio_core::frame_values::EditorGuides::of(false, true, true, 0.0);
         if let Ok(mut state) = self.debug_state.lock() {
             state.world_origin = self.world_origin;
-            editor_guides = helio_core::resource_keys::EditorGuides::of(
+            editor_guides = helio_core::frame_values::EditorGuides::of(
                 self.editor_mode,
                 state.editor_grid_shown,
                 state.editor_grid_visible,
@@ -221,7 +260,7 @@ impl Renderer {
             );
         }
         // Frame inputs features supply (the materials' texture table):
-        // refreshed before anything is published.
+        // refreshed before any pass runs; the graph puts them in columns.
         self.graph
             .update_frame_inputs(&helio_core::FrameInputContext {
                 device: &self.device,
@@ -229,108 +268,12 @@ impl Renderer {
                 camera: &self.camera_data,
                 frame_num: self.frame_count,
             })?;
-        let mut resource_registry = helio_core::ResourceRegistry::empty();
-        // Pass-owned buffers are published through the graph before any pass
-        // executes. The renderer only consumes the generic contracts and no
-        // longer downcasts into GBufferPass to discover its storage.
-        self.graph
-            .publish_frame_inputs(&self.camera_data, &mut resource_registry);
         // The frame's coordinate-space table (the renderer's: every kind
-        // places content by space through it).
+        // places content by space through it). Content without a space of its
+        // own uses slot 0 (identity).
         self.coordinate_space_table
             .upload(&self.queue, &self.coordinate_spaces);
-        let coordinate_spaces = self.coordinate_space_table.frame_data();
-        let clear_color = self.clear_color;
-        let ambient = self
-            .graph_config
-            .features
-            .get_or_default::<helio_frame_api::lighting::AmbientLight>();
-        resource_registry.write(
-            helio_core::resource_keys::render_environment(),
-            helio_core::RenderEnvironment {
-                clear_color,
-                ambient_color: ambient.color,
-                ambient_intensity: ambient.intensity,
-                tlas: rays.as_deref().map(|rays| &rays.tlas),
-            },
-            "Renderer",
-        );
-        resource_registry.write(
-            helio_core::resource_keys::editor_guides(),
-            editor_guides,
-            "Renderer",
-        );
-        for (key, buffer) in rays.iter().flat_map(|rays| rays.buffers.iter()) {
-            resource_registry.write(helio_core::ResourceKey::new(*key), buffer, "Renderer");
-        }
-        // Content without a coordinate space of its own uses `space_id = 0`
-        // (identity). Passes that place content by space (an object kind's
-        // culling and drawers, the portals) hard-require this resource and
-        // would never dispatch without it.
-        resource_registry.write(
-            helio_core::resource_keys::coordinate_spaces(),
-            coordinate_spaces,
-            "Renderer",
-        );
-        // Geometry, materials, lights, shadows, and transforms are SceneDB
-        // component buffers. Passes resolve them by BufferKey from the
-        // read-only SceneInput projection; Renderer owns none of those rows.
-        #[cfg(not(target_arch = "wasm32"))]
-        let depth_texture: &wgpu::Texture = if multiview {
-            self.xr_depth_texture.as_ref().ok_or_else(|| {
-                invalid_xr(
-                    "render_xr() called but the renderer has no multiview depth texture \
-                     (was RendererConfig built with enable_xr?)",
-                )
-            })?
-        } else {
-            &self.depth_texture
-        };
-        #[cfg(target_arch = "wasm32")]
-        let depth_texture: &wgpu::Texture = &self.depth_texture;
-        resource_registry.write(
-            helio_core::ResourceKey::new(helio_core::resource_keys::DEPTH_TEXTURE),
-            depth_texture,
-            "Renderer",
-        );
-        #[cfg(not(target_arch = "wasm32"))]
-        let depth_sampler_view: &wgpu::TextureView = if multiview {
-            self.xr_depth_view_layer0
-                .as_ref()
-                .map(|v| v as &wgpu::TextureView)
-                .unwrap_or(&self.depth_view)
-        } else {
-            &self.depth_view
-        };
-        #[cfg(target_arch = "wasm32")]
-        let depth_sampler_view: &wgpu::TextureView = &self.depth_view;
-        resource_registry.write(
-            helio_core::ResourceKey::new("depth_sampler_view"),
-            depth_sampler_view,
-            "Renderer",
-        );
-        if let Some(v) = self
-            .full_res_depth_view
-            .as_ref()
-            .map(|v| v as &wgpu::TextureView)
-        {
-            resource_registry.write(
-                helio_core::ResourceKey::new(helio_frame_api::depth::FULL_RES_DEPTH),
-                v,
-                "Renderer",
-            );
-        }
-        if let Some(t) = self
-            .full_res_depth_texture
-            .as_ref()
-            .map(|t| t as &wgpu::Texture)
-        {
-            resource_registry.write(
-                helio_core::ResourceKey::new("full_res_depth_texture"),
-                t,
-                "Renderer",
-            );
-        }
+        self.set_frame_columns(editor_guides, rays.as_deref());
 
         // What the host recorded for this frame runs first
         // ([`Renderer::submit_with_frame`]).
@@ -347,10 +290,10 @@ impl Renderer {
         // (validation, fence work) — issuing two of them back-to-back for a
         // full-screen clear and a 32-byte buffer clear was pure overhead.
         let clear = wgpu::Color {
-            r: clear_color[0] as f64,
-            g: clear_color[1] as f64,
-            b: clear_color[2] as f64,
-            a: clear_color[3] as f64,
+            r: self.clear_color[0] as f64,
+            g: self.clear_color[1] as f64,
+            b: self.clear_color[2] as f64,
+            a: self.clear_color[3] as f64,
         };
         let mut clear_encoder =
             self.device
@@ -378,11 +321,7 @@ impl Renderer {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
-                multiview_mask: if multiview {
-                    Some(std::num::NonZeroU32::new(0b11).unwrap())
-                } else {
-                    None
-                },
+                multiview_mask: None,
             });
         }
         // The last frame's stats out, this frame's counters cleared: in this
@@ -419,14 +358,12 @@ impl Renderer {
         self.graph.set_blocking_view_builds(self.blocking_builds);
         let executed = {
             helio_core::cpu_scope!("Helio: RenderGraph execute");
-            self.graph
-                .execute_with_registry(&scene_input, target, depth, &mut resource_registry)
+            self.graph.execute(&scene_input, target, depth)
         };
         // A frame that failed before submitting still owes the host's work.
         self.graph.submit_host_work(&self.queue);
         self.stats.submitted();
         self.last_submission = executed?;
-        drop(resource_registry);
         self.graph_time_ms = _graph_start.elapsed().as_secs_f64() as f32 * 1000.0;
 
         self.frame_count = self.frame_count.wrapping_add(1);
@@ -678,7 +615,7 @@ impl Renderer {
                     .map_err(xr_error)?
                     .clone()
             };
-            self.submit_frame(&layer_view, false)?;
+            self.submit_frame(&layer_view)?;
         }
 
         // ── 5. Optional PC mirror: render both eyes before acquiring the
