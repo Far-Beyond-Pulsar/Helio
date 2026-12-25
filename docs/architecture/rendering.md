@@ -12465,11 +12465,29 @@ leave one part of a room see much the same places. A hash of 2048 world cells
 learned from the cell's own rays; a ray goes to one of them or by the cosine,
 and counts by the density of the mixture. So the mean is the integral's
 whatever the cells hold. Cells share what they find through a coarser one.
-What a ray brings over 8 times what a texel of its cell gets in the mean,
-before its place is known, the lamps' rays' too, is spread over the cell's
-rays: no light lost, none a dot. (By the mean of the texels' own rays alone,
-which near a lamp bring a small part, the lamps' light was cut and spread
-instead: a floor in a screen's shade got 1.22 of the integral, now 0.99.)
+What one sample brings over 4 times what its texel got of late, before its
+place is known, the lamps' rays' too, is taken from it and goes back to the
+cell's texels over what each kept: no light lost, none a dot.
+
+**By whose measure a sample is too bright.** At first the cell's: 8 times what
+its texels get in the mean. Two faults, both plain in Bistro. In a dim room 8
+times the mean, a few such in a texel's history, still is a soft dot; and where
+a cell holds a sunlit wall and a dark doorway, the wall's rightful light was
+over the limit and lay in blotches on the doorway. Each texel keeps the mean of
+its own late frames now (32 at most, carried with its surface like its ray), and
+the cell's counts for 8 frames beside it. Spread at a spot's size after a walk
+through the bar, standing still for 80 to 160 frames (view 23, 480x270):
+
+| | before | now |
+|---|---:|---:|
+| the ceiling: spread | 15 to 35% | 7 to 10% |
+| its brightest spot over the middle value | 1.5 to 3.5 | 1.2 to 1.3 |
+| the red wall by the door: brightest spot | 1.3 to 2.8 | 1.3 to 1.4 |
+
+What it costs: in a cell across a shadow's edge the lit side takes some of the
+shade's light. In `pixel_gather`'s lamp test the floor behind the screen gets
+0.70 to 0.81 of its integral, which is 0.2 to 0.3% of the light on the open
+floor beside it; that floor gets 0.99 to 1.00.
 
 **Rays into their own surface.** The hemisphere about a normal map's normal
 dips below the drawn face. Such a ray met the floor from inside and brought
@@ -12509,8 +12527,8 @@ All of them can. An update's fast mean and slow mean are of the same samples,
 so where light holds still their differences average to zero over the cells
 (`gi_cache.wgsl`, `bounced_drift`; the bias of dividing by the slow mean is
 taken out). While the average is over 0.5%, or over what so few cells' noise
-allows, the cells in use are refreshed within half the budget instead of once
-in 21 frames. The verdict is one word of the cache's plan, on the GPU.
+allows, the settled cells are lit again in turn with what the new and the
+converging ones leave of the budget, instead of once in 21 frames. The verdict is one word of the cache's plan, on the GPU.
 
 | | before | now |
 |---|---:|---:|
