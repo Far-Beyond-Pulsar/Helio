@@ -1,9 +1,8 @@
 //! A spinning test cube drawn straight into the output: the one pass of
 //! `simple_graph`, which checks a device and surface with no scene content.
 
-use helio_core::graph::host;
-use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Texture};
-use helio_core::{DescriptorContext, PassContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Io, Opt, Port, PortDecl, Ports, Texture};
+use helio_core::{host, DescriptorContext, PassContext, RenderPass, Result as HelioResult};
 use wgpu::util::DeviceExt;
 
 // ── Vertex layout ─────────────────────────────────────────────────────────────
@@ -88,25 +87,27 @@ fn cube_indices() -> [u16; 36] {
 
 // ── Pass struct ───────────────────────────────────────────────────────────────
 
-/// The cube is the frame's whole image: it starts the output and its depth.
-#[derive(Clone, Copy)]
-struct CubePorts {
-    target: Port<Texture>,
+/// The cube is the frame's whole image, drawn into the presented output.
+pub struct SimpleCubePorts {
+    /// An output-sized depth, when the renderer keeps one (render scale
+    /// below 1); else the frame's depth is output-sized.
+    full_res_depth: Opt<Texture>,
     depth: Port<Texture>,
 }
 
-impl Ports for CubePorts {
+impl Ports for SimpleCubePorts {
     fn declare(io: &mut Io) -> Self {
+        io.host_write("target", host::TARGET);
         Self {
-            target: io.host_write("target", host::TARGET),
-            depth: io.host_write("depth", host::DEPTH),
+            full_res_depth: io.host_maybe("full_res_depth", helio_frame_api::depth::FULL_RES_DEPTH),
+            depth: io.host_target("depth", host::DEPTH),
         }
     }
 }
 
 pub struct SimpleCubePass {
     decls: Vec<PortDecl>,
-    io: CubePorts,
+    io: SimpleCubePorts,
     pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     bind_group: Option<wgpu::BindGroup>,
@@ -219,7 +220,7 @@ impl SimpleCubePass {
             usage: wgpu::BufferUsages::INDEX,
         });
 
-        let (decls, io) = CubePorts::declared(Vec::new());
+        let (decls, io) = SimpleCubePorts::declared(Vec::new());
         Self {
             decls,
             io,
@@ -250,7 +251,7 @@ impl RenderPass for SimpleCubePass {
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
             .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
-                view: ctx.ports.view(self.io.target),
+                view: ctx.target,
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
@@ -263,11 +264,15 @@ impl RenderPass for SimpleCubePass {
                     store: wgpu::StoreOp::Store,
                 },
             })]));
+        let depth_view = ctx
+            .ports
+            .try_view(self.io.full_res_depth)
+            .unwrap_or_else(|| ctx.ports.view(self.io.depth));
         Some(wgpu::RenderPassDescriptor {
             label: Some("SimpleCube"),
             color_attachments,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: ctx.ports.view(self.io.depth),
+                view: depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(helio_core::depth::CLEAR),
                     store: wgpu::StoreOp::Store,

@@ -123,8 +123,8 @@ pub use view::{
 // Re-export managers
 pub use crate::acceleration::{
     default_static_build, set_default_static_build, AccelerationError, BlasCounters, BlasGeometry,
-    BlasManager, BlasMemory, BlasPolicy, BlasSegment, BlasWork, StaticBuild, TlasCounters,
-    TlasInstanceInput, TlasManager, TlasPolicy,
+    BlasManager, BlasMemory, BlasPolicy, BlasSegment, BlasWork, OpacityMicromaps, StaticBuild,
+    TlasCounters, TlasInstanceInput, TlasManager, TlasPolicy,
 };
 pub use crate::acceleration::{BlasSource, LayeredBlas, SHARED_BLAS_ID};
 // Re-export core types
