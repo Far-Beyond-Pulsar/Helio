@@ -12537,16 +12537,20 @@ own in the frame.
   tuning, of which an upscaler reads what it has) and the **`CameraSampling`**
   it reconstructs from, its jitter and its texture bias. The renderer reads
   both there and names no upscaler.
-- **The choice** is `UpscalerChoice`, an id in the build's settings. Without
-  one it is the first registered upscaler that supports the graph, which is
-  TSR; so is one that is missing or not supported, with a warning.
+- **The choice** is `UpscalerChoice`, the ids the build's settings ask for, in
+  order: the first that is registered and supports the graph. Without any it is
+  the first registered upscaler that supports it, which is TSR; so it is when
+  none of the asked runs, with a warning. An upscaler for some cards alone is
+  asked for before the others (`prefer`, DLSS) and one for any card after them
+  (`otherwise`, FSR), so a project with both draws with DLSS on an RTX card and
+  with FSR on the rest.
 - **The resolution** is not the upscaler's: `helio_settings::upscale` owns the
   presets (`TsrQuality`, their names and scales), and an upscaler reads the
   size it is given. The setting keeps its key, `tsr_quality`: projects have
   saved it, and no one reads a key.
 
-The project setting that fills `UpscalerChoice` comes with the first upscaler
-there is to choose besides TSR.
+What fills `UpscalerChoice` is the plugin that registers the upscaler, by its
+own project setting.
 
 A vendor's upscaler is a plugin outside Helio, because its files have their
 own licence and an engine without them must build and run the same. The vendors
@@ -12564,17 +12568,24 @@ ask for the same frame, so what they are handed has one owner in Helio,
   stretched.
 - **`SAMPLING`** is the jitter and the texture bias of the table above: the
   same Halton sequence and `log2(scale) - 1` serve both vendors.
+- **`conformance`** (a feature, for a plugin's tests) draws a known picture
+  through an engine on a card that runs it, still and moving, and fails when
+  the result is no nearer the truth than a stretched frame or when a flipped
+  jitter or motion does as well: a sign that is wrong still looks like
+  anti-aliasing.
 
 A library needs two things from the engine that nothing else does:
 
 - **Commands of its own.** `PassContext::submit_after` takes command buffers a
   pass recorded itself, and the graph submits them in order between what was
   drawn before the pass and what is drawn after.
-- **Extensions at device creation.** wgpu's `open_with_callback` adds them. The
-  host that opens the device owns the list (Pulsar's
-  `services::device_extensions`), because the device is older than the plugins;
-  an adapter without them gets the device it always did, and the library is
-  then not supported.
+- **Extensions and shader features at device creation.** wgpu's
+  `open_with_callback` adds them. The host that opens the device owns the list
+  (Pulsar's `services::device_extensions`), because the device is older than
+  the plugins; an adapter without them gets the device it always did, and the
+  library is then not supported. AMD's library brings its own shaders and picks
+  them by what the *adapter* supports, so every feature it looks at has to be
+  on, not only the ones Helio's shaders use.
 
 NVIDIA's ray reconstruction is not an `Upscaler`: it takes the noisy light
 and replaces the denoiser as well. It gets its own contract when it is built.

@@ -396,7 +396,9 @@ impl helio_feature_api::Feature for OtherUpscaler {
             }),
         });
         registrar.prepare(Arc::new(|env| {
-            env.insert_setting(upscale::UpscalerChoice("test.other"));
+            let mut choice = upscale::UpscalerChoice::default();
+            choice.prefer("test.other");
+            env.insert_setting(choice);
         }));
     }
 }

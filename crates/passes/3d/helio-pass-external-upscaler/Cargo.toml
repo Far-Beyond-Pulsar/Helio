@@ -5,12 +5,17 @@ edition = "2021"
 description = "Helio render pass: an upscaler from outside the engine (a vendor's library), given the frame as such libraries read it"
 license = "MIT OR Apache-2.0"
 
+[features]
+# `conformance`: whether a plugin's library upscales, for that plugin's tests.
+conformance = ["dep:half"]
+
 [dependencies]
 helio-core = { workspace = true }
 helio-feature-api = { path = "../../../helio-feature-api" }
 helio-frame-api = { path = "../../../helio-frame-api" }
 wgpu = { workspace = true }
 log = { workspace = true }
+half = { version = "2", optional = true }
 
 [dev-dependencies]
 bytemuck = { workspace = true, features = ["derive"] }

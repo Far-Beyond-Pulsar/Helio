@@ -14,6 +14,9 @@
 //! One runs in a graph that asks for it by name (`UpscalerChoice`) on a device
 //! its engine supports. Otherwise the frame keeps Helio's own.
 //!
+//! `conformance` (a feature, for a plugin's tests) measures whether a library
+//! upscales what it is handed.
+//!
 //! Cost: one full-screen draw at the render resolution (a depth read, a motion
 //! read and a projection a texel) into an `Rg16Float` target, and the library.
 //! The pass holds that target and the output picture.
@@ -24,6 +27,8 @@ use helio_feature_api::{Feature, FeatureRegistrar};
 use helio_frame_api::history::{self, Need};
 use helio_frame_api::upscale::{CameraSampling, RegisterUpscaler, Upscaler, UpscalerChoice};
 
+#[cfg(feature = "conformance")]
+pub mod conformance;
 mod pass;
 pub use pass::ExternalUpscalerPass;
 
@@ -108,7 +113,9 @@ impl ExternalUpscaler {
             id,
             supports: Arc::new(move |env| {
                 !env.frame.xr
-                    && env.setting::<UpscalerChoice>() == Some(&UpscalerChoice(id))
+                    && env
+                        .setting::<UpscalerChoice>()
+                        .is_some_and(|choice| choice.asks_for(id))
                     && runs.supports(env.device, env.queue)
             }),
             build: Arc::new(move |build| {
