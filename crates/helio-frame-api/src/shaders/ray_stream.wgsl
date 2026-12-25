@@ -296,6 +296,13 @@ fn scene_occlusion_ask(light: u32, origin: u32) -> SceneHit {
     return SceneHit(0.0, origin & ~SCENE_HIT_INSIDE, 0u, light);
 }
 
+// The occlusion row of a ray that is not there (`SceneRay::t_max` 0), which no
+// tracer touches: nothing gets through, so its reader need not read the ray
+// again to know.
+fn scene_occlusion_no_ray() -> SceneHit {
+    return SceneHit(0.0, 0u, scene_stopped(0u, vec3<f32>(0.0)), 0u);
+}
+
 // The light occlusion row `row` asks about (0: none said).
 fn scene_occlusion_light(row: SceneHit) -> u32 {
     return row.c;

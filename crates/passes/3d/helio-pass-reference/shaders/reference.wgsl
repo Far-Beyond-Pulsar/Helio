@@ -454,10 +454,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
             }
             let c = o.throughput * bsdf_eval(s, wo, dir) * light_sample_radiance(sample) * w;
             if luminance(c) > 0.0 && (!crosses || (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u) {
-                let off = scene_surface_offset(at, 0.0);
-                let distance = light_sample_distance(sample);
-                let reach = select(max(distance - 2.0 * off, 1e-4), REFERENCE_REACH, distance >= LIGHT_SAMPLE_FAR);
-                shadow = SceneRay(at + face * (sign(side_i) * off), reach, dir, exact_cone(scene_ray_space(ray)));
+                shadow = light_occlusion_ray(at, face * sign(side_i), 0.0, dir, light_sample_distance(sample), REFERENCE_REACH, exact_cone(scene_ray_space(ray)));
                 light = vec4<u32>(bitcast<vec3<u32>>(c), o.path);
                 asked = scene_occlusion_ask(sample.light, scene_hit_origin(hit));
                 want = true;
