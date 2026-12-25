@@ -264,6 +264,37 @@ fn a_view_drops_main_only_nodes_and_takes_shared_columns_from_its_requester() {
 }
 
 #[test]
+fn a_view_reads_the_shared_column_its_own_node_adds_to_later() {
+    let (made, added) = (writer(), decal());
+    let reads = ports(|io| {
+        io.read("albedo", ALBEDO);
+    });
+    let nodes = [
+        Node {
+            id: "producer",
+            ports: &made,
+        },
+        Node {
+            id: "early",
+            ports: &reads,
+        },
+        Node {
+            id: "decal",
+            ports: &added,
+        },
+    ];
+    let table = bound(&nodes);
+    let view = view_bindings(
+        &table,
+        &nodes,
+        &[ViewPolicy::Shared, ViewPolicy::PerView, ViewPolicy::PerView],
+    );
+    let albedo = table.ports[1][0].expect("bound").column;
+    assert_eq!(view.bindings.columns[albedo].source, Source::Requester);
+    assert!(check(&view.bindings, &nodes[1..]).is_empty());
+}
+
+#[test]
 fn a_list_binds_every_earlier_entry() {
     let one = Contract::<Value<u32>>::value("shadows", "test.shadows");
     let entry = ports(|io| {
