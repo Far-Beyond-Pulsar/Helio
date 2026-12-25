@@ -389,6 +389,9 @@ pub fn batched<R>(build: impl FnOnce() -> R) -> R {
             started.elapsed().as_secs_f64() * 1000.0
         );
     }
+    if outermost && total > 0 {
+        crate::graph::save_driver_caches();
+    }
     let result = match finished {
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),

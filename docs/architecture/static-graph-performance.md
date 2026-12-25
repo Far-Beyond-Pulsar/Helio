@@ -319,9 +319,11 @@ every row: 4090 and 3060 are desktop, Quest is a tile-based headset GPU. Listed 
 
 - **Today:** `compile::{Compiling, Variants, SideBySide}`, `shader::batched` and `RenderPass::prewarm` build off the
   frame. `PipelineFormatCache` still builds on the frame the first time a format set is seen. The driver cache works
-  on Vulkan and D3D12, and wgpu has no asynchronous pipeline creation. The editor sets `PULSAR_PIPELINE_CACHE` (`crates/core/engine/src/main.rs`); **nothing in `pulsar_game`
-  or `pulsar_package` does**, so a packaged game keeps no cache of its own.
-- **Takes:** no fork: give the game a cache file (declared to `disk_budget`); record the pipeline keys a level uses
+  on Vulkan and D3D12, and wgpu has no asynchronous pipeline creation. The editor sets `PULSAR_PIPELINE_CACHE` (`crates/core/engine/src/main.rs`) and a windowed game sets it too
+  (`pulsar_game::standalone`, `keep_pipeline_cache`). The file is saved when a build ends and when a graph is dropped,
+  only when it changed, and is at most 384 MiB. On D3D12 with the statically linked DXC the device offers the cache
+  only with the fork's compiler identity fallback (`Far-Beyond-Pulsar/wgpu`, `dx12/shader_compilation.rs`).
+- **Takes:** no fork: record the pipeline keys a level uses
   at cook or play time and build them while loading. Fork: precompiled shader passthrough
   (`PASSTHROUGH_SHADERS` exists) only skips translation, not the driver compile.
 - **Value:** all three, high (hitches, not average frame time); first launch on Quest most.

@@ -2556,7 +2556,7 @@ impl RenderGraph {
         // other processes (and the next run) skip compiling them. No-op unless
         // persistence was enabled.
         if self.frame_count == 300 {
-            let _ = self.pipeline_cache.persist();
+            super::save_driver_caches();
         }
         self.frame_count += 1;
         self.resize_pending = false;

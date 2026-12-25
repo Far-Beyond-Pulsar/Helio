@@ -19,16 +19,38 @@
 //! concurrently. Hits take a shared read lock; misses publish under the write
 //! lock. Pipelines that must not be built in a frame at all are compiled off
 //! it ([`crate::compile`]).
+//!
+//! What the driver compiled is kept between runs in the device's driver cache
+//! file (`PULSAR_PIPELINE_CACHE`), saved when a build ends
+//! ([`save_driver_caches`]) and when a graph is dropped. It is written only when
+//! it changed, is never larger than [`MAX_CACHE_FILE_BYTES`], and leaves no
+//! staging files behind.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
+
+/// The most a driver cache file may hold. Direct3D 12's cache keeps at most
+/// 256 MiB of bytecode; a driver's own data (Vulkan) has no limit of its own.
+pub(crate) const MAX_CACHE_FILE_BYTES: usize = 384 << 20;
+
+/// A staging file older than this was left by a save that never ended.
+const STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// What is on disk for one device's cache, and the lock of writing it.
+#[derive(Default)]
+pub(crate) struct Saved {
+    /// The bytes of the data last read or written. A cache only changes by
+    /// gaining or losing shaders, which changes its length.
+    len: Mutex<usize>,
+}
 
 /// One device's driver cache, in the process's shared state
 /// ([`crate::runtime::Shared`]).
 pub(crate) struct DriverCacheRecord {
     cache: Weak<wgpu::PipelineCache>,
-    path: Option<std::path::PathBuf>,
-    persist_lock: Arc<Mutex<()>>,
+    path: Option<PathBuf>,
+    saved: Arc<Saved>,
 }
 
 /// The file a device of `backend` keeps its driver cache in, where a host
@@ -52,7 +74,7 @@ fn shared_driver_cache(
 ) -> (
     Option<Arc<wgpu::PipelineCache>>,
     Option<std::path::PathBuf>,
-    Option<Arc<Mutex<()>>>,
+    Option<Arc<Saved>>,
 ) {
     if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -96,14 +118,14 @@ fn shared_driver_cache(
                 return (
                     Some(cache),
                     record.path.clone().or(requested_path),
-                    Some(Arc::clone(&record.persist_lock)),
+                    Some(Arc::clone(&record.saved)),
                 );
             }
         }
     }
 
     let path = requested_path;
-    let data = path.as_ref().and_then(|path| std::fs::read(path).ok());
+    let data = path.as_deref().and_then(read_cache_file);
     log::info!(
         target: "helio::pipeline",
         "driver pipeline cache: {} (file {})",
@@ -114,19 +136,138 @@ fn shared_driver_cache(
         path.as_ref().map_or_else(|| "none: not persisted".to_owned(), |p| p.display().to_string())
     );
     let cache = Arc::new(create_driver_cache(device, data.as_deref()));
-    let persist_lock = caches
+    let saved = caches
         .get(&device_key)
-        .map(|record| Arc::clone(&record.persist_lock))
-        .unwrap_or_else(|| Arc::new(Mutex::new(())));
+        .map(|record| Arc::clone(&record.saved))
+        .unwrap_or_default();
+    *saved.len.lock().unwrap_or_else(|e| e.into_inner()) = data.as_ref().map_or(0, Vec::len);
     caches.insert(
         device_key,
         DriverCacheRecord {
             cache: Arc::downgrade(&cache),
             path: path.clone(),
-            persist_lock: Arc::clone(&persist_lock),
+            saved: Arc::clone(&saved),
         },
     );
-    (Some(cache), path, Some(persist_lock))
+    (Some(cache), path, Some(saved))
+}
+
+// The driver's cache on this machine (std-fs-allowed.txt).
+#[allow(clippy::disallowed_methods)]
+fn read_cache_file(path: &Path) -> Option<Vec<u8>> {
+    let len = std::fs::metadata(path).ok()?.len();
+    if len > MAX_CACHE_FILE_BYTES as u64 {
+        log::info!(
+            target: "helio::pipeline",
+            "driver pipeline cache: {} is {len} bytes, over the limit; starting empty",
+            path.display()
+        );
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
+/// Writes `data` to `path` unless it is what is there already. Data over the
+/// limit removes the file, so a cache that outgrew it starts again.
+// The driver's cache on this machine (std-fs-allowed.txt).
+#[allow(clippy::disallowed_methods)]
+fn save_cache_file(path: &Path, data: &[u8], saved: &Saved, limit: usize) -> std::io::Result<()> {
+    let mut len = saved.len.lock().unwrap_or_else(|e| e.into_inner());
+    if data.len() == *len {
+        return Ok(());
+    }
+    if data.len() > limit {
+        log::warn!(
+            target: "helio::pipeline",
+            "driver pipeline cache: {} bytes are over the {limit} byte limit; removing {}",
+            data.len(),
+            path.display()
+        );
+        *len = data.len();
+        return match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    remove_stale_staging(path);
+    // Per-process temp name: several game instances may share one cache file.
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let written = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    } else {
+        *len = data.len();
+    }
+    log::info!(
+        target: "helio::pipeline",
+        "driver pipeline cache: saved {} bytes to {} ({})",
+        data.len(),
+        path.display(),
+        if written.is_ok() { "ok" } else { "failed" }
+    );
+    written
+}
+
+/// Removes the staging files of `path` that a killed process left: each is as
+/// large as the cache.
+// The driver's cache on this machine (std-fs-allowed.txt).
+#[allow(clippy::disallowed_methods)]
+fn remove_stale_staging(path: &Path) {
+    let (Some(parent), Some(stem)) = (path.parent(), path.file_stem()) else {
+        return;
+    };
+    // `name.tmp` and `name.<pid>.tmp`, `name` with or without the API's name.
+    let stem = stem.to_string_lossy();
+    let base = stem.split('.').next().unwrap_or(&stem);
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stale = name.ends_with(".tmp")
+            && name.split('.').next() == Some(base)
+            && entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.elapsed().ok())
+                .is_some_and(|age| age > STALE_STAGING);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Saves every live device's driver cache that changed, on the host's compute
+/// pool: a build that just ended does not wait for the disk, and a process
+/// that is killed later keeps what it compiled.
+pub(crate) fn save_driver_caches() {
+    let live: Vec<_> = crate::runtime::shared()
+        .driver_caches
+        .lock()
+        .expect("driver pipeline cache registry poisoned")
+        .values()
+        .filter_map(|record| {
+            Some((
+                record.cache.upgrade()?,
+                record.path.clone()?,
+                Arc::clone(&record.saved),
+            ))
+        })
+        .collect();
+    if live.is_empty() {
+        return;
+    }
+    helio_tasks::compute(move || {
+        for (cache, path, saved) in &live {
+            if let Some(data) = cache.get_data() {
+                let _ = save_cache_file(path, &data, saved, MAX_CACHE_FILE_BYTES);
+            }
+        }
+    });
 }
 
 /// A cache with what an earlier run saved, or an empty one when that was saved
@@ -175,6 +316,45 @@ mod binding_tests {
     #[test]
     fn pipeline_cache_is_safe_to_share_with_recording_workers() {
         assert_sync::<PipelineFormatCache>();
+    }
+}
+
+#[cfg(test)]
+mod cache_file_tests {
+    #![allow(clippy::disallowed_methods)]
+    use super::{save_cache_file, Saved, STALE_STAGING};
+
+    #[test]
+    fn a_save_writes_only_what_changed_and_stays_under_the_limit() {
+        let dir = std::env::temp_dir().join(format!("helio-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pipeline_cache.dx12.bin");
+        let saved = Saved::default();
+
+        save_cache_file(&path, &[1; 10], &saved, 100).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [1; 10]);
+        // The same length is the same cache: nothing is written.
+        save_cache_file(&path, &[2; 10], &saved, 100).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [1; 10]);
+
+        // A staging file a killed process left goes at the next save; a
+        // recent one is another process's save in progress.
+        let old = dir.join("pipeline_cache.dx12.1.tmp");
+        let recent = dir.join("pipeline_cache.dx12.2.tmp");
+        std::fs::write(&old, [0]).unwrap();
+        std::fs::write(&recent, [0]).unwrap();
+        let file = std::fs::File::options().write(true).open(&old).unwrap();
+        file.set_modified(std::time::SystemTime::now() - 2 * STALE_STAGING)
+            .unwrap();
+        drop(file);
+        save_cache_file(&path, &[3; 20], &saved, 100).unwrap();
+        assert!(!old.exists() && recent.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), [3; 20]);
+
+        // Past the limit the file is removed rather than grown.
+        save_cache_file(&path, &[4; 101], &saved, 100).unwrap();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -315,7 +495,7 @@ pub struct PipelineFormatCache {
     build_lock: Arc<Mutex<()>>,
     driver_cache: Option<Arc<wgpu::PipelineCache>>,
     persistent_path: Option<std::path::PathBuf>,
-    persist_lock: Option<Arc<Mutex<()>>>,
+    saved: Option<Arc<Saved>>,
 }
 
 const MAX_PIPELINE_VARIANTS: usize = 512;
@@ -345,24 +525,24 @@ impl PipelineFormatCache {
         path: impl Into<std::path::PathBuf>,
     ) -> Self {
         let path = path.into();
-        let (driver_cache, persistent_path, persist_lock) = shared_driver_cache(device, Some(path));
+        let (driver_cache, persistent_path, saved) = shared_driver_cache(device, Some(path));
         Self {
             entries: Arc::new(RwLock::new(HashMap::new())),
             build_lock: Arc::new(Mutex::new(())),
             driver_cache,
             persistent_path,
-            persist_lock,
+            saved,
         }
     }
 
     /// Creates a driver-backed in-memory cache without persistence.
     pub fn with_device(device: &wgpu::Device) -> Self {
         let path = std::env::var_os("PULSAR_PIPELINE_CACHE").map(std::path::PathBuf::from);
-        let (driver_cache, persistent_path, persist_lock) = shared_driver_cache(device, path);
+        let (driver_cache, persistent_path, saved) = shared_driver_cache(device, path);
         let mut cache = Self::default();
         cache.driver_cache = driver_cache;
         cache.persistent_path = persistent_path;
-        cache.persist_lock = persist_lock;
+        cache.saved = saved;
         cache
     }
 
@@ -444,19 +624,14 @@ impl PipelineFormatCache {
         self.driver_cache.is_some()
     }
 
-    /// Persists the opaque driver blob atomically. The blob is only useful on
-    /// the same compatible adapter; wgpu performs that validation on load.
-    // The driver's cache on this machine (std-fs-allowed.txt).
-    #[allow(clippy::disallowed_methods)]
+    /// Persists the opaque driver blob atomically, when it changed. The blob is
+    /// only useful on the same compatible adapter; wgpu performs that
+    /// validation on load.
     pub fn persist(&self) -> std::io::Result<()> {
-        let Some(path) = &self.persistent_path else {
+        let (Some(path), Some(saved)) = (&self.persistent_path, &self.saved) else {
             log::debug!(target: "helio::pipeline", "driver pipeline cache: not saved (no file configured)");
             return Ok(());
         };
-        let _persist_guard = self.persist_lock.as_ref().map(|lock| {
-            lock.lock()
-                .expect("driver pipeline cache persist lock poisoned")
-        });
         let Some(data) = self
             .driver_cache
             .as_ref()
@@ -465,21 +640,7 @@ impl PipelineFormatCache {
             log::debug!(target: "helio::pipeline", "driver pipeline cache: not saved (the device has no cache or the backend gave no data)");
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        // Per-process temp name: several game instances may share one cache file.
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, &data)?;
-        let saved = std::fs::rename(tmp, path);
-        log::info!(
-            target: "helio::pipeline",
-            "driver pipeline cache: saved {} bytes to {} ({})",
-            data.len(),
-            path.display(),
-            if saved.is_ok() { "ok" } else { "rename failed" }
-        );
-        saved
+        save_cache_file(path, &data, saved, MAX_CACHE_FILE_BYTES)
     }
 }
 
