@@ -16,6 +16,7 @@ It knows no object kind. Meshes, lights, materials, sky, fog, water, voxels, fol
 
 This README covers what Helio is, its layers, the seams a plugin plugs into, and how to build and test it.
 The design and its history are in [`docs/architecture/`](docs/architecture/).
+[How Pulsar fits together](https://github.com/Far-Beyond-Pulsar/Pulsar-Native/blob/main/ARCHITECTURE.md) explains the engine, the renderer and the plugins on one page.
 
 ## 1. What Helio is
 
