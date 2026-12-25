@@ -12475,6 +12475,22 @@ where the input agrees with it: the pixel and all that history blends there lie 
 one surface by the stored depths, and the means over the same 3x3 differ by no more
 than they have been seen to.
 
+**TSR shows a soft spot of light soft.** History that the input agrees with was
+kept whole up to one spread of their difference and given up whole at two. On a
+plain wall, whose variance box is nearly nothing, light a little past that was so
+taken at once and light a little under it hardly at all: a soft spot that a bounced
+ray left on a red wall came out as a patch with an edge, and as thin rings where it
+faded. The clip yields now by 1 / (1 + x^2), x the difference over two of those
+spreads (four a pixel a frame of motion on, where each read of history between its
+texels is off by about as much again), so what it takes of a difference rises at most
+9/8 as fast as the difference does. In `a_soft_spot_of_light_stays_soft` (four spots
+of 7% to 60% that come at once, stay 4 to 12 frames and fade over 4) the steepest
+slope shown is 1.06 to 1.08 times the spot's own at Native, from 1.68 to 1.80, and
+1.36 to 1.43 times at Quality, from 2.20 to 2.34. The drift, switch, dot, flicker and
+trail tests measure as they did. In motion a brick wall at Performance keeps 0.77 to
+0.82 of its contrast (0.79 to 0.83 before), and what a pillar uncovers is up to 8%
+further from the truth.
+
 **A moving history is short, and read sharply.** History read between texels is
 blurred, and again every frame it is held. The cap on it fell with speed, to four
 native frames at a pixel a frame: at Performance, where a frame gives a pixel a

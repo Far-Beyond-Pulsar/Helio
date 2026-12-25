@@ -84,9 +84,13 @@
 //      nine nearest often misses a joint between bricks which history has.
 //      The pixel and all history blends must lie on one surface by the
 //      stored depths (at an outline history holds both sides), and the means
-//      over the same 3x3 (step 5) may differ by no more than they have been
-//      seen to. Without it a wall lost half its contrast as soon as the
-//      camera moved, at half resolution.
+//      over the same 3x3 (step 5) are weighed against how far they have been
+//      seen to differ. Without it a wall lost half its contrast as soon as the
+//      camera moved, at half resolution. It yields smoothly, by 1 / (1 + x^2):
+//      what the clip takes of a difference then grows hardly faster than the
+//      difference, so a soft spot of light stays soft. Given up between one
+//      and two of those spreads, a spot showed as a patch with an edge, and
+//      as thin rings where it faded.
 //   The widening of step 6 and the locks are what a still view needs
 //   (the jitter's misses, stochastic samples); they fade out over the first
 //   pixel a frame of motion, as the history cap does (step 8): moving,
@@ -175,6 +179,12 @@ const CHANGE_FLOOR: f32 = 1.0 / 64.0;
 // a change is acted on in full.
 const SHADING_CHANGE: f32 = 0.1;
 const REFERENCE_RATE: f32 = 0.03125;
+// Where the clip takes half of what history differs by from the input, in
+// spreads of that difference: two are what noise reaches one frame in twenty.
+// Moving, history is also read between its texels, and each such read is off
+// by about as much again.
+const AGREES_SPREADS: f32 = 2.0;
+const AGREES_SPREADS_MOVING: f32 = 4.0;
 // Frames a thin-feature lock survives without seeing its ridge again: longer
 // than the jitter takes to hit a sub-pixel feature again.
 const LOCK_FRAMES: f32 = 8.0;
@@ -843,12 +853,16 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // object uncovering the pixel. Full protection for most of the
     // lifetime, fading over its last frames.
     lock = select(max(lock - 1.0 / LOCK_FRAMES, 0.0), 1.0, n.ridge != 0.0) * unchanged * f32(!uncovered);
-    // History the input agrees with is kept whole at any speed: inside one
-    // surface, as far from this frame's samples as they have been falling
-    // from it (`deviation` is the running mean's, sqrt(r / (2 - r)) of one
-    // frame's; all channels, so that a change of hue counts).
+    // History the input agrees with is kept at any speed, inside one surface:
+    // half of it `AGREES_SPREADS` times as far from this frame's samples as
+    // they have been falling from it (`deviation` is the running mean's,
+    // sqrt(r / (2 - r)) of one frame's; all channels, so that a change of hue
+    // counts). The change found above is out of the difference already. What
+    // the clip then takes of a difference d, d x^2 / (1 + x^2), rises at most
+    // 9/8 as fast as d: no edge comes from where the clip starts.
     let expected = deviation * sqrt((2.0 - FAST_RATE) / FAST_RATE) + slack;
-    let agrees = saturate(2.0 - length(difference) / expected) * unchanged * f32(same_surface);
+    let spreads = length(difference) / (expected * mix(AGREES_SPREADS_MOVING, AGREES_SPREADS, still));
+    let agrees = (1.0 - shading_changed) * f32(same_surface) / (1.0 + spreads * spreads);
     let protection = max(saturate(lock * 4.0) * still, agrees);
 
     // Rectification (step 6).
