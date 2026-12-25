@@ -68,14 +68,17 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::gpu_cache::{GpuCache, PooledBuffer, ReadbackPool};
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl};
 use helio_core::radix_sort::{RadixSort, RadixSortBinds, RADIX_SORT_BLOCK};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_feature_api::{Feature, FeatureRegistrar, NodeBuild};
 use helio_frame_api::rays::light_samples::{
-    self, BottomBuffers, BottomBuild, LightBatch, LightEvaluation, LightRecord, LightRecords,
-    LightTree, LightTreeInfo, LightTreeNode, RecordsFrame, RegisterLightTree, SamplerId,
-    ShaderResourceCounts, BOTTOM_INFO_STRIDE, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES, LIGHT_TREE_NODES,
-    MAX_SAMPLERS,
+    self, BottomBuffers, BottomBuild, LightBatch, LightBatchPorts, LightEvaluation, LightRecord,
+    LightRecords, LightTree, LightTreeInfo, LightTreeNode, RecordsFrame, RegisterLightTree,
+    SamplerId, ShaderResourceCounts, BOTTOM_INFO_STRIDE, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES,
+    LIGHT_TREE_NODES, MAX_SAMPLERS,
 };
 use helio_frame_api::rays::stream;
 
@@ -590,7 +593,11 @@ struct Plan {
 /// samplers' records passes. Its buffers persist over graph rebuilds.
 pub struct LightTreePass {
     samplers: Vec<(SamplerId, LightRecords)>,
-    reads: &'static [&'static str],
+    decls: Vec<PortDecl>,
+    /// Each sampler's records and changes, in `samplers`' order.
+    sources: Vec<[Opt<Buffer>; 2]>,
+    /// The tree: nodes, leaves, info.
+    out: [Port<Buffer>; 3],
     layouts: Layouts,
     pipelines: Pipelines,
     sort: RadixSort,
@@ -635,12 +642,20 @@ impl LightTreePass {
             let at = (LEVEL_STRIDE * u64::from(d)) as usize;
             levels[at..at + 4].copy_from_slice(&d.to_le_bytes());
         }
-        let mut reads = Vec::new();
-        for (_, records) in &samplers {
-            reads.extend([records.records, records.changes]);
-        }
+        let mut io = Io::default();
+        let sources = samplers
+            .iter()
+            .map(|(_, records)| {
+                [records.records_contract(), records.changes_contract()]
+                    .map(|c| io.maybe(c.name, c))
+            })
+            .collect();
+        let out =
+            [LIGHT_TREE_NODES, LIGHT_TREE_LEAVES, LIGHT_TREE_INFO].map(|c| io.publish(c.name, c));
         Self {
-            reads: helio_frame_api::static_names(&reads),
+            decls: io.into_ports(),
+            sources,
+            out,
             sampler_params: samplers
                 .iter()
                 .map(|_| {
@@ -961,12 +976,8 @@ impl RenderPass for LightTreePass {
         "LightTree"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        &[LIGHT_TREE_NODES, LIGHT_TREE_LEAVES, LIGHT_TREE_INFO]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
@@ -1113,15 +1124,14 @@ impl RenderPass for LightTreePass {
         // Each sampler's records and changes as it published them this
         // frame (a sampler with no slots publishes none).
         let mut sources = Vec::new();
-        for ((_, published), (id, frame, base)) in self.samplers.iter().zip(&self.plan.samplers) {
-            let (Some(records), Some(changes)) = (
-                ctx.registry.buffer_binding(published.records),
-                ctx.registry.buffer_binding(published.changes),
-            ) else {
+        for (ports, (id, frame, base)) in self.sources.iter().zip(&self.plan.samplers) {
+            let (Some(records), Some(changes)) =
+                (ctx.try_buffer(ports[0]), ctx.try_buffer(ports[1]))
+            else {
                 continue;
             };
             if frame.capacity > 0 {
-                sources.push((*id, *frame, *base, records.clone(), changes.clone()));
+                sources.push((*id, *frame, *base, records, changes));
             }
         }
         let device = ctx.device;
@@ -1268,10 +1278,15 @@ impl RenderPass for LightTreePass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        frame.write_buffer_binding(LIGHT_TREE_NODES, &self.buffers.nodes, "LightTree");
-        frame.write_buffer_binding(LIGHT_TREE_LEAVES, &self.buffers.leaves, "LightTree");
-        frame.write_buffer_binding(LIGHT_TREE_INFO, &self.buffers.info, "LightTree");
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        let buffers = [
+            &self.buffers.nodes,
+            &self.buffers.leaves,
+            &self.buffers.info,
+        ];
+        for (port, buffer) in self.out.into_iter().zip(buffers) {
+            ports.publish_buffer(port, buffer);
+        }
     }
 }
 
@@ -1320,13 +1335,12 @@ fn sample_kernel(
 /// "at" answer). Registered [`LightSampler::resolve`] post-passes run over the
 /// resulting rows afterward.
 pub struct LightSamplePass {
-    batch: LightBatch,
+    decls: Vec<PortDecl>,
+    batch: LightBatchPorts,
     layout: wgpu::BindGroupLayout,
     evaluation: LightEvaluation,
     pipeline: helio_core::shader::DeferredCompute,
     cache: GpuCache,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl LightSamplePass {
@@ -1366,20 +1380,16 @@ impl LightSamplePass {
                 made
             }
         };
-        let mut reads = vec![batch.header, batch.queries, batch.samples];
-        for &r in evaluation.reads() {
-            if !reads.contains(&r) {
-                reads.push(r);
-            }
-        }
+        let mut io = Io::default();
+        let ports = batch.declare_answerer(&mut io);
+        evaluation.declare(&mut io);
         Ok(Some(Self {
-            batch,
+            decls: io.into_ports(),
+            batch: ports,
             layout,
             evaluation,
             pipeline,
             cache: GpuCache::new(),
-            reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(&[batch.samples]),
         }))
     }
 }
@@ -1389,22 +1399,8 @@ impl RenderPass for LightSamplePass {
         "LightSample"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        self.evaluation.scene_buffers()
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        for &name in self.evaluation.optional_reads() {
-            builder.read_optional(name);
-        }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -1414,24 +1410,18 @@ impl RenderPass for LightSamplePass {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         self.cache.end_frame();
-        let binding = |name: &str| ctx.registry.buffer_binding(name);
-        let (Some(header), Some(queries), Some(samples)) = (
-            binding(self.batch.header),
-            binding(self.batch.queries),
-            binding(self.batch.samples),
-        ) else {
-            return Ok(());
-        };
+        let header = ctx.buffer(self.batch.header);
+        let queries = ctx.buffer(self.batch.queries);
+        let samples = ctx.buffer(self.batch.samples);
         let group0 = self.cache.bind_group(
             ctx.device,
             &wgpu::BindGroupDescriptor {
                 label: Some("Light sample batch"),
                 layout: &self.layout,
-                entries: &[entry(0, header), entry(1, queries), entry(2, samples)],
+                entries: &[entry(0, &header), entry(1, &queries), entry(2, &samples)],
             },
         );
         let group1 = self.evaluation.bind_group(ctx);
-        let header = header.clone();
         let mut cmds = ctx.graphics_cmds();
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Light sample batch"),

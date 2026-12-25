@@ -83,6 +83,7 @@
 //! toward the eye.
 
 use bytemuck::{Pod, Zeroable};
+use helio_core::graph::ports::{Buffer, Contract, Layout};
 use helio_core::shader::ShaderSnippet;
 
 /// Marker opting a shader into [`SNIPPET`] (with `frame_ray_stream`, whose
@@ -95,13 +96,31 @@ pub const SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(MARKER, "../shaders/radiance_cache.wgsl");
 
 /// Graph key of the frame's [`RadianceCacheFrame`] (a uniform).
-pub const FRAME: &str = "radiance_cache_frame";
+pub const FRAME: Contract<Buffer> = Contract::buffer(
+    "radiance_cache_frame",
+    Layout {
+        id: "helio.radiance_cache_frame",
+        stride: RadianceCacheFrame::BYTES,
+    },
+);
 /// Graph key of the slots ([`RadianceCacheSlot`] rows, bound read-write:
 /// a read loads them atomically, a mark writes them).
-pub const SLOTS: &str = "radiance_cache_slots";
+pub const SLOTS: Contract<Buffer> = Contract::buffer(
+    "radiance_cache_slots",
+    Layout {
+        id: "helio.radiance_cache_slot",
+        stride: RadianceCacheSlot::BYTES,
+    },
+);
 /// Graph key of the entries ([`RadianceCacheEntry`] rows, one a slot, bound
 /// read-write: a mark writes a cell it claims).
-pub const ENTRIES: &str = "radiance_cache_entries";
+pub const ENTRIES: Contract<Buffer> = Contract::buffer(
+    "radiance_cache_entries",
+    Layout {
+        id: "helio.radiance_cache_entry",
+        stride: RadianceCacheEntry::BYTES,
+    },
+);
 
 /// Levels of cells: level `l` is `2^(l + FINEST)` m wide.
 pub const LEVELS: u32 = 17;

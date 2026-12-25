@@ -63,10 +63,8 @@ impl CoordinateSpaceTable {
         }
     }
 
-    pub fn frame_data(&self) -> helio_core::CoordinateSpacesFrameData<'_> {
-        helio_core::CoordinateSpacesFrameData {
-            coordinate_spaces: &self.current,
-            coordinate_spaces_prev: &self.previous,
-        }
+    /// This frame's table and the previous frame's.
+    pub fn buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer) {
+        (&self.current, &self.previous)
     }
 }

@@ -3,7 +3,7 @@
 
 use std::mem::{offset_of, size_of};
 
-use helio_pass_status_screen::abi::{Line, Params, Rect};
+use helio_pass_status_screen::abi::{Line, Params, Quad, Rect};
 
 const SOURCE: &str = include_str!("../shaders/status_screen.wgsl");
 
@@ -65,14 +65,13 @@ fn params_match_the_shader() {
             ("flags", offset_of!(Params, flags)),
             ("dialog", offset_of!(Params, dialog)),
             ("shape", offset_of!(Params, shape)),
-            ("glyphs", offset_of!(Params, glyphs)),
             ("counts", offset_of!(Params, counts)),
-            ("text", offset_of!(Params, text)),
+            ("font", offset_of!(Params, font)),
             ("icon", offset_of!(Params, icon)),
             ("void_color", offset_of!(Params, void_color)),
             ("shadow", offset_of!(Params, shadow)),
-            ("panel_a", offset_of!(Params, panel_a)),
-            ("panel_b", offset_of!(Params, panel_b)),
+            ("panel", offset_of!(Params, panel)),
+            ("accent", offset_of!(Params, accent)),
             ("edge", offset_of!(Params, edge)),
             ("rim", offset_of!(Params, rim)),
             ("chip_border", offset_of!(Params, chip_border)),
@@ -94,6 +93,19 @@ fn line_matches_the_shader() {
             ("place", offset_of!(Line, place)),
             ("color", offset_of!(Line, color)),
             ("text", offset_of!(Line, text)),
+        ],
+    );
+}
+
+#[test]
+fn quad_matches_the_shader() {
+    assert_same(
+        &module(),
+        "Quad",
+        size_of::<Quad>(),
+        &[
+            ("bounds", offset_of!(Quad, bounds)),
+            ("atlas", offset_of!(Quad, atlas)),
         ],
     );
 }

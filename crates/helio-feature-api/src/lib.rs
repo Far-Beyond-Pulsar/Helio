@@ -7,16 +7,16 @@
 //! feature (or an engine plugin carrying one) does not link the renderer.
 
 mod feature;
-mod pins;
 mod registry;
 mod settings;
 
 pub use feature::{ContractUse, Feature, FeatureRegistrar, FeatureSet};
-pub use pins::{PinDesc, PinKind, PinShape, PinType, FRAME_RESOURCE};
 pub use registry::{
-    missing, pass_kind, pass_node, ray_queries_supported, BuildEnv, BuildFn, CheckFn,
+    missing, param_values, pass_kind, pass_node, ray_queries_supported, BuildEnv, BuildFn, CheckFn,
     ExtensionPoint, FinishFn, FrameDesc, HardwareRayQueries, MarkerFn, NodeBuild, NodeDescriptor,
-    NodePins, NodeRegistry, ParamDesc, ParamType, Params, PinProbe, PinTable, PinsFn,
-    PlannedNodes, PrepareFn, SceneColorFormat, DEFAULT_SCENE_FORMAT,
+    NodeRegistry, ParamDesc, ParamType, Params, PlannedNodes, PrepareFn, SceneColorFormat,
+    DEFAULT_SCENE_FORMAT,
 };
 pub use settings::FeatureSettings;
+
+pub use helio_core::graph::ports::ViewPolicy;

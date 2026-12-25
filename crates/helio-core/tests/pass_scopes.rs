@@ -1,8 +1,8 @@
-//! A frame profile names each pass's work, including the `publish` and the
-//! reflected bind groups that sit outside its execute scope, and records
+//! A frame profile names each pass's work, including the `publish`
+//! that sits outside its execute scope, and records
 //! nothing while the profiler is off.
 
-use helio_core::{PassContext, RenderGraph, RenderPass, ResourceRegistry, Result};
+use helio_core::{PassContext, PassIo, RenderGraph, RenderPass, Result};
 use std::sync::Arc;
 mod support;
 
@@ -14,15 +14,14 @@ impl RenderPass for Probe {
     fn execute(&mut self, _ctx: &mut PassContext) -> Result<()> {
         Ok(())
     }
-    fn publish<'a>(&self, _frame: &mut ResourceRegistry<'a>) {}
+    fn publish(&self, _ports: &mut PassIo<'_>) {}
 }
 
 /// Every name the graph gives the probe's work.
-const NAMES: [&str; 4] = [
+const NAMES: [&str; 3] = [
     "scope probe",
     "scope probe::prepare",
     "scope probe::publish",
-    "RenderGraph: apply reflected bind groups",
 ];
 
 #[test]

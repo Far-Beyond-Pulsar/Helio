@@ -13,6 +13,8 @@
 
 use super::*;
 use glam::{Mat4, Vec3};
+use helio_core::graph::ports::{Io, Port, PortDecl, Texture};
+use helio_frame_api::{color, gbuffer};
 use std::sync::Arc;
 
 const SCENE_WGSL: &str = r#"
@@ -244,6 +246,87 @@ impl Content {
     };
 }
 
+/// The views the fixture's producer publishes, by name.
+type Seeds = Arc<std::sync::Mutex<Vec<(&'static str, Option<wgpu::TextureView>)>>>;
+
+/// The fixture's producer: the scene colour, motion vectors and, when the
+/// graph keeps coverage, the reactive mask.
+struct Producer {
+    decls: Vec<PortDecl>,
+    ports: [Port<Texture>; 3],
+    seeds: Seeds,
+}
+
+impl Producer {
+    fn new(seeds: Seeds) -> Self {
+        let mut io = Io::default();
+        let ports = [
+            io.publish("color", color::SCENE_COLOR),
+            io.publish("velocity", gbuffer::VELOCITY),
+            io.publish("reactive", color::REACTIVE_MASK),
+        ];
+        Self {
+            decls: io.into_ports(),
+            ports,
+            seeds,
+        }
+    }
+}
+
+impl helio_core::RenderPass for Producer {
+    fn name(&self) -> &'static str {
+        "FixtureProducer"
+    }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+    fn publish(&self, ports: &mut helio_core::PassIo<'_>) {
+        for (port, (_, view)) in self.ports.iter().zip(self.seeds.lock().unwrap().iter()) {
+            if let Some(view) = view {
+                ports.publish_view(*port, view);
+            }
+        }
+    }
+    fn execute(&mut self, _ctx: &mut helio_core::PassContext) -> helio_core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Reads the chain's last link, which TSR writes, so the fixture can read it
+/// back.
+struct Sink {
+    decls: Vec<PortDecl>,
+    color: Port<Texture>,
+    output: Arc<std::sync::Mutex<Option<wgpu::Texture>>>,
+}
+
+impl Sink {
+    fn new(output: Arc<std::sync::Mutex<Option<wgpu::Texture>>>) -> Self {
+        let mut io = Io::default();
+        let chain = io.read("color", color::SCENE_COLOR_OUTPUT);
+        io.any_extent();
+        Self {
+            decls: io.into_ports(),
+            color: chain,
+            output,
+        }
+    }
+}
+
+impl helio_core::RenderPass for Sink {
+    fn name(&self) -> &'static str {
+        "FixtureSink"
+    }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+    fn execute(&mut self, ctx: &mut helio_core::PassContext) -> helio_core::Result<()> {
+        use helio_core::PortReads;
+        *self.output.lock().unwrap() = ctx.texture(self.color);
+        Ok(())
+    }
+}
+
 struct Input {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -319,6 +402,8 @@ struct Fixture {
     _serial: Serial,
     input: Input,
     graph: helio_core::RenderGraph,
+    seeds: Seeds,
+    output_texture: Arc<std::sync::Mutex<Option<wgpu::Texture>>>,
     internal: [u32; 2],
     output: [u32; 2],
     color: wgpu::Texture,
@@ -472,6 +557,9 @@ impl Fixture {
         });
 
         let mut graph = helio_core::RenderGraph::new(&device, &queue);
+        let seeds = Seeds::default();
+        let output_texture = Arc::new(std::sync::Mutex::new(None));
+        graph.add_pass(Box::new(Producer::new(seeds.clone())));
         // The frame's reprojection, published as the spine does.
         graph.add_pass(Box::new(
             helio_pass_history::HistoryReprojectionPass::standalone(),
@@ -483,12 +571,11 @@ impl Fixture {
                 internal[1],
                 output[0],
                 output[1],
-                wgpu::TextureFormat::Rgba16Float,
                 quality,
             )
-            .with_intermediate_output()
             .with_motion_vectors(),
         ));
+        graph.add_pass(Box::new(Sink::new(output_texture.clone())));
         graph.lock(internal[0], internal[1]);
         graph.set_delta_time(1.0 / 60.0);
         Some(Self {
@@ -502,6 +589,8 @@ impl Fixture {
                 projection: helio_core::SceneBufferProjection::empty(),
             },
             graph,
+            seeds,
+            output_texture,
             internal,
             output,
             color_view: color.create_view(&Default::default()),
@@ -548,8 +637,8 @@ impl Fixture {
 
     /// TSR's output as RGBA.
     fn output_rgba(&self) -> Vec<[f32; 4]> {
-        let output = &self.graph.find_pass::<TsrPass>().unwrap().output_texture;
-        self.read(output)
+        let output = self.output_texture.lock().unwrap().clone();
+        self.read(&output.expect("a frame ran"))
     }
 
     fn device(&self) -> &wgpu::Device {
@@ -701,35 +790,20 @@ impl Fixture {
             1.0,
         );
 
-        let mut registry = helio_core::ResourceRegistry::empty();
-        registry.write(
-            helio_core::ResourceKey::new(helio_frame_api::color::SCENE_COLOR),
-            &self.color_view,
-            "Fixture",
-        );
-        registry.write(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::VELOCITY),
-            &self.motion_view,
-            "Fixture",
-        );
-        if let Some(coverage) = &self.coverage_view {
-            registry.write(
-                helio_core::ResourceKey::new(helio_frame_api::color::REACTIVE_MASK),
-                coverage,
-                "Fixture",
-            );
-        }
+        *self.seeds.lock().unwrap() = vec![
+            ("color", Some(self.color_view.clone())),
+            ("velocity", Some(self.motion_view.clone())),
+            ("reactive", self.coverage_view.clone()),
+        ];
         self.graph
-            .execute_with_registry(
-                &self.input,
-                &self.target_view,
-                &self.depth_view,
-                &mut registry,
-            )
+            .execute(&self.input, &self.target_view, &self.depth_view)
             .unwrap();
         self.input.frame += 1;
-        let output = &self.graph.find_pass::<TsrPass>().unwrap().output_texture;
-        self.read(output).iter().map(luma).collect()
+        let output = self.output_texture.lock().unwrap().clone();
+        self.read(&output.expect("a frame ran"))
+            .iter()
+            .map(luma)
+            .collect()
     }
 
     /// Box-filtered ground truth of `content` at output resolution.

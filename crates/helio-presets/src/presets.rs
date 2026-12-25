@@ -23,15 +23,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use helio::{IntoGraph, PassBuildContext, PipelineFailure};
 use helio_core::RenderGraph;
-use helio_core::{ViewDescription, ViewKind};
 use helio_feature_api::ExtensionPoint;
 use helio_frame_api::lighting::{
     model, resolve_model, Antialiasing, LightingModel, ModelPipeline, Shading,
 };
-use helio_frame_api::{Phase, Slot, HOST_INPUTS};
+use helio_frame_api::{Phase, Slot};
 use helio_graph_asset::{
-    core_nodes, Connection, GraphAsset, GraphAssetPipeline, MakeViewAsset, NodeInstance,
-    NodeRegistry, Params, PinRef,
+    core_nodes, Connection, GraphAsset, GraphAssetPipeline, NodeInstance, NodeRegistry, PinRef,
 };
 use serde_json::Value;
 
@@ -162,7 +160,6 @@ impl Preset {
         let mut nodes = Nodes {
             registry,
             list: Vec::new(),
-            view: None,
         };
         if self == Preset::Canvas2D {
             nodes.frame(self, false);
@@ -229,63 +226,16 @@ impl Preset {
         nodes.list
     }
 
-    /// The preset's nodes for a capture (`helio_core::view`): the same frame
-    /// with its once-per-frame nodes left out (the capture reads what they
-    /// published), rendered lit: scene prep, the background, visibility, the
-    /// geometry phase and its slots, the lighting inputs, the lighting model
-    /// and the lighting slot. It stops before the overlay phase, so a capture
-    /// never sees what draws over the lit scene there (water's own surface):
-    /// a reflection holds no reflection (UE's and HDRP's rule, here a
-    /// property of the composition). No temporal resolve and no exposure run
-    /// in it: it keeps no history and the frame's exposure maps it.
-    ///
-    /// No pass is named: every feature placed at those slots and phases
-    /// joins the view as it joins the frame.
-    pub fn view_nodes(self, registry: &NodeRegistry, view: &ViewDescription) -> Vec<NodeInstance> {
-        if view.kind == ViewKind::Primary {
-            return self.nodes(registry);
-        }
-        let mut nodes = Nodes {
-            registry,
-            list: Vec::new(),
-            view: Some(*view),
-        };
-        let model = self.model(registry);
-        nodes.frame(self, false);
-        nodes.slot(Slot::Prepare);
-        nodes.pass("background");
-        nodes.slot(Slot::Visibility);
-        nodes.geometry_and_lighting(model);
-        nodes.slot(Slot::Lighting);
-        nodes.list
-    }
-
-    /// [`Self::view_nodes`] as a graph (On Frame Start, the nodes on one
-    /// chain), for `helio_graph_asset::GraphAssetPipeline::with_views`.
-    pub fn view_asset(self, registry: &NodeRegistry, view: &ViewDescription) -> GraphAsset {
-        chain_asset(
-            &format!("{} ({:?} view)", self.name(), view.kind),
-            self.view_nodes(registry, view),
-            registry,
-            true,
-        )
-    }
-
     /// The preset as a graph: On Frame Start, its nodes on one execution
-    /// chain, the Output, and the host inputs it reads.
+    /// chain and the Output.
     pub fn asset(self, registry: &NodeRegistry) -> GraphAsset {
-        chain_asset(self.name(), self.nodes(registry), registry, false)
+        chain_asset(self.name(), self.nodes(registry))
     }
 
     /// The preset as a pipeline over `registry`'s nodes.
     pub fn pipeline_with(self, registry: Arc<NodeRegistry>) -> GraphAssetPipeline {
         let asset = Arc::new(self.asset(&registry));
-        GraphAssetPipeline::new(asset, registry).with_views(self.views())
-    }
-
-    /// How the preset composes its secondary views ([`Self::view_asset`]).
-    pub fn views(self) -> MakeViewAsset {
-        Arc::new(move |registry, view| self.view_asset(registry, view))
+        GraphAssetPipeline::new(asset, registry)
     }
 
     /// The preset as a pipeline over the default features' nodes.
@@ -391,15 +341,8 @@ pub(crate) fn tsr_quality_name(quality: helio::TsrQuality) -> &'static str {
     }
 }
 
-/// On Frame Start, `chain` on one execution chain, the Output, and the host
-/// inputs the registry's nodes read (a `view`'s leave out the frame's
-/// once-per-frame inputs, which it reads from its requester).
-fn chain_asset(
-    name: &str,
-    chain: Vec<NodeInstance>,
-    registry: &NodeRegistry,
-    view: bool,
-) -> GraphAsset {
+/// On Frame Start, `chain` on one execution chain and the Output.
+fn chain_asset(name: &str, chain: Vec<NodeInstance>) -> GraphAsset {
     let mut asset = GraphAsset {
         name: name.into(),
         ..Default::default()
@@ -416,68 +359,17 @@ fn chain_asset(
         });
         from = id;
     }
-    // A view reads the frame's once-per-frame inputs from its requester.
-    for descriptor in registry
-        .placed(HOST_INPUTS)
-        .into_iter()
-        .filter(|descriptor| !(view && descriptor.once_per_frame))
-    {
-        let id = descriptor.kind.replace('.', "_");
-        asset.nodes.push(node(&id, &descriptor.kind));
-    }
     asset
 }
 
-/// How an authored pipeline's secondary views are composed: the frame's
-/// members for the view, lit by the lighting model `asset`'s frame setup
-/// chose (a project's own graph, a shipped one copied and edited). A graph
-/// names its primary view's passes; a capture is every feature placed at
-/// the view's slots and phases, as the preset composes it.
-pub fn view_graphs_for(asset: &GraphAsset) -> MakeViewAsset {
-    let model = asset
-        .nodes
-        .iter()
-        .find(|node| node.kind == crate::features::FRAME_SETUP)
-        .and_then(|node| node.params.get("model"))
-        .and_then(Value::as_str)
-        .unwrap_or(model::DEFERRED)
-        .to_string();
-    Arc::new(move |registry, view| preset_for_model(registry, &model).view_asset(registry, view))
-}
-
-/// The preset whose lighting model is `model_id`: a shipped one, or the
-/// pipeline a registered model brings (the deferred preset, unlit if nobody
-/// registered it, otherwise).
-fn preset_for_model(registry: &NodeRegistry, model_id: &str) -> Preset {
-    Preset::ALL
-        .into_iter()
-        .find(|preset| preset.model_id() == model_id)
-        .or_else(|| {
-            helio_frame_api::lighting::registered_models(registry)
-                .into_iter()
-                .flat_map(|registered| registered.pipelines.iter())
-                .find(|pipeline| pipeline.model == model_id)
-                .map(|pipeline| Preset::Model(*pipeline))
-        })
-        .unwrap_or(Preset::Deferred)
-}
-
 fn node(id: &str, kind: &str) -> NodeInstance {
-    NodeInstance {
-        id: id.into(),
-        kind: kind.into(),
-        params: Params::default(),
-        position: [0.0, 0.0],
-    }
+    NodeInstance::new(id, kind)
 }
 
 /// A preset's node list as it is made.
 struct Nodes<'r> {
     registry: &'r NodeRegistry,
     list: Vec<NodeInstance>,
-    /// The secondary view the list is for, if any: its once-per-frame nodes
-    /// are left out.
-    view: Option<ViewDescription>,
 }
 
 impl Nodes<'_> {
@@ -534,9 +426,6 @@ impl Nodes<'_> {
 
     fn at(&mut self, point: ExtensionPoint) {
         for descriptor in self.registry.placed(point) {
-            if self.view.is_some() && descriptor.once_per_frame {
-                continue;
-            }
             let id = descriptor
                 .kind
                 .trim_start_matches("helio.pass.")
@@ -612,72 +501,6 @@ mod tests {
         fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
             registrar.lighting_model(self.0.clone());
             registrar.node(pass_node("test_lit", "Test lit", "Test", "", |_| Ok(())).at(POINT, 0));
-        }
-    }
-
-    /// A secondary view is the frame's members for it: a capture renders lit,
-    /// stops before the overlay phase and runs nothing that is the frame's
-    /// once (`once_per_frame`).
-    #[test]
-    fn a_view_is_the_frames_members_for_it_without_its_once_per_frame_work() {
-        use helio_feature_api::FeatureRegistrar;
-        use helio_frame_api::FrameNode;
-        struct Kinds;
-        impl helio_feature_api::Feature for Kinds {
-            fn id(&self) -> &'static str {
-                "test.views"
-            }
-            fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
-                let node = |kind: &str| pass_node(kind, kind, "Test", "", |_| Ok(()));
-                registrar.node(node("batch").once_per_frame().in_slot(Slot::Prepare, -100));
-                registrar.node(node("tables").in_slot(Slot::Prepare, 0));
-                registrar.node(node("cull").in_slot(Slot::Visibility, -10));
-                registrar.node(node("opener").opens(Phase::GBuffer, 0));
-                registrar.node(node("leaves").drawer(Phase::GBuffer, 20));
-                registrar.node(node("probes").once_per_frame().in_slot(Slot::Geometry, 20));
-                registrar.node(node("resolve").in_slot(Slot::LightingInputs, 0));
-                registrar.node(node("sky").in_slot(Slot::Lighting, 0));
-                registrar.node(node("sea").drawer(Phase::Overlay, 30));
-                registrar.node(node("fog").in_slot(Slot::Media, 0));
-            }
-        }
-        let registry = crate::graphs::registry_with(&FeatureSet::new().with(Kinds));
-        let ids = |view: ViewDescription| -> Vec<String> {
-            Preset::DeferredFxaa
-                .view_nodes(&registry, &view)
-                .into_iter()
-                .map(|node| node.id)
-                .collect()
-        };
-        let has = |list: &[String], id: &str| list.iter().any(|n| n == id);
-        let capture = ids(ViewDescription {
-            kind: ViewKind::Capture,
-            mirrored: true,
-            clipped: true,
-            depth: 1,
-        });
-        for id in [
-            "frame",
-            "tables",
-            "background",
-            "cull",
-            "opener",
-            "leaves",
-            "resolve",
-            "sky",
-        ] {
-            assert!(has(&capture, id), "a capture runs `{id}`: {capture:?}");
-        }
-        for id in ["batch", "probes", "sea", "fog", "fxaa", "post_process"] {
-            assert!(
-                !has(&capture, id),
-                "a capture does not run `{id}`: {capture:?}"
-            );
-        }
-        // The frame's own graph is unchanged by any of it.
-        let primary = ids(ViewDescription::PRIMARY);
-        for id in ["batch", "probes", "sea", "fog"] {
-            assert!(has(&primary, id), "{primary:?}");
         }
     }
 

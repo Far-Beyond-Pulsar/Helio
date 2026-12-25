@@ -15,67 +15,41 @@
 //!
 //! [`RenderPass::render_pass_descriptor`]: crate::RenderPass::render_pass_descriptor
 
-use super::GraphTexturePool;
+use super::ports::{Port, Texture};
+use super::DescriptorContext;
 
-/// A symbolic reference to a render-pass attachment. The executor's
-/// resource registry (the [`GraphTexturePool`]) resolves this to a
-/// physical `wgpu::TextureView` for the *current* frame — the pass never
-/// touches a `wgpu::Texture` or the pool's allocation bookkeeping directly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A symbolic reference to a render-pass attachment, resolved to the view
+/// backing it this frame.
+#[derive(Debug, Clone, Copy)]
 pub enum AttachmentSlot {
-    /// The frame's color target — the `target` argument threaded through
-    /// `render_pass_descriptor`/`PassContext::target` (the swapchain view,
-    /// or whatever the host renderer passed to `RenderGraph::execute`).
+    /// The frame's color target (the `target` passed to
+    /// `RenderGraph::execute`).
     Target,
-    /// The frame's depth/stencil target — `PassContext::depth`. Usually a
-    /// graph-owned resource named `"depth"`, so this also resolves via the
-    /// pool when the caller-supplied `depth` view isn't the one wanted.
-    Depth,
-    /// A graph-owned named transient (e.g. `"pre_aa"`, `"ssao"`), as
-    /// declared via `RenderPass::declare_resources`. Resolves to `None` if
-    /// nothing by that name was allocated this frame — a pass folding that
-    /// through `?` degrades to "skip this attachment" rather than a panic,
-    /// since the executor may legitimately have aliased or elided it.
-    Named(&'static str),
+    /// The column bound to one of the pass's ports.
+    Port(Port<Texture>),
 }
 
-/// Resolves an [`AttachmentSlot`] to the physical view backing it this
-/// frame. `target`/`depth` are exactly the arguments already passed to
-/// `render_pass_descriptor`; `pool` is the executor's texture registry
-/// (`PassContext::resource_pool`, or threaded through directly when
-/// building the descriptor outside `execute()`).
+/// The view backing `slot` this frame.
 pub fn resolve_attachment_view<'a>(
     slot: AttachmentSlot,
-    target: &'a wgpu::TextureView,
-    depth: &'a wgpu::TextureView,
-    pool: &'a GraphTexturePool,
-) -> Option<&'a wgpu::TextureView> {
+    ctx: &DescriptorContext<'a>,
+) -> &'a wgpu::TextureView {
     match slot {
-        AttachmentSlot::Target => Some(target),
-        AttachmentSlot::Depth => Some(pool.get_view(crate::resource_keys::DEPTH).unwrap_or(depth)),
-        AttachmentSlot::Named(name) => pool.get_view(name),
+        AttachmentSlot::Target => ctx.target,
+        AttachmentSlot::Port(port) => ctx.ports.view(port),
     }
 }
 
-/// Looks up the runtime `wgpu::TextureFormat` backing a slot this frame —
-/// used to build the [`PipelineFormatKey`](super::PipelineFormatKey) a pass
-/// looks its pipeline up with, so a cached pipeline can never silently drift
-/// from the format the executor actually bound.
-///
-/// `AttachmentSlot::Target` resolves to `None`: the swapchain surface isn't
-/// pool-owned, so its format isn't tracked here — pass it in directly from
-/// wherever the host renderer keeps its surface configuration (it's usually
-/// static per-surface, unlike a resizable/aliased named transient).
+/// The format of the column backing `slot`, used to build the
+/// [`PipelineFormatKey`](super::PipelineFormatKey) a pass looks its pipeline
+/// up with. `None` for the target, whose format the renderer's surface has.
 pub fn attachment_format(
     slot: AttachmentSlot,
-    pool: &GraphTexturePool,
+    ctx: &DescriptorContext<'_>,
 ) -> Option<wgpu::TextureFormat> {
     match slot {
         AttachmentSlot::Target => None,
-        AttachmentSlot::Depth => pool
-            .get_texture(crate::resource_keys::DEPTH)
-            .map(|t| t.format()),
-        AttachmentSlot::Named(name) => pool.get_texture(name).map(|t| t.format()),
+        AttachmentSlot::Port(port) => ctx.ports.texture(port).map(|t| t.format()),
     }
 }
 
@@ -101,11 +75,9 @@ impl ColorAttachmentIntent {
     /// `None` if the slot's backing view isn't available this frame.
     pub fn resolve<'a>(
         &self,
-        target: &'a wgpu::TextureView,
-        depth: &'a wgpu::TextureView,
-        pool: &'a GraphTexturePool,
+        ctx: &DescriptorContext<'a>,
     ) -> Option<wgpu::RenderPassColorAttachment<'a>> {
-        let view = resolve_attachment_view(self.slot, target, depth, pool)?;
+        let view = resolve_attachment_view(self.slot, ctx);
         Some(wgpu::RenderPassColorAttachment {
             view,
             resolve_target: None,
@@ -142,11 +114,9 @@ impl DepthAttachmentIntent {
 
     pub fn resolve<'a>(
         &self,
-        target: &'a wgpu::TextureView,
-        depth: &'a wgpu::TextureView,
-        pool: &'a GraphTexturePool,
+        ctx: &DescriptorContext<'a>,
     ) -> Option<wgpu::RenderPassDepthStencilAttachment<'a>> {
-        let view = resolve_attachment_view(self.slot, target, depth, pool)?;
+        let view = resolve_attachment_view(self.slot, ctx);
         Some(wgpu::RenderPassDepthStencilAttachment {
             view,
             depth_ops: Some(wgpu::Operations {

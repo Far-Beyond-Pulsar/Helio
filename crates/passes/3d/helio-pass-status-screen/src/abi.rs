@@ -1,5 +1,5 @@
-//! The shader's inputs: the uniform, the line and rectangle records and the
-//! character buffer. `shaders/status_screen.wgsl` declares the same structs;
+//! The shader's inputs: the uniform and the line, rectangle and glyph
+//! records. `shaders/status_screen.wgsl` declares the same structs;
 //! `tests/abi.rs` parses the shader and compares every offset and size, so the
 //! two cannot drift.
 
@@ -10,8 +10,8 @@ use bytemuck::{Pod, Zeroable};
 pub const MAX_LINES: usize = 1024;
 /// Most rectangles (chips, rules, dots) one screen draws.
 pub const MAX_RECTS: usize = 1024;
-/// Most characters one screen draws.
-pub const MAX_CHARS: usize = 65_536;
+/// Most glyphs one screen draws.
+pub const MAX_QUADS: usize = 8192;
 
 /// The `Params` uniform.
 #[repr(C)]
@@ -27,20 +27,19 @@ pub struct Params {
     pub dialog: [f32; 4],
     /// Corner radius, border width, shadow sigma, shadow offset down; pixels.
     pub shape: [f32; 4],
-    /// First glyph of the atlas, atlas columns, texels per glyph, 0.
-    pub glyphs: [u32; 4],
     /// Text runs, rectangles, 0, 0.
     pub counts: [u32; 4],
-    /// Glyph width over cell height, regular and bold glyph coverage
-    /// thresholds, 0.
-    pub text: [f32; 4],
+    /// The font atlas's width and height and the texels of distance it
+    /// stores either side of an edge, 0.
+    pub font: [f32; 4],
     /// The icon: centre x, centre y, size in pixels, [`ICON_ALERT`] or [`ICON_IDLE`].
     pub icon: [f32; 4],
     /// Colours, in display (sRGB) space; see [`crate::theme`].
     pub void_color: [f32; 4],
     pub shadow: [f32; 4],
-    pub panel_a: [f32; 4],
-    pub panel_b: [f32; 4],
+    pub panel: [f32; 4],
+    /// The line along the card's top edge; alpha 0 draws none.
+    pub accent: [f32; 4],
     pub edge: [f32; 4],
     pub rim: [f32; 4],
     pub chip_border: [f32; 4],
@@ -56,21 +55,26 @@ pub const ICON_ALERT: f32 = 0.0;
 /// `Params::icon.w`: the dashed ring with a dash.
 pub const ICON_IDLE: f32 = 1.0;
 
-/// A run of characters on one baseline: `Line` in the shader. Characters
-/// advance by `place.z`; each glyph is `place.w * Params::text.x` wide and
-/// centred in its advance.
+/// A run of glyphs on one baseline: `Line` in the shader.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct Line {
-    /// Top-left of the first cell, the advance between cells, the cell height.
+    /// Left and top of the line, its advance width and its font size.
     pub place: [f32; 4],
     pub color: [f32; 4],
-    /// Index of the first character, number of characters, [`LINE_BOLD`], 0.
+    /// Index of the first glyph, number of glyphs, 0, 0.
     pub text: [u32; 4],
 }
 
-/// `Line::text[2]`: draw the glyphs heavier.
-pub const LINE_BOLD: u32 = 1;
+/// One glyph on the frame: `Quad` in the shader.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct Quad {
+    /// x, y, width, height on the frame, in pixels.
+    pub bounds: [f32; 4],
+    /// x, y, width, height in the atlas, in texels.
+    pub atlas: [f32; 4],
+}
 
 /// A filled rounded rectangle: `Rect` in the shader.
 #[repr(C)]

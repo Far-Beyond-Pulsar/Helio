@@ -2,7 +2,14 @@ use crate::{
     AggregateParams, ColorCompareParams, PerfOverlayMode, PerfOverlayRuntime, TileMetrics,
     VisualizeParams, TILE_SIZE,
 };
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::host;
+use helio_core::graph::ports::{Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture, Value};
+use helio_core::{
+    DescriptorContext, PassContext, PassIo, PortReads, PrepareContext, RenderPass,
+    Result as HelioResult,
+};
+use helio_frame_api::color::SCENE_COLOR;
+use helio_frame_api::diagnostics::TILE_COUNTS;
 use std::sync::{Arc, Mutex};
 
 const VISUALIZE_SHADER: &str = include_str!("../shaders/visualize.wgsl");
@@ -339,7 +346,40 @@ impl PerfOverlayShared {
 
 // ── PerfOverlayPass ─────────────────────────────────────────────────────────────
 
+/// The built overlay's state, for a host to switch its mode
+/// (`graph.offered(PERF_OVERLAY)`).
+#[derive(Clone)]
+pub struct PerfOverlayHandle(pub Arc<Mutex<PerfOverlayShared>>);
+
+/// The handle the overlay's draw offers.
+pub const PERF_OVERLAY: Contract<Value<PerfOverlayHandle>> =
+    Contract::<Value<PerfOverlayHandle>>::value("perf_overlay", "helio.perf_overlay");
+
+/// What the overlay's draw reads and draws over.
+#[derive(Clone, Copy)]
+pub struct OverlayPorts {
+    /// Present once the frame has a scene colour; the overlay draws then.
+    color: Opt<Texture>,
+    /// The tile counts a kind offered.
+    counter: Opt<Buffer>,
+    target: Port<Texture>,
+    handle: Port<Value<PerfOverlayHandle>>,
+}
+
+impl Ports for OverlayPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            color: io.maybe("pre_aa", SCENE_COLOR),
+            counter: io.maybe("tile_counts", TILE_COUNTS),
+            target: io.host_target("target", host::TARGET),
+            handle: io.offer("handle", PERF_OVERLAY),
+        }
+    }
+}
+
 pub struct PerfOverlayPass {
+    decls: Vec<PortDecl>,
+    io: OverlayPorts,
     pub(crate) shared: Arc<Mutex<PerfOverlayShared>>,
     pub(crate) aggregate_pipeline: wgpu::ComputePipeline,
     pub(crate) aggregate_bgl: wgpu::BindGroupLayout,
@@ -351,7 +391,7 @@ pub struct PerfOverlayPass {
     pub(crate) visualize_params_buf: wgpu::Buffer,
     pub(crate) visualize_bind_group: Option<wgpu::BindGroup>,
     /// (tile counts, shared targets generation).
-    pub(crate) aggregate_bind_group_key: Option<(usize, u64)>,
+    pub(crate) aggregate_bind_group_key: Option<(wgpu::Buffer, u64)>,
     /// Shared targets generation.
     pub(crate) visualize_bind_group_key: Option<u64>,
 }
@@ -368,6 +408,7 @@ impl PerfOverlayPass {
             .checked_mul(shared_guard.num_tiles_y)
             .expect("tile grid overflow: viewport dimensions too large");
         drop(shared_guard);
+        let (decls, io) = OverlayPorts::declared(Vec::new());
 
         let aggregate_shader = helio_core::shader::module(
             device,
@@ -544,6 +585,8 @@ impl PerfOverlayPass {
         });
 
         Self {
+            decls,
+            io,
             shared,
             aggregate_pipeline,
             aggregate_bgl,
@@ -578,6 +621,14 @@ impl RenderPass for PerfOverlayPass {
 
     fn on_leave(&mut self, device: &wgpu::Device) {
         self.shared.lock().unwrap().release_targets(device);
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn offer(&self, ports: &mut PassIo<'_>) {
+        ports.publish(self.io.handle, PerfOverlayHandle(self.shared.clone()));
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -633,13 +684,12 @@ impl RenderPass for PerfOverlayPass {
         Ok(())
     }
 
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
+        let target = ctx.ports.view(self.io.target);
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
             .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
                 view: target,
@@ -666,14 +716,18 @@ impl RenderPass for PerfOverlayPass {
             return Ok(());
         }
 
-        if let Some(tile_light_counts) = shared.tile_counter.as_ref().and_then(|counter| {
-            ctx.registry
-                .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(counter.resource))
-        }) {
-            let tile_light_counts_ptr = tile_light_counts as *const _ as usize;
-            let key = (tile_light_counts_ptr, shared.targets_generation);
+        let counts = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tile_counter
+            .is_some()
+            .then(|| ctx.try_buffer(self.io.counter))
+            .flatten();
+        if let Some(tile_light_counts) = counts {
+            let key = (tile_light_counts.clone(), shared.targets_generation);
 
-            if self.aggregate_bind_group_key != Some(key) {
+            if self.aggregate_bind_group_key.as_ref() != Some(&key) {
                 self.aggregate_bind_group =
                     Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("PerfOverlay Aggregate BG"),
@@ -710,14 +764,7 @@ impl RenderPass for PerfOverlayPass {
             pass.dispatch_workgroups(num_tiles.div_ceil(256), 1, 1);
         }
 
-        if ctx
-            .registry
-            .read_texture_view(
-                helio_core::ResourceKey::new(helio_frame_api::color::SCENE_COLOR),
-                "PerfOverlay",
-            )
-            .is_some()
-        {
+        if ctx.try_view(self.io.color).is_some() {
             let key = shared.targets_generation;
 
             if self.visualize_bind_group_key != Some(key) || self.visualize_bind_group.is_none() {

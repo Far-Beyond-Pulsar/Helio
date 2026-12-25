@@ -21,15 +21,16 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Vec3};
+use helio_core::graph::ports::{Buffer, Io, Port, PortDecl};
 use helio_core::{
-    GpuCameraUniforms, PassContext, PrepareContext, RenderGraph, RenderPass, Result as HelioResult,
-    SceneBufferProjection, SceneInput,
+    GpuCameraUniforms, PassContext, PassIo, PrepareContext, RenderGraph, RenderPass,
+    Result as HelioResult, SceneBufferProjection, SceneInput,
 };
 use helio_feature_api::{BuildEnv, FrameDesc, NodeBuild};
 use helio_frame_api::rays::light_samples::{
-    self, LightBatch, LightBatchBuffers, LightQuery, LightRecord, LightRecords, LightSample,
-    LightSampler, LightTreeInfo, LightTreeNode, RecordsFrame, LIGHT_TREE_INFO, LIGHT_TREE_LEAVES,
-    LIGHT_TREE_NODES, QUERY_ANY_SIDE, RECORD_INFINITE, RECORD_TWO_SIDED,
+    self, LightBatch, LightBatchBuffers, LightBatchPorts, LightQuery, LightRecord, LightRecords,
+    LightSample, LightSampler, LightTreeInfo, LightTreeNode, RecordsFrame, LIGHT_TREE_INFO,
+    LIGHT_TREE_LEAVES, LIGHT_TREE_NODES, QUERY_ANY_SIDE, RECORD_INFINITE, RECORD_TWO_SIDED,
 };
 use helio_frame_api::rays::stream::{pack_unit, StreamHeader};
 use helio_frame_api::sampling::{hash, unit};
@@ -120,6 +121,8 @@ type Shared = Arc<Mutex<Kind>>;
 /// The test kind's records pass: the lights packed into records on a frame
 /// the test wrote them, with the changes it listed.
 struct TestRecords {
+    decls: Vec<PortDecl>,
+    ports: [Port<Buffer>; 2],
     kind: Shared,
     published: LightRecords,
     sampler: u32,
@@ -133,8 +136,8 @@ impl RenderPass for TestRecords {
     fn name(&self) -> &'static str {
         "TestRecords"
     }
-    fn writes(&self) -> &'static [&'static str] {
-        helio_frame_api::static_names(&[self.published.records, self.published.changes])
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let kind = self.kind.lock().unwrap();
@@ -223,10 +226,10 @@ impl RenderPass for TestRecords {
         pass.dispatch_workgroups((kind.lights.len() as u32).div_ceil(64).max(1), 1, 1);
         Ok(())
     }
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, io: &mut PassIo<'_>) {
         if let (Some(records), Some(changes)) = (&self.records, &self.changes) {
-            frame.write_buffer_binding(self.published.records, records, "TestRecords");
-            frame.write_buffer_binding(self.published.changes, changes, "TestRecords");
+            io.publish_buffer(self.ports[0], records);
+            io.publish_buffer(self.ports[1], changes);
         }
     }
 }
@@ -254,7 +257,12 @@ fn test_kind(kind: Shared) -> LightSampler {
                         compilation_options: Default::default(),
                         cache: None,
                     });
+            let mut io = Io::default();
+            let ports = [published.records_contract(), published.changes_contract()]
+                .map(|c| io.publish(c.name, c));
             build.graph.add_pass(Box::new(TestRecords {
+                decls: io.into_ports(),
+                ports,
                 kind: kind.clone(),
                 published: published.clone(),
                 sampler: id.0,
@@ -303,7 +311,8 @@ fn test_kind(kind: Shared) -> LightSampler {
 
 /// The batch's queries, the same each frame.
 struct Queries {
-    batch: LightBatch,
+    decls: Vec<PortDecl>,
+    ports: LightBatchPorts,
     buffers: LightBatchBuffers,
     rows: Vec<LightQuery>,
 }
@@ -312,8 +321,8 @@ impl RenderPass for Queries {
     fn name(&self) -> &'static str {
         "TestQueries"
     }
-    fn writes(&self) -> &'static [&'static str] {
-        helio_frame_api::static_names(&[self.batch.header, self.batch.queries, self.batch.samples])
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         ctx.queue.write_buffer(
@@ -327,8 +336,8 @@ impl RenderPass for Queries {
         self.buffers.clear(&mut cmds);
         Ok(())
     }
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        self.buffers.publish(&self.batch, frame, "TestQueries");
+    fn publish(&self, io: &mut PassIo<'_>) {
+        self.buffers.publish(&self.ports, io);
     }
 }
 
@@ -457,8 +466,11 @@ impl Harness {
         light_samples::offer(&mut env, test_kind(kind.clone()));
         light_samples::offer_tree(&mut env, helio_pass_light_tree::tree());
         let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
+        let mut io = Io::default();
+        let ports = batch.declare_owner(&mut io);
         graph.add_pass(Box::new(Queries {
-            batch,
+            decls: io.into_ports(),
+            ports,
             buffers,
             rows,
         }));
@@ -516,19 +528,20 @@ impl Harness {
 
     /// One frame, then the tree's buffers read back.
     fn frame(&mut self) -> Tree {
-        let mut registry = helio_core::ResourceRegistry::empty();
         self.graph
-            .execute_with_registry(&self.input, &self.target, &self.depth, &mut registry)
+            .execute(&self.input, &self.target, &self.depth)
             .expect("the frame renders");
         self.gpu
             .device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
         self.input.frame += 1;
-        let get = |name| {
-            registry
-                .buffer_binding(name)
-                .unwrap_or_else(|| panic!("`{name}` is published"))
+        let graph = &self.graph;
+        let get = |contract: helio_core::graph::ports::Contract<Buffer>| {
+            graph
+                .host(contract)
+                .and_then(|h| graph.buffer_of(h))
+                .unwrap_or_else(|| panic!("`{}` is published", contract.name))
                 .clone()
         };
         let (nodes, leaves, info) = (

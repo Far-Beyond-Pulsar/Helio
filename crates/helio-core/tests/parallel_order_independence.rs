@@ -5,7 +5,8 @@
 //! orders to exercise.  The observed pass output and the publication contract
 //! must be the same regardless of that order.
 
-use helio_core::{PassContext, RenderGraph, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Contract, Io, Port, PortDecl, Texture, TextureType};
+use helio_core::{PassContext, PassIo, RenderGraph, RenderPass, Result as HelioResult};
 use std::sync::{Arc, Mutex};
 mod support;
 
@@ -16,9 +17,33 @@ struct Observation {
     received_scene_db_projection: [bool; 2],
 }
 
+const OUTPUTS: [Contract<Texture>; 2] = [
+    Contract::texture(
+        "independent_a",
+        TextureType::internal(wgpu::TextureFormat::Rgba8Unorm),
+    ),
+    Contract::texture(
+        "independent_b",
+        TextureType::internal(wgpu::TextureFormat::Rgba8Unorm),
+    ),
+];
+
 struct IndependentProbe {
     slot: usize,
     observation: Arc<Mutex<Observation>>,
+    ports: Vec<PortDecl>,
+}
+
+impl IndependentProbe {
+    fn new(slot: usize, observation: Arc<Mutex<Observation>>) -> Self {
+        let mut io = Io::default();
+        let _: Port<Texture> = io.publish("out", OUTPUTS[slot]);
+        Self {
+            slot,
+            observation,
+            ports: io.into_ports(),
+        }
+    }
 }
 
 impl RenderPass for IndependentProbe {
@@ -30,21 +55,8 @@ impl RenderPass for IndependentProbe {
         }
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        match self.slot {
-            0 => &["independent_a"],
-            1 => &["independent_b"],
-            _ => &[],
-        }
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
@@ -52,7 +64,7 @@ impl RenderPass for IndependentProbe {
         // The projection is a required graph input. This test deliberately
         // uses an empty projection, proving that test fixtures do not reopen
         // an Option-based legacy scene-input path.
-        let _ = ctx.scene_buffers;
+        let _ = ctx.scene_signature;
         self.observation
             .lock()
             .unwrap()
@@ -60,7 +72,7 @@ impl RenderPass for IndependentProbe {
         Ok(())
     }
 
-    fn publish(&self, _resources: &mut helio_core::ResourceRegistry<'_>) {
+    fn publish(&self, _ports: &mut PassIo<'_>) {
         self.observation.lock().unwrap().published[self.slot] = true;
     }
 }
@@ -106,10 +118,10 @@ fn run_order(
     }));
     let mut graph = RenderGraph::new(device, queue);
     for slot in order {
-        graph.add_pass(Box::new(IndependentProbe {
+        graph.add_pass(Box::new(IndependentProbe::new(
             slot,
-            observation: Arc::clone(&observation),
-        }));
+            Arc::clone(&observation),
+        )));
     }
     graph
         .validate_dependencies()

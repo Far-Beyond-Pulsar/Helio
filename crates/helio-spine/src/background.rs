@@ -9,19 +9,37 @@
 //! it, a light-field model reads it at uncovered pixels, and SSR and planar reflections
 //! sample it before deferred lighting.
 
-use helio_core::graph::{ResourceBuilder, ResourceSize};
-use helio_core::{PassContext, RenderPass, ResourceKey, Result as HelioResult};
+use helio_core::graph::ports::{Access, Io, Port, PortDecl, Ports, Texture};
+use helio_core::graph::DescriptorContext;
+use helio_core::{PassContext, RenderPass, Result as HelioResult};
+use helio_frame_api::color;
+
+/// The lit scene colour's first link.
+pub struct BackgroundPorts {
+    color: Port<Texture>,
+}
+
+impl Ports for BackgroundPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            color: io.write("pre_aa", color::SCENE_COLOR, Access::ColorAttachment),
+        }
+    }
+}
 
 /// Clears `pre_aa` to the caller's colour; records no draws.
 pub struct BackgroundPass {
-    format: wgpu::TextureFormat,
+    decls: Vec<PortDecl>,
+    io: BackgroundPorts,
     color: wgpu::Color,
 }
 
 impl BackgroundPass {
-    pub fn new(format: wgpu::TextureFormat, color: [f32; 4]) -> Self {
+    pub fn new(color: [f32; 4]) -> Self {
+        let (decls, io) = BackgroundPorts::declared(Vec::new());
         Self {
-            format,
+            decls,
+            io,
             color: wgpu::Color {
                 r: f64::from(color[0]),
                 g: f64::from(color[1]),
@@ -37,30 +55,18 @@ impl RenderPass for BackgroundPass {
         "Background"
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        &[helio_frame_api::color::SCENE_COLOR]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.write_color_raw(
-            helio_frame_api::color::SCENE_COLOR,
-            self.format,
-            ResourceSize::MatchSurface,
-        );
-    }
-
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        let target =
-            resources.texture_view(ResourceKey::new(helio_frame_api::color::SCENE_COLOR))?;
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
             .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
-                view: target,
+                view: ctx.ports.view(self.io.color),
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {

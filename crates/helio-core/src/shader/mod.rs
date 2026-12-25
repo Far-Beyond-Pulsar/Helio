@@ -210,23 +210,24 @@ pub mod deferred;
 pub mod directives;
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
 pub mod hot;
+pub mod progress;
 pub mod reflection;
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
 pub mod reuse;
 mod value_arrays;
 pub use deferred::{
     batched, build_cancelled, create_compute_pipeline_deferred, create_render_pipeline_deferred,
-    set_build_cancel, Deferred, DeferredCompute, DeferredRender,
+    report_build_nodes, set_build_cancel, set_build_counts, Deferred, DeferredCompute,
+    DeferredRender,
 };
+pub use progress::{BuildCounts, BuildMonitor, BuildSnapshot, BuildTicket};
 pub use directives::{parse as parse_directives, PipelineDirectives};
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
 pub use hot::ShaderFile;
 pub use reflection::{
-    create_bind_group_layouts, create_pipeline_layout, create_reflected_bind_groups,
-    create_reflected_bind_groups_with_layouts, create_reflected_pipeline, layout_entries,
-    populate_bind_group_entries, reflect, reflect_entry, reuse_or_create_reflected_bind_groups,
-    verify_entry_layout, BindingKind, CachedBindGroup, CachedReflectedGroup, ReflectedBinding,
-    ReflectedLayout, ReflectedPipeline, ReflectedShader, ReflectionError,
+    create_bind_group_layouts, create_pipeline_layout, layout_entries, reflect, reflect_entry,
+    verify_entry_layout, BindingKind, CachedBindGroup, ReflectedBinding, ReflectedLayout,
+    ReflectionError,
 };
 pub use value_arrays::value_array_copies;
 

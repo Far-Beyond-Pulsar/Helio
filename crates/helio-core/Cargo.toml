@@ -33,14 +33,6 @@ notify = { workspace = true, optional = true }
 # The transient pool's tests run on wgpu's no-op device.
 wgpu = { workspace = true, features = ["noop"] }
 pollster = { workspace = true }
-helio-pass-hiz = { workspace = true }
-helio-frame-api = { path = "../helio-frame-api" }
-helio-scene-derivations = { workspace = true }
-helio-scene-join = { workspace = true }
-helio-pass-postprocess = { workspace = true }
-helio-pass-perf-overlay = { path = "../passes/3d/helio-pass-perf-overlay" }
-helio-pass-light-tree = { path = "../passes/3d/helio-pass-light-tree" }
-helio-pass-denoise = { path = "../passes/3d/helio-pass-denoise" }
 
 [features]
 default = ["profiling", "shader-hot-reload"]

@@ -1,515 +1,321 @@
-use crate::graph::ResourceBuilder;
+//! Which columns the graph allocates, for how long each is live, and which
+//! may share a texture. All by column index.
+
+use std::collections::BTreeMap;
 
 use super::execution::RenderGraph;
-use super::scheduling::PrePassAction;
+use super::ports::{
+    Access, ColumnId, ColumnType, Direction, Extent, Format, Layers, PortDecl, Source, TextureType,
+};
+use super::resource::TextureDescriptor;
+use super::transient_pool::TransientKey;
 
+#[derive(Clone, Debug)]
 pub(crate) struct ResourceLifetime {
+    pub(crate) name: String,
     pub(crate) first_write_pass: usize,
-    #[allow(dead_code)]
     pub(crate) last_read_pass: usize,
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) depth_or_array_layers: u32,
     pub(crate) mip_level_count: u32,
-    pub(crate) extra_usage: wgpu::TextureUsages,
+    pub(crate) usage: wgpu::TextureUsages,
+    /// Read as last frame's value: never shares a texture.
+    pub(crate) retained: bool,
     pub(crate) alias_group: Option<String>,
     pub(crate) chain_local: bool,
 }
 
-impl RenderGraph {
-    /// Asks every member, in frame order, what it reads, writes and allocates,
-    /// first telling it what the members before it write
-    /// ([`RenderPass::on_schedule`](crate::RenderPass::on_schedule)).
-    pub(crate) fn collect_declarations(&mut self) {
-        self.resources.clear();
-        self.resource_groups.clear();
-        let mut builders: Vec<ResourceBuilder> = (0..self.passes.len())
-            .map(|_| ResourceBuilder::new())
-            .collect();
-        let mut written = std::collections::HashSet::<&'static str>::new();
-        for (i, pass) in self.passes.iter_mut().enumerate() {
-            pass.on_schedule(&|name| written.contains(name));
-            written.extend(pass.writes());
-            pass.declare_resources(&mut builders[i]);
-            for &name in pass.reads() {
-                builders[i].read(name);
-            }
+/// What the scheduled passes do with one column, in schedule order.
+#[derive(Clone, Copy, Default)]
+struct Use {
+    first_write: Option<usize>,
+    last: usize,
+    retained: bool,
+}
+
+/// One scheduled pass's uses: `(column, port)`.
+pub(crate) fn pass_uses<'a>(
+    decls: &'a [PortDecl],
+    bound: &'a [Option<super::ports::Binding>],
+    lists: &'a [(usize, Vec<ColumnId>)],
+) -> impl Iterator<Item = (ColumnId, &'a PortDecl, bool)> + 'a {
+    decls
+        .iter()
+        .zip(bound)
+        .filter_map(|(decl, b)| b.map(|b| (b.column, decl, b.previous)))
+        .chain(lists.iter().flat_map(move |(port, columns)| {
+            columns.iter().map(move |&c| (c, &decls[*port], false))
+        }))
+}
+
+fn usage_of(access: Access) -> wgpu::TextureUsages {
+    match access {
+        Access::Sampled => wgpu::TextureUsages::TEXTURE_BINDING,
+        Access::StorageRead | Access::StorageWrite | Access::StorageReadWrite => {
+            wgpu::TextureUsages::STORAGE_BINDING
         }
-        let writes = self.passes.iter().map(|pass| pass.writes());
-        self.transient_buffers
-            .set_last_uses(last_uses(&builders, writes));
-        self.build_resource_lifetimes(&builders);
+        Access::ColorAttachment | Access::DepthAttachment => wgpu::TextureUsages::RENDER_ATTACHMENT,
+        Access::CopySrc => wgpu::TextureUsages::COPY_SRC,
+        Access::CopyDst => wgpu::TextureUsages::COPY_DST,
+        Access::Uniform | Access::Cpu => wgpu::TextureUsages::empty(),
+    }
+}
+
+impl RenderGraph {
+    /// The pixel format of a texture column, `None` for the target's.
+    pub(crate) fn column_format(&self, format: Format) -> Option<wgpu::TextureFormat> {
+        match format {
+            Format::Exact(format) => Some(format),
+            Format::SceneColor => Some(self.scene_color_format),
+            Format::Target => None,
+        }
     }
 
-    pub(crate) fn build_resource_lifetimes(&mut self, builders: &[ResourceBuilder]) {
-        // Record `write_group` membership in declaration order — a plain
-        // `Vec` built by walking `builders` (deterministic), not the
-        // `self.resources` hash map (iteration order is unspecified) — so
-        // `allocate_textures()` can later combine each group's writes into
-        // one `PrePassAction::Group` with members in the order the pass
-        // declared them, for any arity, without pattern-matching names.
-        self.resource_groups.clear();
-        for (i, builder) in builders.iter().enumerate() {
-            for d in builder.declarations() {
-                if d.access != crate::graph::ResourceAccess::Write {
-                    continue;
-                }
-                let Some(group) = d.group else { continue };
-                match self
-                    .resource_groups
-                    .iter_mut()
-                    .find(|(pi, g, _)| *pi == i && *g == group)
+    pub(crate) fn texture_size(&self, t: &TextureType) -> Option<(u32, u32)> {
+        let divided = |w: u32, h: u32, d: u32| ((w / d.max(1)).max(1), (h / d.max(1)).max(1));
+        match t.extent {
+            Extent::Internal(d) => Some(divided(self.internal_w, self.internal_h, d)),
+            Extent::Output(d) => Some(divided(self.output_w, self.output_h, d)),
+            Extent::Absolute(w, h) => Some((w.max(1), h.max(1))),
+            Extent::Owned(_) => None,
+        }
+    }
+
+    pub(crate) fn texture_layers(&self, t: &TextureType) -> u32 {
+        match t.layers {
+            Layers::Fixed(n) => n.max(1),
+            Layers::Setting(id) => self
+                .layer_settings
+                .iter()
+                .find(|(key, _)| *key == id)
+                .map_or(1, |(_, n)| (*n).max(1)),
+        }
+    }
+
+    /// Columns the graph allocates a texture for: some pass writes it through
+    /// a port whose resource is the graph's (not published by the pass, not
+    /// the renderer's). The frame's depth is the renderer's when a pass takes
+    /// it from the host, whoever draws into it.
+    pub(crate) fn graph_allocated(&self) -> Vec<bool> {
+        let mut allocated = vec![false; self.table.columns.len()];
+        for (decls, bound) in self.node_decls.iter().zip(&self.table.ports) {
+            for (decl, binding) in decls.iter().zip(bound) {
+                let Some(binding) = binding else { continue };
+                if decl.direction != Direction::Input
+                    && !decl.owned
+                    && decl.external.is_none()
+                    && self.table.columns[binding.column].source != Source::Requester
+                    && !{
+                        let column = &self.table.columns[binding.column];
+                        column.source == Source::Host
+                            && column.name == crate::graph::binding::host::DEPTH.name
+                    }
                 {
-                    Some((_, _, members)) => members.push(d.name),
-                    None => self.resource_groups.push((i, group, vec![d.name])),
+                    allocated[binding.column] = true;
                 }
             }
         }
+        allocated
+    }
 
-        #[derive(Clone)]
-        struct DeclWrite {
-            name: String,
-            format: Option<wgpu::TextureFormat>,
-            size: crate::graph::ResourceSize,
-            pass_index: usize,
-            layers: u32,
-            extra_usage: wgpu::TextureUsages,
-        }
-        let mut writes: Vec<DeclWrite> = Vec::new();
-
-        for (i, builder) in builders.iter().enumerate() {
-            for d in builder.declarations() {
-                // `write_buffer` declarations (format: None) track a pass's
-                // buffer/typed-value output for scheduling only -- the pass
-                // publishes it itself via `frame.write(...)`. They must not
-                // reach the pool: allocating a phantom pool texture for them
-                // used to make `allocate_textures()` fire an automatic
-                // `PrePassAction::Route` that (once the route also populated
-                // the typed slot) collided with the pass's own, differently-
-                // typed publish under the same resource name.
-                if d.format.is_none() {
-                    continue;
-                }
-                if matches!(d.access, crate::graph::ResourceAccess::Write) {
-                    let fmt = d.format.map(|f| f.to_wgpu());
-                    writes.push(DeclWrite {
-                        name: d.name.to_string(),
-                        format: fmt,
-                        size: d.size.unwrap_or(crate::graph::ResourceSize::MatchSurface),
-                        pass_index: i,
-                        layers: d.layers,
-                        extra_usage: d.extra_usage,
-                    });
+    /// Lifetimes of the graph's textures over the scheduled passes, and the
+    /// last reader of every column (for transient buffer leases).
+    pub(crate) fn build_resource_lifetimes(&mut self) {
+        let allocated = self.graph_allocated();
+        let mut uses = vec![Use::default(); self.table.columns.len()];
+        let mut usage = vec![wgpu::TextureUsages::empty(); self.table.columns.len()];
+        for (pass, map) in self.port_maps.iter().enumerate() {
+            for (column, decl, previous) in pass_uses(&map.decls, &map.bound, &map.lists) {
+                let entry = &mut uses[column];
+                entry.last = entry.last.max(pass);
+                entry.retained |= previous;
+                usage[column] |= usage_of(decl.ty.access);
+                if decl.direction != Direction::Input && entry.first_write.is_none() {
+                    entry.first_write = Some(pass);
                 }
             }
         }
-
-        for w in &writes {
-            let mut last_read = w.pass_index;
-            // A pass can publish a pooled view under a logical name (water's
-            // output becomes pre_aa; a quiet pass publishes its input as its
-            // output). Reusing that allocation before the logical consumers
-            // finish creates read/write aliasing on GPU. Any pass may declare
-            // such a publication, and they chain (one quiet pass's
-            // output is the next one's input), so follow them to every name the view can have.
-            let names = published_names(&w.name, builders);
-            for (j, builder) in builders.iter().enumerate() {
-                for d in builder.declarations() {
-                    // Reading a `write_group` name (e.g. the G-buffer group) reads
-                    // every member texture of that group.
-                    let reads_group = self.resource_groups.iter().any(|(_, group, members)| {
-                        *group == d.name && members.iter().any(|m| *m == w.name)
-                    });
-                    if d.access == crate::graph::ResourceAccess::Read
-                        && (reads_group || names.iter().any(|name| *name == d.name))
-                        && j > last_read
-                    {
-                        last_read = j;
+        // A forwarded output is its input's view: the input lives as long.
+        let mut moved = true;
+        while moved {
+            moved = false;
+            for map in &self.port_maps {
+                for (decl, binding) in map.decls.iter().zip(&map.bound) {
+                    let (Some(from), Some(out)) = (decl.forwards, binding) else {
+                        continue;
+                    };
+                    let Some(input) = map.bound[from as usize] else {
+                        continue;
+                    };
+                    let through = uses[out.column];
+                    let entry = &mut uses[input.column];
+                    let last = entry.last.max(through.last);
+                    let retained = entry.retained || through.retained;
+                    if (last, retained) != (entry.last, entry.retained) {
+                        entry.last = last;
+                        entry.retained = retained;
+                        moved = true;
                     }
                 }
             }
+        }
 
-            let (width, height) = match w.size {
-                crate::graph::ResourceSize::MatchSurface => (self.internal_w, self.internal_h),
-                crate::graph::ResourceSize::Output => (self.output_w, self.output_h),
-                crate::graph::ResourceSize::Absolute { width, height } => (width, height),
-                crate::graph::ResourceSize::Scaled { divisor } => (
-                    self.output_w / divisor.max(1),
-                    self.output_h / divisor.max(1),
-                ),
-                crate::graph::ResourceSize::ScaledInternal { divisor } => (
-                    (self.internal_w / divisor.max(1)).max(1),
-                    (self.internal_h / divisor.max(1)).max(1),
-                ),
+        self.transient_buffers.set_last_uses(
+            uses.iter()
+                .enumerate()
+                .map(|(column, u)| {
+                    let last = if u.retained { usize::MAX } else { u.last };
+                    (TransientKey::Column(column), last)
+                })
+                .collect(),
+        );
+
+        let mut resources = BTreeMap::new();
+        for (column, info) in self.table.columns.iter().enumerate() {
+            let (Some(first), true, ColumnType::Texture(t)) =
+                (uses[column].first_write, allocated[column], &info.ty)
+            else {
+                continue;
             };
-            let fmt = w.format.unwrap_or(wgpu::TextureFormat::Rgba16Float);
-
-            let mip_level_count = if fmt == wgpu::TextureFormat::R32Float {
-                let max_dim = width.max(height);
-                (u32::BITS - max_dim.leading_zeros()).max(1).min(12)
-            } else {
-                1
+            let (Some(format), Some((width, height))) =
+                (self.column_format(t.format), self.texture_size(t))
+            else {
+                continue;
             };
-
-            self.resources
-                .entry(w.name.clone())
-                .or_insert(ResourceLifetime {
-                    first_write_pass: w.pass_index,
-                    last_read_pass: last_read,
-                    format: fmt,
+            assert!(
+                matches!(
+                    t.dim,
+                    wgpu::TextureViewDimension::D2 | wgpu::TextureViewDimension::D2Array
+                ),
+                "column `{}`: the graph allocates 2D textures; a pass publishes others",
+                info.name
+            );
+            let mut usage = usage[column] | wgpu::TextureUsages::TEXTURE_BINDING;
+            // A column drawn over starts cleared when nothing wrote it, and
+            // a clear is a render pass.
+            let renderable = format
+                .guaranteed_format_features(self.device.features())
+                .allowed_usages
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
+            if renderable {
+                usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+            }
+            // A mip chain's first level is seeded by a copy (a depth pyramid).
+            if t.mips != 1 {
+                usage |= wgpu::TextureUsages::COPY_DST;
+            }
+            resources.insert(
+                column,
+                ResourceLifetime {
+                    name: info.name.clone(),
+                    first_write_pass: first,
+                    last_read_pass: uses[column].last,
+                    format,
                     width,
                     height,
-                    depth_or_array_layers: w.layers.max(1),
-                    mip_level_count,
-                    extra_usage: w.extra_usage,
+                    depth_or_array_layers: self.texture_layers(t),
+                    mip_level_count: t
+                        .mips
+                        .clamp(1, u32::BITS - width.max(height).leading_zeros()),
+                    usage,
+                    retained: uses[column].retained,
                     alias_group: None,
                     chain_local: false,
-                });
+                },
+            );
         }
+        self.resources = resources;
     }
 
     /// Assign alias groups so chain-local and non-chain-local resources never
     /// share a physical allocation.  Runs after `chain_local` is computed on
     /// every `ResourceLifetime`, before the final `allocate_textures()` call.
     pub(crate) fn assign_chain_aware_alias_groups(&mut self) {
-        #[derive(Clone)]
-        struct AliasGroup {
-            name: String,
-            chain_local: bool,
-            format: wgpu::TextureFormat,
-            width: u32,
-            height: u32,
-            depth_or_array_layers: u32,
-            mip_level_count: u32,
-            extra_usage: wgpu::TextureUsages,
-            last_read_pass: usize,
-        }
+        let mut order: Vec<ColumnId> = self.resources.keys().copied().collect();
+        order.sort_by_key(|c| self.resources[c].first_write_pass);
 
-        let mut names: Vec<String> = self.resources.keys().cloned().collect();
-        names.sort();
-        names.sort_by_key(|name| self.resources[name].first_write_pass);
-
-        let mut groups = Vec::<AliasGroup>::new();
-        for (resource_index, name) in names.iter().enumerate() {
-            let resource = &self.resources[name];
-            let compatible = |group: &AliasGroup| {
-                group.chain_local == resource.chain_local
-                    && group.format == resource.format
-                    && group.width == resource.width
-                    && group.height == resource.height
-                    && group.depth_or_array_layers == resource.depth_or_array_layers
-                    && group.mip_level_count == resource.mip_level_count
-                    && group.extra_usage.contains(resource.extra_usage)
-                    && group.last_read_pass < resource.first_write_pass
-            };
-
-            let group_index = groups.iter().position(compatible).unwrap_or_else(|| {
-                let name = if resource.chain_local {
-                    format!("chain_alias_{resource_index}")
-                } else {
-                    format!("frame_alias_{}", groups.len())
-                };
-                groups.push(AliasGroup {
-                    name,
-                    chain_local: resource.chain_local,
-                    format: resource.format,
-                    width: resource.width,
-                    height: resource.height,
-                    depth_or_array_layers: resource.depth_or_array_layers,
-                    mip_level_count: resource.mip_level_count,
-                    extra_usage: resource.extra_usage,
-                    last_read_pass: resource.last_read_pass,
-                });
+        // Each group's shape is its first member's; `ends` is its last reader.
+        let mut groups: Vec<(ResourceLifetime, usize)> = Vec::new();
+        for column in order {
+            let resource = self.resources[&column].clone();
+            if resource.retained {
+                continue;
+            }
+            let found = groups.iter().position(|(shape, ends)| {
+                shape.chain_local == resource.chain_local
+                    && shape.format == resource.format
+                    && shape.width == resource.width
+                    && shape.height == resource.height
+                    && shape.depth_or_array_layers == resource.depth_or_array_layers
+                    && shape.mip_level_count == resource.mip_level_count
+                    && shape.usage.contains(resource.usage)
+                    && *ends < resource.first_write_pass
+            });
+            let index = found.unwrap_or_else(|| {
+                groups.push((resource.clone(), resource.last_read_pass));
                 groups.len() - 1
             });
-
-            let group = &mut groups[group_index];
-            group.last_read_pass = resource.last_read_pass;
+            groups[index].1 = resource.last_read_pass;
+            let kind = if resource.chain_local {
+                "chain"
+            } else {
+                "frame"
+            };
             self.resources
-                .get_mut(name)
-                .expect("resource was collected from the map")
-                .alias_group = Some(group.name.clone());
+                .get_mut(&column)
+                .expect("collected from the map")
+                .alias_group = Some(format!("{kind}_alias_{index}"));
         }
     }
 
+    /// Allocates the textures and puts each in its column's slot, where it
+    /// stays until the next allocation.
     pub(crate) fn allocate_textures(&mut self) {
-        use crate::graph::resource::TextureDescriptor;
-
-        self.pre_pass_actions.clear();
-        if self.resources.is_empty() {
-            return;
-        }
-
-        let mut allocation_order: Vec<&String> = self.resources.keys().collect();
-        allocation_order.sort_by_key(|name| self.resources[*name].first_write_pass);
-        let mut active: Vec<&str> = Vec::new();
-        for name in allocation_order {
-            let rl = &self.resources[name];
-            active.retain(|active_name| {
-                let active_rl = &self.resources[*active_name];
-                if active_rl.last_read_pass < rl.first_write_pass {
-                    self.pool.release(active_name);
+        let mut order: Vec<ColumnId> = self.resources.keys().copied().collect();
+        order.sort_by_key(|c| self.resources[c].first_write_pass);
+        let mut active: Vec<ColumnId> = Vec::new();
+        for column in order {
+            let lifetime = &self.resources[&column];
+            active.retain(|&other| {
+                if self.resources[&other].last_read_pass < lifetime.first_write_pass {
+                    self.pool.release(other);
                     false
                 } else {
                     true
                 }
             });
-            let usage = if rl.format == wgpu::TextureFormat::R32Float {
-                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING
-            } else {
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
-            } | rl.extra_usage;
-            // An imported resource is the executor's (an inline view draws
-            // into its requester's G-buffer): its texture here is a 1x1
-            // stand-in of its format, for what probes the passes at lock; each
-            // frame the graph keeps the view it was handed (`execute`).
-            let imported = self.is_imported(name);
-            let tex_desc = TextureDescriptor {
-                name: name.clone(),
-                format: rl.format,
-                width: if imported { 1 } else { rl.width },
-                height: if imported { 1 } else { rl.height },
-                depth_or_array_layers: rl.depth_or_array_layers,
-                mip_level_count: 1.max(if imported { 1 } else { rl.mip_level_count }),
-                sample_count: 1,
-                usage,
-                alias_group: if imported {
-                    None
-                } else {
-                    rl.alias_group.clone()
+            self.pool.allocate(
+                &self.device,
+                column,
+                TextureDescriptor {
+                    name: lifetime.name.clone(),
+                    format: lifetime.format,
+                    width: lifetime.width,
+                    height: lifetime.height,
+                    depth_or_array_layers: lifetime.depth_or_array_layers,
+                    mip_level_count: lifetime.mip_level_count,
+                    sample_count: 1,
+                    usage: lifetime.usage,
+                    alias_group: lifetime.alias_group.clone(),
                 },
-            };
-            self.pool.allocate(&self.device, tex_desc);
-            active.push(name.as_str());
+            );
+            active.push(column);
         }
-
-        let mut actions: Vec<Vec<PrePassAction>> =
-            (0..self.passes.len()).map(|_| Vec::new()).collect();
-        self.route_names.clear();
-        self.route_names.extend(
-            self.resources
-                .keys()
-                .map(|name| name.clone().into_boxed_str()),
-        );
-        for (name, rl) in &self.resources {
-            let pi = rl.first_write_pass;
-            if pi >= actions.len() {
-                continue;
-            }
-            if let Some(view) = self.pool.get_view(name) {
-                actions[pi].push(PrePassAction::Route {
-                    // The graph owns these names for its lifetime. This keeps
-                    // the registry's static-key API without leaking on every
-                    // graph lock or resize.
-                    name: unsafe {
-                        std::mem::transmute::<&str, &'static str>(
-                            self.route_names
-                                .iter()
-                                .find(|route_name| route_name.as_ref() == name.as_str())
-                                .map(|route_name| route_name.as_ref())
-                                .expect("route name was populated above"),
-                        )
-                    },
-                    view: wgpu::TextureView::clone(view),
-                });
-            }
-        }
-
-        // Combine each declared `write_group`'s individual `Route` entries
-        // into one `PrePassAction::Group`, generically over the group's name
-        // and arity — not a scan for specific string literals. Any pass that
-        // calls `write_group` gets this for free.
-        for (pi, group_name, member_names) in &self.resource_groups {
-            let pi = *pi;
-            if pi >= actions.len() {
-                continue;
-            }
-            let mut members = Vec::with_capacity(member_names.len());
-            for &member_name in member_names {
-                let Some(idx) = actions[pi].iter().position(
-                    |a| matches!(a, PrePassAction::Route { name, .. } if *name == member_name),
-                ) else {
-                    continue;
-                };
-                if let PrePassAction::Route { view, .. } = actions[pi].remove(idx) {
-                    members.push((member_name, view));
-                }
-            }
-            if !members.is_empty() {
-                actions[pi].push(PrePassAction::Group {
-                    name: *group_name,
-                    members,
-                });
-            }
-        }
-
-        self.pre_pass_actions = actions;
-    }
-}
-
-/// The last pass that declares each name, reading or writing it, under any
-/// name it is published as ([`ResourceBuilder::publish_alias`]).
-fn last_uses(
-    builders: &[ResourceBuilder],
-    writes: impl Iterator<Item = &'static [&'static str]>,
-) -> std::collections::HashMap<&'static str, usize> {
-    let mut last = std::collections::HashMap::new();
-    for (pass, (builder, writes)) in builders.iter().zip(writes).enumerate() {
-        for d in builder.declarations() {
-            last.insert(d.name, pass);
-        }
-        for &name in writes {
-            last.insert(name, pass);
+        for column in 0..self.table.columns.len() {
+            self.home_slot(column);
         }
     }
-    // A use only ever moves to a later pass, so this ends.
-    let mut moved = true;
-    while moved {
-        moved = false;
-        for &(from, to) in builders.iter().flat_map(|b| &b.published_aliases) {
-            let Some(&use_of_to) = last.get(to) else {
-                continue;
-            };
-            let use_of_from = last.entry(from).or_insert(use_of_to);
-            if *use_of_from < use_of_to {
-                *use_of_from = use_of_to;
-                moved = true;
-            }
-        }
-    }
-    last
-}
 
-/// `allocation` and every name its view can be published under, through any
-/// chain of the passes' [`ResourceBuilder::publish_alias`] declarations.
-fn published_names<'a>(allocation: &'a str, builders: &[ResourceBuilder]) -> Vec<&'a str> {
-    let mut names = vec![allocation];
-    // `names` only grows and holds no name twice, so this ends.
-    let mut next = 0;
-    while next < names.len() {
-        let current = names[next];
-        for &(from, to) in builders.iter().flat_map(|b| &b.published_aliases) {
-            if from == current && !names.contains(&to) {
-                names.push(to);
-            }
-        }
-        next += 1;
-    }
-    names
-}
-
-#[cfg(test)]
-mod publication_alias_tests {
-    use super::*;
-
-    #[test]
-    fn a_name_is_used_until_the_last_pass_that_declares_it_or_what_it_is_published_as() {
-        let mut passes: [ResourceBuilder; 4] = std::array::from_fn(|_| ResourceBuilder::new());
-        passes[1].read("rays");
-        passes[1].publish_alias("rays", "shown");
-        passes[2].read_optional("hits");
-        passes[3].read("shown");
-        let writes: [&'static [&'static str]; 4] = [&["rays", "hits", "unread"], &[], &[], &[]];
-        let last = last_uses(&passes, writes.into_iter());
-        assert_eq!(last["rays"], 3, "through its other name");
-        assert_eq!(last["hits"], 2, "an optional read too");
-        assert_eq!(last["unread"], 0);
-    }
-
-    #[test]
-    fn a_chain_of_publications_is_followed_to_every_name() {
-        let builder = |aliases: &[(&'static str, &'static str)]| {
-            let mut builder = ResourceBuilder::new();
-            for &(from, to) in aliases {
-                builder.publish_alias(from, to);
-            }
-            builder
+    /// Puts the column's graph texture (back) in its slot.
+    pub(crate) fn home_slot(&mut self, column: ColumnId) {
+        let Some(texture) = self.pool.column(column) else {
+            return;
         };
-        // Declared out of order, by passes that write neither end, with a cycle.
-        let builders = [
-            builder(&[("fogged", "ray_fogged")]),
-            builder(&[("pre_aa", "fogged"), ("ray_fogged", "pre_aa")]),
-        ];
-        assert_eq!(published_names("pre_aa", &builders), ["pre_aa", "fogged", "ray_fogged"]);
-        assert_eq!(published_names("other", &builders), ["other"]);
-    }
-
-    /// Two quiet passes publish the lit image onward: it must stay allocated
-    /// until whatever reads the last name is done (the black viewport).
-    #[test]
-    #[ignore = "requires a GPU device"]
-    fn a_twice_published_view_is_not_reused_before_its_last_reader() {
-        pollster::block_on(async {
-            let instance = wgpu::Instance::new(crate::wgpu_instance_descriptor().with_env());
-            let adapter = instance.request_adapter(&Default::default()).await.unwrap();
-            let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
-            let device = std::sync::Arc::new(device);
-            let queue = std::sync::Arc::new(queue);
-            let mut graph = RenderGraph::new(&device, &queue);
-            let write = |builder: &mut ResourceBuilder, name| {
-                builder.write_color_raw(
-                    name,
-                    wgpu::TextureFormat::Rgba16Float,
-                    crate::graph::ResourceSize::MatchSurface,
-                );
-            };
-            let mut lit = ResourceBuilder::new();
-            write(&mut lit, "pre_aa");
-            let mut fog = ResourceBuilder::new();
-            fog.read("pre_aa");
-            write(&mut fog, "fogged");
-            fog.publish_alias("pre_aa", "fogged");
-            let mut ray = ResourceBuilder::new();
-            ray.read("fogged");
-            write(&mut ray, "ray_fogged");
-            ray.publish_alias("fogged", "ray_fogged");
-            let mut composite = ResourceBuilder::new();
-            composite.read("ray_fogged");
-            write(&mut composite, "composited");
-            graph.build_resource_lifetimes(&[lit, fog, ray, composite]);
-            assert_eq!(graph.resources["pre_aa"].last_read_pass, 3);
-            graph.assign_chain_aware_alias_groups();
-            assert_ne!(
-                graph.resources["pre_aa"].alias_group,
-                graph.resources["composited"].alias_group
-            );
-        });
-    }
-
-    #[test]
-    #[ignore = "requires a GPU device"]
-    fn published_view_outlives_its_allocation_name() {
-        pollster::block_on(async {
-            let instance = wgpu::Instance::new(crate::wgpu_instance_descriptor().with_env());
-            let adapter = instance.request_adapter(&Default::default()).await.unwrap();
-            let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
-            let device = std::sync::Arc::new(device);
-            let queue = std::sync::Arc::new(queue);
-            let mut graph = RenderGraph::new(&device, &queue);
-            let mut producer = ResourceBuilder::new();
-            producer.write_color_raw(
-                "water_output",
-                wgpu::TextureFormat::Rgba16Float,
-                crate::graph::ResourceSize::MatchSurface,
-            );
-            producer.publish_alias("water_output", "pre_aa");
-            let mut filter = ResourceBuilder::new();
-            filter.read("pre_aa");
-            filter.write_color_raw(
-                "filtered",
-                wgpu::TextureFormat::Rgba16Float,
-                crate::graph::ResourceSize::MatchSurface,
-            );
-            let mut consumer = ResourceBuilder::new();
-            consumer.read("filtered");
-            graph.build_resource_lifetimes(&[producer, filter, consumer]);
-            assert_eq!(graph.resources["water_output"].last_read_pass, 1);
-            graph.assign_chain_aware_alias_groups();
-            assert_ne!(
-                graph.resources["water_output"].alias_group,
-                graph.resources["filtered"].alias_group
-            );
-        });
+        let slot = &mut self.slots[column];
+        slot.texture = Some(texture.texture.clone());
+        slot.view = Some(texture.view.clone());
+        slot.view_2d = Some(texture.view_2d.clone());
     }
 }
