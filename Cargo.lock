@@ -1260,6 +1260,7 @@ dependencies = [
  "glam",
  "helio-core",
  "log",
+ "naga",
  "wgpu",
 ]
 
