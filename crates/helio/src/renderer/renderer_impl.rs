@@ -236,7 +236,10 @@ pub struct Renderer {
     /// Host work waiting for the next frame's submission
     /// ([`Self::submit_with_frame`]). Held here, not in the graph: the graph
     /// may be replaced before the frame draws.
-    pub(crate) host_work: Vec<wgpu::CommandBuffer>,
+    pub(crate) host_work: Vec<helio_core::FinishedCommands>,
+    /// The threads that finish the frame's encoders, the host's and the
+    /// graph's ([`CpuOptions::encode_workers`] of them); made when first used.
+    pub(crate) finisher: Option<Arc<helio_core::EncoderFinisher>>,
     /// Shader hot-reload bookkeeping (see `shader_reload.rs`).
     #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
     pub(crate) shader_reload: super::shader_reload::ShaderReloadState,
@@ -749,20 +752,35 @@ impl Renderer {
 
     /// Submit `work` the host recorded for the next frame: with the frame's own
     /// submission, ahead of everything it records, or at once when
-    /// [`CpuOptions::fold_host_submits`] is off. A host that may not draw the
+    /// [`CpuOptions::fold_host_submits`] is off. With the frame it is finished
+    /// on another thread while the frame records. A host that may not draw the
     /// frame calls [`Self::flush_host_work`] before recording the next one.
-    pub fn submit_with_frame(&mut self, work: wgpu::CommandBuffer) {
+    pub fn submit_with_frame(&mut self, work: wgpu::CommandEncoder) {
         if self.cpu_options.fold_host_submits {
+            let work = self.finisher().finish(work);
             self.host_work.push(work);
         } else {
-            self.queue.submit(std::iter::once(work));
+            self.queue.submit(std::iter::once(work.finish()));
         }
+    }
+
+    /// The frame's finish threads, as many as the options ask for now.
+    pub(crate) fn finisher(&mut self) -> &Arc<helio_core::EncoderFinisher> {
+        let workers = self.cpu_options.encode_workers.max(1);
+        self.finisher
+            .take_if(|finisher| finisher.workers() != workers);
+        self.finisher
+            .get_or_insert_with(|| Arc::new(helio_core::EncoderFinisher::new(workers)))
     }
 
     /// Submit what [`Self::submit_with_frame`] queued and no frame took.
     pub fn flush_host_work(&mut self) {
         if !self.host_work.is_empty() {
-            self.queue.submit(self.host_work.drain(..));
+            self.queue.submit(
+                self.host_work
+                    .drain(..)
+                    .map(helio_core::FinishedCommands::wait),
+            );
         }
     }
 
