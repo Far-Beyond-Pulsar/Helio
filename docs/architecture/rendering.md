@@ -1927,7 +1927,7 @@ Every comparison here is to be rerun at integration with
   compiled: 64 s and 38 s on this machine with a cold driver cache (about
   3,800 frames of voxel_craft), during which GI holds its probes and the
   reference sums nothing. A host keeps its pipeline cache
-  (`PULSAR_PIPELINE_CACHE`); compiling the ray kernels a stream's detail
+  (`PULSAR_PIPELINE_CACHE`, one file per graphics API); compiling the ray kernels a stream's detail
   needs first (the trace and the `Diffuse` surfaces before `Full`'s) would
   let GI start sooner. The terrain's owners'.
 - `HELIO_STILL=2` (rows written once) culls the cathedral's objects: Hi-Z

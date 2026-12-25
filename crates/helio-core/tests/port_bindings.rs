@@ -274,3 +274,79 @@ fn reading_a_column_before_its_only_writer_is_an_error() {
     let err = graph.validate_dependencies().expect_err("no writer yet");
     assert!(err.contains("early.in"), "{err}");
 }
+
+#[test]
+fn an_output_the_pass_makes_itself_may_be_the_inputs_view_for_a_frame() {
+    const OWN: Contract<Texture> = Contract::texture(
+        "own",
+        TextureType::internal(wgpu::TextureFormat::Rgba8Unorm),
+    );
+    let (device, queue, target) = frame().expect("noop device");
+    let log = Log::default();
+    let mut graph = RenderGraph::new(&device, &queue);
+    let (ports, _) = support::declared(|io| io.write("out", SHARED, Access::ColorAttachment));
+    graph.add_pass(Probe::new("maker", ports, Box::new(|_| {})));
+
+    let own = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("own"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let own_view = own.create_view(&Default::default());
+    let idle = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (ports, (input, output)) = support::declared(|io| {
+        let input = io.read("in", SHARED);
+        let output = io.publish("out", OWN);
+        io.may_forward(input, output);
+        (input, output)
+    });
+    let mut probe = Probe::new("filter", ports, Box::new(|_| {}));
+    let off = idle.clone();
+    probe.publish = Box::new(move |ports| {
+        if off.load(std::sync::atomic::Ordering::Relaxed) {
+            ports.forward(output, input);
+        } else {
+            ports.publish_view(output, &own_view);
+        }
+    });
+    graph.add_pass(probe);
+
+    let (ports, (made, first)) =
+        support::declared(|io| (io.read("own", OWN), io.read("shared", SHARED)));
+    let seen = log.clone();
+    graph.add_pass(Probe::new(
+        "reader",
+        ports,
+        Box::new(move |ctx| {
+            let read = ctx.ports.read();
+            let forwarded = read.view(made) == read.view(first);
+            let texture = read.texture(made) == Some(read.view(made).texture());
+            note(&seen, format!("forwarded {forwarded}, texture {texture}"));
+        }),
+    ));
+    graph.lock(4, 4);
+    graph.validate_dependencies().expect("wired");
+    let scene = support::SceneInputAdapter::new(device.clone(), queue.clone());
+    for off in [true, false, true] {
+        idle.store(off, std::sync::atomic::Ordering::Relaxed);
+        graph.execute(&scene, &target, &target).unwrap();
+    }
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "forwarded true, texture true",
+            "forwarded false, texture true",
+            "forwarded true, texture true"
+        ]
+    );
+}

@@ -27,8 +27,8 @@ pub use executor::{
 };
 pub(crate) use membership::SceneRows;
 pub use membership::{MemberGate, RenderSize, SceneContent, SharedGate};
+pub use pipeline_cache::{driver_cache_file, PipelineFormatCache, PipelineFormatKey};
 pub(crate) use pipeline_cache::{driver_cache_for_device, DriverCacheRecord};
-pub use pipeline_cache::{PipelineFormatCache, PipelineFormatKey};
 pub use resource::{GraphTexture, GraphTexturePool, ResSize, TextureDescriptor};
 pub(crate) use slots::lease;
 pub use slots::{Demands, PassIo, PassRead, PortReads, StandalonePorts};
