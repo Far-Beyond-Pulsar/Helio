@@ -12492,13 +12492,13 @@ into a disc.
 
 **The guide** (`gi_guide.wgsl`, GI's README, "The guide"). All the rays that
 leave one part of a room see much the same places. A hash of 2048 world cells
-(half a radian wide from the eye, one of six sides) keeps up to 8 places each,
+(a sixteenth of a radian wide from the eye, one of six sides) keeps up to 8 places each,
 learned from the cell's own rays; a ray goes to one of them or by the cosine,
 and counts by the density of the mixture. So the mean is the integral's
 whatever the cells hold. Cells share what they find through a coarser one.
 What one sample brings over 4 times what its texel got of late, before its
 place is known, the lamps' rays' too, is taken from it and goes back to the
-cell's texels over what each kept: no light lost, none a dot. The cell keeps an
+cell's texels by what each gets: no light lost, none a dot. The cell keeps an
 account of it. Its running mean, tried first, gave a new cell's first finds back
 three times over: rooms were too bright for a second after each move.
 
@@ -12517,14 +12517,23 @@ through the bar, standing still for 80 to 160 frames (view 23, 480x270):
 | its brightest spot over the middle value | 1.5 to 3.5 | 1.2 to 1.3 |
 | the red wall by the door: brightest spot | 1.3 to 2.8 | 1.3 to 1.4 |
 
-**Only what is rare is a dot.** Under Bistro's awning half of the bounced light
-comes from the sunlit street in one ray of twenty, all of them over the limit:
-taken and spread, it went to the shade beside, and the awning had 0.72 of its
-light in the first frame after a stop. A cell in which more than one ray in 32
-(a texel's history) goes over the limit raises it now, up to 32 times the mean,
-and lowers it again over some 32 frames. What is taken comes back over the
-cell's age instead of always 32 frames. From a cold start the awning has 0.83
-in that frame and 0.96 after 41 (0.81 before), and the bar no more dots.
+**Where the taken light goes.** Under Bistro's awning half of the bounced light
+comes from the sunlit street in one ray of twenty, all of them over the limit.
+A cell gave it back to all it held, over 32 frames: right after a stop the
+awning had 0.77 of its light and the ground beside it 1.24. Letting more through
+where many rays bring it (tried) put soft spots back into the bar. Now a cell is
+a sixteenth of a radian wide, its board, which owes what the cell is not sure
+of, shares with one side only, what is owed goes back the next frame, and each
+texel has it by the mean of its late frames, not by its last ray. In the first
+32 frames after the stop, over the mean of 100 frames without a limit (view 23,
+384x216):
+
+| | before | now |
+|---|---:|---:|
+| the awning | 0.77 to 0.86 | 0.95 to 0.99 |
+| its beams | 0.76 to 0.85 | 0.92 to 0.96 |
+| the tables | 1.12 to 1.18 | 1.05 to 1.11 |
+| the ground in its shade | 1.23 to 1.31 | 1.04 to 1.07 |
 
 What it costs: in a cell across a shadow's edge the lit side takes some of the
 shade's light. In `pixel_gather`'s lamp test the floor behind the screen gets
@@ -12539,7 +12548,7 @@ sample of no light now, as in the reference.
 | | before | now | |
 |---|---:|---:|---|
 | the sun through a 10 cm hole: a sample's spread | 75 | 2.4 | of the mean, after 90 frames of 4096 rays |
-| the same: the floor's light | | 0.97 | of the integral |
+| the same: the floor's light | | 0.99 | of the integral |
 | Bistro's bar, camera moving: spread between frames | 0.45 | 0.35 | view 23, 480x270, frames 36 to 52 |
 
 (lavapipe; not timed on a GPU yet.)
