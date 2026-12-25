@@ -12154,7 +12154,7 @@ error of the clusters the copy was cut from, 0 for an exact one), and a ray pass
 it meets from behind whose triangle's plane is within that distance of its origin, nearer
 than 32 of them (`mesh_ray_own_copy`). From behind alone: a ray from the foot of a wall is
 that near the floor's plane too, and one that passed the floor brought the light under the
-building in, a bright line along every wall of Sponza's arcades. A cut-out or a sheet of
+building in. A cut-out or a sheet of
 glass is thin and left from either side, so its copy is passed both ways; an opaque
 two-sided sheet (a curtain's back) keeps its copy in the way there. What is drawn is a
 cut too, off the mesh by up to `RAY_DRAWN_ERROR` pixels, so a pixel's ray is allowed that
@@ -12163,6 +12163,18 @@ many of its footprints more. A ray stopped at its own surface's copy starts agai
 `a_pixel_s_ray_does_not_meet_the_mesh_its_cut_was_drawn_from`). Unreal's answer to the
 same offset between Nanite and its fallback is a fixed distance (Lumen skips back faces
 within 5 cm); here it is the mesh's own.
+
+**Where the probes see nothing, a reflection takes the light at the surface.** A rough
+surface's reflection is the probes' light about its lobe's direction. Where they are
+hidden from it, their light without the visibility test stood in, which counts a probe
+under the floor by its nearness alone. At the foot of a wall those weigh the most, and
+under Sponza's floor they see the daylight outside: the reflection layer was at its
+picture's limit in a ragged band along every wall and pillar, still camera or moving, where the bounced light and the
+path tracer's had none. The light at the surface is known: a pixel's is the frame's
+`INDIRECT_DIFFUSE` (`//!use frame_indirect_diffuse` reads it), a hit's the radiance
+cache's, and either stands in now (`reflect_probes`). A lobe that wide gathers nearly
+the same light. The probes without their visibility remain only for a hit the cache does
+not know yet.
 
 **Neighbours that cannot see a sample leave its share.** The gather's spatial step
 weighs a texel's own sample against what each neighbour could have found

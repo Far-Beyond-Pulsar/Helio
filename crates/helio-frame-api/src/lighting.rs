@@ -253,6 +253,12 @@ pub fn lighting_settings(env: &BuildEnv<'_>) -> LightingSettings {
 /// where none was.
 pub const INDIRECT_DIFFUSE: &str = "indirect_diffuse";
 
+/// Marker opting a shader into [`INDIRECT_DIFFUSE_SNIPPET`].
+pub const INDIRECT_DIFFUSE_MARKER: &str = "//!use frame_indirect_diffuse";
+/// `indirect_diffuse_unpack(e)`: a pixel's element of [`INDIRECT_DIFFUSE`].
+pub const INDIRECT_DIFFUSE_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!(INDIRECT_DIFFUSE_MARKER, "shaders/indirect_diffuse.wgsl");
+
 /// The smallest distance (metres) at which the graph's [`INDIRECT_DIFFUSE`]
 /// resolves occlusion: an occluder nearer a surface than this is lost in how
 /// the indirect diffuse samples the scene (world-space probes blur what lies
