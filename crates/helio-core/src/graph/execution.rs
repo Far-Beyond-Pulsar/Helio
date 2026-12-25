@@ -6,8 +6,9 @@ use crate::{
 };
 use std::any::TypeId;
 use std::collections::HashMap;
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
+use super::finish::{EncoderFinisher, FinishedCommands};
 use super::resource_lifetime::ResourceLifetime;
 use super::scheduling::{compute_parallel_layers, CachedPass, PrePassAction};
 use super::stepping;
@@ -19,7 +20,7 @@ use super::{DebugPassInfo, DebugResourceInfo, FrameDebugData};
 #[derive(Default)]
 struct FrameScratch {
     compute: Vec<wgpu::CommandBuffer>,
-    graphics: Vec<Option<wgpu::CommandBuffer>>,
+    graphics: Vec<FinishedCommands>,
     segment_passes: Vec<&'static str>,
     reflected_groups: Vec<Vec<wgpu::BindGroup>>,
 }
@@ -50,118 +51,9 @@ const FINISH_BREAKDOWN_ENV: &str = "HELIO_FINISH_BREAKDOWN";
 /// finish threads. Hosts set it ([`RenderGraph::set_finish_segment_budget`]).
 const DEFAULT_FINISH_SEGMENT_BUDGET: std::time::Duration = std::time::Duration::from_micros(100);
 
-/// Resident encoder-finish threads unless the host asks otherwise
-/// ([`RenderGraph::set_finish_workers`]).
+/// Threads of a graph's own [`EncoderFinisher`], when nobody gives it the
+/// frame's ([`RenderGraph::set_finisher`]).
 const DEFAULT_FINISH_WORKERS: usize = 4;
-
-/// Reply index a finished compute encoder is tagged with; graphics segments
-/// use their position in submission order.
-#[cfg(not(target_arch = "wasm32"))]
-const COMPUTE_SEGMENT: usize = usize::MAX;
-
-#[cfg(not(target_arch = "wasm32"))]
-type FinishReply = (usize, std::thread::Result<wgpu::CommandBuffer>);
-
-#[cfg(not(target_arch = "wasm32"))]
-struct FinishJob {
-    index: usize,
-    encoder: wgpu::CommandEncoder,
-    /// Per-frame channel: a frame that returns early (a pass error) drops its
-    /// receiver, so its late results can never reach the next frame.
-    reply: mpsc::Sender<FinishReply>,
-}
-
-/// Resident threads that finish command-encoder segments while the render
-/// thread keeps recording.
-///
-/// `CommandEncoder::finish` is where wgpu validates and encodes a recorded
-/// stream, and it was most of Helio's CPU frame (Pulsar-Native#813). Nearly
-/// all of it is the graphics encoder, so the graph cuts that encoder into
-/// segments at pass boundaries and hands each one here as soon as it is cut:
-/// segments finish in parallel with each other and with the recording of
-/// later passes, and the render thread only finishes the last one. Persistent
-/// threads rather than per-frame spawns, so a flamegraph shows a fixed set
-/// of thread ids.
-#[cfg(not(target_arch = "wasm32"))]
-struct EncoderFinishPool {
-    jobs: Option<mpsc::Sender<FinishJob>>,
-    workers: Vec<helio_tasks::Service>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl EncoderFinishPool {
-    fn new(workers: usize) -> Self {
-        // Leave a core for the render thread, which records meanwhile.
-        let count = std::thread::available_parallelism()
-            .map(|n| n.get().saturating_sub(1))
-            .unwrap_or(2)
-            .clamp(1, workers.max(1));
-        let (jobs_tx, jobs_rx) = mpsc::channel::<FinishJob>();
-        let jobs_rx = Arc::new(Mutex::new(jobs_rx));
-        let workers = (0..count)
-            .map(|i| {
-                let jobs_rx = Arc::clone(&jobs_rx);
-                helio_tasks::spawn_service(
-                    helio_tasks::ServiceSpec::new(
-                        format!("Helio encoder finish {i}"),
-                        format!("helio-encoder-finish-{i}"),
-                    )
-                    .owner("helio")
-                    .role(helio_tasks::Role::Compute)
-                    .pool("helio-encoder-finish"),
-                    move |ctx| loop {
-                        // One worker waits on the queue and the others on its
-                        // lock: both are waiting for work, so both are idle.
-                        let job = ctx.wait(|| jobs_rx.lock().ok()?.recv().ok());
-                        let Some(job) = job else { break };
-                        // A validation error panics through wgpu's default
-                        // error handler; carry it back so it surfaces on the
-                        // render thread as it did when finish ran there.
-                        let finished =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                profiling::profile_scope!("RenderGraph: encoder.finish (segment)");
-                                job.encoder.finish()
-                            }));
-                        let _ = job.reply.send((job.index, finished));
-                    },
-                )
-                .expect("failed to spawn helio encoder-finish thread")
-            })
-            .collect();
-        Self {
-            jobs: Some(jobs_tx),
-            workers,
-        }
-    }
-
-    /// Queue `encoder` for finishing; gives it back if the pool is gone.
-    fn submit(
-        &self,
-        index: usize,
-        encoder: wgpu::CommandEncoder,
-        reply: &mpsc::Sender<FinishReply>,
-    ) -> std::result::Result<(), wgpu::CommandEncoder> {
-        let job = FinishJob {
-            index,
-            encoder,
-            reply: reply.clone(),
-        };
-        match self.jobs.as_ref() {
-            Some(jobs) => jobs.send(job).map_err(|e| e.0.encoder),
-            None => Err(job.encoder),
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for EncoderFinishPool {
-    fn drop(&mut self) {
-        self.jobs = None;
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
-    }
-}
 
 /// What kind of object a declared resource is, where the pass says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,15 +162,12 @@ pub struct RenderGraph {
     resources_allocated: bool,
     pub(crate) subpass_chains: Vec<std::ops::Range<usize>>,
     pub(crate) parallel_layers: Vec<Vec<usize>>,
-    /// Finishes graphics segments while recording continues, built on the
-    /// first frame. See [`EncoderFinishPool`].
-    #[cfg(not(target_arch = "wasm32"))]
-    encoder_finish_pool: OnceLock<Arc<EncoderFinishPool>>,
+    /// Finishes graphics segments while recording continues: the frame's
+    /// ([`Self::set_finisher`]), or one of its own made on the first frame.
+    finisher: Option<Arc<EncoderFinisher>>,
     /// Recording time after which the graphics encoder is cut into a new
     /// segment for the finish pool.
     finish_segment_budget: std::time::Duration,
-    /// Most finish threads the pool is built with.
-    finish_workers: usize,
     /// Per pass, its reflected bind groups from the last frame and what they
     /// bind, so an unchanged group is reused instead of recreated. A group's
     /// key includes its layout, so a rebuilt pipeline invalidates it.
@@ -327,7 +216,7 @@ pub struct RenderGraph {
     imports: std::collections::HashSet<&'static str>,
     /// Host command buffers for the next frame's first submission
     /// ([`Self::submit_with_next_frame`]).
-    host_work: Vec<wgpu::CommandBuffer>,
+    host_work: Vec<FinishedCommands>,
     /// Optional resources passes declared for the current frame; see
     /// [`crate::FrameDemands`].
     frame_demands: crate::FrameDemands,
@@ -505,10 +394,8 @@ impl RenderGraph {
             resources_allocated: false,
             subpass_chains: Vec::new(),
             parallel_layers: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            encoder_finish_pool: OnceLock::new(),
+            finisher: None,
             finish_segment_budget: DEFAULT_FINISH_SEGMENT_BUDGET,
-            finish_workers: DEFAULT_FINISH_WORKERS,
             reflected_group_cache: Vec::new(),
             finish_breakdown_enabled: std::env::var_os(FINISH_BREAKDOWN_ENV)
                 .is_some_and(|value| value != "0"),
@@ -597,17 +484,10 @@ impl RenderGraph {
         self.finish_segment_budget = budget;
     }
 
-    /// The most threads that finish encoder segments. A change rebuilds the
-    /// pool at the next frame; asking for the same count costs nothing.
-    pub fn set_finish_workers(&mut self, workers: usize) {
-        let workers = workers.max(1);
-        if workers != self.finish_workers {
-            self.finish_workers = workers;
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.encoder_finish_pool = OnceLock::new();
-            }
-        }
+    /// The threads that finish the frame's encoders. One set serves the whole
+    /// frame: the host's work, this graph and the views it renders.
+    pub fn set_finisher(&mut self, finisher: Arc<EncoderFinisher>) {
+        self.finisher = Some(finisher);
     }
 
     /// The last frame's per-pass finish cost; empty unless
@@ -930,14 +810,14 @@ impl RenderGraph {
     /// submission: a host's small command buffers (a target clear, scene
     /// derivations) cost no submit of their own. Call
     /// [`Self::submit_host_work`] after executing, for a frame that failed.
-    pub fn submit_with_next_frame(&mut self, work: wgpu::CommandBuffer) {
-        self.host_work.push(work);
+    pub fn submit_with_next_frame(&mut self, work: impl Into<FinishedCommands>) {
+        self.host_work.push(work.into());
     }
 
     /// Submits what [`Self::submit_with_next_frame`] queued and no frame took.
     pub fn submit_host_work(&mut self, queue: &wgpu::Queue) {
         if !self.host_work.is_empty() {
-            queue.submit(self.host_work.drain(..));
+            queue.submit(self.host_work.drain(..).map(FinishedCommands::wait));
         }
     }
 
@@ -2148,19 +2028,10 @@ impl RenderGraph {
         // The segments a mid-frame submission (for views) already sent.
         let mut submitted_segments = 0usize;
         let finish_segment_budget = self.finish_segment_budget;
-        #[cfg(not(target_arch = "wasm32"))]
-        let finish_pool = (!finish_breakdown).then(|| {
-            Arc::clone(
-                self.encoder_finish_pool
-                    .get_or_init(|| Arc::new(EncoderFinishPool::new(self.finish_workers))),
-            )
-        });
-        #[cfg(not(target_arch = "wasm32"))]
-        let (finish_reply_tx, finish_reply_rx) = mpsc::channel::<FinishReply>();
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut finishes_in_flight = 0usize;
-        // `graphics_segments` is indexed by segment; `None` while its finish
-        // is still in flight.
+        let finisher = Arc::clone(
+            self.finisher
+                .get_or_insert_with(|| Arc::new(EncoderFinisher::new(DEFAULT_FINISH_WORKERS))),
+        );
         let FrameScratch {
             compute: mut compute_segments,
             graphics: mut graphics_segments,
@@ -2186,8 +2057,6 @@ impl RenderGraph {
                         segment_passes.clear();
                         Vec::new()
                     };
-                    let index = graphics_segments.len();
-                    graphics_segments.push(None);
                     if finish_breakdown {
                         let done_compute =
                             std::mem::replace(&mut compute_encoder, new_encoder("Compute Graph"));
@@ -2202,7 +2071,7 @@ impl RenderGraph {
                         compute_segments.push(done_compute.finish());
                         let compute = start.elapsed();
                         let start = std::time::Instant::now();
-                        graphics_segments[index] = Some(done_graphics.finish());
+                        graphics_segments.push(done_graphics.finish().into());
                         let graphics = start.elapsed();
                         self.finish_breakdown.push(FinishSegment {
                             passes,
@@ -2210,34 +2079,13 @@ impl RenderGraph {
                             graphics,
                         });
                     } else {
-                        // The encoder comes back if no thread could take it.
-                        #[cfg(not(target_arch = "wasm32"))]
-                        let unsent = match finish_pool.as_ref() {
-                            Some(pool) => pool.submit(index, done_graphics, &finish_reply_tx).err(),
-                            None => Some(done_graphics),
-                        };
-                        #[cfg(target_arch = "wasm32")]
-                        let unsent = Some(done_graphics);
-                        match unsent {
-                            Some(done_graphics) => {
-                                graphics_segments[index] = Some(done_graphics.finish());
-                            }
-                            None => {
-                                #[cfg(not(target_arch = "wasm32"))]
-                                {
-                                    finishes_in_flight += 1;
-                                }
-                            }
-                        }
+                        graphics_segments.push(finisher.finish(done_graphics));
                     }
                 }
             };
         }
         // Whether this pass boundary should close the current segment.
-        #[cfg(not(target_arch = "wasm32"))]
-        let pipelined = finish_pool.is_some();
-        #[cfg(target_arch = "wasm32")]
-        let pipelined = false;
+        let pipelined = !finish_breakdown && cfg!(not(target_arch = "wasm32"));
 
         self.profiler
             .begin_gpu_pass(&mut encoder, "__graph_graphics");
@@ -2490,6 +2338,7 @@ impl RenderGraph {
                         frame: &self.view_frame,
                         stats: self.profiler.frame_stats().cloned(),
                         requester: pass.name(),
+                        finisher: &finisher,
                         step_passes: self.pass_stepping.is_some(),
                         recorded: RecordedStreams {
                             encoder: &mut encoder,
@@ -2503,10 +2352,6 @@ impl RenderGraph {
                             pass_stepping: &mut self.pass_stepping,
                             finish_breakdown: &self.finish_breakdown,
                             submitted_segments: &mut submitted_segments,
-                            #[cfg(not(target_arch = "wasm32"))]
-                            finishes_in_flight: &mut finishes_in_flight,
-                            #[cfg(not(target_arch = "wasm32"))]
-                            finish_replies: &finish_reply_rx,
                         },
                     };
                     let mut views = crate::ViewContext {
@@ -2838,55 +2683,19 @@ impl RenderGraph {
             // Finishing runs wgpu's full command validation and encoding.
             #[cfg(not(target_arch = "wasm32"))]
             profiling::profile_scope!("RenderGraph: encoder.finish");
-            // The compute encoder is small; let the pool take it while this
-            // thread finishes the last graphics segment.
-            #[cfg(not(target_arch = "wasm32"))]
-            let compute_unsent = match finish_pool.as_ref() {
-                Some(pool) => pool
-                    .submit(COMPUTE_SEGMENT, compute_encoder, &finish_reply_tx)
-                    .err(),
-                None => Some(compute_encoder),
-            };
-            #[cfg(target_arch = "wasm32")]
-            let compute_unsent = Some(compute_encoder);
-            #[cfg(not(target_arch = "wasm32"))]
-            if compute_unsent.is_none() {
-                finishes_in_flight += 1;
-            }
-            let mut compute_last = compute_unsent.map(|compute| compute.finish());
+            // The compute encoder is small; a finish thread takes it while this
+            // one finishes the last graphics segment.
+            let compute_last = finisher.finish(compute_encoder);
             let graphics_last = {
                 #[cfg(not(target_arch = "wasm32"))]
                 profiling::profile_scope!("RenderGraph: graphics encoder.finish (last segment)");
                 encoder.finish()
             };
             #[cfg(not(target_arch = "wasm32"))]
-            {
-                profiling::profile_scope!("RenderGraph: wait for encoder-finish threads");
-                // Drop this frame's own sender so a job lost with a dead
-                // worker ends the wait instead of blocking it forever.
-                drop(finish_reply_tx);
-                let mut first_panic = None;
-                for _ in 0..finishes_in_flight {
-                    match finish_reply_rx.recv() {
-                        Ok((COMPUTE_SEGMENT, Ok(buffer))) => compute_last = Some(buffer),
-                        Ok((index, Ok(buffer))) => graphics_segments[index] = Some(buffer),
-                        Ok((_, Err(payload))) => {
-                            first_panic.get_or_insert(payload);
-                        }
-                        Err(_) => panic!("helio encoder-finish thread exited mid-frame"),
-                    }
-                }
-                if let Some(payload) = first_panic {
-                    std::panic::resume_unwind(payload);
-                }
-            }
+            profiling::profile_scope!("RenderGraph: wait for encoder-finish threads");
             let mut command_buffers = compute_segments;
-            command_buffers.extend(compute_last);
-            command_buffers.extend(
-                graphics_segments.drain(..).map(|segment| {
-                    segment.expect("every graphics segment is finished before submit")
-                }),
-            );
+            command_buffers.push(compute_last.wait());
+            command_buffers.extend(graphics_segments.drain(..).map(FinishedCommands::wait));
             command_buffers.push(graphics_last);
             command_buffers
         };
@@ -2903,7 +2712,7 @@ impl RenderGraph {
             uploads_recorded = true;
         }
         let host_buffers = self.host_work.len();
-        command_buffers.splice(0..0, self.host_work.drain(..));
+        command_buffers.splice(0..0, self.host_work.drain(..).map(FinishedCommands::wait));
         let submission_index = {
             #[cfg(not(target_arch = "wasm32"))]
             profiling::profile_scope!("RenderGraph: queue.submit (graph)");
@@ -3631,58 +3440,31 @@ struct RecordedStreams<'g> {
     encoder: &'g mut wgpu::CommandEncoder,
     compute_encoder: &'g mut wgpu::CommandEncoder,
     compute_segments: &'g mut Vec<wgpu::CommandBuffer>,
-    graphics_segments: &'g mut Vec<Option<wgpu::CommandBuffer>>,
+    graphics_segments: &'g mut Vec<FinishedCommands>,
     segment_passes: &'g mut Vec<&'static str>,
     segment_recording: &'g mut std::time::Duration,
     uploads: &'g crate::upload::FrameUploads,
-    host_work: &'g mut Vec<wgpu::CommandBuffer>,
+    host_work: &'g mut Vec<FinishedCommands>,
     pass_stepping: &'g mut Option<stepping::PassStepping>,
     finish_breakdown: &'g [FinishSegment],
     submitted_segments: &'g mut usize,
-    #[cfg(not(target_arch = "wasm32"))]
-    finishes_in_flight: &'g mut usize,
-    #[cfg(not(target_arch = "wasm32"))]
-    finish_replies: &'g mpsc::Receiver<FinishReply>,
 }
 
 impl RecordedStreams<'_> {
     fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, requester: &str) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let mut first_panic = None;
-            for _ in 0..*self.finishes_in_flight {
-                match self.finish_replies.recv() {
-                    Ok((index, Ok(buffer))) if index != COMPUTE_SEGMENT => {
-                        self.graphics_segments[index] = Some(buffer)
-                    }
-                    Ok((_, Ok(_))) => {}
-                    Ok((_, Err(payload))) => {
-                        first_panic.get_or_insert(payload);
-                    }
-                    Err(_) => panic!("helio encoder-finish thread exited mid-frame"),
-                }
-            }
-            *self.finishes_in_flight = 0;
-            if let Some(payload) = first_panic {
-                std::panic::resume_unwind(payload);
-            }
-        }
         let new_encoder = |label: &'static str| {
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
         };
         let done_compute = std::mem::replace(self.compute_encoder, new_encoder("Compute Graph"));
         let done_graphics = std::mem::replace(self.encoder, new_encoder("Render Graph"));
-        let mut recorded: Vec<wgpu::CommandBuffer> = std::mem::take(self.host_work);
+        let mut recorded: Vec<wgpu::CommandBuffer> =
+            self.host_work.drain(..).map(FinishedCommands::wait).collect();
         let host_buffers = recorded.len();
         recorded.extend(self.uploads.record_deferred(device));
         let uploads_recorded = recorded.len() != host_buffers;
         recorded.append(self.compute_segments);
         recorded.push(done_compute.finish());
-        recorded.extend(
-            self.graphics_segments
-                .drain(..)
-                .map(|segment| segment.expect("every graphics segment is finished before submit")),
-        );
+        recorded.extend(self.graphics_segments.drain(..).map(FinishedCommands::wait));
         recorded.push(done_graphics.finish());
         if let Some(stepping) = self.pass_stepping.as_mut() {
             let segments = &self.finish_breakdown[*self.submitted_segments..];
@@ -3719,6 +3501,8 @@ struct GraphViews<'g> {
     frame: &'g Arc<Mutex<crate::view::ViewFrame>>,
     stats: Option<crate::FrameStats>,
     requester: &'static str,
+    /// The frame's finish threads, for the view's graph too.
+    finisher: &'g Arc<EncoderFinisher>,
     /// Whether the requesting graph steps its passes, for the view's graph.
     step_passes: bool,
 }
@@ -3934,6 +3718,7 @@ impl crate::view::ViewRunner for GraphViews<'_> {
         // frame's: the view inherits what the primary graph published and
         // publishes none of its own.
         slot.graph.set_pass_stepping(self.step_passes);
+        slot.graph.set_finisher(Arc::clone(self.finisher));
         slot.graph.blocking_view_builds = self.blocking;
         slot.graph
             .execute_with_registry(&scene, request.target, request.depth, &mut registry)?;

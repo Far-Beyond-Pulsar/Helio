@@ -141,8 +141,8 @@ pub use frame_inputs::{CoordinateSpaceAllocator, CoordinateSpacesFrameData, Rend
 pub use frame_storage::RenderFrameStorage;
 pub use graph::{
     check_routing, BindingOverrideBuilder, DebugPassInfo, DebugResourceInfo, DeclaredKind,
-    DeclaredResource, FinishSegment, FrameDebugData, GraphTimelineData, GraphTimelinePass,
-    MemberGate, PassDeclaration, PassIdentity, PipelineFormatCache, PipelineFormatKey, RenderGraph,
+    DeclaredResource, EncoderFinisher, FinishSegment, FinishedCommands, FrameDebugData,
+    GraphTimelineData, GraphTimelinePass, MemberGate, PassDeclaration, PassIdentity, PipelineFormatCache, PipelineFormatKey, RenderGraph,
     RenderSize, RoutingIssue, RoutingKind, RoutingRead, RoutingSeverity, RoutingUnit, SceneContent,
     SwapPlan, SwapPolicy,
 };
