@@ -31,6 +31,19 @@ pub(crate) struct DriverCacheRecord {
     persist_lock: Arc<Mutex<()>>,
 }
 
+/// The file a device of `backend` keeps its driver cache in, where a host
+/// names `path`: the API's name goes before the extension. No API can use
+/// another's data, so with one file for all a machine that changes its API
+/// loses what the other had compiled, every time.
+pub fn driver_cache_file(path: &std::path::Path, backend: wgpu::Backend) -> std::path::PathBuf {
+    let mut extension = std::ffi::OsString::from(backend.to_str());
+    if let Some(own) = path.extension() {
+        extension.push(".");
+        extension.push(own);
+    }
+    path.with_extension(extension)
+}
+
 // The driver's cache on this machine (std-fs-allowed.txt).
 #[allow(clippy::disallowed_methods)]
 fn shared_driver_cache(
@@ -50,8 +63,10 @@ fn shared_driver_cache(
                 device.features()
             );
         });
-        return (None, requested_path, None);
+        return (None, None, None);
     }
+    let requested_path =
+        requested_path.map(|path| driver_cache_file(&path, device.adapter_info().backend));
 
     // All graphs and pass constructors using one Device share this cache.
     // Keep a weak registry entry so closing a renderer releases its Device.
@@ -87,8 +102,7 @@ fn shared_driver_cache(
         }
     }
 
-    let path = requested_path
-        .or_else(|| std::env::var_os("PULSAR_PIPELINE_CACHE").map(std::path::PathBuf::from));
+    let path = requested_path;
     let data = path.as_ref().and_then(|path| std::fs::read(path).ok());
     log::info!(
         target: "helio::pipeline",
@@ -166,7 +180,26 @@ mod binding_tests {
 
 #[cfg(test)]
 mod driver_cache_tests {
-    use super::create_driver_cache;
+    use super::{create_driver_cache, driver_cache_file};
+    use std::path::Path;
+
+    #[test]
+    fn each_graphics_api_has_a_cache_file_of_its_own() {
+        let named = Path::new("cache/pipeline_cache.bin");
+        let of = |backend| driver_cache_file(named, backend);
+        assert_eq!(
+            of(wgpu::Backend::Dx12),
+            Path::new("cache/pipeline_cache.dx12.bin")
+        );
+        assert_eq!(
+            of(wgpu::Backend::Vulkan),
+            Path::new("cache/pipeline_cache.vulkan.bin")
+        );
+        assert_eq!(
+            driver_cache_file(Path::new("cache/pipelines"), wgpu::Backend::Vulkan),
+            Path::new("cache/pipelines.vulkan")
+        );
+    }
 
     fn device() -> Option<wgpu::Device> {
         let instance = wgpu::Instance::default();

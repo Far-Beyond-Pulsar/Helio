@@ -234,6 +234,7 @@ impl PassIo<'_> {
 
     pub fn publish_view(&mut self, h: Port<Texture>, view: &wgpu::TextureView) {
         if let Some(slot) = self.slot(h) {
+            slot.texture = Some(view.texture().clone());
             slot.view = Some(view.clone());
             slot.view_2d = None;
             slot.written = true;
