@@ -853,6 +853,9 @@ number and any order without knowing each other, and no list of them exists:
 scatters at the point by the phase function, is lit there from every side by
 the same samplers, and counts the meeting as one of its depths: what is still
 inside a thick medium after `max_depth` meetings is missing from the image.
+Its shadow rays find what the media take of a light, so its light batches
+say so (`LightBatch::through_media`) and the samplers leave the media's
+published shadow (`sun_transmittance`) out: it would count twice.
 The frame's own passes never cross media this way; they read the media's
 published volumes. Checked in `tests/reference_gpu.rs`: transmittance through
 overlapping boxes in both orders, white media in an even light, and light
