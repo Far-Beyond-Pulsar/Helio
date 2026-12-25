@@ -166,7 +166,6 @@ fn the_camera_jitters_exactly_while_tsr_is_on() {
     }
 }
 
-
 /// A build off the frame thread takes frames: until its graph draws, the old
 /// one does at its own scale.
 #[test]
