@@ -14,7 +14,14 @@
 //! the answer for the current contents has arrived, the buffer is treated as
 //! live, which is exactly a pass's behaviour without this check, so newly
 //! added content is never skipped.
+//!
+//! The same readback says whether the rows' bytes changed at all
+//! ([`SceneBufferLiveness::keyed`]): a row join rewrites its rows whenever
+//! an input may have moved them (any object's transform, for rows placed by
+//! their owner), so in a game `content_generation` moves every frame over
+//! rows that stay the same.
 
+use std::hash::Hasher;
 use std::sync::{Arc, Mutex};
 
 use crate::BufferHandle;
@@ -37,6 +44,11 @@ pub struct SceneBufferLiveness {
     in_flight: Option<(ContentKey, u64)>,
     /// Latest harvested answer: whether those contents hold a live row.
     known: Option<(ContentKey, bool)>,
+    /// Whether contents are compared ([`Self::keyed`]), the latest harvested
+    /// ones hashed, and how often they were other than the ones before.
+    keyed: bool,
+    bytes: Option<u64>,
+    revision: u64,
     /// Whether one row counts as live.
     row_is_live: fn(&[u8]) -> bool,
 }
@@ -60,8 +72,17 @@ impl SceneBufferLiveness {
             slot: MapSlot::default(),
             in_flight: None,
             known: None,
+            keyed: false,
+            bytes: None,
+            revision: 0,
             row_is_live,
         }
+    }
+
+    /// Also tells contents apart, for [`Self::revision`].
+    pub fn keyed(mut self) -> Self {
+        self.keyed = true;
+        self
     }
 
     /// Harvests a finished readback and starts one for new contents. Never
@@ -91,6 +112,14 @@ impl SceneBufferLiveness {
                             .slice(..)
                             .get_mapped_range()
                             .expect("mapped staging");
+                        if self.keyed {
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            hasher.write(&bytes);
+                            let hash = hasher.finish();
+                            if self.bytes.replace(hash).is_some_and(|was| was != hash) {
+                                self.revision += 1;
+                            }
+                        }
                         if row_bytes == 0 {
                             (self.row_is_live)(&bytes)
                         } else {
@@ -163,6 +192,19 @@ impl SceneBufferLiveness {
             Some((known, live)) if known == key => Some(live),
             _ => None,
         }
+    }
+
+    /// A number that moves when the rows' bytes do, a few frames after them,
+    /// and not when the same rows are written again ([`Self::keyed`] only):
+    /// what a cache made from the rows is keyed by, where making it again
+    /// each frame an object moves would never end. A buffer too large to
+    /// read back moves it with every write.
+    pub fn revision(&self, handle: &BufferHandle) -> u64 {
+        debug_assert!(self.keyed);
+        if handle.buffer.size() > MAX_READBACK_BYTES {
+            return handle.epoch ^ handle.content_generation.rotate_left(32);
+        }
+        self.revision
     }
 
     /// The latest answer for any contents, current or not; `None` before the
