@@ -2,6 +2,8 @@
 members = [
     "crates/*",
     "crates/passes/3d/*",
+    # The implementation libraries the tests load (Pulsar-Native builds its own).
+    "ci/*",
 ]
 # The shared library crate builds inside Pulsar-Native's workspace (its dependencies on the other
 # shared libraries resolve there, through its `[patch]` entries): it is not a member of this one.

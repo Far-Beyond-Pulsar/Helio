@@ -1262,7 +1262,7 @@ mod tests {
     #[test]
     fn long_details_wrap_inside_the_dialog() {
         let mut content = sample(1);
-        content.details[0].text = "word ".repeat(80);
+        content.details[0].text = "word ".repeat(400);
         let layout = compute(&content, 1280, 720);
         assert_fits(&layout, "wrapped");
         let rows = layout.text.iter().filter(|t| t.starts_with("word")).count();
