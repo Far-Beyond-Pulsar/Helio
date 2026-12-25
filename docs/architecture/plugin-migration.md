@@ -1,5 +1,9 @@
 # Every object kind is a plugin
 
+Status: done. Sections 1 to 3 are the rule, the boundary and the plugins as
+they are. Section 4 and every "As built" note are the record of how it got
+there: names in them may be gone since.
+
 The target the layered rewrite ends at, for every kind of object, and the
 order that gets there once. Companion to `layered-rewrite.md` (phases 0-6);
 this replaces its per-feature Phase 5 groupings and Phase 6 with one plan.
@@ -99,7 +103,7 @@ repository (the table's second column), a submodule at
 |---|---|---|---|---|
 | `pulsar.materials` | [Plugin_Materials](https://github.com/Far-Beyond-Pulsar/Plugin_Materials) | material assets, material graph | helio-mats (GPU material ABI, Radiant templates, texture bindings), material texture means | done (batch 6): `plugins/vendor/materials/` (`api` = helio-mats, `feature` = helio-pass-materials: the material texture table, root = materials_plugin (every registration, p19), `component` = materials_component, `editor` = materials_editor); the Helio repo has no material crate. The material assets and the graph compiler are the plugin's since Phase C step 3 part B (`assets`, `graph`, `graph_preview`; the meshes read them through `helio_mats::asset`); images stay core. Left: the engine's material table being the meshes' join (see "As built, batch 6") |
 | `pulsar.meshes` | [Plugin_Meshes](https://github.com/Far-Beyond-Pulsar/Plugin_Meshes) | StaticMesh, StaticMeshDraw, SkeletalMesh, LOD, VirtualGeometry | object batch, culling (occlusion, indirect dispatch), mesh drawers (GBuffer, ShadowCasters, Forward, Transparent), skinning, LOD selection, VG (all `helio-pass-vg*`, `helio-vg-*`), ray proxies + TLAS publication, the mesh part of the scene join | crates done (batch 4): `plugins/vendor/meshes/` (`api` = helio-mesh-api, `feature/*`, `vg/*`, `asset-compat`, `host` = helio-mesh-host, root = meshes_plugin (every registration, p19), `component` = meshes_component, `editor` = meshes_editor, `examples` = meshes-examples, `snapshot`, `web-demos`, `android-demos`); the Helio repo has no mesh crate. The SceneDB components, mesh assets and import, scene join, authored LOD selection, VG host, picking and thumbnails are the plugin's since Phase C step 3 part B, through generic registrations (see "As built, Phase C step 3 part B") |
-| `pulsar.lights` | [Plugin_Lights](https://github.com/Far-Beyond-Pulsar/Plugin_Lights) | Light, ReflectionCapture | light list, light cull, shadow views + atlas (shadow matrix/dirty/atlas; casters come from drawers), the lighting model (deferred light, forward light function), IES, light icons (as billboards) | done (batch 5): `plugins/vendor/lights/` (`api` = helio-light-api, `feature/{cull,shadows,sampler,deferred,billboard}`; `feature/hlfs` deleted in r6 (Helio `rendering.md` section 8), `host` = helio-light-host, root = lights_plugin (every registration, p19), `component` = lights_component with `LightComponent`/`ReflectionCaptureComponent`, `editor` = lights_editor, `examples` = lights-examples); the Helio repo has no light crate |
+| `pulsar.lights` | [Plugin_Lights](https://github.com/Far-Beyond-Pulsar/Plugin_Lights) | Light, ReflectionCapture | light list, light cull, shadow views + atlas (shadow matrix/dirty/atlas; casters come from drawers), the lighting model (deferred light, forward light function), IES, light icons (as billboards) | done (batch 5): `plugins/vendor/lights/` (`api` = helio-light-api, `feature/{cull,shadows,sampler,direct,deferred}`; `feature/hlfs` deleted in r6 (Helio `rendering.md` section 8), `host` = helio-light-host, root = lights_plugin (every registration, p19), `component` = lights_component with `LightComponent`/`ReflectionCaptureComponent`, `editor` = lights_editor, `examples` = lights-examples); the Helio repo has no light crate |
 | `pulsar.sky` | [Plugin_Sky](https://github.com/Far-Beyond-Pulsar/Plugin_Sky) | Atmosphere | atmosphere tables, clouds, sky composite; publishes `sky`, `sun_visibility`, `sun_transmittance` | done (batch 3): `plugins/vendor/sky/` (root = `sky_plugin`, `sky_component`, `feature` = helio-pass-sky, `sky_editor`, `sky-examples`); no api crate: what others read of it is the frame's |
 | `pulsar.gi` | [Plugin_GI](https://github.com/Far-Beyond-Pulsar/Plugin_GI) | (none; settings) | probe clipmap, a consumer of the frame's ray streams (r1), the radiance cache (r3), the pixels' gather (r3: ReSTIR GI over the cache into the frame's denoiser); publishes `indirect_diffuse` and offers its `indirect_occlusion` distance | done (batch 3): `plugins/vendor/gi/` (root = `gi_plugin`: the feature's registration and settings, `api` = helio-gi-api, `feature` = helio-pass-gi, `gi-examples`; no component or editor crate) |
 | `pulsar.fog` | [Plugin_Fog](https://github.com/Far-Beyond-Pulsar/Plugin_Fog) | GlobalFog, LocalFogVolume | volumetric fog and its composite | done (batch 2): `plugins/vendor/fog/` (root = `fog_plugin`, `fog_component`, `feature` = helio-pass-volumetric-fog, `fog_editor`, `fog-examples`); publishes the frame's participating media |
@@ -107,13 +111,17 @@ repository (the table's second column), a submodule at
 | `pulsar.lens` | [Plugin_Lens](https://github.com/Far-Beyond-Pulsar/Plugin_Lens) | CameraLens | lens, flare (reads `light_list` via lights api) | done (batch 1): `plugins/vendor/lens/` (root = `lens_plugin`, `lens_component`, `feature/{lens,flare,optics}`, `lens-examples`; no editor crate); the view overscan through `ViewOverscanRegistration` |
 | `pulsar.water` | [Plugin_Water](https://github.com/Far-Beyond-Pulsar/Plugin_Water) | WaterVolume (+ physics hitbox rows via physics api) | water sim and draw, caustics as `transmission` | done (batch 2): `plugins/vendor/water/` (root = `water_plugin`, `water_component`, `api` = helio-water-api, `feature` = helio-pass-water-sim, `water_editor`, `water-examples`) |
 | `pulsar.foliage` | [Plugin_Foliage](https://github.com/Far-Beyond-Pulsar/Plugin_Foliage) | Foliage, Wind | placement, drawers | done (batch 2): `plugins/vendor/foliage/` (root = `foliage_plugin`, `foliage_component`, `api` = helio-foliage-api, `feature/{place,gbuffer}`, `foliage_editor`, `foliage-examples`) |
-| `pulsar.voxel` | [Plugin_Voxel](https://github.com/Far-Beyond-Pulsar/Plugin_Voxel) | VoxelTerrain, VoxelTerrainLayers | chunk passes, drawers, GI tracer, foliage ground, water terrain | done (layered-rewrite step 6.6): Pulsar `plugins/vendor/voxel/` with root `voxel_plugin` (every registration, p19), `component` (voxel_component), `api` (helio-voxel-data), `world` (helio-voxel-world), `feature` (helio-pass-voxel-planet, a G-buffer drawer since Phase A), `editor` (voxel_editor), `examples` (helio-voxel-examples: voxel_craft, voxel_flight, water_world); the Helio repo has no voxel crate. Left: the sculpt tool and terrain panel in `ui_level_editor`, waiting on plugin-provided tool state, undo, commands and save hooks |
+| `pulsar.voxel` | [Plugin_Voxel](https://github.com/Far-Beyond-Pulsar/Plugin_Voxel) | VoxelTerrain, VoxelTerrainLayers | chunk passes, drawers, GI tracer, foliage ground, water terrain | done (layered-rewrite step 6.6): Pulsar `plugins/vendor/voxel/` with root `voxel_plugin` (every registration, p19), `component` (voxel_component), `api` (helio-voxel-data), `world` (helio-voxel-world), `feature` (helio-pass-voxel-planet, a G-buffer drawer since Phase A), `editor` (voxel_editor), `examples` (helio-voxel-examples: voxel_craft, voxel_flight, water_world); the Helio repo has no voxel crate. The sculpt tool and terrain panel are the plugin's (`editor`) |
 | `pulsar.decals` | [Plugin_Decals](https://github.com/Far-Beyond-Pulsar/Plugin_Decals) | Decal | decal drawer (after GBuffer) | done (batch 1): `plugins/vendor/decals/` |
 | `pulsar.particles` | [Plugin_Particles](https://github.com/Far-Beyond-Pulsar/Plugin_Particles) | ParticleEmitter | corona | done (batch 1): `plugins/vendor/particles/` (the `corona_emitters` host input is the feature's since Phase A) |
 | `pulsar.sprites` | [Plugin_Sprites](https://github.com/Far-Beyond-Pulsar/Plugin_Sprites) | Sprite | sprite cull/batch/simulate, 2D radiance cascades | done (batch 1): `plugins/vendor/sprites/` |
 | `pulsar.portals` | [Plugin_Portals](https://github.com/Far-Beyond-Pulsar/Plugin_Portals) | Portal (SubLevelDisplay stays in the engine: it places level instances, which rigid frames use too) | portal cull, draws, projection derivation, view remaps | done (batch 1): `plugins/vendor/portals/`; counts as the `PORTAL_COUNTS` payload, pairing and projection as a space producer |
 | `pulsar.splines` | [Plugin_Splines](https://github.com/Far-Beyond-Pulsar/Plugin_Splines) | Spline | debug-line drawing through the facade's debug draw | done (batch 1): `plugins/vendor/splines/` (component and editor crates; lines through `EditorLinesRegistration`) |
 | `pulsar.physics` | [Plugin_Physics](https://github.com/Far-Beyond-Pulsar/Plugin_Physics) | (exists: physics_plugin + pulsar_physics) | water hitbox rows through water's api | done (batch 2): `pulsar_physics` derives them under `helio_water_api::WATER_HITBOX_SOURCES_BUFFER` |
+
+Plugins added since (fluids, neural fluids, 2D lights, cables, bake, view
+icons, default pipelines, ...) follow the same shape. Every plugin and its
+repository: Pulsar-Native `.agents/CRATES.md`, "plugins/vendor/".
 
 Hard cases, and their answer:
 1. **The spine drew meshes** (G-buffer, shadows, object batch, culling,
@@ -2738,7 +2746,7 @@ decision of its own, not a move):
 
 As built, p19 (2026-11-09, branch `rewrite/p19-plugin-catalog` in Helio,
 Pulsar-Native and the plugin repos; phases 0 and 1 of the plugin API plan,
-Pulsar-Native#1608, `.agents/PLUGIN_API_REFACTOR_PLAN.md` there):
+Pulsar-Native#1608; today's description is `.agents/PLUGIN_SYSTEM.md` there):
 
 - **Feature-to-node ownership.** `FeatureRegistrar::node` records its
   feature as the node kind's owner; `NodeRegistry::feature_of(kind)` and
@@ -2768,7 +2776,7 @@ Pulsar-Native#1608, `.agents/PLUGIN_API_REFACTOR_PLAN.md` there):
 
 As built, p20 (2026-11-09, branch `rewrite/p20-kernel` in Helio,
 Pulsar-Native and the plugin repos it touched; Pulsar-Native#1605, the
-kernel: section 12 of `.agents/PLUGIN_API_REFACTOR_PLAN.md` there):
+kernel; `.agents/CRATES.md` there, "The layers"):
 
 - **Helio's rule one level up.** Pulsar's core and editor know no kind,
   subsystem or tool. Pulsar runs this repository's layer checker over its
@@ -2859,7 +2867,7 @@ per-invocation table copies"):
 
 As built, p22 (2026-11-11, branch `rewrite/p22-plugin-contracts` in Helio,
 Pulsar-Native and the plugin repositories; Pulsar-Native#1608 phases 2-5 and
-T5, recorded in Pulsar's `.agents/PLUGIN_API_REFACTOR_PLAN.md` section 14):
+T5; Pulsar's `.agents/PLUGIN_SYSTEM.md`):
 
 - **Buffer contracts link to their provider.** Every plugin feature declares
   each scene buffer its passes read with `FeatureRegistrar::consumes` (the
@@ -2907,7 +2915,7 @@ As built, routing validation (2026-11-11, Pulsar-Native; Helio side: `helio-core
 - **The presented target is declared.** `RenderPass::writes_target` (default
   false) is on FXAA, TSR (unless intermediate) and PostProcess; it is carried in
   `PassDeclaration`. No pass writing it is the hard error (the frame stays black).
-- Findings and rules: `.agents/RENDER_GRAPH.md`, "Routing validation".
+- Replaced by the typed ports' own checks (`typed-bindings.md`).
 
 As built, the default graph as data (2026-11-11, `helio-presets`):
 
@@ -2933,7 +2941,7 @@ As built, the default graph as data (2026-11-11, `helio-presets`):
   preset path as the engine default.
 
 As built, p23 (2026-11-11, branch `rewrite/p23-render-runtimes` in Helio and
-Pulsar-Native; Pulsar's `.agents/PLUGIN_API_REFACTOR_PLAN.md` section 15):
+Pulsar-Native; Pulsar's `.agents/RENDER_RUNTIMES.md`):
 
 - **Helio registers no pipeline and has no default.** `helio-presets`'
   `pipelines` module (`register_builtin_pipelines`, the `helio.deferred` /

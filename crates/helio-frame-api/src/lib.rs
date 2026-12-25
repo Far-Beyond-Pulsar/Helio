@@ -9,7 +9,8 @@
 //!   surface tags, and the surface at a lit point (`SurfaceData`) that a
 //!   texel and a ray's hit both encode.
 //! - [`depth`]: the frame's depth resources (full-resolution depth, Hi-Z).
-//! - [`color`]: the scene colour chain post features read and advance.
+//! - [`color`]: the scene colour chain post features read and write the next
+//!   link of.
 //! - [`history`]: a pixel's history (the reprojection, where a pixel was,
 //!   the previous guides), published by the spine for a view's readers.
 //! - [`denoise`]: the denoiser contract every noisy signal is filtered
@@ -46,8 +47,10 @@
 //! - [`sampling`]: how a pass draws random numbers: the one hash
 //!   (`frame_hash`) and the spatiotemporal blue-noise masks the spine
 //!   publishes for every view (`frame_sample1`, `frame_sample2`).
-//! - [`host_input`]: resources a host supplies every frame, declared by the
-//!   feature that reads them.
+//! - [`air_light`]: the light that reaches the air from all sides, for media.
+//!
+//! What a host supplies every frame is a port (`Io::host`) of the pass that
+//! reads it.
 //!
 //! Depends on `helio-core`, `helio-feature-api` and the scene join's
 //! building blocks (`helio-scene-join`, for [`collision`]'s placement).
