@@ -251,7 +251,7 @@ impl Renderer {
                 clear_color,
                 ambient_color: ambient.color,
                 ambient_intensity: ambient.intensity,
-                tlas: rays.as_deref().map(|rays| &rays.tlas),
+                tlas: rays.as_deref().map(|rays| &*rays.tlas),
             },
             "Renderer",
         );
