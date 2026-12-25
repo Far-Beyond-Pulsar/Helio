@@ -1351,6 +1351,9 @@ impl LightSamplePass {
         let Some(mut evaluation) = light_samples::evaluation(env, 1) else {
             return Ok(None);
         };
+        if batch.media {
+            evaluation = evaluation.through_media();
+        }
         evaluation.check_limits(
             env.device,
             ShaderResourceCounts {

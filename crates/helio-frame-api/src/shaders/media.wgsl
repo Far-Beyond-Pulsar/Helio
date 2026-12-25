@@ -42,6 +42,39 @@ fn media_seen(surface: vec3<f32>, medium: vec4<f32>) -> vec3<f32> {
     return surface * clamp(medium.a, 0.0, 1.0) + max(medium.rgb, vec3<f32>(0.0));
 }
 
+/// A medium as light that has scattered in it before meets it. A forward phase
+/// function turns light little, so for that light the medium counts as the
+/// thinner, more absorbing one that turns it fully (the similarity relation,
+/// van de Hulst 1980).
+struct MediaTurned {
+    /// Its extinction, of the medium's own.
+    extinction: vec3<f32>,
+    /// The shares of that extinction that scatter and absorb.
+    scatters: vec3<f32>,
+    absorbs: vec3<f32>,
+}
+
+/// The medium of `albedo` and phase anisotropy `g` as scattered light meets it.
+fn media_turned(albedo: vec3<f32>, g: f32) -> MediaTurned {
+    let extinction = 1.0 - albedo * g;
+    return MediaTurned(
+        extinction,
+        albedo * (1.0 - g) / extinction,
+        max(1.0 - albedo, vec3<f32>(0.0)) / extinction,
+    );
+}
+
+/// What a point inside a medium scatters toward the eye of an even light
+/// around it, however often scattered, of that light and the point's albedo.
+/// `reached`: the mean over directions of `exp(-depth * extinction)` on the way
+/// out, above 0; `seen`: the same, weighed by the phase function toward the
+/// eye. Along a direction the point meets the light from outside, or what the
+/// medium scatters of the light in it: 1 where nothing absorbs.
+fn media_lit_evenly(medium: MediaTurned, reached: vec3<f32>, seen: vec3<f32>) -> vec3<f32> {
+    let held = reached / (medium.absorbs + medium.scatters * reached);
+    return seen + (1.0 - seen) * medium.scatters * held;
+}
+
 /// The medium between the eye and a point of pixel `pixel`, `view_depth` deep
 /// and `distance` away along its ray, as `media_seen` takes it.
 ///
