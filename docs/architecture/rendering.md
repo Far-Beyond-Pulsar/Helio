@@ -2710,7 +2710,7 @@ spread where the information is, once a traced sample; only what needs a
 pixel's own geometry (reprojecting its history, reconstructing by its own
 depth and normal) runs once a pixel.
 
-1. **Temporal** (`Denoise: temporal`, a pixel). A pixel's new sample is the
+1. **Temporal** (`Denoise <signal>: temporal`, a pixel). A pixel's new sample is the
    traced pixels of its four nearest blocks, each weighted by a tent one
    block wide over its distance (a partition of unity in expectation: one
    sample a block's area) times the geometry weight's surface and occluder
@@ -2723,10 +2723,10 @@ depth and normal) runs once a pixel.
    length). *(The footprint's share no longer scales the length since "A young pixel leans on a
    prior": under the camera's jitter it cut a canopy's histories to a
    frame or two.)*
-2. **Records** (`Denoise: records`, a block, for blocks of 4 and 16): the
+2. **Records** (`Denoise <signal>: records`, a block, for blocks of 4 and 16): the
    temporal result at the block's representative pixel (its centre). Traced
    at every pixel, the pixels are the records and this stage is skipped.
-3. **Spatial** (`Denoise: spatial`, a block), twice: an a-trous filter of
+3. **Spatial** (`Denoise <signal>: spatial`, a block), twice: an a-trous filter of
    the linear B-spline's 3x3 over the records at steps of s and 2s blocks,
    `s = sqrt(16 / length)` within 1 to 4: the footprint adds about s^2
    records to a record's `length` frames, so every estimate rests on about
@@ -2737,7 +2737,7 @@ depth and normal) runs once a pixel.
    Each record carries the samples' worth it holds (a weighted mean of
    estimates of n_q samples holds (sum w)^2 / sum (w^2 / n_q)) and its
    standard error (propagated as sum w^2 s^2 / (sum w)^2).
-4. **Reconstruction** (`Denoise: reconstruct`, a pixel): the filtered
+4. **Reconstruction** (`Denoise <signal>: reconstruct`, a pixel): the filtered
    records of the nearest 2x2 blocks (a tent of the block times the
    geometry weight; the 4x4 around them where none holds the pixel's
    surface, a feature narrower than a block), at the pixel's own normal,

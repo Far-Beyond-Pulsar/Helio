@@ -770,8 +770,8 @@ pub static DENOISE: Group = Group {
             (1, 2),
             2,
             "How often a traced shadow's penumbra is filtered across the screen a frame: 1 saves \
-             the second pass and leaves more grain in soft shadows (GPU time: the scope `Denoise: \
-             spatial`)",
+             the second pass and leaves more grain in soft shadows (GPU time: the scope \
+             `Denoise <signal>: spatial` of the shadows' signal)",
         ),
         number(
             "reflection_roughness",
