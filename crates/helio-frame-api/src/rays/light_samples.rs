@@ -387,6 +387,8 @@ pub struct LightBatch {
     pub name: &'static str,
     /// The most points it holds.
     pub capacity: u32,
+    /// Whether its consumer's shadow rays cross media ([`Self::through_media`]).
+    pub media: bool,
     /// `StreamHeader`, one: the dispatch over the points (groups of
     /// [`super::stream::GROUP`]) and their count.
     pub header: &'static str,
@@ -405,10 +407,20 @@ impl LightBatch {
         Self {
             name,
             capacity,
+            media: false,
             header: resource("light_header"),
             queries: resource("light_queries"),
             samples: resource("light_samples"),
         }
+    }
+
+    /// A batch whose consumer sends its shadow rays through the media
+    /// ([`Stream::through_media`]): what a medium takes of a light stops
+    /// those rays, so the samples hold none of the media's published shadow
+    /// ([`LightEvaluation::through_media`]).
+    pub fn through_media(mut self) -> Self {
+        self.media = true;
+        self
     }
 }
 
@@ -718,6 +730,12 @@ pub trait SamplerBinder: Send + Sync {
     fn scene_buffers(&self) -> &[&'static str] {
         &[]
     }
+
+    /// The consumer's shadow rays cross the media
+    /// ([`LightEvaluation::through_media`]): from here on the sampler's lights
+    /// arrive as if there were none. A sampler that reads no published shadow
+    /// of the media has nothing to do.
+    fn through_media(&mut self) {}
 
     /// Updates any per-frame CPU-prepared uniform/state before `bind`.
     fn prepare(&mut self, _ctx: &helio_core::PrepareContext<'_>) {}
@@ -1288,6 +1306,16 @@ impl LightEvaluation {
         for &name in self.optional_reads {
             builder.read_optional(name);
         }
+    }
+
+    /// For a consumer whose shadow rays cross the media: its lights arrive
+    /// undimmed by what the media publish of their shadow, which the rays
+    /// find themselves.
+    pub fn through_media(mut self) -> Self {
+        for sampler in &mut self.samplers {
+            sampler.binder.through_media();
+        }
+        self
     }
 
     /// Updates the frame uniform (`eye`) and each sampler binder.

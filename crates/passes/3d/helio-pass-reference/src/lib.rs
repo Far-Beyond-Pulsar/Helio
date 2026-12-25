@@ -33,7 +33,9 @@
 //!    the streams meet lights, `Stream::meeting_lights`) is counted once.
 //!    Its streams cross media (`Stream::through_media`): a hit may be a point
 //!    in a medium, which scatters by its phase function where a surface does
-//!    by its BSDF, and a medium stops a shadow ray by its density.
+//!    by its BSDF, and a medium stops a shadow ray by its density (so the
+//!    light samples hold none of the media's published shadow,
+//!    `LightBatch::through_media`).
 //! 3. [`ReferenceAccumulate`]: each path's radiance into its pixel's 32-bit
 //!    float sum and count. No cache, no denoiser, no clamp.
 //! 4. [`ReferenceDisplay`] (a node of its own, after anti-aliasing): the mean
@@ -303,7 +305,8 @@ impl Streams {
             nearest.push(s);
             let shadow = name(format!("reference_shadow_d{d}"));
             shadows.push(Stream::new(shadow, RayClass::Occlusion, capacity).through_media());
-            batches.push(LightBatch::new(name(format!("reference_d{d}")), capacity));
+            let lights = LightBatch::new(name(format!("reference_d{d}")), capacity);
+            batches.push(lights.through_media());
         }
         Self {
             nearest,
