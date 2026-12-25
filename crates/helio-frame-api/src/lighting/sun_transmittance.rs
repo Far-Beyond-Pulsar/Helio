@@ -214,11 +214,11 @@ pub fn has_casters(env: &mut BuildEnv<'_>) -> bool {
 /// The graph's maps, for a writer's node. The first to ask adds [`MapsPass`],
 /// ahead of its own passes.
 pub fn request(build: &mut NodeBuild<'_, '_>) -> Maps {
-    let shared = shared(build.env);
-    if let Some(maps) = &shared.maps {
+    let state = shared(build.env);
+    if let Some(maps) = &state.maps {
         return maps.clone();
     }
-    let casters = shared.casters.clone();
+    let casters = state.casters.clone();
     let maps = Maps::new(build.env.device, casters);
     shared(build.env).maps = Some(maps.clone());
     let publisher = maps.clone();
