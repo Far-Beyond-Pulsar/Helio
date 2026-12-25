@@ -96,7 +96,7 @@ pub struct SsrPass {
     bg_1: Option<wgpu::BindGroup>,
     bg_1_key: Option<[wgpu::TextureView; 6]>,
     bg_2: Option<wgpu::BindGroup>,
-    bg_2_key: Option<(wgpu::Tlas, wgpu::Buffer)>,
+    bg_2_key: Option<(std::sync::Arc<wgpu::Tlas>, wgpu::Buffer)>,
 
     linear_sampler: wgpu::Sampler,
     /// Bound while nothing publishes transmission: its zero header disables
