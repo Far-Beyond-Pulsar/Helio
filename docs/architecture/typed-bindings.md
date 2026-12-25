@@ -214,7 +214,7 @@ registrar.pass("decal", "Geometry: Decals", "Projects decals into the G-buffer."
 
 `Io` has one method per intent: `read`, `optional`, `maybe`, `previous`, `write`, `modify` (read and write one
 column), `draw` (attachment), `contribute` (several writers, the graph clears for the first member), `forward`
-(an output that may be its input's view), `scene`, `host`, `payload`, `value`, and `toggle`/`int`/`float`/
+(an output that may be its input's view; `may_forward` for one the pass makes itself), `scene`, `host`, `payload`, `value`, and `toggle`/`int`/`float`/
 `choice`, which return the parameter's value. `bypass(input, output)` says what a disabled node leaves behind.
 
 Handles are `Copy` indices: `Tex`, `Depth`, `Buf<R>`, `Val<T>`, wrapped by `Opt<_>` for optional inputs with no

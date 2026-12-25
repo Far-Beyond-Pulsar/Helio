@@ -608,8 +608,23 @@ fn bsdf_eval_prepared(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
     return bsdf_eval_base(p, wi);
 }
 
+// How much of light from `wi` the surface shows, for choosing among many lights:
+// the luminance of `bsdf_eval_prepared` without the share the specular lobe
+// takes from the diffuse one on the light's side (`bsdf_reflected`), whose fit
+// costs a third of the lobes. Above 0 wherever `bsdf_eval_prepared` is, so an
+// estimate that divides by it stays unbiased. Layers are weighed whole.
+fn bsdf_weight(p: BsdfPrepared, wi: vec3<f32>) -> f32 {
+    if bsdf_has_layers(p.s) { return bsdf_luminance(bsdf_eval_prepared(p, wi)); }
+    return bsdf_luminance(bsdf_base_lobes(p, wi, false));
+}
+
 // `bsdf_eval_prepared` below its layers.
 fn bsdf_eval_base(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
+    return bsdf_base_lobes(p, wi, true);
+}
+
+// The base's lobes; `reciprocal`: with the diffuse lobe's light side.
+fn bsdf_base_lobes(p: BsdfPrepared, wi: vec3<f32>, reciprocal: bool) -> vec3<f32> {
     let s = p.s;
     let li = bsdf_to_local(p.frame, wi);
     let cos_i = li.z;
@@ -632,8 +647,9 @@ fn bsdf_eval_base(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
     }
     // The reciprocal lobe's light side: what the specular lobe leaves of
     // light arriving from `wi`, scaled on a crown's front by `surface_crown_spread`.
-    let e = bsdf_albedo_dir(li, p.alpha);
-    return p.diffuse * (1.0 - bsdf_reflected(e, s.specular_f0)) * (cos_i * surface_crown_spread(s)) + specular + through;
+    var left = vec3<f32>(1.0);
+    if reciprocal { left -= bsdf_reflected(bsdf_albedo_dir(li, p.alpha), s.specular_f0); }
+    return p.diffuse * left * (cos_i * surface_crown_spread(s)) + specular + through;
 }
 
 // `bsdf_eval_prepared` without its specular lobe and layers as a reflectance times a

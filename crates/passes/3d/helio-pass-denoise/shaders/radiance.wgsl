@@ -50,24 +50,31 @@ struct DenoiseParams {
     proj_zw: vec4<f32>,
     size: vec2<u32>,
     traced: vec2<u32>,
-    side: u32,
     frame: u32,
-    // Bit 0: `signal1.w` carries the producer's confidence in [0, 1].
-    // Bit 1: the view has history from the previous frame.
-    // Bit 2: lobe estimate (direct specular), not drawn from `lobe_density`.
-    flags: u32,
+    // Whether the view holds the last frame's history.
+    primed: u32,
     max_history: f32,
     pixel_scale: f32,
     penumbra_scale: f32,
     // Rougher surfaces are not filtered, as the sky is not.
     roughest: f32,
-    _pad: vec3<u32>,
+    _pad: vec2<f32>,
 }
+
+// What the signal is (`Signal`), known when its pipelines are made
+// (lib.rs, `signal_constants`): the side of a traced block in pixels, whether
+// `signal1.w` is the producer's confidence in [0, 1], and whether a sample
+// estimates its pixel's whole lobe (direct specular) and is not drawn from
+// `lobe_density`.
+override DENOISE_SIDE: u32 = 1u;
+override DENOISE_CONFIDENCE: bool = false;
+override DENOISE_LOBE: bool = false;
 
 @group(0) @binding(0) var guide_depth: texture_2d<f32>;
 @group(0) @binding(1) var guide_normal: texture_2d<f32>;
 @group(0) @binding(2) var history_pixels: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> params: DenoiseParams;
+@group(0) @binding(4) var guide_face: texture_2d<u32>;
 
 // temporal
 @group(1) @binding(0) var signal0: texture_2d<f32>;
@@ -145,6 +152,12 @@ fn guide(p: vec2<i32>) -> Guide {
     g.nv = (params.view_rotation * vec4<f32>(g.n, 0.0)).xyz;
     g.roughness = guides.w;
     return g;
+}
+
+// The drawn face at pixel `p`, which holds a surface, in view space.
+fn face_at(p: vec2<i32>) -> vec3<f32> {
+    let f = history_face(textureLoad(guide_face, p, 0).r);
+    return (params.view_rotation * vec4<f32>(f, 0.0)).xyz;
 }
 
 fn footprint(g: Guide) -> f32 {
@@ -254,7 +267,7 @@ fn held_around(p: vec2<i32>) -> f32 {
     var sum = 0.0;
     var count = 0.0;
     for (var j = 0; j < 25; j++) {
-        let q = was + vec2<i32>(j % 5 - 2, j / 5 - 2) * i32(params.side);
+        let q = was + vec2<i32>(j % 5 - 2, j / 5 - 2) * i32(DENOISE_SIDE);
         if any(q < vec2<i32>(0)) || any(q >= vec2<i32>(params.size)) { continue; }
         let a = finite4(textureLoad(hist_a_in, q, 0));
         if a.w <= 0.0 { continue; }
@@ -264,19 +277,75 @@ fn held_around(p: vec2<i32>) -> f32 {
     return sum / max(count, 1.0);
 }
 
+// ── What a workgroup shares ──
+//
+// The pixels of an 8x8 group read the same samples around them: `temporal`
+// loads each, and what depends on it alone, once a group. Its window is the
+// group's blocks and one around them, `shared_wide` a side from block
+// `shared_from`. The spatial stage loads its own taps: a workgroup's memory
+// and barriers cost more there than the texture cache (radiance.rs, "Cost").
+const GROUP: i32 = 8;
+// The window's most blocks: of one pixel each.
+const SHARED: u32 = 100u;
+
+var<private> shared_from: vec2<i32>;
+var<private> shared_wide: i32;
+
+// A block's traced sample.
+struct Traced {
+    // Its radiance and hit distance (below 0: the block holds no sample, or
+    // is past the image's edge, or its pixel holds no surface).
+    radiance: vec4<f32>,
+    // Its direction in view space, and the producer's confidence.
+    direction: vec4<f32>,
+    // The pixel it was traced at, and that pixel's guides.
+    g: Guide,
+    at: vec2<i32>,
+    // The density of the lobe it was drawn from (a lobe estimate has none).
+    drawn: f32,
+}
+
+var<workgroup> group_traced: array<Traced, SHARED>;
+
+fn load_traced(b: vec2<i32>) -> Traced {
+    var t: Traced;
+    t.radiance.w = -1.0;
+    if any(b < vec2<i32>(0)) || any(b >= vec2<i32>(params.traced)) { return t; }
+    let sample = finite4(textureLoad(signal0, b, 0));
+    if sample.w < 0.0 { return t; }
+    t.at = vec2<i32>(denoise_traced_pixel(vec2<u32>(b), params.frame, DENOISE_SIDE, params.size));
+    t.g = guide(t.at);
+    if t.g.sky { return t; }
+    let s1 = finite4(textureLoad(signal1, b, 0));
+    t.radiance = sample;
+    t.direction = vec4<f32>((params.view_rotation * vec4<f32>(s1.xyz, 0.0)).xyz, s1.w);
+    if !DENOISE_LOBE { t.drawn = lobe_density(t.g, t.direction.xyz, reuse_alpha(t.g, sample.w)); }
+    return t;
+}
+
 @compute @workgroup_size(8, 8)
-fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
-    let p = vec2<i32>(id.xy);
-    if any(id.xy >= params.size) { return; }
+fn temporal(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32, @builtin(global_invocation_id) id: vec3<u32>) {
+    let blocks = GROUP / i32(DENOISE_SIDE);
+    shared_from = vec2<i32>(group.xy) * blocks - 1;
+    shared_wide = blocks + 2;
+    for (var i = i32(lane); i < shared_wide * shared_wide; i += GROUP * GROUP) {
+        group_traced[i] = load_traced(shared_from + vec2<i32>(i % shared_wide, i / shared_wide));
+    }
+    workgroupBarrier();
+    if all(id.xy < params.size) { temporal_pixel(vec2<i32>(id.xy)); }
+}
+
+fn temporal_pixel(p: vec2<i32>) {
     let g = guide(p);
     if g.sky {
         textureStore(temp_a_out, p, vec4<f32>(0.0, 0.0, 0.0, -1.0));
         textureStore(temp_b_out, p, vec4<f32>(0.0));
         return;
     }
+    let face = face_at(p);
     // This frame's estimate, and the 3x3 blocks' samples' mean and square
     // (their spread, what a moved history is held to).
-    let side = params.side;
+    let side = DENOISE_SIDE;
     let block = p / i32(side);
     var sum = vec3<f32>(0.0);
     var weights = 0.0;
@@ -288,30 +357,26 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     var hit = 0.0;
     var hit_weights = 0.0;
     var told = false;
-    let lobe_estimate = (params.flags & 4u) != 0u;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
-            let b = block + vec2<i32>(x, y);
-            if any(b < vec2<i32>(0)) || any(b >= vec2<i32>(params.traced)) { continue; }
-            let sample = finite4(textureLoad(signal0, b, 0));
+            let o = block + vec2<i32>(x, y) - shared_from;
+            let i = o.y * shared_wide + o.x;
+            let sample = group_traced[i].radiance;
             if sample.w < 0.0 { continue; }
-            let q = vec2<i32>(denoise_traced_pixel(vec2<u32>(b), params.frame, side, params.size));
-            let theirs = guide(q);
-            if theirs.sky { continue; }
-            let s1 = finite4(textureLoad(signal1, b, 0));
-            let direction = (params.view_rotation * vec4<f32>(s1.xyz, 0.0)).xyz;
+            let theirs = group_traced[i].g;
+            let direction = group_traced[i].direction.xyz;
             var w = 0.0;
             // The share of the sample's weight the estimate takes.
             var share = 1.0;
-            if !lobe_estimate {
+            if !DENOISE_LOBE {
                 // What the sample met, seen from this pixel (a miss: the same
                 // direction from anywhere).
                 var toward = direction;
                 if sample.w < MISS { toward = normalize(theirs.x + direction * sample.w - g.x); }
-                let drawn = lobe_density(theirs, direction, reuse_alpha(theirs, sample.w));
+                let drawn = group_traced[i].drawn;
                 if drawn <= 0.0 { continue; }
                 let ratio = min(lobe_density(g, toward, reuse_alpha(g, sample.w)) / drawn, RATIO_LIMIT);
-                w = ratio * surface_stops_weight(g.x, g.nv, theirs.x, theirs.nv, footprint(g))
+                w = ratio * surface_stops_weight(g.x, g.nv, face, theirs.x, theirs.nv, footprint(g))
                     * roughness_weight(g.roughness, theirs.roughness);
             } else {
                 // Lobe estimate: directions are light directions (or zero when
@@ -324,10 +389,10 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 let lobe_half_angle = atan(max(pow(min(g.roughness, theirs.roughness), 2.0), ESTIMATE_MIN_ALPHA));
                 let normal_angle = acos(clamp(dot(g.nv, theirs.nv), -1.0, 1.0));
                 let lobe_likeness = saturate(1.0 - normal_angle / (2.0 * lobe_half_angle));
-                w = surface_stops_weight(g.x, g.nv, theirs.x, theirs.nv, footprint(g))
+                w = surface_stops_weight(g.x, g.nv, face, theirs.x, theirs.nv, footprint(g))
                     * roughness_weight(g.roughness, theirs.roughness)
                     * lobe_likeness;
-                let tent = saturate(1.0 - abs(vec2<f32>(p - q)) / f32(side));
+                let tent = saturate(1.0 - abs(vec2<f32>(p - group_traced[i].at)) / f32(side));
                 share = tent.x * tent.y;
             }
             if w <= 0.0 { continue; }
@@ -346,9 +411,9 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             // Every traced direction says how far it saw, the sky included; a
             // lobe estimate without a direction found no light and says
             // nothing.
-            told = told || !lobe_estimate || dot(direction, direction) > 1e-6;
+            told = told || !DENOISE_LOBE || dot(direction, direction) > 1e-6;
             weights += w;
-            confidence += w * select(1.0, saturate(s1.w), (params.flags & 1u) != 0u);
+            confidence += w * select(1.0, saturate(group_traced[i].direction.w), DENOISE_CONFIDENCE);
         }
     }
     let fresh = weights > 1e-3;
@@ -356,7 +421,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     let current_hit = select(MISS, hit / max(hit_weights, 1e-6), hit_weights > 1e-6);
 
     var previous = Previous(vec4<f32>(0.0), 0.0, 0.0, 0.0);
-    if (params.flags & 2u) != 0u {
+    if params.primed != 0u {
         let surface = surface_history(p);
         var image = Previous(vec4<f32>(0.0), 0.0, 0.0, 0.0);
         let smooth_share = 1.0 - smoothstep(0.2, 0.5, g.roughness);
@@ -461,13 +526,13 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(out_b, p, b);
         return;
     }
+    let face = face_at(p);
     // The lobe's width on screen: its spread over the hit's distance, seen
     // at the reflected image's. A lobe estimate holds the whole lobe's light
     // already.
     let hit = select(0.0, b.x, b.x > 0.0 && b.x < 0.99 * MISS);
     let alpha = g.roughness * g.roughness;
-    let lobe_estimate = (params.flags & 4u) != 0u;
-    let lobe = select(hit * alpha / (params.pixel_scale * (g.depth + hit) + 1e-6), 0.0, lobe_estimate);
+    let lobe = select(hit * alpha / (params.pixel_scale * (g.depth + hit) + 1e-6), 0.0, DENOISE_LOBE);
     // Its result is the next frame's history, blurred again: over a history of
     // n frames n such blurs add up (their squares), so each is the nth part
     // of the lobe's. A lobe within its own pixel needs none.
@@ -520,7 +585,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
             if there.sky { continue; }
             let other_hit = textureLoad(in_b, q, 0).x;
             let ring = select(side.x, 1.0, x == 0) * select(side.y, 1.0, y == 0);
-            let w = ring * surface_stops_weight(g.x, g.nv, there.x, there.nv, footprint(g))
+            let w = ring * surface_stops_weight(g.x, g.nv, face, there.x, there.nv, footprint(g))
                 * roughness_weight(g.roughness, there.roughness)
                 * saturate(1.0 - abs(other_hit - b.x) / (0.5 * b.x + 4.0 * footprint(g) + select(0.0, 1.0e6, a.w <= 0.0)));
             sum += other.rgb * w;

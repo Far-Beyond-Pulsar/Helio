@@ -85,10 +85,9 @@ fn light_query_faces(q: LightQuery, dir: vec3<f32>) -> bool {
 // measure: the incident radiance a unit of that measure at `point` sends the
 // receiver, no probability divided out (a surface's area: `L cos_l / d^2`; a
 // directional light's disc, a solid angle: `L`; a delta light, a point: its
-// incidence). `pdf` keeps its meaning: the solid-angle density of `dir` from
-// the frame's draw at this receiver (the tree's probability of the light
-// times the point's density on it; 0: a delta light), for multiple
-// importance sampling. A resampling weight `target / density` is the same
+// incidence). Its `pdf` is 0: what the frame's draw would have given that point
+// costs a walk up every tree over the light, and is a question of its own
+// (`light_evaluate_density`, `LightPdfQuery`). A resampling weight `target / density` is the same
 // number in either measure, so a reservoir resamples fresh candidates from
 // the draw's answers and takes its weight `W` into the light's measure from
 // the kept candidate's "at" answer (its target there). The light gone, or
@@ -186,17 +185,14 @@ fn light_sample_of(light: u32, chosen: f32, radiance: vec3<f32>, dir: vec3<f32>,
     return LightSample(radiance / chosen, distance, scene_pack_unit(dir), density * chosen, point, light);
 }
 
-// A sampler's answer to "at" query `q`, its light chosen by the tree with
-// probability `chosen` at the query's point: the radiance a unit of the
-// light's own measure at the asked point sends the query's point
-// (`radiance`; see `LightSample`), toward unit `dir`, `distance` away, the
-// point's solid-angle density `density` on the light (0: a delta light).
-// Black: a cleared row.
-fn light_sample_at(q: LightQuery, chosen: f32, radiance: vec3<f32>, dir: vec3<f32>, distance: f32, density: f32) -> LightSample {
+// A sampler's answer to "at" query `q`: the radiance a unit of the light's own
+// measure at the asked point sends the query's point (`radiance`; see
+// `LightSample`), toward unit `dir`, `distance` away. Black: a cleared row.
+fn light_sample_at(q: LightQuery, radiance: vec3<f32>, dir: vec3<f32>, distance: f32) -> LightSample {
     if !any(radiance > vec3<f32>(0.0)) {
         return LightSample(vec3<f32>(0.0), 0.0, 0u, 0.0, 0u, 0u);
     }
-    return LightSample(radiance, distance, scene_pack_unit(dir), density * max(chosen, 0.0), light_query_at_point(q), light_query_at_light(q));
+    return LightSample(radiance, distance, scene_pack_unit(dir), 0.0, light_query_at_point(q), light_query_at_light(q));
 }
 
 // The point on the light a sample names (for an "at" query).
@@ -229,7 +225,8 @@ fn light_sample_radiance(s: LightSample) -> vec3<f32> {
 }
 
 // The solid-angle density of the sample's direction, the tree's choice
-// included (for multiple importance sampling); 0 for a delta light.
+// included (for multiple importance sampling); 0 for a delta light and in an
+// "at" query's answer.
 fn light_sample_pdf(s: LightSample) -> f32 {
     return s.pdf;
 }
@@ -242,8 +239,7 @@ fn light_sample_pdf(s: LightSample) -> f32 {
 //   on the light, `density` is the point's solid-angle density on the
 //   light (0: delta).
 // - `at`: `radiance` is in the light's own measure (no density divided
-//   out), `density` is the point's solid-angle density on the light
-//   (0: delta).
+//   out), `density` is 0: ask `light_evaluate_density`.
 struct LightDraw {
     radiance: vec3<f32>,
     distance: f32,

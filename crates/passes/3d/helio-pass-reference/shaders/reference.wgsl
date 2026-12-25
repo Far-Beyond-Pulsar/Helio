@@ -274,6 +274,8 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
         path = paths[p];
         let ray = cur_rays[r];
         let hit = cur_hits[r];
+        // Everything the ray brings back came through the glass it passed.
+        path.throughput *= scene_way_through(hit, cur_surfaces[r]);
         if hit.t <= 0.0 {
             add(&path, path.throughput * sky_radiance_at(ray.origin, ray.dir), depth);
         } else if !scene_hit_inside(hit) {

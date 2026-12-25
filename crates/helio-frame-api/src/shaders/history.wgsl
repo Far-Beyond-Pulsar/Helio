@@ -148,3 +148,18 @@ fn history_taps_weight(t: HistoryTaps) -> f32 {
 fn history_tap(t: HistoryTaps, i: u32) -> vec2<i32> {
     return t.base + vec2<i32>(i32(i & 1u), i32(i >> 1u));
 }
+
+// A drawn face's unit normal as `history_face` (the texture) holds it:
+// octahedral, 16 bits an axis.
+fn history_face_pack(n: vec3<f32>) -> u32 {
+    let p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    let fold = (1.0 - abs(p.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
+    return pack2x16snorm(select(p, fold, n.z < 0.0));
+}
+
+fn history_face(texel: u32) -> vec3<f32> {
+    let e = unpack2x16snorm(texel);
+    let z = 1.0 - abs(e.x) - abs(e.y);
+    let fold = (1.0 - abs(e.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), e >= vec2<f32>(0.0));
+    return normalize(vec3<f32>(select(e, fold, z < 0.0), z));
+}
