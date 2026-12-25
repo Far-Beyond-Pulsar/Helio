@@ -622,12 +622,13 @@ fn the_tsr_node_reads_motion_vectors() {
     asset.nodes.push(chain("tsr"));
     let tsr = asset.nodes.last_mut().unwrap();
     tsr.kind = features::kind("tsr");
-    asset.nodes.push(chain("post_process"));
+    // TSR writes the next link of the colour chain: post-processing draws it.
+    asset.nodes.push(chain("post"));
     asset.nodes.last_mut().unwrap().kind = features::kind("post_process");
     start_and_output(&mut asset);
     wire(&mut asset, "start", "tsr");
-    wire(&mut asset, "tsr", "post_process");
-    wire(&mut asset, "post_process", "out");
+    wire(&mut asset, "tsr", "post");
+    wire(&mut asset, "post", "out");
 
     let graph =
         helio_graph_asset::compile(&asset, &registry, &mut env).expect("the graph compiles");
