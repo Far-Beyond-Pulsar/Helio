@@ -183,6 +183,9 @@ fn lit(row: &[f32]) -> usize {
 /// resolved more finely.
 #[test]
 fn quality_sets_the_taps_along_the_motion() {
+    if crate::test_gpu::no_adapter("quality_sets_the_taps_along_the_motion") {
+        return;
+    }
     // 8 taps over 32 pixels reach every fourth column; 16, every second.
     for taps in [8, 16] {
         let row = blur(taps, true, impulse, 1);
@@ -202,6 +205,9 @@ fn quality_sets_the_taps_along_the_motion() {
 /// brightness at every quality.
 #[test]
 fn blur_keeps_the_images_brightness() {
+    if crate::test_gpu::no_adapter("blur_keeps_the_images_brightness") {
+        return;
+    }
     for max_samples in [6, 10, 16, 32] {
         for value in blur(max_samples, true, flat, 1) {
             assert!((value - 1.0).abs() < 1e-3, "{max_samples}: {value}");
@@ -211,6 +217,9 @@ fn blur_keeps_the_images_brightness() {
 
 #[test]
 fn off_and_a_camera_without_motion_blur_leave_the_image() {
+    if crate::test_gpu::no_adapter("off_and_a_camera_without_motion_blur_leave_the_image") {
+        return;
+    }
     for (max_samples, enabled) in [(0, true), (16, false)] {
         let row = blur(max_samples, enabled, impulse, 1);
         assert_eq!(lit(&row), 1, "{max_samples} {enabled}: {row:?}");
@@ -222,5 +231,8 @@ fn off_and_a_camera_without_motion_blur_leave_the_image() {
 /// as far as the same motion at full resolution.
 #[test]
 fn reduced_resolution_velocity_moves_the_same_distance() {
+    if crate::test_gpu::no_adapter("reduced_resolution_velocity_moves_the_same_distance") {
+        return;
+    }
     assert_eq!(blur(16, true, impulse, 1), blur(16, true, impulse, 2));
 }
