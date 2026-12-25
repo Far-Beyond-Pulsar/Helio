@@ -22,6 +22,11 @@
 #[doc = include_str!("../../../README.md")]
 struct ReadmeDoctests;
 
+/// The pass guide's Rust blocks, the same way.
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/custom-render-pass.md")]
+struct PassGuideDoctests;
+
 pub mod features;
 pub mod graphs;
 pub mod presets;
