@@ -9,7 +9,7 @@
 mod support;
 
 use glam::{DVec2, DVec3};
-use helio_frame_api::denoise::{self, Signal, TraceBlock};
+use helio_frame_api::denoise::{self, Signal, SignalKind, TraceBlock};
 use helio_frame_api::history;
 use helio_frame_api::sampling::hash;
 use helio_pass_denoise::{DenoiseProbe, DenoiseSettings, RadianceProbe};
@@ -442,6 +442,45 @@ fn a_noisy_signal_converges_to_its_field_within_the_bound() {
         assert!(rms < bound, "{case}: rms {rms} against {bound}");
         assert!(mean.abs() < bound / 10.0, "{case}: mean {mean}");
     }
+}
+
+/// A normal map bends the light, not the surface: bumps of up to 20 degrees
+/// leave a wall one plane, young and settled. What the filter still gives up is
+/// the normal stop's (a sample taken at one bump holds a part of another's
+/// hemisphere): an eighth more error than on the bare wall. With the plane
+/// stop along the bumps it was a fifth.
+#[test]
+fn a_normal_mapped_wall_is_denoised_as_one_plane() {
+    let Some(gpu) = support::gpu() else { return };
+    let field = Field::flat(1.0);
+    let view = front_view();
+    let rms = |mapped: bool, frames: usize| {
+        let signal = Signal::irradiance("test_irradiance", TraceBlock::Four);
+        let mut f = fixture(gpu, signal);
+        let p = Producer::new(gpu, signal, 0.5);
+        let mut scene = wall_scene();
+        if mapped {
+            scene.bumps = Some(std::sync::Arc::new(stone));
+        }
+        for _ in 0..frames {
+            frame(&mut f, &p, &scene, &view, DVec3::ZERO, |_| field, 1.0);
+        }
+        let out = denoised(&f);
+        let lit: Vec<f64> = out.iter().flatten().map(|y| y - 1.0).collect();
+        (lit.iter().map(|e| e * e).sum::<f64>() / lit.len() as f64).sqrt()
+    };
+    for frames in [2, 8, 48] {
+        let flat = rms(false, frames);
+        let mapped = rms(true, frames);
+        println!("after {frames} frames: rms {flat:.4} flat, {mapped:.4} normal mapped");
+        assert!(mapped < 1.15 * flat, "{frames}: {mapped} against {flat}");
+    }
+}
+
+/// A normal map of stones a few centimetres apart, up to 20 degrees off.
+fn stone(x: DVec3, n: DVec3) -> DVec3 {
+    let tilt = 0.36 / 2f64.sqrt();
+    n + DVec3::new((x.x * 37.0).sin(), (x.y * 41.0 + 1.0).sin(), 0.0) * tilt
 }
 
 /// A wall (1) behind a box (4) that moves by itself, then a camera that
@@ -1199,6 +1238,9 @@ fn light_does_not_creep_past_its_own_edge() {
     }
 }
 
+/// The visibility of [`the_stages_cost_at_1080p`] that is even but for an edge.
+const COST_SHADOW: &str = "test_cost_shadow";
+
 /// The stages' GPU cost at 1920x1080 internal, pipelined (two frames in
 /// flight, as a renderer runs), from the graph's GPU timings: the history's
 /// pixels pass and each denoiser stage, medians over 200 frames after 100.
@@ -1209,8 +1251,22 @@ fn light_does_not_creep_past_its_own_edge() {
 fn the_stages_cost_at_1080p() {
     let Some(gpu) = support::gpu() else { return };
     let size = [1920u32, 1080];
-    for block in [TraceBlock::One, TraceBlock::Four, TraceBlock::Sixteen] {
-        let signal = Signal::irradiance("test_cost", block);
+    let irradiance = |block| Signal::irradiance("test_cost", block);
+    let visibility = |block| Signal::visibility("test_cost_vis", block, 0.0047);
+    let shadow = |block| Signal::visibility(COST_SHADOW, block, 0.0047);
+    for signal in [
+        irradiance(TraceBlock::One),
+        irradiance(TraceBlock::Four),
+        irradiance(TraceBlock::Sixteen).with_filtered_history(),
+        visibility(TraceBlock::One),
+        visibility(TraceBlock::Four),
+        shadow(TraceBlock::One),
+        shadow(TraceBlock::Four),
+        Signal::radiance_lobe("test_cost_lobe", TraceBlock::One).with_confidence(),
+        Signal::radiance("test_cost_rays", TraceBlock::One),
+        Signal::radiance("test_cost_rays", TraceBlock::Four),
+    ] {
+        let light = signal.angular_radius().is_some();
         let mut f = Fixture::new(
             gpu,
             size,
@@ -1221,6 +1277,8 @@ fn the_stages_cost_at_1080p() {
             },
             move |build| denoise::filter(build, &signal).map(|_| ()),
         );
+        // A lobe wider than its pixel, so a radiance's spatial stage works.
+        f.roughness = 0.4;
         // Ground and a wall with a box: disocclusion at its edges, every
         // pixel a surface.
         let scene = Scene::new(vec![
@@ -1250,17 +1308,41 @@ fn the_stages_cost_at_1080p() {
             })
         });
         // A noisy signal, a new draw of its noise each frame (four, cycled):
-        // the stages see a pixel's variance, as under a real producer.
+        // the stages see a pixel's variance, as under a real producer. Of a
+        // visibility, the most work: every pixel in a penumbra; and a frame's
+        // usual: lit and shadowed halves, an eighth of the image between them
+        // in the penumbra.
+        let half_lit = signal.name == COST_SHADOW;
         let draws: Vec<Vec<u16>> = (0..4u32)
             .map(|k| {
                 (0..texels)
-                    .flat_map(|i| [0.5 + random(i as u32, k) as f32, 0.05, 0.02, 2.0])
+                    .flat_map(|i| {
+                        let noise = random(i as u32, k) as f32;
+                        if light {
+                            let across = (i as u32 % traced[0]) as f32 / traced[0] as f32;
+                            let share = if half_lit {
+                                (4.5 - 8.0 * across).clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            let open = f32::from(noise < share);
+                            [open, open, open, 5.0]
+                        } else {
+                            [0.5 + noise, 0.05, 0.02, 2.0]
+                        }
+                    })
                     .map(support::f32_to_f16)
                     .collect()
             })
             .collect();
-        let s1 = vec![[0.0f32, 0.1, 0.3, 1.0]; texels];
-        support::write_half(gpu, &textures[1], &s1);
+        // An irradiance's first band; a radiance's direction, off the ground
+        // away from the eye.
+        let s1 = if matches!(signal.kind, SignalKind::Radiance(_)) {
+            [0.0f32, 0.28, -0.96, 1.0]
+        } else {
+            [0.0f32, 0.1, 0.3, 1.0]
+        };
+        support::write_half(gpu, &textures[1], &vec![s1; texels]);
         let views = textures
             .each_ref()
             .map(|t| t.create_view(&Default::default()));
@@ -1296,7 +1378,9 @@ fn the_stages_cost_at_1080p() {
         for (name, mut ms) in samples {
             ms.sort_by(f64::total_cmp);
             println!(
-                "{block:?} {name}: median {:.3} ms (p10 {:.3}, p90 {:.3}, {} samples)",
+                "{} {:?} {name}: median {:.3} ms (p10 {:.3}, p90 {:.3}, {} samples)",
+                signal.name,
+                signal.block,
                 ms[ms.len() / 2],
                 ms[ms.len() / 10],
                 ms[ms.len() * 9 / 10],
@@ -1458,12 +1542,12 @@ fn visibility_no_pixel_holds_reads_as_unoccluded() {
     }
 }
 
-/// The tiles the filter does not run in show what it would have made of them
-/// (`denoiser_without_tiles`): one noisy band between a shadow and full light,
+/// The tiles and the even pixels the filter does not run at show what it would
+/// have made of them (`denoiser_without_shortcuts`): one noisy band between a shadow and full light,
 /// pixels without a sample strewn over all three, the image's size no whole
 /// number of tiles.
 #[test]
-fn visibility_tiles_change_nothing_the_filter_shows() {
+fn visibility_shortcuts_change_nothing_the_filter_shows() {
     const SIZE: [u32; 2] = [444, 204];
     // The band is wide enough that its two sides' tiles are far from one
     // another, and leaves tiles on both sides out of its reach.
@@ -1503,20 +1587,28 @@ fn visibility_tiles_change_nothing_the_filter_shows() {
         (support::read(gpu, &out[0]), lengths(&f), hits(&f))
     };
     let (with, with_lengths, hit) = run(helio_pass_denoise::denoiser());
-    let (without, without_lengths, _) = run(helio_pass_denoise::denoiser_without_tiles());
+    let (without, without_lengths, _) = run(helio_pass_denoise::denoiser_without_shortcuts());
     assert_eq!(with_lengths, without_lengths, "the history changed");
     let mut left_alone = 0;
+    let mut beyond = 0;
     for (i, (a, b)) in with.iter().zip(&without).enumerate() {
         let (x, y) = (i as u32 % SIZE[0], i as u32 / SIZE[0]);
         assert_eq!(a[3] < 0.0, b[3] < 0.0, "a sample at {x}, {y}: {a:?}, {b:?}");
         for (a, b) in visibility(*a).into_iter().zip(visibility(*b)) {
-            assert!((a - b).abs() <= 2.0 / 1024.0, "at {x}, {y}: {a} for {b}");
+            let apart = (a - b).abs();
+            assert!(apart <= 1.0 / 64.0, "at {x}, {y}: {a} for {b}");
+            beyond += usize::from(apart > 2.0 / 1024.0);
         }
         let own = 1.0 / blocker(x, y);
         if hit[i] && x < BAND.start && (a[3] - own).abs() < 1e-3 && (b[3] - own).abs() > 1e-2 {
             left_alone += 1;
         }
     }
+    // The two are pipelines of their own, whose rounding may put a value on
+    // either side of one of the filter's thresholds: two pixels on a software
+    // adapter, the same two with nothing skipped.
+    let pixels = with.len();
+    assert!(beyond <= 3 * pixels / 10_000, "{beyond} of {pixels} pixels");
     // Most of the shadow is out of the band's reach (five tiles and a part).
     let shadow = ((BAND.start - 48) * SIZE[1]) as usize;
     println!("{left_alone} of {shadow} pixels in the dark tiles kept their own");
@@ -1649,6 +1741,75 @@ fn a_settled_shadow_is_as_wide_as_it_is_drawn() {
                 "a penumbra of {width} pixels: column {x} is lit {mean:.3}, not {truth:.3}"
             );
         }
+    }
+}
+
+/// A shadow's edge stays as sharp as its penumbra while the view moves. Each
+/// frame reads its history between pixels, and a bilinear read a fraction f
+/// between two spreads what it reads by f (1 - f) pixel^2: over a full history
+/// (N frames: N - 1 times that) an edge would be several pixels wide however
+/// near its blocker. A history is kept while that spread is within the
+/// penumbra's own, a ramp's: its width squared over 12.
+///
+/// The view moves 0.37 pixel a frame past an edge whose penumbra is `width`
+/// pixels, drawn as the samples of its share. The bound, on the edge's
+/// variance along the rows: the penumbra's own, the history's (the same again;
+/// a ramp never counts as narrower than a pixel's diagonal), the two 3x3 of
+/// the spatial stage (1/2 pixel^2 each) and the pixel's own width (1/12).
+#[test]
+fn a_moving_view_keeps_a_shadow_as_sharp_as_its_penumbra() {
+    const STEP: f64 = 0.37;
+    let Some(gpu) = support::gpu() else { return };
+    let scene = wall_scene();
+    for width in [1.0f64, 4.0, 12.0] {
+        let signal = Signal::visibility("test_vis_moving", TraceBlock::One, 0.05);
+        let mut f = vis_fixture(gpu, signal);
+        let traced = signal.traced_size(SIZE);
+        let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
+        let frames = MAX_HISTORY as usize * 2;
+        let mut pixel = 0.0;
+        for k in 0..frames {
+            // The edge (world x = 0) crosses the view's centre at the end.
+            let eye = DVec3::new((k as f64 - frames as f64) * STEP * pixel, 0.0, 0.0);
+            f.draw(&scene, &View::looking(eye, -DVec3::Z), DVec3::ZERO);
+            let x_of = |i: usize| f.texels[i].hit.expect("the wall fills the view").point.x;
+            pixel = x_of(1) - x_of(0);
+            let blocker = (width * pixel / (2.0 * 0.05f64.tan())) as f32;
+            let data: Vec<[f32; 4]> = (0..traced[0] * traced[1])
+                .map(|i| {
+                    let share = (x_of(i as usize) / (width * pixel) + 0.5).clamp(0.0, 1.0);
+                    if random(i, f.frame as u32) < share {
+                        grey(1.0, denoise::VISIBILITY_MISS)
+                    } else {
+                        grey(0.0, blocker)
+                    }
+                })
+                .collect();
+            support::write_half(gpu, &tex0, &data);
+            f.run(&[(signal.input(0).name, &view0)]);
+        }
+        let (_, out) = pass(&f).textures().expect("visibility denoiser ran");
+        let pixels = support::read(gpu, &out[0]);
+        let lit: Vec<f64> = (0..SIZE[0])
+            .map(|x| {
+                (0..SIZE[1])
+                    .map(|y| f64::from(visibility(pixels[(y * SIZE[0] + x) as usize])[0]))
+                    .sum::<f64>()
+                    / f64::from(SIZE[1])
+            })
+            .collect();
+        let (mut first, mut second) = (0.0, 0.0);
+        for (x, w) in lit.windows(2).enumerate() {
+            first += (w[1] - w[0]) * x as f64;
+            second += (w[1] - w[0]) * (x as f64).powi(2);
+        }
+        let variance = second - first * first;
+        let bound = width * width / 12.0 + width.max(2f64.sqrt()).powi(2) / 12.0 + 1.0 + 1.0 / 12.0;
+        println!("a penumbra of {width} pixels: variance {variance:.2} (bound {bound:.2})");
+        assert!(
+            variance <= bound,
+            "a penumbra of {width} pixels is {variance:.2} pixel^2 wide past a moving view (bound {bound:.2})"
+        );
     }
 }
 

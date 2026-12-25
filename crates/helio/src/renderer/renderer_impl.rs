@@ -85,7 +85,7 @@ impl Default for UpscaleOptions {
         Self {
             texture_sharpening: 1.0,
             history_frames: 64.0,
-            moving_history_frames: 4.0,
+            moving_history_frames: 2.0,
             filter_sigma: 0.4,
             sharpening: 1.0,
         }

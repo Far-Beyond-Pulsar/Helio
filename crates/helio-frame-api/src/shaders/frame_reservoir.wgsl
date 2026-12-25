@@ -60,6 +60,15 @@
 // **M** in 16ths, 16 bits (`reservoir_m_bits`, `reservoir_m_of`; up to 4095:
 // a cap is the consumer's setting). A combine's M is the domains' sum,
 // capped (`reservoir_m`).
+//
+// **Boiling.** A kept sample far brighter than what its surface gets is a
+// rare one whose weight reuse then hands on for M frames and to every
+// neighbour: a speck, or once denoised a pale blotch, that lasts and moves.
+// Its consumer sums the light its reservoirs bring over a workgroup of 8x8
+// traced texels, limits one past `reservoir_boil_limit` where history takes
+// it, and leaves it one sample's worth, so the next frames replace it (the
+// boiling filter of RTXDI). Limiting it only where it is shown would leave
+// the stored weight to come back each frame. Without reuse nothing boils.
 
 // M's units: 16ths of a sample.
 const RESERVOIR_M_UNITS: f32 = 16.0;
@@ -146,4 +155,15 @@ fn reservoir_pairwise(m_self: f32, p_self: f32, m_other: f32, p_other: f32, shar
     let mine = m_self * p_self;
     let denominator = mine + m_other * p_other;
     return select(0.0, share * mine / denominator, denominator > 0.0);
+}
+
+// How many times its group's mean one reservoir may bring, and the lit texels
+// that make a group's mean one to go by.
+const RESERVOIR_BOIL_RATIO: f32 = 20.0;
+const RESERVOIR_BOIL_LIT: f32 = 8.0;
+
+// The most light a reservoir may bring in a group whose `lit` lit texels
+// bring `sum` together: no limit where they are too few to tell.
+fn reservoir_boil_limit(sum: f32, lit: f32) -> f32 {
+    return select(1e30, RESERVOIR_BOIL_RATIO * sum / max(lit, 1.0), lit >= RESERVOIR_BOIL_LIT);
 }

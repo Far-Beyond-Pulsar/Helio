@@ -265,6 +265,12 @@ pub fn lighting_settings(env: &BuildEnv<'_>) -> LightingSettings {
 pub const INDIRECT_DIFFUSE: Contract<Buffer> =
     words("indirect_diffuse", "helio.indirect_diffuse", 8);
 
+/// Marker opting a shader into [`INDIRECT_DIFFUSE_SNIPPET`].
+pub const INDIRECT_DIFFUSE_MARKER: &str = "//!use frame_indirect_diffuse";
+/// `indirect_diffuse_unpack(e)`: a pixel's element of [`INDIRECT_DIFFUSE`].
+pub const INDIRECT_DIFFUSE_SNIPPET: helio_core::shader::ShaderSnippet =
+    helio_core::wgsl_snippet!(INDIRECT_DIFFUSE_MARKER, "shaders/indirect_diffuse.wgsl");
+
 /// The smallest distance (metres) at which the graph's [`INDIRECT_DIFFUSE`]
 /// resolves occlusion: an occluder nearer a surface than this is lost in how
 /// the indirect diffuse samples the scene (world-space probes blur what lies
@@ -687,6 +693,19 @@ pub mod sky {
     /// [`sky_radiance_sampler`] as `sky_radiance_sampler`.
     pub const SKY_RADIANCE_SNIPPET: helio_core::shader::ShaderSnippet =
         helio_core::wgsl_snippet!(SKY_RADIANCE_MARKER, "shaders/sky_radiance.wgsl");
+
+    /// Marker opting a shader into [`SURFACE_ENVIRONMENT_SNIPPET`].
+    pub const SURFACE_ENVIRONMENT_MARKER: &str = "//!use surface_environment";
+
+    /// What a surface's specular lobe finds where no traced or captured
+    /// reflection answers: the sky through the lobe (`surface_sky`), as far as
+    /// the bounced light says it reaches the surface (`surface_sky_share`). With
+    /// [`SKY_SNIPPET`], [`SKY_TABLE_SNIPPET`], [`SKY_RADIANCE_SNIPPET`],
+    /// [`SURFACE_AMBIENT_SNIPPET`] and their bindings.
+    pub const SURFACE_ENVIRONMENT_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
+        SURFACE_ENVIRONMENT_MARKER,
+        "shaders/surface_environment.wgsl"
+    );
 
     /// The sampler `sky_radiance_eval` reads the table with: linear, clamped
     /// (an entry's map ends at the sun's azimuth and its opposite, the

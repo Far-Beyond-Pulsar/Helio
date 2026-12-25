@@ -8,8 +8,13 @@
 //! (nothing for a mirror). This is the specular path of ReBLUR and of Lumen's
 //! reflection resolve, over the frame's history alone.
 //!
-//! **Cost** (internal pixels `P`): temporal 9 sample taps and up to 8 history
-//! taps a pixel; spatial 2 x 9 taps where the lobe is wider than a pixel.
+//! **Cost** (internal pixels `P`): temporal 9 samples and up to 8 history
+//! taps a pixel; spatial 2 x 9 taps where the lobe is wider than a pixel. An
+//! 8x8 workgroup of the temporal stage loads its samples, their guides and
+//! the density of the lobes they were drawn from once into workgroup memory
+//! (100 loads where its pixels read 576). The spatial stage loads its own:
+//! shared, it took 60 to 80% longer (docs/architecture/rendering.md, "What a
+//! workgroup shares").
 //! Memory: three `Rgba16Float` pairs (history, temporal result, the spatial
 //! stage's ping), 48 bytes a pixel a view. Nothing scales with the scene.
 
@@ -19,11 +24,12 @@ use helio_core::graph::ports::{Buffer, Contract, Io, Opt, Port, PortDecl, Textur
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
-use helio_frame_api::denoise::{self, Signal};
+use helio_frame_api::denoise::{self, RadianceSample, Signal, SignalKind};
 use helio_frame_api::history;
 
 use crate::{
-    buffer_entry, texture_entry, DenoiseSettings, Params, HALF, IDLE_VIEW_FRAMES, PARAMS_BYTES,
+    buffer_entry, signal_constants, texture_entry, DenoiseSettings, Params, HALF, IDLE_VIEW_FRAMES,
+    PARAMS_BYTES,
 };
 
 /// The snippets `radiance.wgsl` is built with.
@@ -109,7 +115,7 @@ struct Kernels {
 }
 
 impl Kernels {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, signal: &Signal) -> Self {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -152,9 +158,18 @@ impl Kernels {
                 entries,
             })
         };
+        // The drawn face (`history::FACE`).
+        let face = |binding| wgpu::BindGroupLayoutEntry {
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            ..texture(binding)
+        };
         let shared_layout = layout(
             "Denoise radiance shared",
-            &[texture(0), texture(1), texture(2), uniform(3)],
+            &[texture(0), texture(1), texture(2), uniform(3), face(4)],
         );
         let temporal_layout = layout(
             "Denoise radiance temporal",
@@ -186,6 +201,13 @@ impl Kernels {
             helio_core::include_wgsl!("../shaders/radiance.wgsl"),
             &SNIPPETS,
         );
+        let [side, confidence] = signal_constants(signal);
+        let lobe = signal.kind == SignalKind::Radiance(RadianceSample::Lobe);
+        let constants = [
+            side,
+            confidence,
+            ("DENOISE_LOBE", f64::from(u8::from(lobe))),
+        ];
         let pipeline = |name: &str, stage: &wgpu::BindGroupLayout| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(name),
@@ -199,7 +221,11 @@ impl Kernels {
                     layout: Some(&layout),
                     module: &module,
                     entry_point: Some(name),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &constants,
+                        // All of it is written before it is read.
+                        zero_initialize_workgroup_memory: false,
+                    },
                     cache: None,
                 },
             )
@@ -262,6 +288,7 @@ struct RadiancePorts {
     pixels: Opt<Texture>,
     depth: Opt<Texture>,
     normal: Opt<Texture>,
+    face: Opt<Texture>,
     previous_depth: Opt<Texture>,
     previous_normal: Opt<Texture>,
     reprojection: Opt<Buffer>,
@@ -277,6 +304,7 @@ impl RadiancePorts {
             pixels: read(io, history::PIXELS),
             depth: read(io, history::DEPTH),
             normal: read(io, history::NORMAL),
+            face: read(io, history::FACE),
             previous_depth: read(io, history::PREVIOUS_DEPTH),
             previous_normal: read(io, history::PREVIOUS_NORMAL),
             reprojection: io.maybe(history::REPROJECTION.name, history::REPROJECTION),
@@ -318,7 +346,7 @@ impl RadianceDenoisePass {
             probe: RadianceProbe::default(),
             signal,
             settings,
-            kernels: Kernels::new(device, queue),
+            kernels: Kernels::new(device, queue, &signal),
             views: Mutex::new(Vec::new()),
             active: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
@@ -392,6 +420,7 @@ impl RenderPass for RadianceDenoisePass {
             Some(pixels),
             Some(depth),
             Some(normal),
+            Some(face),
             Some(previous_depth),
             Some(previous_normal),
             Some(reprojection),
@@ -401,6 +430,7 @@ impl RenderPass for RadianceDenoisePass {
             ctx.try_view(self.io.pixels),
             ctx.try_view(self.io.depth),
             ctx.try_view(self.io.normal),
+            ctx.try_view(self.io.face),
             ctx.try_view(self.io.previous_depth),
             ctx.try_view(self.io.previous_normal),
             ctx.try_buffer(self.io.reprojection),
@@ -439,6 +469,7 @@ impl RenderPass for RadianceDenoisePass {
                 texture_entry(1, &normal),
                 texture_entry(2, &pixels),
                 buffer_entry(3, &k.params),
+                texture_entry(4, &face),
             ],
         );
         let temporal_group = group(

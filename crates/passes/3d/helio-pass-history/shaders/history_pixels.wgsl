@@ -4,8 +4,8 @@
 // Where a pixel was (`helio_frame_api::history::PIXELS`) and this frame's
 // guides for the next one, one thread a pixel at the internal resolution.
 //
-// For each pixel: its view depth, normal and roughness go to this frame's
-// guides; its previous position is the velocity's where the surface moves by
+// For each pixel: its view depth, normal, roughness and drawn face go to this
+// frame's guides; its previous position is the velocity's where the surface moves by
 // itself (bit 0 of the velocity's w), the reprojection's elsewhere; each of
 // the 2x2 texels of the previous guides around that position holds the same
 // surface when
@@ -46,6 +46,7 @@
 @group(0) @binding(13) var extra_tex: texture_2d<f32>;
 @group(0) @binding(8) var out_depth: texture_storage_2d<r32float, write>;
 @group(0) @binding(9) var out_normal: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(14) var out_face: texture_storage_2d<r32uint, write>;
 @group(0) @binding(10) var out_pixels: texture_storage_2d<rgba16float, write>;
 // x: the previous guides hold this view's previous frame, y: the velocity is
 // bound.
@@ -191,6 +192,42 @@ fn taps_at(at: vec2<f32>, seen: vec2<f32>, size: vec2<i32>, n: vec3<f32>, sky: b
     return out;
 }
 
+// The view-space point of a pixel `q` of an image of `size` at view depth `d`.
+fn view_point(q: vec2<i32>, size: vec2<i32>, d: f32) -> vec3<f32> {
+    let proj = cameras[0].proj;
+    let ndc = helio_uv_to_ndc((vec2<f32>(q) + 0.5) / vec2<f32>(size));
+    let w = proj[3][3] - d * proj[2][3];
+    let scale = vec2<f32>(proj[0][0], proj[1][1]);
+    return vec3<f32>((ndc * w + d * proj[2].xy - proj[3].xy) / scale, -d);
+}
+
+// One side of the face at view point `x`: from it to the nearer in depth of
+// its two neighbours along `axis` (none, zero, where neither is a surface).
+fn edge_of(p: vec2<i32>, axis: vec2<i32>, origin: vec2<i32>, size: vec2<i32>, x: vec3<f32>) -> vec3<f32> {
+    let before = tile_previous[tile_at(p - axis, origin)].w;
+    let after = tile_previous[tile_at(p + axis, origin)].w;
+    if before <= 0.0 && after <= 0.0 { return vec3<f32>(0.0); }
+    if after <= 0.0 || (before > 0.0 && abs(before + x.z) < abs(after + x.z)) {
+        return x - view_point(p - axis, size, before);
+    }
+    return view_point(p + axis, size, after) - x;
+}
+
+// The drawn face at pixel `p` (view depth `vd`, shading normal `n`), frame
+// space. A face more than 60 degrees from the shading normal is not this
+// surface's (`CREASE`): the neighbours are another's, behind a blade or past
+// an edge.
+fn face_at(p: vec2<i32>, origin: vec2<i32>, size: vec2<i32>, vd: f32, n: vec3<f32>) -> vec3<f32> {
+    let x = view_point(p, size, vd);
+    let c = cross(edge_of(p, vec2<i32>(1, 0), origin, size, x), edge_of(p, vec2<i32>(0, 1), origin, size, x));
+    let view = cameras[0].view;
+    let f = transpose(mat3x3<f32>(view[0].xyz, view[1].xyz, view[2].xyz)) * c;
+    let along = dot(f, n);
+    let long = length(f);
+    if !(abs(along) >= CREASE * long && long > 0.0) { return n; }
+    return f * (sign(along) / long);
+}
+
 @compute @workgroup_size(8, 8)
 fn history_pixels(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>,
                   @builtin(local_invocation_index) thread: u32) {
@@ -232,6 +269,11 @@ fn history_pixels(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgro
     }
     textureStore(out_depth, p, vec4<f32>(vd, 0.0, 0.0, 0.0));
     textureStore(out_normal, p, vec4<f32>(n, roughness));
+    var face = 0u;
+    if !sky {
+        face = history_face_pack(face_at(p, origin, size, vd, n));
+    }
+    textureStore(out_face, p, vec4<u32>(face, 0u, 0u, 0u));
 
     let centre = vec2<f32>(p) + 0.5;
     let uv = centre / vec2<f32>(size);

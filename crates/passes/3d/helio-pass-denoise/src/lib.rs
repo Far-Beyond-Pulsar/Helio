@@ -30,7 +30,12 @@
 //!    (`denoise_history_kept`: the least sum of what changing light lags and
 //!    what a shorter history leaves of the noise), then grows by this
 //!    frame's weight up to [`DenoiseSettings::max_history`]; the running
-//!    mean blends by weight over length.
+//!    mean blends by weight over length. A visibility is read between
+//!    texels wherever its surface moves on the screen, and each such read
+//!    blurs it a little: its history falls to the frames after which that
+//!    blur would be its penumbra's own width (`resampled_kept`), so a
+//!    shadow stays as sharp in a moving view as in a still one. Where the
+//!    frame's samples and the history agree nothing blurs, and it stays.
 //! 2. **Records** (a block; blocks of 4 and 16): the temporal result at the
 //!    block's representative pixel (its centre). Traced at every pixel, the
 //!    pixels are the records.
@@ -119,6 +124,24 @@
 //! and its length 2 x 4 (f32), last frame's and this one's, swapped, never
 //! copied: 56 bytes a pixel (40);
 //! records 24 bytes a block in two or three sets.
+//!
+//! Pixels side by side read the same few blocks. For an irradiance traced in
+//! blocks of 4 or 16 pixels, an 8x8 workgroup of the two pixel stages loads
+//! the blocks nearest any of its pixels once into workgroup memory (36, or 16)
+//! and its pixels read that. Nothing else shares: measured, the texture cache
+//! is cheaper for a block a pixel, for a visibility and for the spatial stage
+//! (docs/architecture/rendering.md, "What a workgroup shares").
+//!
+//! A visibility is one value over most of a frame (lit, or in shadow), and
+//! a normalised filter over values alike returns the value whatever its
+//! weights: where the samples, the records or both are the same to a
+//! quarter of an 8-bit display's step, the stage writes that value and takes
+//! no geometry weight (`even_samples`, `even_records`, `even_around`). The full cost is paid
+//! along penumbrae and where the light changes.
+//!
+//! What a signal says (its block, its confidence, what its samples are) is a
+//! constant of its pipelines (`signal_constants`): a loop over the nearest
+//! blocks has its length and a branch for another signal is gone.
 //! Nothing scales with the scene.
 
 pub mod radiance;
@@ -207,10 +230,11 @@ impl Feature for DenoiseFeature {
     }
 }
 
-/// The denoiser with the spatial stage run in every tile (module docs,
-/// "Tiles"): what a test holds [`denoiser`]'s result against.
+/// The denoiser with the filter run at every pixel, also where nothing it reads
+/// differs (module docs, "Tiles" and "Cost"): what a test holds [`denoiser`]'s
+/// result against.
 #[doc(hidden)]
-pub fn denoiser_without_tiles() -> Denoiser {
+pub fn denoiser_without_shortcuts() -> Denoiser {
     Denoiser {
         filter: Arc::new(|build, signal| filter(build, signal, false)),
         ..denoiser()
@@ -239,7 +263,7 @@ fn settings(env: &BuildEnv<'_>) -> DenoiseSettings {
         .clamped()
 }
 
-fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal, tiles: bool) -> Result<(), String> {
+fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal, shortcuts: bool) -> Result<(), String> {
     // The guides, history and where each pixel was are the frame's.
     if !history::request(build, Need::Pixels)? {
         return Err("the denoiser reads the frame's history, which no publisher offers".into());
@@ -247,7 +271,7 @@ fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal, tiles: bool) -> Result
     let (device, queue, settings) = (build.env.device, build.env.queue, settings(build.env));
     match signal.kind {
         SignalKind::Irradiance | SignalKind::Visibility { .. } => build.graph.add_pass(Box::new(
-            DenoisePass::new(device, queue, *signal, settings, tiles),
+            DenoisePass::new(device, queue, *signal, settings, shortcuts),
         )),
         SignalKind::Radiance(_) => build.graph.add_pass(Box::new(RadianceDenoisePass::new(
             device, queue, *signal, settings,
@@ -304,14 +328,23 @@ struct Params {
     proj_zw: [f32; 4],
     size: [u32; 2],
     traced: [u32; 2],
-    side: u32,
     frame: u32,
-    flags: u32,
+    primed: u32,
     max_history: f32,
     pixel_scale: f32,
     penumbra_scale: f32,
     roughest: f32,
-    _pad: [u32; 5],
+    _pad: [f32; 2],
+}
+
+/// The pipeline constants both shaders take from `signal`: what it says never
+/// changes from frame to frame, so the compiler drops the branches and the
+/// loops it does not need.
+fn signal_constants(signal: &Signal) -> [(&'static str, f64); 2] {
+    [
+        ("DENOISE_SIDE", f64::from(signal.block.side())),
+        ("DENOISE_CONFIDENCE", f64::from(u8::from(signal.confidence))),
+    ]
 }
 
 const PARAMS_BYTES: u64 = std::mem::size_of::<Params>() as u64;
@@ -355,12 +388,8 @@ impl Params {
             proj_zw: [p[10], p[11], p[14], p[15]],
             size,
             traced: signal.traced_size(size),
-            side: signal.block.side(),
             frame: ctx.frame_num as u32,
-            flags: u32::from(signal.confidence)
-                | (u32::from(primed) << 1)
-                | (u32::from(lobe_estimate) << 2)
-                | (u32::from(signal.change) << 3),
+            primed: u32::from(primed),
             max_history: settings.max_history,
             // A pixel's width a metre of view depth (the projection's
             // vertical scale: 2 / (P[1][1] h)).
@@ -371,7 +400,7 @@ impl Params {
             } else {
                 settings.reflection_roughness
             },
-            _pad: [0; 5],
+            _pad: [0.0; 2],
         }
     }
 }
@@ -530,7 +559,14 @@ struct Kernels {
 }
 
 impl Kernels {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, visibility: bool, tiles: bool) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        signal: &Signal,
+        shortcuts: bool,
+        tiles: bool,
+    ) -> Self {
+        let visibility = matches!(signal.kind, SignalKind::Visibility { .. });
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -575,9 +611,25 @@ impl Kernels {
                 entries,
             })
         };
+        // The drawn face (`history::FACE`).
+        let face = |binding| wgpu::BindGroupLayoutEntry {
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            ..texture(binding)
+        };
         let shared_layout = layout(
             "Denoise shared",
-            &[texture(0), texture(1), texture(2), uniform(3), texture(4)],
+            &[
+                texture(0),
+                texture(1),
+                texture(2),
+                uniform(3),
+                texture(4),
+                face(5),
+            ],
         );
         let temporal_layout = layout(
             "Denoise temporal",
@@ -638,8 +690,13 @@ impl Kernels {
             helio_core::include_wgsl!("../shaders/irradiance.wgsl"),
             &SNIPPETS,
         );
+        let [side, confidence] = signal_constants(signal);
         let constants = [
+            side,
+            confidence,
+            ("DENOISE_CHANGE", f64::from(u8::from(signal.change))),
             ("DENOISE_VISIBILITY", f64::from(u8::from(visibility))),
+            ("DENOISE_EVEN", f64::from(u8::from(shortcuts))),
             ("DENOISE_TILES", f64::from(u8::from(tiles))),
         ];
         let pipeline = |entry: &str, stage: &wgpu::BindGroupLayout| {
@@ -658,7 +715,8 @@ impl Kernels {
                     entry_point: Some(entry),
                     compilation_options: wgpu::PipelineCompilationOptions {
                         constants: &constants,
-                        ..Default::default()
+                        // All of it is written before it is read.
+                        zero_initialize_workgroup_memory: false,
                     },
                     cache: None,
                 },
@@ -771,6 +829,7 @@ struct DenoisePorts {
     pixels: Opt<Texture>,
     depth: Opt<Texture>,
     normal: Opt<Texture>,
+    face: Opt<Texture>,
     out0: Port<Texture>,
     /// `None` for a visibility, which has one output.
     out1: Option<Port<Texture>>,
@@ -787,6 +846,7 @@ impl DenoisePorts {
             pixels: read(io, history::PIXELS),
             depth: read(io, history::DEPTH),
             normal: read(io, history::NORMAL),
+            face: read(io, history::FACE),
             out0: write(io, signal.output(0)),
             out1: (!visibility).then(|| write(io, signal.output(1))),
             probe: io.offer("probe", probe(signal.name)),
@@ -800,11 +860,11 @@ impl DenoisePass {
         queue: &wgpu::Queue,
         signal: Signal,
         settings: DenoiseSettings,
-        tiles: bool,
+        shortcuts: bool,
     ) -> Self {
         let visibility = matches!(signal.kind, SignalKind::Visibility { .. });
         // The records are the pixels, and the history is not what is skipped.
-        let tiles = tiles && visibility && signal.block.side() == 1 && !signal.filtered_history;
+        let tiles = shortcuts && visibility && signal.block.side() == 1 && !signal.filtered_history;
         let mut declare = Io::default();
         let io = DenoisePorts::declare(&mut declare, &signal, visibility);
         Self {
@@ -814,7 +874,7 @@ impl DenoisePass {
             signal,
             visibility,
             settings,
-            kernels: Kernels::new(device, queue, visibility, tiles),
+            kernels: Kernels::new(device, queue, &signal, shortcuts, tiles),
             views: Mutex::new(Vec::new()),
             active: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
@@ -907,11 +967,12 @@ impl RenderPass for DenoisePass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let (Some(signal0), Some(pixels), Some(depth), Some(normal)) = (
+        let (Some(signal0), Some(pixels), Some(depth), Some(normal), Some(face)) = (
             ctx.try_view(self.io.signal0),
             ctx.try_view(self.io.pixels),
             ctx.try_view(self.io.depth),
             ctx.try_view(self.io.normal),
+            ctx.try_view(self.io.face),
         ) else {
             // The producer or the history wrote nothing this frame: the
             // signal's own history starts over with its next frame.
@@ -963,6 +1024,7 @@ impl RenderPass for DenoisePass {
                 texture_entry(2, &pixels),
                 buffer_entry(3, &k.params),
                 texture_entry(4, visibility_scale),
+                texture_entry(5, &face),
             ],
         );
         // What the next frame reads: the temporal result, or the outputs
