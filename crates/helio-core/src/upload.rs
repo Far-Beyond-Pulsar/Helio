@@ -41,7 +41,9 @@ fn reporter() -> &'static mpsc::Sender<u64> {
 
 pub fn record_upload_bytes(bytes: u64) {
     #[cfg(debug_assertions)]
-    crate::runtime::shared().upload_bytes.fetch_add(bytes, Ordering::Relaxed);
+    crate::runtime::shared()
+        .upload_bytes
+        .fetch_add(bytes, Ordering::Relaxed);
 
     #[cfg(not(debug_assertions))]
     let _ = bytes;
@@ -66,7 +68,9 @@ pub fn write_texture(
 pub fn finish_frame() {
     #[cfg(debug_assertions)]
     {
-        let frame_bytes = crate::runtime::shared().upload_bytes.swap(0, Ordering::Relaxed);
+        let frame_bytes = crate::runtime::shared()
+            .upload_bytes
+            .swap(0, Ordering::Relaxed);
         let _ = reporter().send(frame_bytes);
     }
 }

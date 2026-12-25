@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use glam::Vec3;
 use helio::{Camera, NamedPipeline, PipelineStatus, Renderer, RendererBuilder, RendererConfig};
-use helio_feature_api::{NodeDescriptor, NodeRegistry, PinDesc};
+use helio_feature_api::{NodeDescriptor, NodeRegistry};
 use helio_graph_asset::core_nodes::{ON_FRAME_START, OUTPUT};
 use helio_graph_asset::{
     core_registry, Connection, GraphAsset, GraphAssetPipeline, NodeInstance, PinRef,
@@ -213,12 +213,7 @@ macro_rules! gpu_or_skip {
 }
 
 fn node(id: &str, kind: &str) -> NodeInstance {
-    NodeInstance {
-        id: id.into(),
-        kind: kind.into(),
-        params: Default::default(),
-        position: [0.0; 2],
-    }
+    NodeInstance::new(id, kind)
 }
 
 fn wire(from: &str, to: &str) -> Connection {
@@ -251,7 +246,6 @@ fn flow(
     build: impl Fn() -> Result<(), String> + Send + Sync + 'static,
 ) -> NodeDescriptor {
     NodeDescriptor::new(kind, "Flow", "Test", "", move |_| build())
-        .with_pins(vec![PinDesc::flow("in")], vec![PinDesc::flow("out")])
 }
 
 fn registry() -> NodeRegistry {

@@ -24,8 +24,14 @@
 //!   INJECTION_POINT_2 (post-grain), INJECTION_POINT_3 (final)
 
 use bytemuck;
-use helio_core::graph::ResourceBuilder;
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::host;
+use helio_core::graph::ports::{
+    Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Ports, Texture, Value,
+};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
+use std::sync::{Arc, Mutex};
 
 mod agx_lut;
 pub mod gpu_types;
@@ -149,12 +155,33 @@ impl LocalExposureGrid {
     }
 }
 
-/// Graph key of the post settings the tone map reads this frame (a
+/// The post settings the tone map reads this frame (a
 /// `GpuPostProcessUniforms` buffer, uniform and storage): the post-settings
 /// contract. Whoever resolves the scene's post settings (post-process
 /// volumes) publishes it; without it the tone map uses the host's
 /// [`POST_BASELINE`].
-pub const POST_SETTINGS: &str = "postprocess_uniforms";
+pub const POST_SETTINGS: Contract<Buffer> = Contract::buffer(
+    "postprocess_uniforms",
+    Layout {
+        id: "helio.post.settings",
+        stride: std::mem::size_of::<GpuPostProcessUniforms>() as u64,
+    },
+);
+
+/// The tone map's control handle (`PostProcessPorts`' "control" offer).
+pub const CONTROL: Contract<Value<PostProcessControl>> =
+    Contract::value("post_control", "helio.post.control");
+
+/// What a host changes on the built tone map.
+#[derive(Clone, Default)]
+pub struct PostProcessControl(Arc<Mutex<Option<Vec<[f32; 4]>>>>);
+
+impl PostProcessControl {
+    /// Replaces the values user effects read, from the next frame.
+    pub fn set_custom_params(&self, params: &[[f32; 4]]) {
+        *self.0.lock().unwrap() = Some(params.to_vec());
+    }
+}
 
 /// The host's post settings: what the frame's post settings are where
 /// nothing overrides them. The tone map's stand-in for [`POST_SETTINGS`],
@@ -169,19 +196,64 @@ pub const POST_BASELINE: helio_core::PayloadContract<PostProcessSettings> =
 #[derive(Clone, Debug)]
 pub struct ColorGradingLut(pub wgpu::TextureView);
 
-/// `bool` registry key: false only when no source the post settings' publisher blends from
+/// False only when no source the post settings' publisher blends from
 /// (defaults, camera rows, volumes) can enable bloom, so the resolved
 /// `bloom_enabled` is certainly 0 this frame and nothing samples the bloom
 /// mips. Hosts register these columns up front, so the check reads the rows
 /// back when they change (`SceneBufferLiveness`) and is true until they have
-/// been read.
-pub const BLOOM_MAYBE_ACTIVE: &str = "bloom_maybe_active";
+/// been read. Without a publisher it is true.
+pub const BLOOM_MAYBE_ACTIVE: Contract<Value<bool>> =
+    Contract::value("bloom_maybe_active", "helio.post.bloom_maybe_active");
 
-/// `bool` registry key: false only when no source the post settings' publisher blends from
-/// can select auto exposure, so the resolved `exposure_mode` is certainly
-/// manual this frame and nothing reads the metered luminance. Tracked like
+/// False only when no source the post settings' publisher blends from can
+/// select auto exposure, so the resolved `exposure_mode` is certainly manual
+/// this frame and nothing reads the metered luminance. Tracked like
 /// [`BLOOM_MAYBE_ACTIVE`].
-pub const AUTO_EXPOSURE_MAYBE_ACTIVE: &str = "auto_exposure_maybe_active";
+pub const AUTO_EXPOSURE_MAYBE_ACTIVE: Contract<Value<bool>> = Contract::value(
+    "auto_exposure_maybe_active",
+    "helio.post.auto_exposure_maybe_active",
+);
+
+/// What the tone map reads and writes.
+pub struct PostProcessPorts {
+    color: Port<Texture>,
+    depth: Port<Texture>,
+    /// Zero velocity without a velocity pass (no per-object motion blur).
+    velocity: Port<Texture>,
+    /// Black without an effect that publishes glare.
+    glare: Port<Texture>,
+    settings: Opt<Buffer>,
+    baseline: Opt<Value<PostProcessSettings>>,
+    bloom_maybe: Opt<Value<bool>>,
+    exposure_maybe: Opt<Value<bool>>,
+    control: Port<Value<PostProcessControl>>,
+}
+
+impl Ports for PostProcessPorts {
+    fn declare(io: &mut Io) -> Self {
+        let color = io.read("pre_aa", helio_frame_api::color::SCENE_COLOR);
+        io.any_extent();
+        let depth = io.read("depth", helio_frame_api::gbuffer::DEPTH);
+        io.any_extent();
+        let velocity = io.optional("velocity", helio_frame_api::gbuffer::VELOCITY);
+        io.any_extent();
+        let glare = io.optional("glare", helio_frame_api::color::GLARE);
+        io.any_extent();
+        let ports = Self {
+            color,
+            depth,
+            velocity,
+            glare,
+            settings: io.maybe("post_settings", POST_SETTINGS),
+            baseline: io.payload(POST_BASELINE),
+            bloom_maybe: io.maybe("bloom_maybe_active", BLOOM_MAYBE_ACTIVE),
+            exposure_maybe: io.maybe("auto_exposure_maybe_active", AUTO_EXPOSURE_MAYBE_ACTIVE),
+            control: io.offer("control", CONTROL),
+        };
+        io.host_write("target", host::TARGET);
+        ports
+    }
+}
 
 /// `GpuPostProcessUniforms` in WGSL, for the post settings' publishers and
 /// readers ([`with_post_settings`]).
@@ -259,11 +331,9 @@ pub struct UserEffectEntry {
 }
 
 pub struct PostProcessPass {
-    color_input: &'static str,
-    color_alias: Option<&'static str>,
-    /// The glare an optical effect published (`helio_frame_api::color::glare`),
-    /// composited with the scene's exposure; black without one.
-    glare: Option<&'static str>,
+    decls: Vec<PortDecl>,
+    io: PostProcessPorts,
+    control: PostProcessControl,
     /// The host's [`POST_BASELINE`] (`PostProcessSettings::default()`
     /// without one): the post settings while nothing publishes
     /// [`POST_SETTINGS`].
@@ -303,8 +373,8 @@ pub struct PostProcessPass {
         wgpu::TextureView,
         wgpu::Buffer,
         wgpu::Buffer,
-        Option<wgpu::TextureView>,
-        Option<wgpu::TextureView>,
+        wgpu::TextureView,
+        wgpu::TextureView,
         Option<wgpu::TextureView>,
     )>,
 
@@ -340,10 +410,6 @@ pub struct PostProcessPass {
     // ── Custom effect infrastructure ───────────────────────────────────────
     noise_view: wgpu::TextureView,
     noise_sampler: wgpu::Sampler,
-    /// 1x1 black stand-in bound at b17 when nothing published glare.
-    fallback_glare_view: wgpu::TextureView,
-    /// 1x1 (0,0) stand-in bound at b18 when the graph has no velocity pass.
-    fallback_velocity_view: wgpu::TextureView,
     /// 1x1x1 identity LUT bound at b19 when no LUT is loaded.
     fallback_lut_view: wgpu::TextureView,
     /// Baked 1024x2 R16Float AgX contrast LUT bound at b27.
@@ -425,31 +491,12 @@ fn uber_pipelines(
 }
 
 impl PostProcessPass {
-    /// Select the linear HDR input published by the preceding graph pass.
     /// Grades with `lut` instead of the identity LUT.
     pub fn with_color_grading_lut(mut self, lut: Option<wgpu::TextureView>) -> Self {
         self.color_grading_lut = lut;
         self
     }
 
-    pub fn with_color_input(mut self, key: &'static str) -> Self {
-        self.color_input = key;
-        self
-    }
-
-    /// The image the colour input may be a view of
-    /// (`helio_frame_api::color::alias`), read too so it stays alive.
-    pub fn with_color_alias(mut self, alias: Option<&'static str>) -> Self {
-        self.color_alias = alias;
-        self
-    }
-
-    /// The glare to composite (`helio_frame_api::color::glare`): light an
-    /// optical effect adds inside the tone map with the scene's exposure.
-    pub fn with_glare(mut self, glare: Option<&'static str>) -> Self {
-        self.glare = glare;
-        self
-    }
     /// Optional GPU timestamps around the full-screen tonemap and effects pass.
     pub fn enable_uber_timing(&mut self, device: &wgpu::Device) -> bool {
         if !device.features().contains(
@@ -816,7 +863,7 @@ impl PostProcessPass {
 
         let mk_compute = |label: &str, entry: &str, layout: &wgpu::PipelineLayout| {
             helio_core::shader::create_compute_pipeline(
-                &device,
+                device,
                 wgpu::ComputePipelineDescriptor {
                     label: Some(label),
                     layout: Some(layout),
@@ -841,7 +888,7 @@ impl PostProcessPass {
         );
         // Zeroes its own bins: naga's zeroing would do it from one invocation.
         let local_exposure_grid_pipeline = helio_core::shader::create_compute_pipeline(
-            &device,
+            device,
             wgpu::ComputePipelineDescriptor {
                 label: Some("PostProcess Local Exposure Grid"),
                 layout: Some(&exposure_pl),
@@ -876,7 +923,7 @@ impl PostProcessPass {
             &bloom_upsample_pl,
         );
 
-        let uber_pipelines = uber_pipelines(&device, &render_pl, &shader, format, motion_blur);
+        let uber_pipelines = uber_pipelines(device, &render_pl, &shader, format, motion_blur);
 
         // ── Noise texture ──────────────────────────────────────────────────
         let noise_size = 64u32;
@@ -935,63 +982,6 @@ impl PostProcessPass {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        // Stand-in for the glare when nothing published one.
-        // Textures are zero-initialised, and black adds nothing.
-        let fallback_glare_view = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("PostProcess Glare Fallback"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        // 1x1 zero-velocity fallback for when the graph has no GBuffer pass.
-        let fallback_velocity_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("PostProcess Velocity Fallback"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rg16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &fallback_velocity_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[0u8; 4],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        let fallback_velocity_view =
-            fallback_velocity_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         // 1x1x1 identity LUT fallback (maps (0,0,0)→black, (1,1,1)→white)
         let fallback_lut_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1061,11 +1051,12 @@ impl PostProcessPass {
             },
         );
 
+        let (decls, io) = PostProcessPorts::declared(Vec::new());
         Self {
             motion_blur,
-            color_input: helio_frame_api::color::SCENE_COLOR,
-            color_alias: None,
-            glare: None,
+            decls,
+            io,
+            control: PostProcessControl::default(),
             default_settings,
             baseline: PostProcessSettings::default().to_gpu(),
             uber_timing_query: None,
@@ -1108,8 +1099,6 @@ impl PostProcessPass {
             bloom_active: true,
             noise_view,
             noise_sampler,
-            fallback_glare_view,
-            fallback_velocity_view,
             fallback_lut_view,
             agx_lut_view,
             color_grading_lut: None,
@@ -1364,11 +1353,10 @@ impl PostProcessPass {
         pre_aa_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
         camera_buf: &wgpu::Buffer,
-        glare_view: Option<&wgpu::TextureView>,
-        velocity_view: Option<&wgpu::TextureView>,
+        glare_view: &wgpu::TextureView,
+        velocity_view: &wgpu::TextureView,
         lut_view: Option<&wgpu::TextureView>,
     ) {
-        let glare_view = glare_view.unwrap_or(&self.fallback_glare_view);
         self.compute_main_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("PostProcess Compute Main BG"),
             layout: &self.compute_main_bgl,
@@ -1432,7 +1420,6 @@ impl PostProcessPass {
             ],
         }));
 
-        let velocity_view = velocity_view.unwrap_or(&self.fallback_velocity_view);
         let lut_view = lut_view.unwrap_or(&self.fallback_lut_view);
 
         self.render_main_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1540,48 +1527,16 @@ impl RenderPass for PostProcessPass {
         "PostProcess"
     }
 
-    fn writes_target(&self) -> bool {
-        true
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn offer(&self, ports: &mut PassIo<'_>) {
+        ports.publish(self.io.control, self.control.clone());
     }
 
     fn set_debug_mode(&mut self, mode: u32) {
         self.debug_view = mode != 0;
-    }
-
-    fn reads(&self) -> &'static [&'static str] {
-        // The scene colour it tone maps is the chain's (`declare_resources`).
-        match self.glare {
-            Some(glare) => helio_frame_api::static_names(&[POST_SETTINGS, glare]),
-            None => &[POST_SETTINGS],
-        }
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(self.color_input);
-        // The input may be a view of an earlier image
-        // (`helio_frame_api::color::alias`); keep the pool from reusing it.
-        if let Some(alias) = self.color_alias {
-            builder.read(alias);
-        }
-        // The frame's post settings; the defaults without a publisher.
-        builder.read(POST_SETTINGS);
-        // Optional: without a published glare the uber shader binds a 1x1
-        // black fallback.
-        if let Some(glare) = self.glare {
-            builder.read(glare);
-        }
-        // Optional: graphs without a GBuffer pass or velocity pass fall back to
-        // a 1x1 zero-velocity texture (no per-object motion blur).
-        builder.read(helio_frame_api::gbuffer::VELOCITY);
     }
 
     fn on_resize(&mut self, device: &wgpu::Device, size: helio_core::RenderSize) {
@@ -1648,8 +1603,8 @@ impl PostProcessPass {
         self.exposure_history = true;
 
         let baseline = ctx
-            .scene_buffers
-            .payload(&POST_BASELINE)
+            .ports
+            .try_value(self.io.baseline)
             .map_or_else(|| PostProcessSettings::default().to_gpu(), |b| b.to_gpu());
         if bytemuck::bytes_of(&baseline) != bytemuck::bytes_of(&self.baseline) {
             ctx.write_buffer(&self.default_settings, 0, bytemuck::bytes_of(&baseline));
@@ -1674,6 +1629,10 @@ impl PostProcessPass {
             }
         }
 
+        if let Some(params) = self.control.0.lock().unwrap().take() {
+            self.custom_params = params;
+        }
+
         // Upload custom params
         if !self.custom_params.is_empty() {
             ctx.write_buffer(
@@ -1687,14 +1646,9 @@ impl PostProcessPass {
     }
 
     fn execute_frame(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let input_key = self.color_input;
-        let pre_aa_view = match ctx
-            .registry
-            .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(input_key))
-        {
-            Some(v) => v,
-            None => return Ok(()),
-        };
+        let pre_aa_view = &ctx.view(self.io.color);
+        let depth_view = ctx.view(self.io.depth);
+        let depth_view = &depth_view;
         let input_size = (
             pre_aa_view.texture().width(),
             pre_aa_view.texture().height(),
@@ -1703,36 +1657,26 @@ impl PostProcessPass {
             self.resize_analysis(ctx.device, input_size.0, input_size.1);
         }
         let postprocess_buf = ctx
-            .registry
-            .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(POST_SETTINGS))
-            .map_or_else(|| self.default_settings.clone(), |buffer| (*buffer).clone());
+            .try_buffer(self.io.settings)
+            .unwrap_or_else(|| self.default_settings.clone());
         let postprocess_buf = &postprocess_buf;
 
         let camera_buf = ctx.camera;
 
-        // None when nothing published glare; rebuild_bind_groups then
-        // binds the 1x1 black fallback. Part of the key so that a glare pass
-        // being added, removed, or resized rebuilds the group instead of
-        // leaving b17 pointing at a stale view.
-        let glare_view = self.glare.and_then(|glare| {
-            ctx.registry
-                .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(glare))
-        });
-        let velocity_view = ctx
-            .registry
-            .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(
-                helio_frame_api::gbuffer::VELOCITY,
-            ));
+        // Part of the key, so that a producer being added, removed or resized
+        // rebuilds the group instead of leaving a binding stale.
+        let glare_view = ctx.view(self.io.glare);
+        let velocity_view = ctx.view(self.io.velocity);
         let lut_view = self.color_grading_lut.clone();
         let lut_view = lut_view.as_ref();
 
         let bg_key = (
             pre_aa_view.clone(),
-            ctx.depth.clone(),
+            depth_view.clone(),
             camera_buf.clone(),
             postprocess_buf.clone(),
-            glare_view.cloned(),
-            velocity_view.cloned(),
+            glare_view.clone(),
+            velocity_view.clone(),
             lut_view.cloned(),
         );
         if self.main_bg_key.as_ref() != Some(&bg_key) {
@@ -1740,10 +1684,10 @@ impl PostProcessPass {
                 ctx.device,
                 postprocess_buf,
                 pre_aa_view,
-                ctx.depth,
+                depth_view,
                 camera_buf,
-                glare_view,
-                velocity_view,
+                &glare_view,
+                &velocity_view,
                 lut_view,
             );
             self.main_bg_key = Some(bg_key);
@@ -1786,9 +1730,8 @@ impl PostProcessPass {
         // adapted value then goes stale, so the next metered frame snaps.
         let metering = !self.user_effect_entries.is_empty()
             || ctx
-                .registry
-                .get::<bool>(helio_core::ResourceKey::new(AUTO_EXPOSURE_MAYBE_ACTIVE))
-                .unwrap_or(true);
+                .try_value(self.io.exposure_maybe)
+                .is_none_or(|maybe| *maybe);
         if !metering {
             self.exposure_history = false;
         }
@@ -1857,9 +1800,8 @@ impl PostProcessPass {
         // mips themselves, so they always keep them.
         let bloom_maybe_active = !self.user_effect_entries.is_empty()
             || ctx
-                .registry
-                .get::<bool>(helio_core::ResourceKey::new(BLOOM_MAYBE_ACTIVE))
-                .unwrap_or(true);
+                .try_value(self.io.bloom_maybe)
+                .is_none_or(|maybe| *maybe);
         if self.bloom_active && bloom_maybe_active {
             // 2a. Bloom extract: HDR → mip 0
             {

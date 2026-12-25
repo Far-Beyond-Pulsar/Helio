@@ -1,162 +1,146 @@
-//! The nodes every graph has: the output, host-supplied inputs, and the
-//! resource nodes (transient and persistent textures, persistent buffers).
+//! The nodes every graph has: where a frame starts and ends, and the resource
+//! nodes (transient and persistent textures, persistent buffers).
 
-use helio_core::graph::{ResourceFormat, ResourceSize};
+use helio_core::graph::ports::{Extent, Io};
 use wgpu::TextureFormat;
 
 use crate::resources::{
-    intern, PersistentBufferPass, PersistentTextureDesc, PersistentTexturePass,
-    TransientTexturePass,
+    persistent_buffer_port, persistent_texture_port, transient_port, PersistentBufferPass,
+    PersistentTextureDesc, PersistentTexturePass, TransientTexturePass,
 };
-use helio_feature_api::Params;
-use helio_feature_api::{NodeBuild, NodeDescriptor, NodePins, NodeRegistry, ParamDesc, ParamType};
-use helio_feature_api::{PinDesc, PinType};
+use helio_feature_api::{NodeBuild, NodeDescriptor, NodeRegistry};
 
 pub const ON_FRAME_START: &str = "core.on_frame_start";
 pub const OUTPUT: &str = "core.output";
-/// The id of the Output's frame buffer input pin.
-pub const FRAME_PIN: &str = "frame";
-pub const BUFFER_GET: &str = "core.buffer_get";
-pub const BUFFER_SET: &str = "core.buffer_set";
-pub const EXTERNAL: &str = "core.external";
 pub const TEXTURE: &str = "core.texture";
 pub const DEPTH: &str = "core.depth";
 pub const PERSISTENT_TEXTURE: &str = "core.persistent_texture";
 pub const PERSISTENT_BUFFER: &str = "core.persistent_buffer";
 
-const FORMATS: &[(&str, TextureFormat)] = &[
-    ("rgba16float", TextureFormat::Rgba16Float),
-    ("rgba8unorm", TextureFormat::Rgba8Unorm),
-    ("rgba8unorm_srgb", TextureFormat::Rgba8UnormSrgb),
-    ("rg16float", TextureFormat::Rg16Float),
-    ("r16float", TextureFormat::R16Float),
-    ("r32float", TextureFormat::R32Float),
-    ("r32uint", TextureFormat::R32Uint),
-    ("r8unorm", TextureFormat::R8Unorm),
+const FORMATS: &[TextureFormat] = &[
+    TextureFormat::Rgba16Float,
+    TextureFormat::Rgba8Unorm,
+    TextureFormat::Rgba8UnormSrgb,
+    TextureFormat::Rg16Float,
+    TextureFormat::R16Float,
+    TextureFormat::R32Float,
+    TextureFormat::R32Uint,
+    TextureFormat::R8Unorm,
+];
+const FORMAT_NAMES: &[&str] = &[
+    "rgba16float",
+    "rgba8unorm",
+    "rgba8unorm_srgb",
+    "rg16float",
+    "r16float",
+    "r32float",
+    "r32uint",
+    "r8unorm",
 ];
 const SIZES: &[&str] = &["internal", "half", "quarter", "output"];
+const EXTENTS: &[Extent] = &[
+    Extent::Internal(1),
+    Extent::Internal(2),
+    Extent::Internal(4),
+    Extent::Output(1),
+];
 
-fn format_names() -> Vec<&'static str> {
-    FORMATS.iter().map(|(name, _)| *name).collect()
+/// What a resource node's parameters say.
+struct Params {
+    name: String,
+    format: TextureFormat,
+    extent: Extent,
 }
 
-fn parse_format(name: &str) -> Result<TextureFormat, String> {
-    FORMATS
-        .iter()
-        .find(|(candidate, _)| *candidate == name)
-        .map(|(_, format)| *format)
-        .ok_or_else(|| format!("unknown texture format `{name}`"))
+fn name_param(io: &mut Io, default: &'static str) -> String {
+    io.text("name", "Name", default)
 }
 
-fn transient_size(name: &str) -> Result<ResourceSize, String> {
-    Ok(match name {
-        "internal" => ResourceSize::MatchSurface,
-        "half" => ResourceSize::ScaledInternal { divisor: 2 },
-        "quarter" => ResourceSize::ScaledInternal { divisor: 4 },
-        "output" => ResourceSize::Output,
-        other => return Err(format!("unknown size `{other}`")),
-    })
+fn extent_param(io: &mut Io) -> Extent {
+    EXTENTS[io.choice("size", "Size", SIZES, 0)]
 }
 
-fn resource_name(build: &NodeBuild<'_, '_>) -> Result<String, String> {
-    let name = build.text("name");
+fn format_param(io: &mut Io) -> TextureFormat {
+    FORMATS[io.choice("format", "Format", FORMAT_NAMES, 0)]
+}
+
+fn declare_texture(io: &mut Io) -> Params {
+    let name = name_param(io, "my_texture");
+    let params = Params {
+        format: format_param(io),
+        extent: extent_param(io),
+        name,
+    };
+    if !params.name.trim().is_empty() {
+        transient_port(io, &params.name, params.format, params.extent, false);
+    }
+    params
+}
+
+fn declare_depth(io: &mut Io) -> Params {
+    let name = name_param(io, "my_depth");
+    let params = Params {
+        format: TextureFormat::Depth32Float,
+        extent: extent_param(io),
+        name,
+    };
+    if !params.name.trim().is_empty() {
+        transient_port(io, &params.name, params.format, params.extent, true);
+    }
+    params
+}
+
+fn declare_persistent_texture(io: &mut Io) -> Params {
+    let name = name_param(io, "history_color");
+    let params = Params {
+        format: format_param(io),
+        extent: extent_param(io),
+        name,
+    };
+    if !params.name.trim().is_empty() {
+        persistent_texture_port(io, &params.name, params.format, params.extent);
+    }
+    params
+}
+
+fn declare_persistent_buffer(io: &mut Io) -> (String, i64) {
+    let name = name_param(io, "my_buffer");
+    let size = io.int("size_bytes", "Size (bytes)", (4, 1 << 30), 65536);
+    if !name.trim().is_empty() {
+        persistent_buffer_port(io, &name);
+    }
+    (name, size)
+}
+
+/// Runs a node's declaration against its parameters, for its build.
+fn read<T>(build: &NodeBuild<'_, '_>, declare: impl Fn(&mut Io) -> T) -> T {
+    let mut io = Io::with_params(helio_feature_api::param_values(build.params));
+    declare(&mut io)
+}
+
+fn named(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err("a resource needs a name".into());
     }
-    Ok(name)
-}
-
-/// One output pin named by the node's `name` parameter.
-fn named_output(ty: PinType) -> impl Fn(&Params) -> NodePins + Send + Sync {
-    move |params| {
-        let name = params
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        NodePins {
-            inputs: Vec::new(),
-            outputs: vec![PinDesc::resource(ty, name)],
-        }
-    }
-}
-
-/// The pin of a buffer node: the buffer its `buffer` parameter names. An empty
-/// resource (no valid buffer yet) is reported when the graph is flattened.
-fn buffer_pin(params: &Params) -> PinDesc {
-    let (ty, name) = params
-        .get("buffer")
-        .and_then(|value| value.as_str())
-        .and_then(crate::buffers::parse_entry)
-        .unwrap_or((PinType::TEXTURE, String::new()));
-    PinDesc::resource(ty, name)
+    Ok(())
 }
 
 pub fn register(registry: &mut NodeRegistry) {
-    registry.register(
-        NodeDescriptor::new(
-            BUFFER_GET,
-            "Get Buffer",
-            "Buffers",
-            "Offers a buffer wherever it is placed. Place as many as you like; they read the latest Set of the buffer before the node using them.",
-            |_| Ok(()),
-        )
-        .with_param(ParamDesc::text("buffer", "Buffer", "tex:pre_aa"))
-        .with_dynamic_pins(|params| NodePins { inputs: Vec::new(), outputs: vec![buffer_pin(params)] })
-        .with_data_only(),
-    );
-    registry.register(
-        NodeDescriptor::new(
-            BUFFER_SET,
-            "Set Buffer",
-            "Buffers",
-            "Names the value wired into it as a buffer, so Get Buffer nodes can read it elsewhere. Compiles away.",
-            |_| Ok(()),
-        )
-        .with_param(ParamDesc::text("buffer", "Buffer", "tex:pre_aa"))
-        .with_dynamic_pins(|params| NodePins { inputs: vec![buffer_pin(params)], outputs: Vec::new() })
-        .with_data_only(),
-    );
+    registry.register(NodeDescriptor::new(
+        ON_FRAME_START,
+        "On Frame Start",
+        "Graph",
+        "Where a frame begins. Every pass that executes is chained from here, in the order the flow wires give.",
+        |_| Ok(()),
+    ));
 
-    registry.register(
-        NodeDescriptor::new(
-            ON_FRAME_START,
-            "On Frame Start",
-            "Graph",
-            "Where a frame begins. Every pass that executes is chained from here, in the order the flow wires give.",
-            |_| Ok(()),
-        )
-        .with_pins(Vec::new(), vec![PinDesc::flow("out")]),
-    );
-
-    registry.register(
-        NodeDescriptor::new(
-            OUTPUT,
-            "Output",
-            "Graph",
-            "The end of the frame. The last pass in the chain flows into it, and the pass that draws the final image is wired to its frame input.",
-            |_| Ok(()),
-        )
-        .with_pins(
-            vec![PinDesc::flow("in"), PinDesc::frame(FRAME_PIN).optional()],
-            Vec::new(),
-        ),
-    );
-
-    registry.register(
-        NodeDescriptor::new(
-            EXTERNAL,
-            "Scene Input",
-            "Graph",
-            "A resource the renderer supplies every frame (material textures, the environment).",
-            |build| {
-                let name = resource_name(build)?;
-                build.graph.declare_external_input(intern(&name));
-                Ok(())
-            },
-        )
-        .with_param(ParamDesc::text("name", "Resource", "render_environment"))
-        .with_dynamic_pins(named_output(PinType::SCENE)),
-    );
+    registry.register(NodeDescriptor::new(
+        OUTPUT,
+        "Output",
+        "Graph",
+        "The end of the frame: the last pass in the chain flows into it.",
+        |_| Ok(()),
+    ));
 
     registry.register(
         NodeDescriptor::new(
@@ -165,24 +149,20 @@ pub fn register(registry: &mut NodeRegistry) {
             "Resources",
             "A colour texture the graph allocates and recycles between passes.",
             |build| {
-                let name = resource_name(build)?;
-                let format = ResourceFormat::from(parse_format(&build.text("format"))?);
-                let size = transient_size(&build.text("size"))?;
+                let params = read(build, declare_texture);
+                named(&params.name)?;
                 build.graph.add_pass(Box::new(TransientTexturePass::new(
-                    &name, format, size, false,
+                    &params.name,
+                    params.format,
+                    params.extent,
+                    false,
                 )));
                 Ok(())
             },
         )
-        .with_param(ParamDesc::text("name", "Name", "my_texture"))
-        .with_param(ParamDesc::choice(
-            "format",
-            "Format",
-            &format_names(),
-            "rgba16float",
-        ))
-        .with_param(ParamDesc::choice("size", "Size", SIZES, "internal"))
-        .with_dynamic_pins(named_output(PinType::TEXTURE)),
+        .with_declare(|io| {
+            declare_texture(io);
+        }),
     );
 
     registry.register(
@@ -192,20 +172,20 @@ pub fn register(registry: &mut NodeRegistry) {
             "Resources",
             "A depth texture the graph allocates and recycles between passes.",
             |build| {
-                let name = resource_name(build)?;
-                let size = transient_size(&build.text("size"))?;
+                let params = read(build, declare_depth);
+                named(&params.name)?;
                 build.graph.add_pass(Box::new(TransientTexturePass::new(
-                    &name,
-                    ResourceFormat::Depth32Float,
-                    size,
+                    &params.name,
+                    params.format,
+                    params.extent,
                     true,
                 )));
                 Ok(())
             },
         )
-        .with_param(ParamDesc::text("name", "Name", "my_depth"))
-        .with_param(ParamDesc::choice("size", "Size", SIZES, "internal"))
-        .with_dynamic_pins(named_output(PinType::DEPTH)),
+        .with_declare(|io| {
+            declare_depth(io);
+        }),
     );
 
     registry.register(
@@ -215,25 +195,30 @@ pub fn register(registry: &mut NodeRegistry) {
             "Resources",
             "A texture kept across frames (history, accumulation, feedback). Survives graph rebuilds at the same size.",
             |build| {
-                let name = resource_name(build)?;
-                let format = parse_format(&build.text("format"))?;
+                let params = read(build, declare_persistent_texture);
+                named(&params.name)?;
                 let (iw, ih) = build.env.internal_size();
-                let (width, height) = match build.text("size").as_str() {
-                    "internal" => (iw, ih),
-                    "half" => (iw / 2, ih / 2),
-                    "quarter" => (iw / 4, ih / 4),
-                    "output" => (build.env.frame.width, build.env.frame.height),
-                    other => return Err(format!("unknown size `{other}`")),
+                let (width, height) = match params.extent {
+                    Extent::Internal(d) => (iw / d, ih / d),
+                    _ => (build.env.frame.width, build.env.frame.height),
                 };
-                let desc = PersistentTextureDesc { width: width.max(1), height: height.max(1), format };
-                build.graph.add_pass(Box::new(PersistentTexturePass::new(build.env.device, &name, desc)));
+                let desc = PersistentTextureDesc {
+                    width: width.max(1),
+                    height: height.max(1),
+                    format: params.format,
+                    extent: params.extent,
+                };
+                build.graph.add_pass(Box::new(PersistentTexturePass::new(
+                    build.env.device,
+                    &params.name,
+                    desc,
+                )));
                 Ok(())
             },
         )
-        .with_param(ParamDesc::text("name", "Name", "history_color"))
-        .with_param(ParamDesc::choice("format", "Format", &format_names(), "rgba16float"))
-        .with_param(ParamDesc::choice("size", "Size", SIZES, "internal"))
-        .with_dynamic_pins(named_output(PinType::PERSISTENT_TEXTURE)),
+        .with_declare(|io| {
+            declare_persistent_texture(io);
+        }),
     );
 
     registry.register(
@@ -243,20 +228,19 @@ pub fn register(registry: &mut NodeRegistry) {
             "Resources",
             "A GPU buffer kept across frames (counters, particle state, accumulators). Survives graph rebuilds at the same size.",
             |build| {
-                let name = resource_name(build)?;
-                let size = u64::try_from(build.int("size_bytes"))
-                    .map_err(|_| "buffer size must not be negative".to_string())?;
-                build.graph.add_pass(Box::new(PersistentBufferPass::new(build.env.device, &name, size)));
+                let (name, size) = read(build, declare_persistent_buffer);
+                named(&name)?;
+                let size = u64::try_from(size).map_err(|_| "buffer size must not be negative")?;
+                build.graph.add_pass(Box::new(PersistentBufferPass::new(
+                    build.env.device,
+                    &name,
+                    size,
+                )));
                 Ok(())
             },
         )
-        .with_param(ParamDesc::text("name", "Name", "my_buffer"))
-        .with_param(ParamDesc::new(
-            "size_bytes",
-            "Size (bytes)",
-            ParamType::Int { min: 4, max: 1 << 30 },
-            serde_json::Value::from(65536),
-        ))
-        .with_dynamic_pins(named_output(PinType::PERSISTENT_BUFFER)),
+        .with_declare(|io| {
+            declare_persistent_buffer(io);
+        }),
     );
 }

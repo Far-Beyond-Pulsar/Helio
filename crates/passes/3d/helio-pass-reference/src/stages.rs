@@ -3,9 +3,21 @@
 
 use std::sync::Arc;
 
-use helio_core::{PassContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{
+    Access, Buffer, Contract, Io, Opt, Port, PortDecl, Ports, Texture, Value,
+};
+use helio_core::{PassContext, PassIo, PortReads, RenderPass, Result as HelioResult};
+use helio_frame_api::color::SCENE_COLOR;
 
-use crate::{entry, Buffers, Shared, IMAGE, PATHS, REFERENCE_DIFFUSE_VIEW, SNAPSHOT};
+use crate::{entry, Buffers, Shared, SkyPorts, IMAGE, PATHS, REFERENCE_DIFFUSE_VIEW, SNAPSHOT};
+
+fn read(io: &mut Io, c: Contract<Buffer>) {
+    io.read(c.name, c);
+}
+
+fn change(io: &mut Io, c: Contract<Buffer>) {
+    io.modify(c.name, c, Access::StorageReadWrite);
+}
 
 /// What a stage does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,47 +39,67 @@ pub struct ReferenceStage {
     step: Step,
     /// `ReferenceShade d<depth>` and so on: a timing a stage.
     name: &'static str,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
+    /// What the step reads and writes, ordering it between the tracers' and
+    /// samplers' passes; it binds [`Shared`]'s own buffers.
+    decls: Vec<PortDecl>,
+    sky: SkyPorts,
 }
 
 impl ReferenceStage {
     pub(crate) fn new(shared: Arc<Shared>, depth: u32, step: Step) -> Self {
         let s = &shared.streams;
         let d = depth as usize;
-        let (mut reads, mut writes) = (vec![PATHS], vec![PATHS]);
+        let mut declare = Io::default();
+        let io = &mut declare;
+        change(io, PATHS);
+        let near = &s.nearest[d];
+        let streams_read = |io: &mut Io| {
+            read(io, near.header_contract());
+            read(io, near.rays_contract());
+            read(io, near.hits_contract());
+        };
         match step {
             Step::Ask => {
-                reads.extend([s.nearest[d].header, s.nearest[d].rays, s.nearest[d].hits]);
-                writes.extend([
-                    s.pdfs[d].header,
-                    s.pdfs[d].queries,
-                    s.pdfs[d].densities,
-                    s.pdfs[d].radiances,
-                ]);
+                streams_read(io);
+                let pdf = &s.pdfs[d];
+                change(io, pdf.header_contract());
+                change(io, pdf.queries_contract());
+                change(io, pdf.densities_contract());
+                change(io, pdf.radiances_contract());
             }
             Step::Shade => {
-                reads.extend([s.nearest[d].header, s.nearest[d].rays, s.nearest[d].hits]);
-                reads.extend(s.nearest[d].surfaces);
-                reads.extend([s.pdfs[d].densities, s.pdfs[d].radiances]);
-                writes.extend([
-                    s.batches[d].header,
-                    s.batches[d].queries,
-                    s.batches[d].samples,
-                ]);
+                streams_read(io);
+                if let Some(surfaces) = near.surfaces_contract() {
+                    read(io, surfaces);
+                }
+                read(io, s.pdfs[d].densities_contract());
+                read(io, s.pdfs[d].radiances_contract());
+                let batch = &s.batches[d];
+                change(io, batch.header_contract());
+                change(io, batch.queries_contract());
+                change(io, batch.samples_contract());
                 if let Some(next) = s.nearest.get(d + 1) {
-                    writes.extend([next.header, next.rays, next.hits]);
-                    writes.extend(next.origins);
+                    change(io, next.header_contract());
+                    change(io, next.rays_contract());
+                    change(io, next.hits_contract());
+                    if let Some(origins) = next.origins_contract() {
+                        change(io, origins);
+                    }
                 }
             }
             Step::Shadow => {
-                reads.extend([s.batches[d].header, s.batches[d].samples]);
-                writes.extend([s.shadows[d].header, s.shadows[d].rays, s.shadows[d].hits]);
+                read(io, s.batches[d].header_contract());
+                read(io, s.batches[d].samples_contract());
+                change(io, s.shadows[d].header_contract());
+                change(io, s.shadows[d].rays_contract());
+                change(io, s.shadows[d].hits_contract());
             }
             Step::Resolve => {
-                reads.extend([s.shadows[d].header, s.shadows[d].hits]);
+                read(io, s.shadows[d].header_contract());
+                read(io, s.shadows[d].hits_contract());
             }
         }
+        let sky = SkyPorts::declare(io);
         let step_name = match step {
             Step::Ask => "ReferenceAsk",
             Step::Shade => "ReferenceShade",
@@ -76,8 +108,8 @@ impl ReferenceStage {
         };
         Self {
             name: helio_frame_api::static_name(&format!("{step_name} d{depth}")),
-            reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(&writes),
+            decls: declare.into_ports(),
+            sky,
             shared,
             depth,
             step,
@@ -90,12 +122,8 @@ impl RenderPass for ReferenceStage {
         self.name
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
@@ -105,7 +133,8 @@ impl RenderPass for ReferenceStage {
             return Ok(());
         };
         let k = &shared.kernels;
-        let group = shared.group(ctx.device, b, self.depth, shared.sky(ctx.registry));
+        let sky = shared.sky(ctx, self.sky);
+        let group = shared.group(ctx.device, b, self.depth, &sky);
         let cur = (self.depth % 2) as usize;
         let mut cmds = ctx.graphics_cmds();
         match self.step {
@@ -155,7 +184,25 @@ impl RenderPass for ReferenceStage {
 
 /// The frame's paths into the image's sums.
 pub struct ReferenceAccumulate {
-    pub(crate) shared: Arc<Shared>,
+    decls: Vec<PortDecl>,
+    image: Port<Buffer>,
+    sky: SkyPorts,
+    shared: Arc<Shared>,
+}
+
+impl ReferenceAccumulate {
+    pub(crate) fn new(shared: Arc<Shared>) -> Self {
+        let mut io = Io::default();
+        read(&mut io, PATHS);
+        let image = io.publish("reference_image", IMAGE);
+        let sky = SkyPorts::declare(&mut io);
+        Self {
+            decls: io.into_ports(),
+            image,
+            sky,
+            shared,
+        }
+    }
 }
 
 impl RenderPass for ReferenceAccumulate {
@@ -163,12 +210,8 @@ impl RenderPass for ReferenceAccumulate {
         "ReferenceAccumulate"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[PATHS]
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        &[IMAGE]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
@@ -183,7 +226,8 @@ impl RenderPass for ReferenceAccumulate {
             log::debug!("reference: a frame answered short is not summed");
             return Ok(());
         }
-        let group = shared.group(ctx.device, b, 0, shared.sky(ctx.registry));
+        let sky = shared.sky(ctx, self.sky);
+        let group = shared.group(ctx.device, b, 0, &sky);
         let mut cmds = ctx.graphics_cmds();
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Reference accumulate"),
@@ -193,14 +237,16 @@ impl RenderPass for ReferenceAccumulate {
         pass.set_pipeline(&shared.kernels.accumulate);
         let [x, y, z] = helio_frame_api::rays::stream::groups(state.paths);
         pass.dispatch_workgroups(x, y, z);
+        drop(pass);
+        ctx.publish_buffer(self.image, &b.image);
         Ok(())
     }
 }
 
-/// The reference's image as a host reads it ([`ReferenceDisplay::image`]):
+/// The reference's image as a host reads it ([`ReferenceHandle::image`]):
 /// its size, each pixel's sum of paths (rgb) and their count (a), its
 /// indirect diffuse's; and, once asked for, the real-time scene colour at
-/// the same pixels ([`ReferenceDisplay::request_snapshot`]). Buffers of
+/// the same pixels ([`ReferenceHandle::request_snapshot`]). Buffers of
 /// `vec4<f32>` a pixel, row-major, `COPY_SRC`.
 pub struct ReferenceImage {
     pub size: [u32; 2],
@@ -213,15 +259,16 @@ pub struct ReferenceImage {
 }
 
 /// The real-time scene colour at the image's pixels, copied on a frame a host
-/// asked for it ([`ReferenceDisplay::request_snapshot`]): as it was lit,
+/// asked for it ([`ReferenceHandle::request_snapshot`]): as it was lit,
 /// before the overlays, transparency and anti-aliasing.
 pub(crate) struct ReferenceSnapshot {
+    decls: Vec<PortDecl>,
+    color: Opt<Texture>,
+    snapshot: Port<Buffer>,
     shared: Arc<Shared>,
-    color: &'static str,
     layout: wgpu::BindGroupLayout,
     pipeline: helio_core::shader::DeferredCompute,
     view: wgpu::Buffer,
-    reads: &'static [&'static str],
 }
 
 fn buffer_entry(
@@ -261,7 +308,11 @@ fn display_view(device: &wgpu::Device) -> wgpu::Buffer {
 }
 
 impl ReferenceSnapshot {
-    pub(crate) fn new(device: &wgpu::Device, shared: Arc<Shared>, color: &'static str) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, shared: Arc<Shared>) -> Self {
+        let mut io = Io::default();
+        io.optional("reference_image", IMAGE);
+        let color = io.maybe("pre_aa", SCENE_COLOR);
+        let snapshot = io.publish("reference_snapshot", SNAPSHOT);
         let compute = wgpu::ShaderStages::COMPUTE;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Reference snapshot"),
@@ -301,12 +352,13 @@ impl ReferenceSnapshot {
             },
         );
         Self {
-            shared,
+            decls: io.into_ports(),
             color,
+            snapshot,
+            shared,
             layout,
             pipeline,
             view: display_view(device),
-            reads: helio_frame_api::static_names(&[IMAGE, color]),
         }
     }
 }
@@ -316,12 +368,8 @@ impl RenderPass for ReferenceSnapshot {
         "ReferenceSnapshot"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        &[SNAPSHOT]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
@@ -329,10 +377,7 @@ impl RenderPass for ReferenceSnapshot {
         let Some(b) = state.buffers.clone().filter(|_| state.paths > 0) else {
             return Ok(());
         };
-        let Some(color) = ctx
-            .registry
-            .texture_view(helio_core::ResourceKey::new(self.color))
-        else {
+        let Some(color) = ctx.try_view(self.color) else {
             return Ok(());
         };
         if !std::mem::take(&mut state.snapshot_requested) {
@@ -340,7 +385,7 @@ impl RenderPass for ReferenceSnapshot {
         }
         state.snapshot_taken = true;
         drop(state);
-        write_view(ctx.queue, &self.view, &b, color, 0);
+        write_view(ctx.queue, &self.view, &b, &color, 0);
         let group = self.shared.cache.bind_group(
             ctx.device,
             &wgpu::BindGroupDescriptor {
@@ -350,7 +395,7 @@ impl RenderPass for ReferenceSnapshot {
                     entry(2, &self.view),
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::TextureView(color),
+                        resource: wgpu::BindingResource::TextureView(&color),
                     },
                     entry(4, &b.snapshot),
                 ],
@@ -364,6 +409,8 @@ impl RenderPass for ReferenceSnapshot {
         pass.set_bind_group(0, Some(&group), &[]);
         pass.set_pipeline(&self.pipeline);
         pass.dispatch_workgroups((b.size[0] * b.size[1]).div_ceil(64), 1, 1);
+        drop(pass);
+        ctx.publish_buffer(self.snapshot, &b.snapshot);
         Ok(())
     }
 }
@@ -390,19 +437,49 @@ fn write_view(
 /// for aliasing or flicker and remove part of their light (the converged
 /// cathedral lost 2 to 7% of its indirect light to FXAA).
 pub struct ReferenceDisplay {
+    decls: Vec<PortDecl>,
+    io: DisplayPorts,
     shared: Arc<Shared>,
-    color: &'static str,
     layout: wgpu::BindGroupLayout,
     /// The pipeline for the scene colour's format, made the first time a view
     /// is shown (an upscaler's output has its own format).
     pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     view: wgpu::Buffer,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
+/// What the display reads and draws over.
+#[derive(Clone, Copy)]
+pub struct DisplayPorts {
+    color: Port<Texture>,
+    handle: Port<Value<ReferenceHandle>>,
+}
+
+impl Ports for DisplayPorts {
+    fn declare(io: &mut Io) -> Self {
+        io.optional("reference_image", IMAGE);
+        io.optional("reference_snapshot", SNAPSHOT);
+        // The colour chain's latest link, at whatever size it is by then.
+        let color = io.draw("pre_aa", SCENE_COLOR);
+        io.any_extent();
+        Self {
+            color,
+            handle: io.offer("reference", REFERENCE_HANDLE),
+        }
+    }
+}
+
+/// A host's handle on the built reference
+/// (`graph.offered(REFERENCE_HANDLE)`).
+#[derive(Clone)]
+pub struct ReferenceHandle(Arc<Shared>);
+
+/// The handle the reference's display offers.
+pub const REFERENCE_HANDLE: Contract<Value<ReferenceHandle>> =
+    Contract::<Value<ReferenceHandle>>::value("reference_handle", "helio.reference.handle");
+
 impl ReferenceDisplay {
-    pub(crate) fn new(device: &wgpu::Device, shared: Arc<Shared>, color: &'static str) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, shared: Arc<Shared>) -> Self {
+        let (decls, io) = DisplayPorts::declared(Vec::new());
         let fragment = wgpu::ShaderStages::FRAGMENT;
         let read = wgpu::BufferBindingType::Storage { read_only: true };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -414,13 +491,12 @@ impl ReferenceDisplay {
             ],
         });
         Self {
+            decls,
+            io,
             shared,
-            color,
             layout,
             pipeline: None,
             view: display_view(device),
-            reads: helio_frame_api::static_names(&[IMAGE, SNAPSHOT, color]),
-            writes: helio_frame_api::static_names(&[color]),
         }
     }
 
@@ -464,11 +540,13 @@ impl ReferenceDisplay {
             },
         )
     }
+}
 
+impl ReferenceHandle {
     /// The reference's image while one of its views is shown (none
     /// otherwise), for a host or test that reads it back.
     pub fn image(&self) -> Option<ReferenceImage> {
-        let state = self.shared.state.lock().unwrap();
+        let state = self.0.state.lock().unwrap();
         state.buffers.as_ref().map(|b| ReferenceImage {
             size: b.size,
             frames: state.frames,
@@ -482,7 +560,7 @@ impl ReferenceDisplay {
     /// frame, as it was lit
     /// ([`ReferenceImage::snapshot`]).
     pub fn request_snapshot(&self) {
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = self.0.state.lock().unwrap();
         state.snapshot_requested = true;
         state.snapshot_taken = false;
     }
@@ -492,7 +570,7 @@ impl ReferenceDisplay {
     /// [`Self::request_snapshot`]) against the reference. Its passes are
     /// members while it does.
     pub fn keep_tracing(&self, measuring: bool) {
-        self.shared.state.lock().unwrap().measuring = measuring;
+        self.0.state.lock().unwrap().measuring = measuring;
     }
 }
 
@@ -550,12 +628,12 @@ impl RenderPass for ReferenceDisplay {
         "ReferenceDisplay"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn offer(&self, ports: &mut PassIo<'_>) {
+        ports.publish(self.io.handle, ReferenceHandle(self.shared.clone()));
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
@@ -570,13 +648,8 @@ impl RenderPass for ReferenceDisplay {
         };
         let mode = u32::from(state.mode == REFERENCE_DIFFUSE_VIEW);
         drop(state);
-        let Some(color) = ctx
-            .registry
-            .texture_view(helio_core::ResourceKey::new(self.color))
-        else {
-            return Ok(());
-        };
-        write_view(ctx.queue, &self.view, &b, color, mode);
+        let color = ctx.view(self.io.color);
+        write_view(ctx.queue, &self.view, &b, &color, mode);
         let format = color.texture().format();
         if self
             .pipeline
@@ -599,7 +672,7 @@ impl RenderPass for ReferenceDisplay {
             },
         );
         let attachments = [Some(wgpu::RenderPassColorAttachment {
-            view: color,
+            view: &color,
             resolve_target: None,
             depth_slice: None,
             ops: wgpu::Operations {

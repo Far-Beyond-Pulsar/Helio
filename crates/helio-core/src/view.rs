@@ -35,6 +35,8 @@
 //! for (winding, clip) and the [`GpuCameraUniforms`] of the view (camera,
 //! clip plane).
 
+use crate::graph::ports::{Column, Contract, Texture};
+use crate::graph::{PassRead, PortReads};
 use std::sync::{Arc, Mutex};
 
 use crate::GpuCameraUniforms;
@@ -137,9 +139,9 @@ pub struct ViewRequest<'r> {
     pub depth: &'r wgpu::TextureView,
     /// The texture behind [`Self::depth`] (what copies it: the view's Hi-Z).
     pub depth_texture: &'r wgpu::Texture,
-    /// Texture views the view graph takes under a name instead of allocating
-    /// them (the colour target as the frame's scene colour).
-    pub seeds: &'r [(&'static str, &'r wgpu::TextureView)],
+    /// Textures the view graph draws into instead of allocating its own (the
+    /// colour target as the frame's scene colour), by the column's contract.
+    pub seeds: &'r [(Contract<Texture>, &'r wgpu::Texture, &'r wgpu::TextureView)],
 }
 
 /// What a view graph is built for ([`ViewGraphSource::build`]).
@@ -201,7 +203,8 @@ pub struct ViewContext<'a> {
     pub camera_data: &'a GpuCameraUniforms,
     pub world_origin: glam::DVec3,
     pub scene_buffers: &'a crate::SceneBufferProjection,
-    pub registry: &'a crate::ResourceRegistry<'a>,
+    pub ports: PassRead<'a>,
+    pub(crate) columns: &'a [Column],
     pub frame_num: u64,
     pub width: u32,
     pub height: u32,
@@ -237,7 +240,8 @@ impl ViewContext<'_> {
             queue: self.queue,
             world_origin: self.world_origin,
             scene_buffers: self.scene_buffers,
-            registry: self.registry,
+            ports: self.ports,
+            columns: self.columns,
             frame_num: self.frame_num,
             description: self.description,
         };
@@ -250,7 +254,8 @@ pub(crate) struct ViewParent<'a> {
     pub queue: &'a wgpu::Queue,
     pub world_origin: glam::DVec3,
     pub scene_buffers: &'a crate::SceneBufferProjection,
-    pub registry: &'a crate::ResourceRegistry<'a>,
+    pub ports: PassRead<'a>,
+    pub columns: &'a [Column],
     pub frame_num: u64,
     pub description: ViewDescription,
 }
@@ -261,4 +266,10 @@ pub(crate) trait ViewRunner {
     fn encoder(&mut self) -> &mut wgpu::CommandEncoder;
     fn can_render(&self, requester: &ViewDescription) -> bool;
     fn run(&mut self, parent: &ViewParent<'_>, request: &ViewRequest<'_>) -> crate::Result<bool>;
+}
+
+impl PortReads for ViewContext<'_> {
+    fn reads(&self) -> PassRead<'_> {
+        self.ports
+    }
 }

@@ -2,18 +2,29 @@
 //! (`PassContext::lease_buffer`) is its readers' until the last pass that
 //! declares the name, then the next stage's.
 
-use helio_core::{PassContext, RenderGraph, RenderPass, ResourceRegistry, Result};
+use helio_core::graph::ports::{Buffer, Contract, Layout, Opt, Port, PortDecl};
+use helio_core::{PassContext, PortReads, RenderGraph, RenderPass, Result};
 use std::sync::{Arc, Mutex};
 mod support;
 
 /// What each pass saw, in order.
 type Seen = Arc<Mutex<Vec<(&'static str, Option<wgpu::Buffer>)>>>;
 
-/// Leases `name` and publishes it.
+const fn rows(name: &'static str) -> Contract<Buffer> {
+    Contract::buffer(
+        name,
+        Layout {
+            id: "test.rows",
+            stride: 16,
+        },
+    )
+}
+
+/// Leases its column's buffer and publishes it.
 struct Writes {
     pass: &'static str,
-    name: &'static [&'static str],
-    held: Option<wgpu::Buffer>,
+    ports: Vec<PortDecl>,
+    out: Port<Buffer>,
     seen: Seen,
 }
 
@@ -21,30 +32,21 @@ impl RenderPass for Writes {
     fn name(&self) -> &'static str {
         self.pass
     }
-    fn writes(&self) -> &'static [&'static str] {
-        self.name
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
     }
     fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
-        let buffer = ctx.lease_buffer(self.name[0], "rows", 4 << 20);
-        self.seen
-            .lock()
-            .unwrap()
-            .push((self.pass, Some(buffer.clone())));
-        self.held = Some(buffer);
+        let buffer = ctx.lease_buffer(self.out, "rows", 4 << 20);
+        ctx.publish_buffer(self.out, &buffer);
+        self.seen.lock().unwrap().push((self.pass, Some(buffer)));
         Ok(())
-    }
-    fn publish<'a>(&self, frame: &mut ResourceRegistry<'a>) {
-        if let Some(buffer) = &self.held {
-            frame.write_buffer_binding(self.name[0], buffer, self.pass);
-        }
     }
 }
 
-/// Looks `name` up, having declared `reads`.
 struct Reads {
     pass: &'static str,
-    name: &'static str,
-    reads: &'static [&'static str],
+    ports: Vec<PortDecl>,
+    input: Opt<Buffer>,
     seen: Seen,
 }
 
@@ -52,11 +54,11 @@ impl RenderPass for Reads {
     fn name(&self) -> &'static str {
         self.pass
     }
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
     }
     fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
-        let buffer = ctx.registry.buffer_binding(self.name).cloned();
+        let buffer = ctx.try_buffer(self.input);
         self.seen.lock().unwrap().push((self.pass, buffer));
         Ok(())
     }
@@ -83,26 +85,31 @@ fn a_leased_buffer_is_its_readers_then_the_next_stage_s() {
     });
     let view = target.create_view(&Default::default());
     let seen = Seen::default();
-    let writes = |pass, name| Writes {
-        pass,
-        name,
-        held: None,
-        seen: seen.clone(),
+    let writes = |pass, name| {
+        let (ports, out) = support::declared(|io| io.publish("rows", rows(name)));
+        Writes {
+            pass,
+            ports,
+            out,
+            seen: seen.clone(),
+        }
     };
-    let reads = |pass, name, reads| Reads {
-        pass,
-        name,
-        reads,
-        seen: seen.clone(),
+    let reads = |pass, name| {
+        let (ports, input) = support::declared(|io| io.maybe("rows", rows(name)));
+        Reads {
+            pass,
+            ports,
+            input,
+            seen: seen.clone(),
+        }
     };
     let mut graph = RenderGraph::new(&device, &queue);
-    graph.add_pass(Box::new(writes("first rays", &["first"])));
-    graph.add_pass(Box::new(writes("beside", &["beside"])));
-    graph.add_pass(Box::new(reads("first's reader", "first", &["first"])));
-    graph.add_pass(Box::new(reads("undeclared reader", "first", &[])));
-    graph.add_pass(Box::new(writes("second rays", &["second"])));
-    graph.add_pass(Box::new(reads("beside's reader", "beside", &["beside"])));
-    graph.add_pass(Box::new(reads("second's reader", "second", &["second"])));
+    graph.add_pass(Box::new(writes("first rays", "first")));
+    graph.add_pass(Box::new(writes("beside", "beside")));
+    graph.add_pass(Box::new(reads("first's reader", "first")));
+    graph.add_pass(Box::new(writes("second rays", "second")));
+    graph.add_pass(Box::new(reads("beside's reader", "beside")));
+    graph.add_pass(Box::new(reads("second's reader", "second")));
     graph.lock(1, 1);
     let scene = support::SceneInputAdapter::new(device.clone(), queue.clone());
 
@@ -118,7 +125,6 @@ fn a_leased_buffer_is_its_readers_then_the_next_stage_s() {
         let beside = of("beside");
         assert_ne!(first, beside, "both are read later");
         assert_eq!(of("first's reader"), first);
-        assert_eq!(of("undeclared reader"), None, "nothing, not another's rows");
         assert_eq!(of("second rays"), first, "taken over");
         assert_eq!(of("beside's reader"), beside);
         assert_eq!(of("second's reader"), first);

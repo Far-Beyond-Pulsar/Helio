@@ -1,5 +1,8 @@
-use helio_core::graph::{ResourceBuilder, ResourceFormat, ResourceSize};
-use helio_core::{PassContext, PrepareContext, RenderGraph, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Access, Contract, Port, PortDecl, Texture, TextureType};
+use helio_core::{
+    host, DescriptorContext, PassContext, PortReads, PrepareContext, RenderFrameStorage,
+    RenderGraph, RenderPass, Result as HelioResult,
+};
 use std::sync::{Arc, Mutex};
 mod support;
 
@@ -7,12 +10,38 @@ struct ResizeProbePass {
     observations: Arc<Mutex<Vec<(bool, u32, u32)>>>,
 }
 
-struct InternalAttachmentPass;
+const PRE_AA: Contract<Texture> = Contract::texture(
+    "pre_aa",
+    TextureType::internal(wgpu::TextureFormat::Rgba8Unorm),
+);
+
+struct InternalAttachmentPass {
+    ports: Vec<PortDecl>,
+    color: Port<Texture>,
+    depth: Port<Texture>,
+}
+
+impl Default for InternalAttachmentPass {
+    fn default() -> Self {
+        let (ports, (color, depth)) = support::declared(|io| {
+            (
+                io.write("pre_aa", PRE_AA, Access::ColorAttachment),
+                io.host_target("depth", host::DEPTH),
+            )
+        });
+        Self {
+            ports,
+            color,
+            depth,
+        }
+    }
+}
 
 /// [`InternalAttachmentPass`] that keeps a view of its target in a cache, as a
 /// pass keeps what it binds, and never clears it.
 #[derive(Default)]
 struct CachingPass {
+    inner: InternalAttachmentPass,
     cache: Arc<helio_core::gpu_cache::GpuCache>,
 }
 
@@ -21,20 +50,16 @@ impl RenderPass for CachingPass {
         "Caching"
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        InternalAttachmentPass.declare_resources(builder);
+    fn ports(&self) -> &[PortDecl] {
+        &self.inner.ports
     }
 
     fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
+        _storage: &'a mut RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        let pre_aa = resources
-            .read_texture_view(helio_core::ResourceKey::new("pre_aa"), "Graph")
-            .expect("graph must route its internal color attachment");
-        self.cache.view(pre_aa.texture());
+        self.cache.view(ctx.view(self.inner.color).texture());
         None
     }
 
@@ -85,23 +110,17 @@ impl RenderPass for InternalAttachmentPass {
         "InternalAttachment"
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.write_color(
-            "pre_aa",
-            ResourceFormat::Rgba8Unorm,
-            ResourceSize::MatchSurface,
-        );
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
     }
 
     fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
+        _storage: &'a mut RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        let pre_aa = resources
-            .read_texture_view(helio_core::ResourceKey::new("pre_aa"), "Graph")
-            .expect("graph must route its resized internal color attachment");
+        let pre_aa = ctx.ports.view(self.color);
+        let depth = ctx.ports.view(self.depth);
         let color_attachments = Box::leak(Box::new([Some(wgpu::RenderPassColorAttachment {
             view: pre_aa,
             resolve_target: None,
@@ -136,15 +155,6 @@ impl RenderPass for InternalAttachmentPass {
 impl RenderPass for ResizeProbePass {
     fn name(&self) -> &'static str {
         "ResizeProbe"
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -240,7 +250,7 @@ fn graph_owned_internal_attachment_matches_depth_after_resize() {
         let queue = Arc::new(queue);
         let scene_input = support::SceneInputAdapter::new(Arc::clone(&device), Arc::clone(&queue));
         let mut graph = RenderGraph::new(&device, &queue);
-        graph.add_pass(Box::new(InternalAttachmentPass));
+        graph.add_pass(Box::new(InternalAttachmentPass::default()));
         graph.lock(32, 24);
 
         let (target, depth) = frame_views(&device, 32, 24);

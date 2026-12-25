@@ -60,8 +60,7 @@ pub struct EditorMarkers(pub Vec<EditorMarker>);
 /// The host's markers for a viewport: publish an `Arc<EditorMarkers>` as a
 /// view payload under this key (`Arc::new(markers)`; a new `Arc` is a change,
 /// the same `Arc` is not).
-pub const EDITOR_MARKERS: PayloadContract<EditorMarkers> =
-    PayloadContract::new("editor_markers");
+pub const EDITOR_MARKERS: PayloadContract<EditorMarkers> = PayloadContract::new("editor_markers");
 
 /// A label as the pass draws it: printable ASCII only (anything else becomes
 /// `?`), at most [`MAX_LABEL_CHARS`] characters, none of them a control
@@ -70,7 +69,13 @@ pub fn label_glyphs(label: &str) -> Vec<u8> {
     label
         .chars()
         .take(MAX_LABEL_CHARS)
-        .map(|c| if (' '..='~').contains(&c) { c as u8 } else { b'?' })
+        .map(|c| {
+            if (' '..='~').contains(&c) {
+                c as u8
+            } else {
+                b'?'
+            }
+        })
         .collect()
 }
 

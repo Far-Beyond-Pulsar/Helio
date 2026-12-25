@@ -1,18 +1,20 @@
 //! Passes that exist only to own a resource: graph-declared textures, and
 //! persistent textures and buffers that live across frames and rebuilds.
 //!
-//! The resource nodes of a graph asset compile to these. Persistent ones are
-//! published by name through the reflected-binding contract, so a pass (a
-//! shader node) binds one by declaring a variable of that name.
+//! The resource nodes of a graph asset compile to these. Each has one output
+//! port, named by the node's `name` parameter, that any port of the same name
+//! and type can be wired to.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
-use helio_core::graph::{ResourceBuilder, ResourceFormat, ResourceSize};
-use helio_core::{PassContext, RenderPass, ResourceRegistry, Result};
+use helio_core::graph::ports::{
+    Access, Buffer, Contract, Extent, Io, Layout, Port, PortDecl, Tag, Texture, TextureType,
+};
+use helio_core::{PassContext, PassIo, RenderPass, Result};
 
-/// A `'static` copy of `name`. Resource names are `&'static str` throughout
-/// Helio; a name authored in a graph is leaked once per distinct value.
+/// A `'static` copy of `name`. Port names are `&'static str` throughout Helio;
+/// a name authored in a graph is leaked once per distinct value.
 pub fn intern(name: &str) -> &'static str {
     static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
     let mut names = NAMES.get_or_init(Default::default).lock().unwrap();
@@ -24,34 +26,62 @@ pub fn intern(name: &str) -> &'static str {
     leaked
 }
 
-fn single(name: &'static str) -> &'static [&'static str] {
-    static SINGLES: OnceLock<Mutex<HashMap<&'static str, &'static [&'static str]>>> =
-        OnceLock::new();
-    let mut singles = SINGLES.get_or_init(Default::default).lock().unwrap();
-    *singles
-        .entry(name)
-        .or_insert_with(|| Box::leak(Box::new([name])))
+/// What a persistent buffer holds: bytes, for whoever reads it to interpret.
+pub const BYTES: Layout = Layout {
+    id: "bytes",
+    stride: 4,
+};
+
+/// The port of a texture the graph allocates and recycles.
+pub(crate) fn transient_port(
+    io: &mut Io,
+    name: &str,
+    format: wgpu::TextureFormat,
+    extent: Extent,
+    depth: bool,
+) -> Port<Texture> {
+    let name = intern(name);
+    let mut ty = TextureType::internal(format).extent(extent);
+    if depth {
+        ty = ty.tag(Tag::Depth);
+    }
+    let access = if depth {
+        Access::DepthAttachment
+    } else {
+        Access::ColorAttachment
+    };
+    io.write(name, Contract::texture(name, ty), access)
 }
 
-/// A colour or depth texture the graph allocates and recycles, declared by
-/// name so passes can write and read it.
+/// The port of a texture its pass keeps.
+pub(crate) fn persistent_texture_port(
+    io: &mut Io,
+    name: &str,
+    format: wgpu::TextureFormat,
+    extent: Extent,
+) -> Port<Texture> {
+    let name = intern(name);
+    let contract = Contract::texture(name, TextureType::internal(format).extent(extent));
+    io.publish(name, contract)
+}
+
+/// The port of a buffer its pass keeps.
+pub(crate) fn persistent_buffer_port(io: &mut Io, name: &str) -> Port<Buffer> {
+    let name = intern(name);
+    io.publish(name, Contract::buffer(name, BYTES))
+}
+
+/// A colour or depth texture the graph allocates and recycles.
 pub struct TransientTexturePass {
-    name: &'static str,
-    writes: &'static [&'static str],
-    format: ResourceFormat,
-    size: ResourceSize,
-    depth: bool,
+    decls: Vec<PortDecl>,
 }
 
 impl TransientTexturePass {
-    pub fn new(name: &str, format: ResourceFormat, size: ResourceSize, depth: bool) -> Self {
-        let name = intern(name);
+    pub fn new(name: &str, format: wgpu::TextureFormat, extent: Extent, depth: bool) -> Self {
+        let mut io = Io::default();
+        transient_port(&mut io, name, format, extent, depth);
         Self {
-            name,
-            writes: single(name),
-            format,
-            size,
-            depth,
+            decls: io.into_ports(),
         }
     }
 }
@@ -61,16 +91,8 @@ impl RenderPass for TransientTexturePass {
         "GraphTexture"
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        if self.depth {
-            builder.write_depth(self.name, self.size);
-        } else {
-            builder.write_color(self.name, self.format, self.size);
-        }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, _ctx: &mut PassContext) -> Result<()> {
@@ -84,21 +106,25 @@ pub struct PersistentTextureDesc {
     pub width: u32,
     pub height: u32,
     pub format: wgpu::TextureFormat,
+    /// The size class the port declares.
+    pub extent: Extent,
 }
 
 /// A texture allocated once and kept: history, accumulation, feedback. A graph
 /// rebuilt at the same size (shader reload, a changed setting) hands it on
 /// untouched; at a new size it starts empty.
 pub struct PersistentTexturePass {
-    name: &'static str,
+    decls: Vec<PortDecl>,
+    port: Port<Texture>,
     desc: PersistentTextureDesc,
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
 
 impl PersistentTexturePass {
     pub fn new(device: &wgpu::Device, name: &str, desc: PersistentTextureDesc) -> Self {
-        let name = intern(name);
+        let mut io = Io::default();
+        let port = persistent_texture_port(&mut io, name, desc.format, desc.extent);
         let mut usage = wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::COPY_SRC
@@ -111,7 +137,7 @@ impl PersistentTexturePass {
             usage |= wgpu::TextureUsages::STORAGE_BINDING;
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(name),
+            label: Some(intern(name)),
             size: wgpu::Extent3d {
                 width: desc.width.max(1),
                 height: desc.height.max(1),
@@ -127,9 +153,10 @@ impl PersistentTexturePass {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
-            name,
+            decls: io.into_ports(),
+            port,
             desc,
-            _texture: texture,
+            texture,
             view,
         }
     }
@@ -144,14 +171,18 @@ impl RenderPass for PersistentTexturePass {
         "GraphPersistentTexture"
     }
 
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
     fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
         let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
             return false;
         };
-        if previous.name != self.name || previous.desc != self.desc {
+        if previous.decls != self.decls || previous.desc != self.desc {
             return false;
         }
-        std::mem::swap(&mut self._texture, &mut previous._texture);
+        std::mem::swap(&mut self.texture, &mut previous.texture);
         std::mem::swap(&mut self.view, &mut previous.view);
         true
     }
@@ -160,25 +191,27 @@ impl RenderPass for PersistentTexturePass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut ResourceRegistry<'a>) {
-        frame.write_texture_binding(self.name, &self.view, "GraphPersistentTexture");
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish_texture(self.port, &self.texture, &self.view);
     }
 }
 
 /// A buffer allocated once and kept: counters, particle state, accumulators.
 /// Handed on across rebuilds when its size is unchanged.
 pub struct PersistentBufferPass {
-    name: &'static str,
+    decls: Vec<PortDecl>,
+    port: Port<Buffer>,
     size: u64,
     buffer: wgpu::Buffer,
 }
 
 impl PersistentBufferPass {
     pub fn new(device: &wgpu::Device, name: &str, size: u64) -> Self {
-        let name = intern(name);
+        let mut io = Io::default();
+        let port = persistent_buffer_port(&mut io, name);
         let size = size.max(4).next_multiple_of(4);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(name),
+            label: Some(intern(name)),
             size,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::UNIFORM
@@ -187,7 +220,12 @@ impl PersistentBufferPass {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Self { name, size, buffer }
+        Self {
+            decls: io.into_ports(),
+            port,
+            size,
+            buffer,
+        }
     }
 }
 
@@ -196,11 +234,15 @@ impl RenderPass for PersistentBufferPass {
         "GraphPersistentBuffer"
     }
 
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
     fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
         let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
             return false;
         };
-        if previous.name != self.name || previous.size != self.size {
+        if previous.decls != self.decls || previous.size != self.size {
             return false;
         }
         std::mem::swap(&mut self.buffer, &mut previous.buffer);
@@ -211,8 +253,8 @@ impl RenderPass for PersistentBufferPass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut ResourceRegistry<'a>) {
-        frame.write_buffer_binding(self.name, &self.buffer, "GraphPersistentBuffer");
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish_buffer(self.port, &self.buffer);
     }
 }
 

@@ -2,3 +2,5 @@
 * text=auto
 # The frame's sampling masks (raw bytes the spine uploads).
 /crates/helio-spine/assets/*.bin binary
+# The status screen's font atlas.
+/crates/passes/3d/helio-pass-status-screen/assets/*.r8 binary

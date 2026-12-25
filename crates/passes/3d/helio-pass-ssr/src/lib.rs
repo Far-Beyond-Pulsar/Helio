@@ -20,12 +20,69 @@ pub mod feature;
 pub use feature::{SsrFeature, SsrSettings};
 
 mod compose;
-pub use compose::SsrCompositePass;
+pub use compose::{SsrCompositePass, SsrCompositePorts};
 
-use helio_core::graph::{ResourceBuilder, ResourceSize};
-use helio_core::{PassContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Texture, Value};
+use helio_core::graph::Demands;
+use helio_core::render_environment::{RenderEnvironment, ENVIRONMENT};
+use helio_core::{PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult};
+use helio_frame_api::{color, depth, gbuffer, lighting};
+
+/// What the trace reads of the frame, and the indirect-specular layer it
+/// adds to the frame's list.
+#[derive(Clone, Copy)]
+pub struct SsrPorts {
+    normal: Port<Texture>,
+    orm: Port<Texture>,
+    depth: Port<Texture>,
+    color: Port<Texture>,
+    hiz_nearest: Port<Texture>,
+    environment: Port<Value<RenderEnvironment>>,
+    /// Per-instance thin-sheet transmission of the TLAS; without it every
+    /// hit is opaque.
+    transmission: Opt<Buffer>,
+    layer: Port<Texture>,
+}
+
+impl Ports for SsrPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            normal: io.read("gbuffer_normal", gbuffer::NORMAL),
+            orm: io.read("gbuffer_orm", gbuffer::ORM),
+            depth: io.read("depth", gbuffer::DEPTH),
+            color: io.read("pre_aa", color::SCENE_COLOR),
+            hiz_nearest: io.read("hiz_nearest", depth::HIZ_NEAREST),
+            environment: io.host("render_environment", ENVIRONMENT),
+            transmission: io.maybe("ray_transmission", helio_frame_api::rays::RAY_TRANSMISSION),
+            layer: io.entry("indirect_specular", lighting::INDIRECT_SPECULAR_LAYERS),
+        }
+    }
+}
+
+/// The trace's half-resolution image.
+fn trace_target(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("SSR layer"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+        .create_view(&Default::default())
+}
 
 pub struct SsrPass {
+    decls: Vec<PortDecl>,
+    io: SsrPorts,
     // Default (Hi-Z only) pipeline
     default_pipeline: wgpu::ComputePipeline,
     // RT pipeline (Hi-Z + ray query)
@@ -39,17 +96,18 @@ pub struct SsrPass {
     bg_1: Option<wgpu::BindGroup>,
     bg_1_key: Option<[wgpu::TextureView; 6]>,
     bg_2: Option<wgpu::BindGroup>,
-    bg_2_key: Option<(wgpu::Tlas, wgpu::Buffer)>,
+    bg_2_key: Option<(std::sync::Arc<wgpu::Tlas>, wgpu::Buffer)>,
 
     linear_sampler: wgpu::Sampler,
+    /// Bound while nothing publishes transmission: its zero header disables
+    /// it.
     transmission_fallback: wgpu::Buffer,
     use_rt: bool,
 
     width: u32,
     height: u32,
-    /// The texture the trace writes: an indirect-specular layer of the frame
-    /// (`helio_frame_api::lighting::INDIRECT_SPECULAR_LAYERS`).
-    output: &'static str,
+    /// The layer the trace writes.
+    target: wgpu::TextureView,
 }
 
 impl SsrPass {
@@ -74,6 +132,7 @@ impl SsrPass {
         height: u32,
         hardware_ray_queries: bool,
     ) -> Self {
+        let (decls, io) = SsrPorts::declared(Vec::new());
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("SSR Linear Sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -213,6 +272,8 @@ impl SsrPass {
         });
 
         Self {
+            decls,
+            io,
             default_pipeline,
             rt_pipeline,
             bgl_1,
@@ -227,71 +288,30 @@ impl SsrPass {
             use_rt,
             width: width.div_ceil(2),
             height: height.div_ceil(2),
-            output: helio_frame_api::lighting::INDIRECT_SPECULAR_LAYERS[0],
+            target: trace_target(device, width.div_ceil(2), height.div_ceil(2)),
         }
-    }
-
-    /// Writes the trace into `layer` instead of the first specular layer.
-    pub fn with_output(mut self, layer: &'static str) -> Self {
-        self.output = layer;
-        self
-    }
-
-    /// The texture the trace writes.
-    pub fn output(&self) -> &'static str {
-        self.output
     }
 }
 
 impl RenderPass for SsrPass {
     /// The trace marches the min-depth pyramid every frame.
-    fn declare_frame_demands(
-        &mut self,
-        _ctx: &helio_core::PrepareContext,
-        demands: &mut helio_core::FrameDemands,
-    ) {
-        demands.demand(helio_frame_api::depth::HIZ_NEAREST);
+    fn declare_frame_demands(&mut self, _ctx: &PrepareContext, demands: &mut Demands<'_>) {
+        demands.demand(self.io.hiz_nearest);
     }
 
     fn name(&self) -> &'static str {
         "SsrPass"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            helio_frame_api::gbuffer::GROUP,
-            helio_frame_api::gbuffer::DEPTH,
-            helio_frame_api::depth::HIZ_NEAREST,
-            helio_frame_api::color::SCENE_COLOR,
-            helio_core::resource_keys::RENDER_ENVIRONMENT,
-            helio_frame_api::rays::RAY_TRANSMISSION,
-        ]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.write_color_raw(
-            self.output,
-            wgpu::TextureFormat::Rgba16Float,
-            ResourceSize::ScaledInternal { divisor: 2 },
-        );
-        builder.with_extra_usage(
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
-    fn on_resize(&mut self, _device: &wgpu::Device, size: helio_core::RenderSize) {
+    fn on_resize(&mut self, device: &wgpu::Device, size: helio_core::RenderSize) {
         let [width, height] = size.internal;
         self.width = width.div_ceil(2);
         self.height = height.div_ceil(2);
+        self.target = trace_target(device, self.width, self.height);
         self.bg_1 = None;
         self.bg_1_key = None;
         self.bg_2 = None;
@@ -299,37 +319,18 @@ impl RenderPass for SsrPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let gbuffer = match ctx.registry.read::<helio_core::ViewGroup<'_, 4>>(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
-            "SsrPass",
-        ) {
-            Some(g) => g,
-            None => return Ok(()),
-        };
-
-        let depth_view = ctx.depth;
-        let pre_aa_view: &wgpu::TextureView = match ctx.registry.get(helio_core::ResourceKey::new(
-            helio_frame_api::color::SCENE_COLOR,
-        )) {
-            Some(v) => v,
-            None => return Ok(()),
-        };
-        let hiz_nearest_view = match ctx
-            .resource_pool
-            .get_view(helio_frame_api::depth::HIZ_NEAREST)
-        {
-            Some(v) => v,
-            None => return Ok(()),
-        };
-        let ssr_trace = match ctx.resource_pool.get_view(self.output) {
-            Some(v) => v,
-            None => return Ok(()),
-        };
+        let normal_view = ctx.view(self.io.normal);
+        let orm_view = ctx.view(self.io.orm);
+        let depth_view = ctx.view(self.io.depth);
+        let pre_aa_view = ctx.view(self.io.color);
+        let hiz_nearest_view = ctx.view(self.io.hiz_nearest);
+        let ssr_trace = self.target.clone();
+        ctx.publish_view(self.io.layer, &ssr_trace);
 
         // ── BG1: always bound ───────────────────────────────────────────
         let key = [
-            gbuffer.views[1].clone(),
-            gbuffer.views[2].clone(),
+            normal_view.clone(),
+            orm_view.clone(),
             depth_view.clone(),
             pre_aa_view.clone(),
             hiz_nearest_view.clone(),
@@ -341,21 +342,21 @@ impl RenderPass for SsrPass {
                 label: Some("SSR BG1"),
                 layout: &self.bgl_1,
                 entries: &[
-                    texture_view_entry(0, gbuffer.views[1]),
-                    texture_view_entry(1, gbuffer.views[2]),
+                    texture_view_entry(0, &normal_view),
+                    texture_view_entry(1, &orm_view),
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::TextureView(depth_view),
+                        resource: wgpu::BindingResource::TextureView(&depth_view),
                     },
-                    texture_view_entry(3, pre_aa_view),
-                    texture_view_entry(4, hiz_nearest_view),
+                    texture_view_entry(3, &pre_aa_view),
+                    texture_view_entry(4, &hiz_nearest_view),
                     wgpu::BindGroupEntry {
                         binding: 5,
                         resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
-                        resource: wgpu::BindingResource::TextureView(ssr_trace),
+                        resource: wgpu::BindingResource::TextureView(&ssr_trace),
                     },
                 ],
             }));
@@ -364,19 +365,12 @@ impl RenderPass for SsrPass {
 
         // ── Decide between default and RT path ──────────────────────────
         if self.use_rt {
-            let environment = ctx.registry.read::<helio_core::RenderEnvironment>(
-                helio_core::resource_keys::render_environment(),
-                "SsrPass",
-            );
-            let tlas = environment.and_then(|value| value.tlas);
+            let tlas = ctx.value(self.io.environment).tlas.clone();
 
             if let Some(tlas_binding) = tlas {
                 let transmission = ctx
-                    .registry
-                    .get::<&wgpu::Buffer>(helio_core::ResourceKey::new(
-                        helio_frame_api::rays::RAY_TRANSMISSION,
-                    ))
-                    .unwrap_or(&self.transmission_fallback);
+                    .try_buffer(self.io.transmission)
+                    .unwrap_or_else(|| self.transmission_fallback.clone());
                 let rt_key = (tlas_binding.clone(), transmission.clone());
 
                 if self.bg_2_key.as_ref() != Some(&rt_key) {
@@ -426,8 +420,6 @@ impl RenderPass for SsrPass {
 
         Ok(())
     }
-
-    fn publish<'a>(&self, _frame: &mut helio_core::ResourceRegistry<'a>) {}
 }
 
 fn buffer_uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {

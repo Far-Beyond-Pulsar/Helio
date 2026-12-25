@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use helio_core::shader::BuildMonitor;
 use helio_core::{RenderGraph, RenderSize};
 use helio_pass_status_screen::{Detail, StatusContent, StatusScreenPass, Tone};
 
@@ -56,17 +57,18 @@ pub(crate) fn content_for(
             details: Vec::new(),
             hint: hint.to_owned(),
             rebuilds: false,
+            progress: None,
         }),
         PipelineStatus::Building { id } => Some(StatusContent {
-            tone: Tone::Idle,
+            tone: Tone::Progress,
             kicker: "Loading".into(),
             title: "Building the render pipeline".into(),
             pipeline: Some(id.clone()),
-            reason: "The pipeline's shaders and passes are being built; the scene draws when it is done."
-                .into(),
+            reason: "The scene draws when the build is done.".into(),
             details: Vec::new(),
             hint: String::new(),
             rebuilds: false,
+            progress: None,
         }),
         PipelineStatus::Invalid {
             id,
@@ -88,6 +90,7 @@ pub(crate) fn content_for(
                 details: details.iter().map(|line| Detail::parse(line)).collect(),
                 hint: format!("Fix the pipeline, or assign another one. {hint}"),
                 rebuilds,
+                progress: None,
             })
         }
     }
@@ -101,6 +104,7 @@ pub(crate) fn graph(
     surface_format: wgpu::TextureFormat,
     size: RenderSize,
     content: StatusContent,
+    monitor: Option<BuildMonitor>,
 ) -> RenderGraph {
     let mut graph = if owns_device {
         RenderGraph::new(device, queue)
@@ -108,13 +112,11 @@ pub(crate) fn graph(
         RenderGraph::new_with_external_device(device, queue)
     };
     graph.with_xr_mode(false);
-    graph.add_pass(Box::new(StatusScreenPass::new(
-        device,
-        queue,
-        surface_format,
-        size.output,
-        content,
-    )));
+    let mut pass = StatusScreenPass::new(device, queue, surface_format, size.output, content);
+    if let Some(monitor) = monitor {
+        pass = pass.with_progress(monitor);
+    }
+    graph.add_pass(Box::new(pass));
     graph.lock_sized(size);
     graph
 }

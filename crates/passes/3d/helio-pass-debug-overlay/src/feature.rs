@@ -5,8 +5,8 @@
 //! host hands that state to the graph as the [`DebugOverlayHost`] setting (a
 //! renderer config's `features`); the node draws it over the final image.
 //! With none given the node owns a state of its own, hidden until shown, that
-//! the host reaches through the built pass (`find_pass_mut::<DebugOverlayPass>()`,
-//! [`DebugOverlayPass::shared`]).
+//! the host reaches through the value the built pass offers
+//! (`graph.offered(DEBUG_OVERLAY)`).
 //!
 //! The node has no default placement: no shipped pipeline draws the overlay.
 //! A pipeline that wants it places the node after the display slot's nodes.
@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar, ParamDesc};
 
-use crate::{DebugOverlayPass, DebugOverlayState};
+use crate::{DebugOverlayPass, DebugOverlayPorts, DebugOverlayState};
 
 /// Kind of the debug overlay node.
 pub const DEBUG_OVERLAY_NODE: &str = "helio.pass.debug_overlay";
@@ -62,6 +62,8 @@ impl Feature for DebugOverlayFeature {
                     Ok(())
                 },
             )
+            .with_ports::<DebugOverlayPorts>()
+            .main_only()
             .with_param(ParamDesc::boolean("visible", "Visible", false)),
         );
     }

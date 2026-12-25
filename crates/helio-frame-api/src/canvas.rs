@@ -14,7 +14,7 @@
 //! A drawer publishes rows ([`MASK_USERS`], [`LAYER_USERS`]) while something
 //! it draws is not of the default class, joins its mask pass to the frame only
 //! then, and the graph allocates the mask only for a pass that is in the
-//! frame. A consumer reads it with `read_optional`: absent, every pixel is of
+//! frame. A consumer reads it with `Io::maybe`: absent, every pixel is of
 //! layer 0 and lit.
 //!
 //! # Blended edges
@@ -26,10 +26,15 @@
 //! weighs each class's light by its share, so an edge half covered by an unlit
 //! draw is lit half as much. ([`canvas_mask.wgsl`](MASK_WGSL) writes it.)
 
+use helio_core::graph::ports::{Contract, Extent, Texture, TextureType};
 use helio_core::BufferContract;
 
-/// The lit mask ([`LIT_MASK_FORMAT`], the output resolution), graph-owned.
-pub const LIT_MASK: &str = "canvas_lit_mask";
+/// The lit mask ([`LIT_MASK_FORMAT`], the output resolution), graph-owned:
+/// drawers `contribute` to it, the lighting reads it with `maybe`.
+pub const LIT_MASK: Contract<Texture> = Contract::texture(
+    "canvas_lit_mask",
+    TextureType::internal(LIT_MASK_FORMAT).extent(Extent::Output(1)),
+);
 pub const LIT_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// How many light layers there are: draws are on one, lights light any set.
