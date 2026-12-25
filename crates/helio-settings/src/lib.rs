@@ -657,6 +657,16 @@ pub static RENDERER: Group = Group {
              its passes add up to, so frame rate and GPU time are not the scene's. Turn it off \
              when done",
         )),
+        live(toggle(
+            "split_gpu_submissions",
+            "Split GPU Submissions",
+            "Advanced",
+            false,
+            "Send each frame to the GPU pass by pass, without waiting, instead of all at once. For \
+             scenes so heavy that the system resets the graphics driver (very many separate cut-out \
+             objects): the frame stays as slow and looks the same, but no single piece of work is as \
+             long. Costs some CPU time",
+        )),
         live(integer(
             "encode_workers",
             "Encoder Finish Threads",

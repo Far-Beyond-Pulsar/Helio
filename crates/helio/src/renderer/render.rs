@@ -286,6 +286,8 @@ impl Renderer {
         self.graph.set_finisher(Arc::clone(&finisher));
         self.graph
             .set_finish_segment_budget(self.cpu_options.finish_segment_budget);
+        self.graph
+            .set_split_submissions(self.cpu_options.split_submissions);
 
         // Target clear + cull-stats clear are batched into a single command
         // buffer/submit. Each `queue.submit()` is a real driver sync point

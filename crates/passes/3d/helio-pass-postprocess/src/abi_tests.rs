@@ -17,6 +17,9 @@ fn gpu() -> (wgpu::Device, wgpu::Queue) {
 /// The uber shader and the other pipelines build against the same layout.
 #[test]
 fn the_uber_pipeline_builds_against_the_layout() {
+    if crate::test_gpu::no_adapter("the_uber_pipeline_builds_against_the_layout") {
+        return;
+    }
     let (device, queue) = gpu();
     let _pass = PostProcessPass::new_with_user_effects(
         &device,
@@ -31,6 +34,9 @@ fn the_uber_pipeline_builds_against_the_layout() {
 /// Every quality the host offers builds the uber pipeline.
 #[test]
 fn every_motion_blur_quality_builds_the_uber_pipeline() {
+    if crate::test_gpu::no_adapter("every_motion_blur_quality_builds_the_uber_pipeline") {
+        return;
+    }
     let (device, queue) = gpu();
     for max_samples in [0, 6, 10, 16, 32] {
         let _pass = PostProcessPass::new_configured(

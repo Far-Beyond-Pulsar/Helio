@@ -160,6 +160,9 @@ fn expected_std_dev() -> f64 {
 /// direction (diagonal lines show as a correlation near 0.5).
 #[test]
 fn grain_has_no_pattern() {
+    if crate::test_gpu::no_adapter("grain_has_no_pattern") {
+        return;
+    }
     let field = grain(1.0, 7);
     assert!((std_dev(&field) - expected_std_dev()).abs() < 1e-3);
     let worst = worst_correlation(&field, 1, 8);
@@ -169,6 +172,9 @@ fn grain_has_no_pattern() {
 /// Each frame draws its own field, also late in a long session.
 #[test]
 fn grain_changes_every_frame() {
+    if crate::test_gpu::no_adapter("grain_changes_every_frame") {
+        return;
+    }
     for frame in [0, 1, 1_000_000] {
         let c = correlation(&grain(1.0, frame), &grain(1.0, frame + 1), 0, 0);
         assert!(c.abs() < 0.01, "frame {frame}: {c}");
@@ -179,6 +185,9 @@ fn grain_changes_every_frame() {
 /// strength, with nothing repeating beyond them.
 #[test]
 fn grain_size_widens_the_grains() {
+    if crate::test_gpu::no_adapter("grain_size_widens_the_grains") {
+        return;
+    }
     let field = grain(2.5, 3);
     let relative = std_dev(&field) / expected_std_dev();
     assert!((0.9..1.1).contains(&relative), "{relative}");

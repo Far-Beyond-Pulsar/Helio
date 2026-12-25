@@ -125,6 +125,9 @@ pub struct RenderGraph {
     /// `Some` while passes are submitted one at a time
     /// ([`Self::set_pass_stepping`]).
     pass_stepping: Option<stepping::PassStepping>,
+    /// Each recorded segment goes to the queue in a submission of its own
+    /// ([`Self::set_split_submissions`]).
+    split_submissions: bool,
     frame_scratch: FrameScratch,
     chain_membership: Vec<bool>,
     /// Previous frame's chain membership, used to detect which passes changed
@@ -324,6 +327,7 @@ impl RenderGraph {
                 .is_some_and(|value| value != "0"),
             finish_breakdown: Vec::new(),
             pass_stepping: None,
+            split_submissions: false,
             frame_scratch: FrameScratch::default(),
             chain_membership: Vec::new(),
             prev_chain_membership: Vec::new(),
@@ -418,6 +422,16 @@ impl RenderGraph {
         if enabled != self.pass_stepping.is_some() {
             self.pass_stepping = enabled.then(Default::default);
         }
+    }
+
+    /// Send the frame to the GPU as one submission per pass (a fused chain
+    /// stays whole), in the usual order, without waiting, instead of one
+    /// submission for the whole frame. The image is the same. A very heavy
+    /// frame then gives the system's GPU timeout many short pieces of work and
+    /// not one long one; a single pass is still one piece. Costs a submit a
+    /// pass on the CPU. Views the graph renders follow it.
+    pub fn set_split_submissions(&mut self, enabled: bool) {
+        self.split_submissions = enabled;
     }
 
     /// How much pass recording goes into each graphics segment handed to the
@@ -1625,7 +1639,13 @@ impl RenderGraph {
         self.finish_breakdown.clear();
         // The segments a mid-frame submission (for views) already sent.
         let mut submitted_segments = 0usize;
-        let finish_segment_budget = self.finish_segment_budget;
+        let split_submissions = self.split_submissions;
+        // Splitting cuts at every pass.
+        let finish_segment_budget = if split_submissions {
+            std::time::Duration::ZERO
+        } else {
+            self.finish_segment_budget
+        };
         let finisher = Arc::clone(
             self.finisher
                 .get_or_insert_with(|| Arc::new(EncoderFinisher::new(DEFAULT_FINISH_WORKERS))),
@@ -1676,6 +1696,15 @@ impl RenderGraph {
                             graphics,
                         });
                     } else {
+                        // Compute is submitted ahead of graphics in the order
+                        // it was recorded, so its pieces can be cut too.
+                        if split_submissions {
+                            let done_compute = std::mem::replace(
+                                &mut compute_encoder,
+                                new_encoder("Compute Graph"),
+                            );
+                            compute_segments.push(done_compute.finish());
+                        }
                         graphics_segments.push(finisher.finish(done_graphics));
                     }
                 }
@@ -1904,6 +1933,7 @@ impl RenderGraph {
                         requester: pass.name(),
                         finisher: &finisher,
                         step_passes: self.pass_stepping.is_some(),
+                        split_submissions,
                         recorded: RecordedStreams {
                             encoder: &mut encoder,
                             compute_encoder: &mut compute_encoder,
@@ -1914,6 +1944,7 @@ impl RenderGraph {
                             uploads: &self.uploads,
                             host_work: &mut self.host_work,
                             pass_stepping: &mut self.pass_stepping,
+                            split_submissions,
                             finish_breakdown: &self.finish_breakdown,
                             submitted_segments: &mut submitted_segments,
                         },
@@ -2291,7 +2322,7 @@ impl RenderGraph {
                 stepping.end_frame();
                 index
             } else {
-                scene.queue().submit(command_buffers.drain(..))
+                submit_buffers(scene.queue(), split_submissions, &mut command_buffers)
             }
         };
         segment_passes.clear();
@@ -2885,6 +2916,7 @@ struct RecordedStreams<'g> {
     uploads: &'g crate::upload::FrameUploads,
     host_work: &'g mut Vec<FinishedCommands>,
     pass_stepping: &'g mut Option<stepping::PassStepping>,
+    split_submissions: bool,
     finish_breakdown: &'g [FinishSegment],
     submitted_segments: &'g mut usize,
 }
@@ -2920,11 +2952,29 @@ impl RecordedStreams<'_> {
             stepping.submit(device, queue, labels, recorded);
             *self.submitted_segments = self.finish_breakdown.len();
         } else {
-            queue.submit(recorded);
+            submit_buffers(queue, self.split_submissions, &mut recorded);
         }
         self.segment_passes.clear();
         *self.segment_recording = std::time::Duration::ZERO;
     }
+}
+
+/// Sends `buffers` to the queue in order: together, or each in a submission of
+/// its own. Returns the last submission's index, `None` as for
+/// [`wgpu::Queue::submit`].
+fn submit_buffers(
+    queue: &wgpu::Queue,
+    split: bool,
+    buffers: &mut Vec<wgpu::CommandBuffer>,
+) -> Option<wgpu::SubmissionIndex> {
+    if !split {
+        return queue.submit(buffers.drain(..));
+    }
+    let mut last = None;
+    for buffer in buffers.drain(..) {
+        last = Some(queue.submit([buffer]));
+    }
+    last.unwrap_or_else(|| queue.submit([]))
 }
 
 /// Runs one pass's view requests against the graph's retained views.
@@ -2945,6 +2995,8 @@ struct GraphViews<'g> {
     finisher: &'g Arc<EncoderFinisher>,
     /// Whether the requesting graph steps its passes, for the view's graph.
     step_passes: bool,
+    /// Whether it splits its submissions, likewise.
+    split_submissions: bool,
 }
 
 impl GraphViews<'_> {
@@ -3181,6 +3233,7 @@ impl crate::view::ViewRunner for GraphViews<'_> {
         }
         slot.graph.set_pass_stepping(self.step_passes);
         slot.graph.set_finisher(Arc::clone(self.finisher));
+        slot.graph.set_split_submissions(self.split_submissions);
         slot.graph.blocking_view_builds = self.blocking;
         slot.graph.execute(&scene, request.target, request.depth)?;
         Ok(true)

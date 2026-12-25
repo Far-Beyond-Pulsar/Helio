@@ -51,6 +51,9 @@ pub struct CpuOptions {
     pub finish_segment_budget: std::time::Duration,
     /// Host work goes out with the frame's submission.
     pub fold_host_submits: bool,
+    /// The frame goes to the GPU as one submission a pass
+    /// ([`helio_core::RenderGraph::set_split_submissions`]).
+    pub split_submissions: bool,
 }
 
 impl Default for CpuOptions {
@@ -59,6 +62,7 @@ impl Default for CpuOptions {
             encode_workers: 8,
             finish_segment_budget: std::time::Duration::from_micros(100),
             fold_host_submits: false,
+            split_submissions: false,
         }
     }
 }

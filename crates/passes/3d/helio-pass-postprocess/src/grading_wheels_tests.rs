@@ -126,6 +126,9 @@ fn expected(s: &PostProcessSettings, c: [f32; 3]) -> [f32; 3] {
 
 #[test]
 fn identity_wheels_leave_colour_untouched() {
+    if crate::test_gpu::no_adapter("identity_wheels_leave_colour_untouched") {
+        return;
+    }
     let out = graded(&PostProcessSettings::default());
     for (input, output) in INPUTS.iter().zip(&out) {
         assert_eq!(input, output, "identity wheels changed {input:?}");
@@ -134,6 +137,9 @@ fn identity_wheels_leave_colour_untouched() {
 
 #[test]
 fn set_wheels_grade_as_the_lut_bakes() {
+    if crate::test_gpu::no_adapter("set_wheels_grade_as_the_lut_bakes") {
+        return;
+    }
     let settings = PostProcessSettings {
         lift_color: [0.02, 0.01, 0.0],
         gamma_color: [0.0, -0.05, 0.1],
