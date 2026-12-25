@@ -12164,17 +12164,20 @@ many of its footprints more. A ray stopped at its own surface's copy starts agai
 same offset between Nanite and its fallback is a fixed distance (Lumen skips back faces
 within 5 cm); here it is the mesh's own.
 
-**Where the probes see nothing, a reflection takes the light at the surface.** A rough
-surface's reflection is the probes' light about its lobe's direction. Where they are
-hidden from it, their light without the visibility test stood in, which counts a probe
-under the floor by its nearness alone. At the foot of a wall those weigh the most, and
-under Sponza's floor they see the daylight outside: the reflection layer was at its
-picture's limit in a ragged band along every wall and pillar, still camera or moving, where the bounced light and the
-path tracer's had none. The light at the surface is known: a pixel's is the frame's
-`INDIRECT_DIFFUSE` (`//!use frame_indirect_diffuse` reads it), a hit's the radiance
-cache's, and either stands in now (`reflect_probes`). A lobe that wide gathers nearly
-the same light. The probes without their visibility remain only for a hit the cache does
-not know yet.
+**A rough reflection starts from the light at the surface.** It was the probes' light
+about its lobe's direction. At the foot of a wall most of the probes around a point are
+under the floor. A few centimetres past it hide nothing from them (their distance moments
+are not that sharp), and where they are hidden their light stood in all the same; under
+Sponza's floor they see the daylight outside. The reflection layer was at its picture's
+limit in a ragged band along every wall and pillar, camera still or moving, where the
+path tracer, reflections included, has none. The light at the surface is known: a pixel's
+is the frame's `INDIRECT_DIFFUSE` (`//!use frame_indirect_diffuse` reads it), a hit's the
+radiance cache's. A lobe that wide gathers nearly the same, so it starts from that, and
+the probes say only how the light changes from the normal to the lobe's direction
+(`gi_irradiance_turned`, one read of each probe for both). Where they hold more light
+than the surface has, the change is scaled down with it, so probes a hundred times too
+bright change nothing much (`reflect_probes`; test: `reflect_probes_gpu`). Their light
+itself remains only for a hit the cache does not know yet.
 
 **Neighbours that cannot see a sample leave its share.** The gather's spatial step
 weighs a texel's own sample against what each neighbour could have found
