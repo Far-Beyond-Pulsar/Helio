@@ -11589,7 +11589,8 @@ wgpu fork    create_blas_with_opacity
   average is thinner than the leaf. Of what a camera sees among 4,096 trees the
   sun reaches 47.5% by the averages, 41.7% when every ray reads the finest mip,
   and 41.9% with micromaps (island_tree_02; tree_small_02: 55.3, 47.0 and
-  47.2%).
+  47.2%). A card loose around its leaves loses nothing that way, and is a trace
+  lighter with them (large twig cards: 12.4, 12.7 and 12.4%).
 - **One owner of the test.** `helio_mats::CutOutTest` is the CPU form of
   `vg_alpha.wgsl`'s: the same row, coordinates and cutoff.
 - **Nothing waits.** The mesh is traced without micromaps until they are made
@@ -11616,6 +11617,12 @@ from the camera, to the sun and of a diffuse bounce:
 
 Cards taken as solid, the most that could be saved, give -28, -46 and -49% on
 island_tree_02. `cut_out_cost.rs` in Plugin_Meshes' feature/rays measures it.
+
+In the engine's frame of a grove of 25 crowns (1600 x 900,
+`a_grove_with_and_without_micromaps` in Pulsar-Native) the sun's rays go from
+0.37 to 0.28 ms and every other ray pass gains 5 to 17%; with crowns six times
+as dense, from 0.73 to 0.48 ms, while the GI rays, which mostly end on the
+first leaf, lose 2 to 9%. The pictures differ by 0.26 of 255 on average.
 
 ## As built: What the review of r1 to r6 found, first part
 
