@@ -11073,6 +11073,45 @@ Memory a traced pixel at k = 2: 72 (reservoirs) + 96 (picks, texels,
 neighbours) + 6 x 48 (rays) + 64 (the exact row) = 520 bytes, against 1,512
 at C = 8, and the same at every C.
 
+*Fewer bytes between its stages, since 2026-12-25.* What the reservoir already
+holds, or nothing reads, is gone from `texels` (48 to 16 bytes) and `picks` (32
+to 16): 472 bytes a traced pixel. A row with no ray says so in its hit
+(`scene_occlusion_no_ray`: fully stopped), so no stage reads its rays back, up to
+200 bytes a traced pixel; the infinite lights' record beside each ray (16 bytes
+a pixel and light) is gone for the same reason. The candidates, weights and rays
+are the same.
+
+*Neighbours until a texel settles, since 2026-12-25.* A texel combines its
+neighbours' reservoirs only while its own rests on fewer samples than a settled
+estimate (`denoise::SETTLED_SAMPLES`, 16): two evaluations and two rays a
+neighbour, 2.1 ms of the cathedral's 22 (RTX Spark N1X, 1680x945). What the
+denoiser shows (320x180 on lavapipe, relative error against the settled picture;
+the spread is between 16 settled frames):
+
+| | neighbours always | until settled | never |
+|---|---:|---:|---:|
+| emissive tunnel, frame 4 | 0.347 | 0.347 | 0.444 |
+| emissive tunnel, spread | 0.0126 | 0.0139 | 0.0146 |
+| 10,000 lamps, moving camera, worst 1% | 0.82 | 0.82 | 0.84 |
+| cathedral, spread | 0.0030 | 0.0031 | 0.0034 |
+
+The rows are compacted and counted on the GPU: 12% of the rays are left in the
+cathedral, 21% among the moving lamps. Whether a texel takes neighbours depends on
+its count, not on its light, so the mean stays. With the smaller rows above, the
+cathedral's reuse, spatial rays and combine go from 3.16 to 1.06 ms at 1680x945 and
+from 1.38 to 0.50 at 1120x630 (RTX Spark N1X).
+
+*A light does not shadow itself, since 2026-12-25.* An occlusion ray left its
+surface by `scene_surface_offset`, kept the direction the light has from the
+surface point, and stopped two offsets before the light. It ran beside the line
+to the light and met an emitting surface offset / cos early, so wherever the
+light's cosine was under a half, an emitting mesh shadowed itself: a floor under
+ceiling panels lost every panel further than 1.7 heights away.
+`light_occlusion_ray` (`light_samples.wgsl`) aims from where the ray starts at the
+light's point, and is the one place such a ray is made (the reference, the direct
+pass, GI's `gi_shadow_ray`); `tests/light_ray_gpu.rs` holds it to ending in front
+of the light's surface at any slant.
+
 *Not built yet (the next agent's):* all of fault 2 above (the frame's
 composition and its test against the batch form for every shape and an
 emitter, the lights' and emitters' snippets, the tree crate's one batch
