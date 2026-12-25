@@ -12,9 +12,10 @@
 //
 // The resolve runs over 8x8 tiles of output pixels. A tile first converts
 // the input texels its pixels read (perceptual colour, log luminance, view
-// depth) once into workgroup memory, then runs the thin-feature test of
-// step 7 once per texel a kernel can centre on; each pixel then reads both
-// from there. The steps below are per pixel and unchanged by the tiling.
+// depth, and what history showed there, step 5) once into workgroup memory,
+// then runs the thin-feature test of step 7 once per texel a kernel can centre
+// on; each pixel then reads them from there. The steps below are per pixel and
+// unchanged by the tiling.
 //
 // Resolve, per output pixel:
 //   1. Reconstruct this frame's colour from the jittered input samples around
@@ -41,8 +42,9 @@
 //   5. Detect what the per-pixel box cannot tell from noise, two ways, each
 //      against the measured spread of what it tests:
 //      - fine: how far history is from the input, the running mean of the
-//        difference of their means over the same 3x3 samples (Karis-style
-//        TSR compares low-passed input and history). History holds the mean
+//        difference of their means over the same 3x3 samples, history's read
+//        where each sample was last frame (Karis-style TSR compares low-passed
+//        input and history). History holds the mean
 //        of the input, so a mean difference beyond its noise is history
 //        that is out of date, however long it has been so: light that
 //        drifts leaves history a constant distance behind. Over the 3x3 a
@@ -84,9 +86,13 @@
 //      nine nearest often misses a joint between bricks which history has.
 //      The pixel and all history blends must lie on one surface by the
 //      stored depths (at an outline history holds both sides), and the means
-//      over the same 3x3 (step 5) may differ by no more than they have been
-//      seen to. Without it a wall lost half its contrast as soon as the
-//      camera moved, at half resolution.
+//      over the same 3x3 (step 5) are weighed against how far they have been
+//      seen to differ. Without it a wall lost half its contrast as soon as the
+//      camera moved, at half resolution. It yields smoothly, by 1 / (1 + x^2):
+//      what the clip takes of a difference then grows hardly faster than the
+//      difference, so a soft spot of light stays soft. Given up between one
+//      and two of those spreads, a spot showed as a patch with an edge, and
+//      as thin rings where it faded.
 //   The widening of step 6 and the locks are what a still view needs
 //   (the jitter's misses, stochastic samples); they fade out over the first
 //   pixel a frame of motion, as the history cap does (step 8): moving,
@@ -175,6 +181,12 @@ const CHANGE_FLOOR: f32 = 1.0 / 64.0;
 // a change is acted on in full.
 const SHADING_CHANGE: f32 = 0.1;
 const REFERENCE_RATE: f32 = 0.03125;
+// Where the clip takes half of what history differs by from the input, in
+// spreads of that difference: two are what noise reaches one frame in twenty.
+// Moving, history is also read between its texels, and each such read is off
+// by about as much again.
+const AGREES_SPREADS: f32 = 2.0;
+const AGREES_SPREADS_MOVING: f32 = 4.0;
 // Frames a thin-feature lock survives without seeing its ridge again: longer
 // than the jitter takes to hit a sub-pixel feature again.
 const LOCK_FRAMES: f32 = 8.0;
@@ -323,29 +335,48 @@ fn cubic_weights(f: vec2<f32>) -> array<vec2<f32>, 4> {
     );
 }
 
-// That cubic over the 4x4 texels around `uv`, clamped to the range of the
-// inner 2x2 so its negative lobes cannot ring (a bright texel next to a dark
-// one would otherwise leave a dark halo that only rectification removes).
+// That cubic over the 4x4 texels around `uv` but its four corners (whose
+// weights are 1 % at most), clamped to the range of the inner 2x2 so its
+// negative lobes cannot ring (a bright texel next to a dark one would
+// otherwise leave a dark halo that only rectification removes). Two texels
+// beside the inner ones are one linear read: 8 reads for 12 texels. A still
+// view reads texel centres, where the cubic is the texel.
 fn sample_history(uv: vec2<f32>) -> vec3<f32> {
     let dims = vec2<i32>(textureDimensions(history_frame));
     let p = uv * vec2<f32>(dims) - 0.5;
-    let base = vec2<i32>(floor(p));
-    let w = cubic_weights(p - floor(p));
+    let whole = round(p);
+    if all(abs(p - whole) < vec2<f32>(1.0 / 256.0)) {
+        return finite_rgb(textureLoad(history_frame, clamp(vec2<i32>(whole), vec2<i32>(0), dims - 1), 0).rgb);
+    }
+    let base = floor(p);
+    let w = cubic_weights(p - base);
     var sum = vec3<f32>(0.0);
     var lo = vec3<f32>(3.0e38);
     var hi = vec3<f32>(0.0);
-    for (var y = 0; y < 4; y++) {
-        for (var x = 0; x < 4; x++) {
-            let at = clamp(base + vec2<i32>(x - 1, y - 1), vec2<i32>(0), dims - 1);
-            let s = finite_rgb(textureLoad(history_frame, at, 0).rgb);
-            sum += s * (w[x].x * w[y].y);
-            if (x == 1 || x == 2) && (y == 1 || y == 2) {
-                lo = min(lo, s);
-                hi = max(hi, s);
-            }
-        }
+    for (var i = 0; i < 4; i++) {
+        let o = vec2<i32>(i & 1, i >> 1);
+        let s = finite_rgb(textureLoad(history_frame, clamp(vec2<i32>(base) + o, vec2<i32>(0), dims - 1), 0).rgb);
+        sum += s * (w[1 + o.x].x * w[1 + o.y].y);
+        lo = min(lo, s);
+        hi = max(hi, s);
     }
-    return clamp(sum, lo, hi);
+    // The inner pair's weight, and where between the two one read gives it.
+    let pair = w[1] + w[2];
+    let between = base + w[2] / pair;
+    let texel = 1.0 / vec2<f32>(dims);
+    let sides = array<vec3<f32>, 4>(
+        vec3<f32>(between.x, base.y - 1.0, pair.x * w[0].y),
+        vec3<f32>(between.x, base.y + 2.0, pair.x * w[3].y),
+        vec3<f32>(base.x - 1.0, between.y, w[0].x * pair.y),
+        vec3<f32>(base.x + 2.0, between.y, w[3].x * pair.y),
+    );
+    var weight = pair.x * pair.y;
+    for (var i = 0; i < 4; i++) {
+        let side = sides[i];
+        sum += side.z * finite_rgb(textureSampleLevel(history_frame, linear_sampler, (side.xy + 0.5) * texel, 0.0).rgb);
+        weight += side.z;
+    }
+    return clamp(sum / weight, lo, hi);
 }
 
 // ── Reprojection ──────────────────────────────────────────────────────────────
@@ -371,6 +402,15 @@ fn motion_vector(texel: vec2<i32>) -> vec3<f32> {
     return select(vec3<f32>(0.0), vec3<f32>(m.xy, 1.0), (u32(m.w) & 1u) != 0u && finite);
 }
 
+// `reproject_history` for the surface input texel `texel` shows, which may move
+// by itself.
+fn history_uv_of(raster_uv: vec2<f32>, depth: f32, texel: vec2<i32>) -> vec4<f32> {
+    let camera = reproject_history(raster_uv, depth);
+    let motion = motion_vector(texel);
+    let own = raster_uv - (motion.xy / vec2<f32>(textureDimensions(current_frame)) + tsr.previous_jitter_uv);
+    return select(camera, vec4<f32>(own, 1.0, camera.w), motion.z != 0.0);
+}
+
 fn history_depth_matches(expected: f32, stored: f32, tolerance: f32) -> bool {
     return expected > 0.0 && stored > 0.0 && abs(expected-stored) <= tolerance;
 }
@@ -389,6 +429,7 @@ struct Neighbourhood {
     weight: f32,            // summed kernel weight (1 = a sample on the centre)
     mean: vec3<f32>,        // of the 3x3 around the nearest texel
     deviation: vec3<f32>,
+    shown: vec3<f32>,       // history's mean over that 3x3's samples (`tile_shown`)
     nearest_depth: f32,     // dilated: the nearest raw depth of that 3x3
     nearest_texel: vec2<i32>, // ...and the input texel holding it
     centre_depth: f32,      // raw depth of the texel under the pixel
@@ -425,6 +466,10 @@ const FOOTPRINT_TEXELS: u32 = 144u;
 // texel; its raw depth and view depth.
 var<workgroup> tile_colour: array<vec4<f32>, FOOTPRINT_TEXELS>;
 var<workgroup> tile_depth: array<vec2<f32>, FOOTPRINT_TEXELS>;
+// What history showed where that sample was last frame. Compared with the
+// sample itself, or their means over the same texels, only what the scene did
+// is left, plus zero-mean noise, not where this frame's jitter put the samples.
+var<workgroup> tile_shown: array<vec3<f32>, FOOTPRINT_TEXELS>;
 // Per texel a pixel's kernel centres on (the inner 2x2 of its 4x4): a thin
 // feature crossing it, as `Neighbourhood::ridge`.
 var<workgroup> tile_ridge: array<f32, FOOTPRINT_TEXELS>;
@@ -458,6 +503,8 @@ fn load_tile(tile_origin: vec2<i32>, span: vec2<i32>, thread: u32) {
         tile_colour[i] = vec4<f32>(perceptual(rgb), l);
         let d = textureLoad(depth_tex, p, 0);
         tile_depth[i] = vec2<f32>(d, view_depth(d));
+        let before = history_uv_of((vec2<f32>(p) + 0.5) / vec2<f32>(dims), d, p).xy;
+        tile_shown[i] = perceptual(finite_rgb(textureSampleLevel(history_frame, linear_sampler, before, 0.0).rgb));
     }
 }
 
@@ -503,6 +550,7 @@ fn gather(in_pos: vec2<f32>, tile_origin: vec2<i32>) -> Neighbourhood {
     let centre = first + nearest.y * row + nearest.x;
     var m1 = vec3<f32>(0.0);
     var m2 = vec3<f32>(0.0);
+    var shown = vec3<f32>(0.0);
     var depth = 0.0;
     var nearest_offset = vec2<i32>(0);
     for (var y = 0; y < 3; y++) {
@@ -511,6 +559,7 @@ fn gather(in_pos: vec2<f32>, tile_origin: vec2<i32>) -> Neighbourhood {
             let q = tile_colour[i].xyz;
             m1 += q;
             m2 += q * q;
+            shown += tile_shown[i];
             let nearer = helio_depth_nearest(depth, tile_depth[i].x);
             if nearer != depth {
                 nearest_offset = vec2<i32>(x - 1, y - 1);
@@ -526,6 +575,7 @@ fn gather(in_pos: vec2<f32>, tile_origin: vec2<i32>) -> Neighbourhood {
     n.weight = dot(kx, vec4<f32>(1.0)) * dot(ky, vec4<f32>(1.0));
     n.colour = sum / max(n.weight, 1.0e-6);
     n.mean = m1 / 9.0;
+    n.shown = shown / 9.0;
     n.deviation = sqrt(max(m2 / 9.0 - n.mean * n.mean, vec3<f32>(0.0)));
     n.nearest_depth = depth;
     n.nearest_texel = clamp(vec2<i32>(floor(in_pos)) + nearest_offset, vec2<i32>(0), dims - 1);
@@ -569,23 +619,6 @@ fn thin_ridge_polarity(top: vec3<f32>, middle: vec3<f32>, bottom: vec3<f32>) -> 
         || (sm.x && sb.x && sb.y) || (sm.z && sb.y && sb.z);
     if quad || !(c > high || c < low) { return 0.0; }
     return select(-1.0, 1.0, c > high);
-}
-
-// History's mean over the input's 3x3 samples (`Neighbourhood::mean`),
-// carried back to `history_uv`. Sharing the sampling pattern leaves in the
-// residual only what the scene did, plus zero-mean noise, not where this
-// frame's jitter put the samples.
-fn history_mean(in_pos: vec2<f32>, history_uv: vec2<f32>) -> vec3<f32> {
-    let in_dims = vec2<f32>(textureDimensions(current_frame));
-    let first = floor(in_pos) - 1.0;
-    var sum = vec3<f32>(0.0);
-    for (var y = 0; y < 3; y++) {
-        for (var x = 0; x < 3; x++) {
-            let offset = first + vec2<f32>(f32(x), f32(y)) + 0.5 - in_pos;
-            sum += perceptual(finite_rgb(textureSampleLevel(history_frame, linear_sampler, history_uv + offset / in_dims, 0.0).rgb));
-        }
-    }
-    return sum / 9.0;
 }
 
 // FSR 2's shading change between two log luminances: 1 - min / max of
@@ -704,11 +737,7 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
         n.log_luma);
     fresh.coarse = vec2<f32>(n.log_luma);
 
-    var history = reproject_history(cur_uv, n.nearest_depth);
-    let motion = motion_vector(n.nearest_texel);
-    if motion.z != 0.0 {
-        history = vec4<f32>(cur_uv - (motion.xy / in_dims + tsr.previous_jitter_uv), 1.0, history.w);
-    }
+    let history = history_uv_of(cur_uv, n.nearest_depth, n.nearest_texel);
     let history_uv = history.xy;
     let expected_own = reproject_history(cur_uv, n.centre_depth).w;
     let depth_tolerance = max(0.002, abs(expected_own) * 0.004) + DEPTH_SLOPE_TEXELS * n.slope;
@@ -775,7 +804,7 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // learnt from how far each residual falls from the mean before it. The
     // residuals' variance V gives such a difference 2 V / (2 - r) and a
     // running mean of rate r r V / (2 - r): r / 2 of it.
-    let shown = history_mean(in_pos, history_uv);
+    let shown = n.shown;
     let residual = n.mean.x - shown.x;
     let mean_residual = mix(previous.z, residual, FAST_RATE);
     let deviation = previous.w;
@@ -843,12 +872,16 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // object uncovering the pixel. Full protection for most of the
     // lifetime, fading over its last frames.
     lock = select(max(lock - 1.0 / LOCK_FRAMES, 0.0), 1.0, n.ridge != 0.0) * unchanged * f32(!uncovered);
-    // History the input agrees with is kept whole at any speed: inside one
-    // surface, as far from this frame's samples as they have been falling
-    // from it (`deviation` is the running mean's, sqrt(r / (2 - r)) of one
-    // frame's; all channels, so that a change of hue counts).
+    // History the input agrees with is kept at any speed, inside one surface:
+    // half of it `AGREES_SPREADS` times as far from this frame's samples as
+    // they have been falling from it (`deviation` is the running mean's,
+    // sqrt(r / (2 - r)) of one frame's; all channels, so that a change of hue
+    // counts). The change found above is out of the difference already. What
+    // the clip then takes of a difference d, d x^2 / (1 + x^2), rises at most
+    // 9/8 as fast as d: no edge comes from where the clip starts.
     let expected = deviation * sqrt((2.0 - FAST_RATE) / FAST_RATE) + slack;
-    let agrees = saturate(2.0 - length(difference) / expected) * unchanged * f32(same_surface);
+    let spreads = length(difference) / (expected * mix(AGREES_SPREADS_MOVING, AGREES_SPREADS, still));
+    let agrees = (1.0 - shading_changed) * f32(same_surface) / (1.0 + spreads * spreads);
     let protection = max(saturate(lock * 4.0) * still, agrees);
 
     // Rectification (step 6).

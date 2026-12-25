@@ -63,6 +63,13 @@ const WG_BLOOM: u32 = 8;
 const WG_EXPOSURE_X: u32 = 16;
 const WG_EXPOSURE_Y: u32 = 16;
 const EXPOSURE_STRIDE: u32 = 4;
+
+// The stages' GPU scopes: metering and local exposure, the bloom chain, and the
+// full-screen pass that makes the picture.
+const SCOPE_EXPOSURE: &str = "Post: exposure";
+const SCOPE_BLOOM: &str = "Post: bloom";
+const SCOPE_IMAGE: &str = "Post: image";
+
 fn exposure_groups(width: u32, height: u32) -> (u32, u32) {
     (
         width.max(1).div_ceil(EXPOSURE_STRIDE * WG_EXPOSURE_X),
@@ -342,8 +349,6 @@ pub struct PostProcessPass {
     default_settings: wgpu::Buffer,
     /// The baseline `default_settings` holds.
     baseline: GpuPostProcessUniforms,
-    uber_timing_query: Option<wgpu::QuerySet>,
-    compute_timing_query: Option<wgpu::QuerySet>,
     avg_luminance_buf: wgpu::Buffer,
     exposure_partials_buf: wgpu::Buffer,
 
@@ -497,45 +502,6 @@ impl PostProcessPass {
     pub fn with_color_grading_lut(mut self, lut: Option<wgpu::TextureView>) -> Self {
         self.color_grading_lut = lut;
         self
-    }
-
-    /// Optional GPU timestamps around the full-screen tonemap and effects pass.
-    pub fn enable_uber_timing(&mut self, device: &wgpu::Device) -> bool {
-        if !device.features().contains(
-            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
-        ) {
-            return false;
-        }
-        self.uber_timing_query = Some(device.create_query_set(&wgpu::QuerySetDescriptor {
-            label: Some("Postprocess uber timings"),
-            ty: wgpu::QueryType::Timestamp,
-            count: 2,
-        }));
-        true
-    }
-
-    pub fn uber_timing_query(&self) -> Option<&wgpu::QuerySet> {
-        self.uber_timing_query.as_ref()
-    }
-
-    /// Optional GPU timestamps around the compute work: [0] start, [1] after
-    /// exposure, [2] after local exposure, [3] after bloom.
-    pub fn enable_compute_timing(&mut self, device: &wgpu::Device) -> bool {
-        if !device.features().contains(
-            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
-        ) {
-            return false;
-        }
-        self.compute_timing_query = Some(device.create_query_set(&wgpu::QuerySetDescriptor {
-            label: Some("Postprocess compute timings"),
-            ty: wgpu::QueryType::Timestamp,
-            count: 4,
-        }));
-        true
-    }
-
-    pub fn compute_timing_query(&self) -> Option<&wgpu::QuerySet> {
-        self.compute_timing_query.as_ref()
     }
 
     pub fn new(
@@ -1061,8 +1027,6 @@ impl PostProcessPass {
             control: PostProcessControl::default(),
             default_settings,
             baseline: PostProcessSettings::default().to_gpu(),
-            uber_timing_query: None,
-            compute_timing_query: None,
             avg_luminance_buf,
             exposure_partials_buf,
             exposure_pipeline,
@@ -1737,9 +1701,7 @@ impl PostProcessPass {
         if !metering {
             self.exposure_history = false;
         }
-        if let Some(query) = &self.compute_timing_query {
-            cmds.write_timestamp(query, 0);
-        }
+        ctx.begin_gpu_scope(&mut cmds, SCOPE_EXPOSURE);
         if metering {
             let mut cpass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("PostProcess Exposure"),
@@ -1768,9 +1730,6 @@ impl PostProcessPass {
             cpass.set_bind_group(0, compute_bg, &[]);
             cpass.dispatch_workgroups(1, 1, 1);
         }
-        if let Some(query) = &self.compute_timing_query {
-            cmds.write_timestamp(query, 1);
-        }
 
         // 1b. Local exposure's bilateral grid, from this frame's input and
         // exposure. The kernels return at once while the resolved settings
@@ -1792,9 +1751,7 @@ impl PostProcessPass {
                 cpass.dispatch_workgroups(x, y, z);
             }
         }
-        if let Some(query) = &self.compute_timing_query {
-            cmds.write_timestamp(query, 2);
-        }
+        ctx.end_gpu_scope(&mut cmds, SCOPE_EXPOSURE);
 
         // 2. Bloom, unless no settings source can enable it this frame: then
         // fs_uber never samples the mips, and they are rebuilt from scratch
@@ -1805,6 +1762,7 @@ impl PostProcessPass {
                 .try_value(self.io.bloom_maybe)
                 .is_none_or(|maybe| *maybe);
         if self.bloom_active && bloom_maybe_active {
+            ctx.begin_gpu_scope(&mut cmds, SCOPE_BLOOM);
             // 2a. Bloom extract: HDR → mip 0
             {
                 let mut cpass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1852,15 +1810,11 @@ impl PostProcessPass {
                 cpass.set_bind_group(2, &self.bloom_upsample_bgs[i], &[]);
                 cpass.dispatch_workgroups(mw.div_ceil(WG_BLOOM), mh.div_ceil(WG_BLOOM), 1);
             }
+            ctx.end_gpu_scope(&mut cmds, SCOPE_BLOOM);
         }
 
         // 3. Uber render pass to the final target.
-        if let Some(query) = &self.uber_timing_query {
-            cmds.write_timestamp(query, 0);
-        }
-        if let Some(query) = &self.compute_timing_query {
-            cmds.write_timestamp(query, 3);
-        }
+        ctx.begin_gpu_scope(&mut cmds, SCOPE_IMAGE);
         {
             let mut pass = cmds.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("PostProcess Uber"),
@@ -1882,9 +1836,7 @@ impl PostProcessPass {
             pass.set_bind_group(0, render_bg, &[]);
             pass.draw(0..3, 0..1);
         }
-        if let Some(query) = &self.uber_timing_query {
-            cmds.write_timestamp(query, 1);
-        }
+        ctx.end_gpu_scope(&mut cmds, SCOPE_IMAGE);
 
         Ok(())
     }

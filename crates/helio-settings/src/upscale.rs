@@ -8,6 +8,10 @@ use crate::Resolved;
 /// "Automatic" is one of them ([`TsrQuality::AUTOMATIC`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TsrQuality {
+    /// A third of the resolution on each axis: a ninth of the pixels. For a
+    /// large display, or a frame rate the GPU does not reach otherwise: what a
+    /// move uncovers takes longest to sharpen.
+    UltraPerformance,
     /// Half the resolution on each axis: a quarter of the pixels.
     Performance,
     /// Two thirds.
@@ -30,7 +34,8 @@ impl TsrQuality {
     /// resolve.
     pub const AUTOMATIC: Self = Self::Balanced;
 
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::UltraPerformance,
         Self::Performance,
         Self::Balanced,
         Self::Quality,
@@ -41,6 +46,7 @@ impl TsrQuality {
     /// Its value of `tsr_quality`.
     pub const fn name(self) -> &'static str {
         match self {
+            Self::UltraPerformance => "ultra_performance",
             Self::Performance => "performance",
             Self::Balanced => "balanced",
             Self::Quality => "quality",
@@ -67,6 +73,7 @@ impl TsrQuality {
     /// [`Self::Dynamic`], the one it starts at.
     pub const fn render_scale(self) -> f32 {
         match self {
+            Self::UltraPerformance => 1.0 / 3.0,
             Self::Performance => 0.50,
             Self::Balanced => 0.67,
             Self::Quality => 0.75,

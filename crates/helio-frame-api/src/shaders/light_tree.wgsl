@@ -14,7 +14,8 @@
 //
 // The root's choice is among the finite tree's root and every infinite
 // record (directional lights, leaves of their own after the finite ones),
-// each by its importance at the point; below the root, between a node's two
+// each by its importance at the point (an infinite one's as far as the query
+// holds its light to arrive: `light_query_holds`); below the root, between a node's two
 // children by theirs. A record's probability is the product of the shares
 // along its path.
 
@@ -46,9 +47,22 @@ fn light_tree_total(q: LightQuery, root: f32) -> f32 {
     var total = root;
     let first = light_tree_info.leaf_base + light_tree_info.finite;
     for (var k = 0u; k < light_tree_info.infinite; k++) {
-        total += light_tree_importance(q, light_tree_nodes[first + k]);
+        total += light_query_holds(q, light_tree_importance(q, light_tree_nodes[first + k]), root);
     }
     return total;
+}
+
+// The share of light `light`'s light at `q` that the query holds to arrive
+// (`light_query_known`): 1 for a finite light. What a choice among samples made
+// before their shadow rays weighs each by, as the tree weighed its lights.
+fn light_tree_holds(q: LightQuery, light: u32) -> f32 {
+    if light_id_sampler(light) == 0u { return 1.0; }
+    let record = light_tree_record(light_id_sampler(light), light_id_local(light));
+    if record >= light_tree_info.records { return 1.0; }
+    let leaf = light_tree_leaves[record];
+    if leaf == LIGHT_TREE_NONE || (light_record_flags(light_tree_nodes[leaf].info) & LIGHT_RECORD_INFINITE) == 0u { return 1.0; }
+    let all = light_tree_importance(q, light_tree_nodes[leaf]);
+    return select(1.0, light_query_holds(q, all, light_tree_root_importance(q)) / all, all > 0.0);
 }
 
 // One record for query `q`, by importance, with the probability of the
@@ -80,7 +94,7 @@ fn light_tree_choose(q: LightQuery) -> LightTreeChoice {
         var below = 0.0;
         let first = light_tree_info.leaf_base + light_tree_info.finite;
         for (var k = 0u; k < light_tree_info.infinite; k++) {
-            let i = light_tree_importance(q, light_tree_nodes[first + k]);
+            let i = light_query_holds(q, light_tree_importance(q, light_tree_nodes[first + k]), root);
             below += i;
             if u_inf < below && i > 0.0 {
                 let leaf = light_tree_nodes[first + k];
@@ -132,7 +146,7 @@ fn light_tree_probability(q: LightQuery, record: u32) -> f32 {
     if !(total > 0.0) { return 0.0; }
     let l = light_tree_nodes[leaf];
     if (light_record_flags(l.info) & LIGHT_RECORD_INFINITE) != 0u {
-        return light_tree_importance(q, l) / total;
+        return light_query_holds(q, light_tree_importance(q, l), root) / total;
     }
     var probability = root / total;
     var child = leaf;

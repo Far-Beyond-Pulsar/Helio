@@ -20,7 +20,7 @@ use std::sync::Arc;
 const SCENE_WGSL: &str = r#"
 struct Scene {
     inv_view_proj: mat4x4<f32>,
-    // brightness, bar left edge (world x), scene id (0 detail, 1 bar, 2 foliage, 3 bricks, 4 plaster), supersampling
+    // brightness, bar left edge (world x; the plaster's spots: how bright, in log), scene id (0 detail, 1 bar, 2 foliage, 3 bricks, 4 plaster), supersampling
     params: vec4<f32>,
     // target size in pixels, world units per output pixel, bar width in output pixels
     frame_size: vec4<f32>,
@@ -115,7 +115,15 @@ fn wall(p: vec2<f32>) -> vec3<f32> {
 fn wall_light(p: vec2<f32>) -> f32 {
     let t = s.extra.x;
     let ripple = sin(9.0 * p.x + 2.0 * p.y + 0.11 * t) * sin(7.0 * p.y - 4.0 * p.x - 0.07 * t);
-    return exp(s.motion.z * p.x + s.motion.w * ripple);
+    return exp(s.motion.z * p.x + s.motion.w * ripple + s.params.y * spots(p));
+}
+
+// Soft spots of light, as a ray that found something bright leaves them once
+// its denoiser spread it: four, a quarter to all of `s.params.y` bright.
+fn spots(p: vec2<f32>) -> f32 {
+    let d = abs(p) - 0.5;
+    let quarter = 1.0 + f32(p.x > 0.0) + 2.0 * f32(p.y > 0.0);
+    return 0.25 * quarter * exp(-dot(d, d) / (2.0 * 0.15 * 0.15));
 }
 
 fn scene(p: vec2<f32>) -> vec3<f32> {
@@ -265,8 +273,9 @@ struct Content {
     /// The bar writes motion vectors (`helio_frame_api::gbuffer::VELOCITY`) for its own motion.
     motion_vectors: bool,
     /// A plain plaster wall instead, whose light rises along world x by the
-    /// first of these and ripples by the second (both in log).
-    plaster: Option<[f32; 2]>,
+    /// first of these, ripples by the second and holds spots of the third
+    /// (all in log).
+    plaster: Option<[f32; 3]>,
 }
 
 impl Content {
@@ -703,7 +712,7 @@ impl Fixture {
         size: [u32; 2],
         samples: f32,
     ) {
-        let [slope, ripple] = content.plaster.unwrap_or_default();
+        let [slope, ripple, spots] = content.plaster.unwrap_or_default();
         let scene = if content.plaster.is_some() {
             4.0
         } else if content.wall {
@@ -719,7 +728,7 @@ impl Fixture {
             inv_view_proj: inv_view_proj.to_cols_array(),
             params: [
                 content.brightness,
-                content.bar.unwrap_or(0.0),
+                content.bar.unwrap_or(spots),
                 scene,
                 samples,
             ],
@@ -1092,7 +1101,7 @@ fn light_contours(quality: TsrQuality, fade: f32, ripple: f32) -> Option<f32> {
     const AFTER: u32 = 8;
     let lit = |slope, ripple| Content {
         brightness: 0.1,
-        plaster: Some([slope, ripple]),
+        plaster: Some([slope, ripple, 0.0]),
         ..Content::DETAIL
     };
     let mut settled = Fixture::new(quality, [WIDTH as u32; 2])?;
@@ -1117,6 +1126,52 @@ fn light_contours(quality: TsrQuality, fade: f32, ripple: f32) -> Option<f32> {
     }
     steps.sort_by(f32::total_cmp);
     Some(steps[steps.len() - steps.len() / 1000])
+}
+
+/// How steep the edges are that a still view shows on a wall where four soft
+/// spots of light of different brightness come and go: the steepest slope
+/// around each, over the frames in which it is there or fades, over that of
+/// the spot itself at its brightest, the worst of the four. The steepest is
+/// the worst thousandth of the pixels. A spot comes at once, stays `stays`
+/// frames and fades over 4; what is left of the light's noise ripples by a
+/// hundredth.
+fn spot_edges(quality: TsrQuality, brightest: f32, stays: u32) -> Option<f32> {
+    const WIDTH: usize = 128;
+    const BEFORE: u32 = 32;
+    // The slopes of each quarter of an image, which holds one spot.
+    let slopes = |image: &[f32], quarters: &mut [Vec<f32>; 4]| {
+        for (y, row) in image.chunks_exact(WIDTH).enumerate() {
+            for (x, half) in row.chunks_exact(WIDTH / 2).enumerate() {
+                quarters[y / (WIDTH / 2) * 2 + x]
+                    .extend(half.windows(2).map(|pair| (pair[1] / pair[0]).ln().abs()));
+            }
+        }
+    };
+    let steepest = |quarters: [Vec<f32>; 4]| {
+        quarters.map(|mut slopes| {
+            slopes.sort_by(f32::total_cmp);
+            slopes[slopes.len() - slopes.len() / 1000]
+        })
+    };
+    let lit = |spots| Content {
+        brightness: 0.1,
+        plaster: Some([0.0, 0.01, spots]),
+        ..Content::DETAIL
+    };
+    let mut fixture = Fixture::new(quality, [WIDTH as u32; 2])?;
+    let mut shown = <[Vec<f32>; 4]>::default();
+    for frame in 0..BEFORE + stays + 48 {
+        let fades = frame.saturating_sub(BEFORE + stays) as f32;
+        let spots = brightest * f32::from(frame >= BEFORE) * (-fades / 4.0).exp();
+        let output = fixture.frame(lit(spots));
+        if frame >= BEFORE {
+            slopes(&output, &mut shown);
+        }
+    }
+    let mut spots = <[Vec<f32>; 4]>::default();
+    slopes(&fixture.reference(lit(brightest)), &mut spots);
+    let (shown, spots) = (steepest(shown), steepest(spots));
+    Some((0..4).map(|k| shown[k] / spots[k]).fold(0.0, f32::max))
 }
 
 /// How many frames late a still view shows light that changes by the factor
@@ -1394,7 +1449,13 @@ fn light_switch_without_motion_does_not_ghost() {
 /// what was left of the old light: 5% to 14% of the pixels were dots.
 #[test]
 fn light_that_fell_leaves_no_dots() {
-    for quality in [TsrQuality::Quality, TsrQuality::Performance] {
+    // (At a ninth of the pixels a wire gets a sample of its own every ninth
+    // frame: more of the old light is left as many frames after the fall.)
+    for (quality, most) in [
+        (TsrQuality::Quality, 0.005),
+        (TsrQuality::Performance, 0.005),
+        (TsrQuality::UltraPerformance, 0.015),
+    ] {
         for (factor, before, fall) in [(8.0, 8, 0), (3.0, 8, 16), (8.0, 8, 32), (8.0, 64, 32)] {
             let Some((bright, dark)) = dots_left(quality, factor, before, fall) else {
                 return;
@@ -1405,7 +1466,7 @@ fn light_that_fell_leaves_no_dots() {
                 100.0 * bright,
                 100.0 * dark
             );
-            assert!(bright < 0.005, "{quality:?}: {:.2} % dots", 100.0 * bright);
+            assert!(bright < most, "{quality:?}: {:.2} % dots", 100.0 * bright);
         }
     }
 }
@@ -1462,6 +1523,26 @@ fn settling_light_leaves_no_contours() {
                 100.0 * step
             );
             assert!(step < most, "{quality:?}: steps of {:.1} %", 100.0 * step);
+        }
+    }
+}
+
+/// A soft spot of light that comes and goes on a plain wall stays soft. Light
+/// was taken whole where it had moved past what noise explains and hardly at
+/// all beside that, so a spot showed as a patch with an edge 1.7 to 1.8 times
+/// as steep as its own slope (2.2 to 2.3 at two thirds of the resolution), and
+/// as rings where it faded.
+#[test]
+fn a_soft_spot_of_light_stays_soft() {
+    for (quality, most) in [(TsrQuality::Native, 1.15), (TsrQuality::Quality, 1.55)] {
+        for (brightest, stays) in [(0.3, 4), (0.6, 4), (0.6, 12)] {
+            let Some(edge) = spot_edges(quality, brightest, stays) else {
+                return;
+            };
+            eprintln!(
+                "TSR {quality:?}: spots of {brightest} for {stays} frames: {edge:.2} times as steep"
+            );
+            assert!(edge < most, "{quality:?}: {edge:.2} times as steep");
         }
     }
 }
@@ -1530,10 +1611,11 @@ fn passing_a_pillar(quality: TsrQuality, speed: f32) -> Option<(f32, f32)> {
 /// is one jittered sample; holding history must not leave the pillar on it.
 #[test]
 fn a_moving_view_keeps_its_bricks_and_draws_what_it_uncovers() {
-    for quality in [
-        TsrQuality::Native,
-        TsrQuality::Quality,
-        TsrQuality::Performance,
+    for (quality, most) in [
+        (TsrQuality::Native, 0.36),
+        (TsrQuality::Quality, 0.36),
+        (TsrQuality::Performance, 0.36),
+        (TsrQuality::UltraPerformance, 0.5),
     ] {
         for speed in [0.0, 0.7, 1.3, 2.7] {
             let Some((contrast, error)) = passing_a_pillar(quality, speed) else {
@@ -1544,7 +1626,7 @@ fn a_moving_view_keeps_its_bricks_and_draws_what_it_uncovers() {
                 contrast > 0.7,
                 "{quality:?} at {speed} px a frame: the bricks keep {contrast} of their contrast"
             );
-            assert!(error < 0.36, "{quality:?} at {speed} px a frame: uncovered pixels are {error} of the pillar's contrast off");
+            assert!(error < most, "{quality:?} at {speed} px a frame: uncovered pixels are {error} of the pillar's contrast off");
         }
     }
 }

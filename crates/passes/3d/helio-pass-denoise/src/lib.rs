@@ -69,9 +69,13 @@
 //!    a reader with a prior of its own leans on where it is short of
 //!    `denoise::SETTLED_SAMPLES` (`helio_frame_api::denoise`); the prior
 //!    never enters the history.
+//!    Before that prior, a pixel short of them (a surface thinner than a
+//!    pixel, which the jitter takes in and out of the image) borrows what it
+//!    misses from the records right beside it on other surfaces, turned to
+//!    its normal.
 //!
 //! **Outliers.** One sample past `DENOISE_OUTLIER` (64) times what the
-//! pixel's settled history holds is held to that, once, before it is kept or
+//! histories of its pixel and those around it hold is held to that, once, before it is kept or
 //! spread. Light that comes in one sample in 64 or more is untouched; the
 //! rule is a ratio, so it is the same at any exposure. (Neighbours that
 //! differed by as much used to skip one another in the filters: a bright
@@ -120,10 +124,11 @@
 //! reading the depth of the pixels between (the occluder stop: under a
 //! block's side a tap in the temporal stage and the reconstruction, the
 //! step in the spatial stage). Memory: a pixel's outputs 16 bytes (A and
-//! B), its temporal result 2 x 16 (16 where the outputs are the history)
-//! and its length 2 x 4 (f32), last frame's and this one's, swapped, never
-//! copied: 56 bytes a pixel (40);
-//! records 24 bytes a block in two or three sets.
+//! B), its temporal result 2 x 16, last frame's and this one's, swapped, never
+//! copied (16 where the outputs are the history, and 2 x 4 for its length):
+//! 48 bytes a pixel (40); records 16 bytes a block in two or three sets. The
+//! stages' time is mostly these bytes' (rendering.md, "What the denoiser
+//! moves"): a value one texel holds is not kept in a second.
 //!
 //! Pixels side by side read the same few blocks. For an irradiance traced in
 //! blocks of 4 or 16 pixels, an 8x8 workgroup of the two pixel stages loads
@@ -287,8 +292,9 @@ fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal, shortcuts: bool) -> Re
 pub struct DenoiseProbe(Arc<Mutex<Option<([wgpu::Texture; 3], [wgpu::Texture; 2])>>>);
 
 impl DenoiseProbe {
-    /// `[A, B, M]` (A and B are the outputs; M the history's length) and the
-    /// outputs `[out0, out1]`.
+    /// `[A, B, M]` (A and B are the outputs; M the history's length, its x, or
+    /// the temporal result's A where that holds it, its w: `Rgba16Float`) and
+    /// the outputs `[out0, out1]`.
     pub fn textures(&self) -> Option<([wgpu::Texture; 3], [wgpu::Texture; 2])> {
         self.0.lock().unwrap().clone()
     }
@@ -429,11 +435,12 @@ struct Targets {
     /// stage reads the last frame's and writes the other, or one where the
     /// outputs are the history (`Signal::filtered_history`).
     temporal: Vec<[wgpu::TextureView; 2]>,
-    /// M (length), two, one read and the other written.
+    /// M (length), two, one read and the other written (1x1 where A holds it,
+    /// [`holds_lengths`]).
     lengths: [wgpu::TextureView; 2],
     /// The one of `lengths` (and of two `temporal`s) the last frame wrote.
     latest: usize,
-    /// Records (traced size): A, B and N (length, samples). The blocks' records first
+    /// Records (traced size): A, B and a visibility's N (length, samples). The blocks' records first
     /// (none for a signal traced at every pixel: its pixels are its
     /// records), then the spatial stage's ping-pong.
     records: Vec<[wgpu::TextureView; 3]>,
@@ -479,13 +486,16 @@ impl Targets {
         // alias `dummy_half` across read and write usages in the same pass.
         let b_size = if visibility { [1, 1] } else { size };
         let b_traced = if visibility { [1, 1] } else { traced };
+        // Nor do lengths that A holds already (irradiance.wgsl, "Layouts").
+        let m_size = if holds_lengths(signal) { size } else { [1, 1] };
+        let n_traced = if visibility { traced } else { [1, 1] };
         let outputs = [
             texture("Denoise output A", size, HALF),
             texture("Denoise output B", b_size, HALF),
         ];
         let lengths = [
-            texture("Denoise lengths A", size, LENGTHS),
-            texture("Denoise lengths B", size, LENGTHS),
+            texture("Denoise lengths A", m_size, LENGTHS),
+            texture("Denoise lengths B", m_size, LENGTHS),
         ];
         let temporal = (0..if signal.filtered_history { 1 } else { 2 })
             .map(|_| {
@@ -501,7 +511,7 @@ impl Targets {
                 [
                     texture("Denoise records A", traced, HALF),
                     texture("Denoise records B", b_traced, HALF),
-                    texture("Denoise records length", traced, LENGTH),
+                    texture("Denoise records length", n_traced, LENGTH),
                 ]
             })
             .collect();
@@ -524,6 +534,12 @@ impl Targets {
             textures,
         }
     }
+}
+
+/// Whether `signal`'s history keeps its length apart from its A
+/// (`DENOISE_LENGTHS` in irradiance.wgsl).
+fn holds_lengths(signal: &Signal) -> bool {
+    matches!(signal.kind, SignalKind::Visibility { .. }) || signal.filtered_history
 }
 
 struct View {
@@ -701,6 +717,10 @@ impl Kernels {
             side,
             confidence,
             ("DENOISE_CHANGE", f64::from(u8::from(signal.change))),
+            (
+                "DENOISE_LENGTHS",
+                f64::from(u8::from(holds_lengths(signal))),
+            ),
             ("DENOISE_VISIBILITY", f64::from(u8::from(visibility))),
             ("DENOISE_EVEN", f64::from(u8::from(shortcuts))),
             ("DENOISE_TILES", f64::from(u8::from(tiles))),
@@ -1086,6 +1106,9 @@ impl RenderPass for DenoisePass {
         } else {
             [ta, tb, tm]
         };
+        // What says a record's length: a visibility's N, or the temporal
+        // result's A at the records.
+        let lengths = |n| if self.visibility { n } else { first[0] };
         let iteration =
             |i: usize, input: [&wgpu::TextureView; 3], output: &[wgpu::TextureView; 3]| {
                 group(
@@ -1104,8 +1127,12 @@ impl RenderPass for DenoisePass {
             };
         let [pa, pb, pn] = &targets.records[ping];
         let spatial = [
-            iteration(0, first, &targets.records[ping]),
-            iteration(1, [pa, pb, pn], &targets.records[pong]),
+            iteration(
+                0,
+                [first[0], first[1], lengths(first[2])],
+                &targets.records[ping],
+            ),
+            iteration(1, [pa, pb, lengths(pn)], &targets.records[pong]),
         ];
         // A visibility may be left as the first iteration has it.
         let passes = if self.visibility {
@@ -1193,10 +1220,15 @@ impl RenderPass for DenoisePass {
         );
         targets.written = Some(ctx.frame_num);
         targets.latest = latest ^ 1;
-        // Made in order: output A, B, two lengths, ...
+        // Made in order: output A, B, two lengths, the temporal A and B ...
         let t = &targets.textures;
+        let length = if holds_lengths(&self.signal) {
+            2 + targets.latest
+        } else {
+            4 + 2 * targets.latest
+        };
         let textures = (
-            [t[0].clone(), t[1].clone(), t[2 + targets.latest].clone()],
+            [t[0].clone(), t[1].clone(), t[length].clone()],
             [t[0].clone(), t[1].clone()],
         );
         let outputs = targets.outputs.clone();

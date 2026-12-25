@@ -15,7 +15,8 @@
 use std::collections::VecDeque;
 
 /// The scales, by step. Next to each other they are 19 to 25 % of the pixels
-/// apart; the presets' are among them.
+/// apart; the presets' are among them, but for Ultra Performance's third,
+/// which is a choice of its own: the ladder ends at half.
 const SCALES: [f32; 8] = [0.5, 0.55, 0.6, 0.67, 0.75, 0.82, 0.9, 1.0];
 /// The share of the budget a step is chosen to fill: the rest is for what
 /// the graph's own time leaves out (the host's drawing, presentation) and
@@ -210,7 +211,12 @@ mod tests {
 
     #[test]
     fn the_presets_scales_are_steps() {
-        for scale in helio_settings::upscale::TsrQuality::ALL.map(|q| q.render_scale()) {
+        use helio_settings::upscale::TsrQuality;
+        for quality in TsrQuality::ALL {
+            if quality == TsrQuality::UltraPerformance {
+                continue;
+            }
+            let scale = quality.render_scale();
             assert_eq!(DynamicResolution::starting_at(scale).scale(), scale);
         }
     }
