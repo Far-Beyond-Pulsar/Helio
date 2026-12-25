@@ -440,6 +440,9 @@ handle). All map.
   column ids. Where a column comes from (host, scene, payload, publisher) is the ports' declaration, not the file's.
 - A node's records bind every pass it adds, hidden ones included, by port label. A node that builds nothing
   (disabled, unsupported) is bypassed: what read its output reads the input it names.
+- A node that builds one of several passes (the project's anti-aliasing: TSR or FXAA) has every choice's pins, so
+  the file holds a column for each. What is bound to a column no built pass makes takes the column of its name that
+  one does make, port by port, where the port accepts it; the others are wired by default.
 - The stored type is a record, like today's pin record: the producer's live declaration wins. If a plugin changes
   a format, the column takes the new type when its name is unambiguous, and consumers are checked again.
 - Removed: data wires, Get/Set nodes, host/SceneDB source nodes, `pins`, section ports other than flow.
