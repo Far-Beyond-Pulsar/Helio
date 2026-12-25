@@ -150,84 +150,52 @@ fn light_tree_probability(q: LightQuery, record: u32) -> f32 {
     return probability;
 }
 
-// One record for an entire receiver AABB `[box_lo, box_hi]` (space and query
-// flags in `space_flags`, RNG seed `pick`), by conservative box importance
-// (`light_tree_importance_box`), with the exact PMF of the choice.
-fn light_tree_choose_box(box_lo: vec3<f32>, box_hi: vec3<f32>, space_flags: u32, pick: u32) -> LightTreeChoice {
-    let box = light_tree_box(box_lo, box_hi);
+// One record for every receiver in the box `b` (space and query flags in
+// `space_flags`), by conservative box importance (`light_tree_importance_box`),
+// with the exact PMF of the choice. What is left of `draw` chooses the light's
+// part (`light_evaluate_part`).
+fn light_tree_choose_box(b: LightTreeBox, space_flags: u32, draw: ptr<function, LightBoxDraw>) -> LightTreeChoice {
     var root = 0.0;
     if light_tree_info.finite != 0u {
-        root = light_tree_importance_box(box, space_flags, light_tree_nodes[light_tree_info.root]);
+        root = light_tree_importance_box(b, space_flags, light_tree_nodes[light_tree_info.root]);
     }
-    var total = root;
+    // The lights at infinity one after the other, then the finite ones' tree.
     let first = light_tree_info.leaf_base + light_tree_info.finite;
+    var left = root;
     for (var k = 0u; k < light_tree_info.infinite; k++) {
-        total += light_tree_importance_box(box, space_flags, light_tree_nodes[first + k]);
+        left += light_tree_importance_box(b, space_flags, light_tree_nodes[first + k]);
     }
-    if !(total > 0.0) { return light_tree_none(); }
-    var u = light_pick_uniform(pick, 16u);
-    let p_root = root / total;
-    var node = LIGHT_TREE_NONE;
-    var probability = 0.0;
-    if u < p_root {
-        node = light_tree_info.root;
-        probability = p_root;
-        // Rescale the same draw into `[0, 1)` for the finite-tree descent;
-        // refresh if `p_root` was tiny enough to exhaust f32 precision.
-        if p_root < 1e-4 {
-            u = light_pick_uniform(pick, 17u);
-        } else {
-            u = min(u / p_root, 0.99999994);
+    if !(left > 0.0) { return light_tree_none(); }
+    var probability = 1.0;
+    for (var k = 0u; k < light_tree_info.infinite; k++) {
+        let leaf = light_tree_nodes[first + k];
+        let i = light_tree_importance_box(b, space_flags, leaf);
+        if !(i > 0.0) { continue; }
+        let p = min(i / left, 1.0);
+        if light_box_draw_first(draw, p) {
+            return LightTreeChoice(leaf.first, leaf.second & ~LIGHT_TREE_LEAF, probability * p);
         }
-    } else {
-        let u_total = u * total;
-        var below = root;
-        for (var k = 0u; k < light_tree_info.infinite; k++) {
-            let i = light_tree_importance_box(box, space_flags, light_tree_nodes[first + k]);
-            below += i;
-            if u_total < below && i > 0.0 {
-                let leaf = light_tree_nodes[first + k];
-                return LightTreeChoice(leaf.first, leaf.second & ~LIGHT_TREE_LEAF, i / total);
-            }
-        }
-        return light_tree_none();
+        probability *= 1.0 - p;
+        left -= i;
     }
-    var refresh = 18u;
-    var scale = 1.0;
+    if !(root > 0.0) { return light_tree_none(); }
+    var node = light_tree_info.root;
     for (var level = 1u; level < 128u; level++) {
         let n = light_tree_nodes[node];
         if (n.second & LIGHT_TREE_LEAF) != 0u {
             return LightTreeChoice(n.first, n.second & ~LIGHT_TREE_LEAF, probability);
         }
-        let a = light_tree_importance_box(box, space_flags, light_tree_nodes[n.first]);
-        let b = light_tree_importance_box(box, space_flags, light_tree_nodes[n.second]);
-        let sum = a + b;
+        let i = light_tree_importance_box(b, space_flags, light_tree_nodes[n.first]);
+        let j = light_tree_importance_box(b, space_flags, light_tree_nodes[n.second]);
+        let sum = i + j;
         if !(sum > 0.0) { return light_tree_none(); }
-        let p_left = a / sum;
-        if u < p_left {
+        if light_box_draw_first(draw, i / sum) {
             node = n.first;
-            probability *= p_left;
-            scale *= p_left;
-            if scale < 1e-4 {
-                u = light_pick_uniform(pick, refresh);
-                refresh += 1u;
-                scale = 1.0;
-            } else {
-                u = min(u / p_left, 0.99999994);
-            }
+            probability *= i / sum;
         } else {
-            if !(b > 0.0) { return light_tree_none(); }
-            let p_right = 1.0 - p_left;
+            if !(j > 0.0) { return light_tree_none(); }
             node = n.second;
-            probability *= b / sum;
-            scale *= p_right;
-            if scale < 1e-4 {
-                u = light_pick_uniform(pick, refresh);
-                refresh += 1u;
-                scale = 1.0;
-            } else {
-                u = min(max(u - p_left, 0.0) / max(p_right, 1e-30), 0.99999994);
-            }
+            probability *= j / sum;
         }
     }
     return light_tree_none();

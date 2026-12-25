@@ -28,7 +28,7 @@ Measured on Helio `main` c5c35846 and Pulsar-Native `main` 61f26b106.
 |---|---|
 | Baseline hybrid: raster G-buffer, ray queries, visibility rays, temporal denoise | There, with ray queries off by default in the editor |
 | Shipping: ReSTIR direct and indirect, AS compaction and refit, material LOD by ray class, radiance cache, shared denoiser | Missing |
-| RTX: shader execution reordering, opacity micromaps, ray reconstruction | Not reachable through wgpu |
+| RTX: shader execution reordering, opacity micromaps, ray reconstruction | Opacity micromaps on Vulkan (r8, through our wgpu fork); the others not reachable through wgpu |
 | Clustered geometry, partitioned TLAS | Not reachable; NVIDIA-only on Vulkan, cross-vendor only in the DX12 preview |
 
 The gaps were structural:
@@ -392,6 +392,9 @@ instance lists. Helio pins the wgpu fork branch `helio/as-refit`: refit
   next TLAS build rewrites only the slots whose handle changed, and the
   built structure stays alive while earlier TLAS builds hold it. A change
   of static geometry is a new structure (a compacted one cannot be built).
+- **Cut-out geometry** (`BlasManager::build_with_opacity`): a static,
+  non-opaque segment may carry `OpacityMicromaps`, so the hardware tests its
+  alpha (r8, "As built: cut-outs in opacity micromaps").
 - **Deforming geometry** (`Movability::Dynamic`): `PREFER_FAST_BUILD |
   ALLOW_UPDATE`, `PreferUpdate`. `BlasGeometry::positions_revision`
   (positions written in place) refits; `topology_revision`, counts, index
@@ -2707,7 +2710,7 @@ spread where the information is, once a traced sample; only what needs a
 pixel's own geometry (reprojecting its history, reconstructing by its own
 depth and normal) runs once a pixel.
 
-1. **Temporal** (`Denoise: temporal`, a pixel). A pixel's new sample is the
+1. **Temporal** (`Denoise <signal>: temporal`, a pixel). A pixel's new sample is the
    traced pixels of its four nearest blocks, each weighted by a tent one
    block wide over its distance (a partition of unity in expectation: one
    sample a block's area) times the geometry weight's surface and occluder
@@ -2720,10 +2723,10 @@ depth and normal) runs once a pixel.
    length). *(The footprint's share no longer scales the length since "A young pixel leans on a
    prior": under the camera's jitter it cut a canopy's histories to a
    frame or two.)*
-2. **Records** (`Denoise: records`, a block, for blocks of 4 and 16): the
+2. **Records** (`Denoise <signal>: records`, a block, for blocks of 4 and 16): the
    temporal result at the block's representative pixel (its centre). Traced
    at every pixel, the pixels are the records and this stage is skipped.
-3. **Spatial** (`Denoise: spatial`, a block), twice: an a-trous filter of
+3. **Spatial** (`Denoise <signal>: spatial`, a block), twice: an a-trous filter of
    the linear B-spline's 3x3 over the records at steps of s and 2s blocks,
    `s = sqrt(16 / length)` within 1 to 4: the footprint adds about s^2
    records to a record's `length` frames, so every estimate rests on about
@@ -2734,7 +2737,7 @@ depth and normal) runs once a pixel.
    Each record carries the samples' worth it holds (a weighted mean of
    estimates of n_q samples holds (sum w)^2 / sum (w^2 / n_q)) and its
    standard error (propagated as sum w^2 s^2 / (sum w)^2).
-4. **Reconstruction** (`Denoise: reconstruct`, a pixel): the filtered
+4. **Reconstruction** (`Denoise <signal>: reconstruct`, a pixel): the filtered
    records of the nearest 2x2 blocks (a tent of the block times the
    geometry weight; the 4x4 around them where none holds the pixel's
    surface, a feature narrower than a block), at the pixel's own normal,
@@ -2920,6 +2923,14 @@ one signal's); ours is under **Verified**.
   prints are the ones before, but for a visibility traced at every pixel,
   whose reconstruction asks its own record alone whether it is even (a
   penumbra's variance 0.76 for 0.77, 3.66 for 3.69, 18.25 for 18.39).
+- **Tried and taken out, 2026-12-25: fewer passes over the pixels.** The last
+  spatial iteration wrote a signal's output, the output stage accumulated its
+  pixel's temporal result itself, and a radiance's temporal stage wrote the
+  output with the spatial one run over its tiles alone: half the bytes written
+  (84 to 48 a pixel, 48 to 28 for a radiance), the same picture. On the RTX
+  Spark N1X, cathedral, two runs each: irradiances 3.13 to 3.08 ms at 1680x945
+  and 1.36 to 1.39 at 1120x630, radiances 1.96 to 2.05 and 0.76 to 0.83. The
+  joined stages lose what their bytes save: the passes stay small ones.
 - **What a signal says is a constant of its pipelines** (`signal_constants`):
   the block's side, whether it carries a confidence or a change, and whether a
   radiance sample estimates the whole lobe were read from the frame's uniforms,
@@ -8826,8 +8837,24 @@ grid within the stated bound, the means within it at eight roughnesses)
 takes 7.6 s in a debug build; `the_committed_fit_is_the_generators`
 (ignored) refits and compares.
 
-*The diffuse lobe* is Kelemen and Szirmay-Kalos's reciprocal coupling
-(2001), in Kulla and Conty's form (2017):
+*The diffuse lobe, since 2026-12-25*, takes the view's share alone:
+
+    f_d = albedo (1 - metallic) (1 - E_c(n.wo)) / pi
+
+the albedo scaling of OpenPBR, MaterialX's `layer` and Blender's Principled
+BSDF (Cycles). It returns the same `bsdf_diffuse_reflectance` of light from
+every direction as the reciprocal lobe described next, and is what a picture
+is compared with. The reciprocal lobe darkened light that grazes a surface:
+Sponza's sunlit wall (sun at n.wi 0.31, 18,463 pixels, direct light, against
+Cycles) stood at 0.973 of the reference and stands at 0.992 with this one.
+A light costs no albedo fit, so `bsdf_weight`, `bsdf_diffuse_light_share`,
+`bsdf_diffuse_normalisation` and the fitted means (`bsdf_albedo_average_fit`,
+its anisotropic form and their generator) are deleted. The BSDF was not
+reciprocal before either (the compensation, below); nothing here traces
+light from its source.
+
+*The diffuse lobe before that* was Kelemen and Szirmay-Kalos's reciprocal
+coupling (2001), in Kulla and Conty's form (2017):
 
     f_d = albedo (1 - metallic) (1 - E_c(n.wo)) (1 - E_c(n.wi)) / (pi (1 - E_c_avg))
 
@@ -10770,7 +10797,7 @@ Helio and the lights, meshes and GI plugins on `render/r6-s6`.
   calls the same `bsdf_specular_lobe`).
 - **The signals**: diffuse as `Signal::irradiance("direct_diffuse")` with a
   confidence, since then its change ("The history moves with the light")
-  (`a W cos_i bsdf_diffuse_light_share` along the light's
+  (`a W cos_i` along the light's
   direction: demodulated by `bsdf_diffuse_reflectance / pi`); specular in
   `Signal::radiance("direct_specular")`'s textures in the decided form (b):
   input 0 the estimate over the pixel's own lobe (`bsdf_eval_specular a W`)
@@ -11057,6 +11084,45 @@ Memory a traced pixel at k = 2: 72 (reservoirs) + 96 (picks, texels,
 neighbours) + 6 x 48 (rays) + 64 (the exact row) = 520 bytes, against 1,512
 at C = 8, and the same at every C.
 
+*Fewer bytes between its stages, since 2026-12-25.* What the reservoir already
+holds, or nothing reads, is gone from `texels` (48 to 16 bytes) and `picks` (32
+to 16): 472 bytes a traced pixel. A row with no ray says so in its hit
+(`scene_occlusion_no_ray`: fully stopped), so no stage reads its rays back, up to
+200 bytes a traced pixel; the infinite lights' record beside each ray (16 bytes
+a pixel and light) is gone for the same reason. The candidates, weights and rays
+are the same.
+
+*Neighbours until a texel settles, since 2026-12-25.* A texel combines its
+neighbours' reservoirs only while its own rests on fewer samples than a settled
+estimate (`denoise::SETTLED_SAMPLES`, 16): two evaluations and two rays a
+neighbour, 2.1 ms of the cathedral's 22 (RTX Spark N1X, 1680x945). What the
+denoiser shows (320x180 on lavapipe, relative error against the settled picture;
+the spread is between 16 settled frames):
+
+| | neighbours always | until settled | never |
+|---|---:|---:|---:|
+| emissive tunnel, frame 4 | 0.347 | 0.347 | 0.444 |
+| emissive tunnel, spread | 0.0126 | 0.0139 | 0.0146 |
+| 10,000 lamps, moving camera, worst 1% | 0.82 | 0.82 | 0.84 |
+| cathedral, spread | 0.0030 | 0.0031 | 0.0034 |
+
+The rows are compacted and counted on the GPU: 12% of the rays are left in the
+cathedral, 21% among the moving lamps. Whether a texel takes neighbours depends on
+its count, not on its light, so the mean stays. With the smaller rows above, the
+cathedral's reuse, spatial rays and combine go from 3.16 to 1.06 ms at 1680x945 and
+from 1.38 to 0.50 at 1120x630 (RTX Spark N1X).
+
+*A light does not shadow itself, since 2026-12-25.* An occlusion ray left its
+surface by `scene_surface_offset`, kept the direction the light has from the
+surface point, and stopped two offsets before the light. It ran beside the line
+to the light and met an emitting surface offset / cos early, so wherever the
+light's cosine was under a half, an emitting mesh shadowed itself: a floor under
+ceiling panels lost every panel further than 1.7 heights away.
+`light_occlusion_ray` (`light_samples.wgsl`) aims from where the ray starts at the
+light's point, and is the one place such a ray is made (the reference, the direct
+pass, GI's `gi_shadow_ray`); `tests/light_ray_gpu.rs` holds it to ending in front
+of the light's surface at any slant.
+
 *Not built yet (the next agent's):* all of fault 2 above (the frame's
 composition and its test against the batch form for every shape and an
 emitter, the lights' and emitters' snippets, the tree crate's one batch
@@ -11265,7 +11331,7 @@ WGSL constant in the attribute).
   - Skipped dead `light_tree_probability` walks on delta-light `"at"` queries (`d.density <= 0.0`) in `light_evaluate_sample` (`light_samples.rs`), preserving bit-exact `LightSample::pdf == 0.0`.
 - **Screen-tile presampling in `DirectPass` (`plugins/vendor/lights/feature/direct`):**
   - Split `Stage::Candidates` into two compute dispatches inside the existing `DirectCandidates` pass (no new graph pass or topology change): `direct_tile_presample` over `8x8` traced-texel tiles (`16x16` screen pixels at default `block = 4`; `TILE_SIDE = 8`, `TILE_STRIDE = 65` = `520 B/tile`, `~1.8 MB` at 720p `block = 4`) and `direct_candidates` loading its tile's presampled set into `var<workgroup>` shared memory.
-  - Across depth discontinuities (`max_z > 1.5 * min_z` with `min_z > 1e-4`), splits the tile at `z_split = sqrt(min_z * max_z)` into tight near/far AABBs (`32` presampled lights on warp 0 + `32` on warp 1); unsplit tiles presample `32` lights on warp 0 only. Each pixel draws `C` guaranteed-distinct i.i.d. entries via an odd-strided permutation `(start + k * stride) & 31u`, keeping exact `q = p_tile * p_shape` and per-pixel bottom-level emitter evaluation.
+  - Across depth discontinuities (`max_z > 1.5 * min_z` with `min_z > 1e-4`), splits the tile at `z_split = sqrt(min_z * max_z)` into tight near/far AABBs (`32` presampled lights on warp 0 + `32` on warp 1); unsplit tiles presample `32` lights on warp 0 only. Each pixel draws `C` distinct entries, keeping exact `q = p_tile * p_shape` (the entries are evenly spread and carry an emitter's triangle since "A tile's samples are spread evenly over its lights", below).
 - **Area-light basis deduplication (`plugins/vendor/lights/api/src/shaders/light_shapes.wgsl`):**
   - Added `axis` to `LightRectFrame` and shared single-basis encode/decode helpers (`light_{rect,disk,tube,sphere}_{word,point}_of`, `light_tube_draw_with`) across `light_shape_word`, `light_shape_point`, `light_shape_at_width`, `light_shape_draw`, and `light_sample_evaluate_width`.
   - `light_sample_evaluate_width` checks flat-facing and range radiance upfront and constructs each shape's frame/view/spherical-rectangle (`light_rect_spherical`, `light_tube_view`, `light_sphere_basis`) once instead of 2–4x while preserving exact lattice-quantized parity with `light_shape_at_width`.
@@ -11639,6 +11705,68 @@ the light itself, which no guide (depth, normal, hit distance) shows.
   after a cut 1k 1.127 to 0.131. Direct light at street level flickers 17%
   more in motion (0.0138 to 0.0161): the lobe blur also hid grain. Highlights
   on a smooth floor break up in motion before and after. 9.4 MB more memory.
+
+## As built: Cut-outs in opacity micromaps
+
+The first half of r8. A leaf card is mostly holes, and every hole a ray meets
+returns to the shader for one texture read. An opacity micromap divides a
+triangle into small parts and says of each whether it is solid, a hole, or
+holds an edge; only the edges still return.
+
+```text
+materials    cut_out_opacity     an alpha image and the triangles' coordinates in, each part's state out
+meshes       cut_out_micromaps   what a mesh's micromaps are made of, made on a loader thread, kept as derived data
+             ray_scene           the BLAS built first without them, then again with them
+helio-core   build_with_opacity  static, non-opaque segments; the device's feature
+wgpu fork    create_blas_with_opacity
+```
+
+- **Never wrong about a part it decides.** A part is solid or a hole only if
+  every texel of the finest mip a test could read in it agrees, with a margin
+  for block compression; every other part stays unknown and the shader tests
+  it as before. A wide ray's test reads a coarser mip and lets it through at
+  random by the average alpha there (`ray_cut_out.wgsl`); a decided part answers
+  with the leaf itself, whatever the ray's width.
+- **Far trees cast a little more shadow with them, and that is the right
+  amount.** A coarse mip averages a leaf with the hole around it, and a card cut
+  close to its leaf has no triangle where the rest of that average fell, so the
+  average is thinner than the leaf. Of what a camera sees among 4,096 trees the
+  sun reaches 47.5% by the averages, 41.7% when every ray reads the finest mip,
+  and 41.9% with micromaps (island_tree_02; tree_small_02: 55.3, 47.0 and
+  47.2%). A card loose around its leaves loses nothing that way, and is a trace
+  lighter with them (large twig cards: 12.4, 12.7 and 12.4%).
+- **One owner of the test.** `helio_mats::CutOutTest` is the CPU form of
+  `vg_alpha.wgsl`'s: the same row, coordinates and cutoff.
+- **Nothing waits.** The mesh is traced without micromaps until they are made
+  and its base colour's full image is there. A changed material or texture makes
+  them again; a repeated mesh shares one BLAS and one set of micromaps
+  whatever its number of instances.
+- **What does not have them**: textures held as tiles, deforming and skinned
+  meshes, and the standalone hosts' projection. Rays test every part there.
+- `ray_tracing.cut_out_micromaps` turns them off;
+  `meshes.ray_micromaps` counts the BLASes that hold them.
+
+A micromap covers a triangle with at most 4^level parts. How fine to go is the
+trade: more parts decide more of a leaf, and cost memory and build time once a
+mesh. The meshes use parts of one texel and at most six levels. GPU time of
+4,096 plants on a laptop RTX GPU (Vulkan), against the shader alone, for rays
+from the camera, to the sun and of a diffuse bounce:
+
+| Plant | Decided | Camera | Sun | Bounce | Memory | Made in |
+|---|---|---|---|---|---|---|
+| island_tree_02 | 92% | -21% | -37% | -42% | 2.8 MB | 33 ms |
+| tree_small_02 | 87% | -27% | -43% | -28% | 7.4 MB | 65 ms |
+| shrub_01 | 81% | -16% | -12% | -24% | 0.6 MB | 17 ms |
+| large twig cards | 83% | -43% | -54% | -49% | under 0.1 MB | 3 ms |
+
+Cards taken as solid, the most that could be saved, give -28, -46 and -49% on
+island_tree_02. `cut_out_cost.rs` in Plugin_Meshes' feature/rays measures it.
+
+In the engine's frame of a grove of 25 crowns (1600 x 900,
+`a_grove_with_and_without_micromaps` in Pulsar-Native) the sun's rays go from
+0.37 to 0.28 ms and every other ray pass gains 5 to 17%; with crowns six times
+as dense, from 0.73 to 0.48 ms, while the GI rays, which mostly end on the
+first leaf, lose 2 to 9%. The pictures differ by 0.26 of 255 on average.
 
 ## As built: What the review of r1 to r6 found, first part
 
@@ -12257,3 +12385,84 @@ through Sponza at Performance keeps 0.61 of the settled picture's fine detail
 trails about as it did (`moving_edges_leave_no_trails`,
 `emissive_object_over_foliage_leaves_no_trail`: 0.9 pixels a frame at most in the
 second, from 0.4). Outlines are clipped as before.
+
+**A tile's samples are spread evenly over its lights, down to a mesh's
+triangle.** `DirectCandidates` walked an emitting mesh's own tree for every
+candidate of every texel: in Sponza with lamps of many triangles it was the
+dearest pass of the direct light (3.0 to 3.5 ms on the laptop, 0.6 ms where the
+sun and curtains leave the lamps out). The tile chooses the triangle too now,
+32 walks for its 64 texels instead of 512 at eight candidates:
+`SamplerEvaluation::parts` says a sampler's lights have parts,
+`light_evaluate_part` chooses one for every receiver in the tile's box
+(`light_bottom_choose_box`, by the frame tree's own box importance) and
+`light_evaluate_draw_part` draws on it. A texel's density is the tile's
+probability of light and triangle times the point's.
+
+Done only so, it costs quality no filter gives back: 64 texels that share 32
+independent choices are too bright or too dark together. The table is the
+variance of a 12x12 texel block's mean over 256 frames, in a room lit by two
+glowing boxes of 12 triangles (`a_mesh_lights_as_its_triangles_do_apart`),
+against a walk per candidate: median (least to most) over the 16 blocks of the
+diffuse signal.
+
+| tile's choices | variance |
+|---|---:|
+| 32 independent ones | 4.3x (1.8 to 18) |
+| 32 spread evenly | 1.0x (0.26 to 4.1) |
+
+So a bucket's samples start at `(k + shift) / 32`, one random shift for the
+bucket, and one number carries each through the lights at infinity, the frame's
+tree and the mesh's (`LightBoxDraw`: what a choice leaves of a uniform number
+is uniform again). A texel takes every `32 / C`th sample from a random one, so
+its own candidates are as evenly spread. Each candidate still has the
+probability the tile says: the mean is unchanged
+(`tile_presampling_matches_brute_force_…`, `the_reused_estimate_is_the_plain_one`
+and the test above, which holds a mesh against the same triangles as meshes of
+their own). What it saves on the laptop is not timed yet.
+
+## 11. r9: dynamic resolution
+
+### The problem
+
+Almost all of a lit frame's GPU time is per internal pixel: in
+`emissive_scenes` `tunnel` 17 of 19.4 ms, in `indoor_cathedral_gi` 13 of 15.2
+ms (RTX Spark N1X, 2240x1260 shown, 1680x945 rendered). What a scene costs
+varies by ten times from one to the next, and a fixed preset either misses the
+frame rate in one or wastes the GPU in the other.
+
+### How others do it
+
+Unreal (`r.DynamicRes.OperationMode`) and Frostbite draw into a part of
+targets made for the largest size and move the size every few frames by the GPU
+time of the last ones against a budget, with headroom; the temporal upscaler
+takes any input size. Moving the size costs nothing there, and histories in
+render pixels are read by their old size.
+
+### As built
+
+- **One owner.** `helio::Renderer` decides the scale (`choose_render_scale`):
+  the host's, a preset's, or for `TsrQuality::Dynamic` that of
+  `renderer/dynamic_resolution.rs`, which goes by the GPU time of the frames
+  drawn against the host's `set_frame_budget` (the engine gives its output's
+  frame interval). Without a budget it stays at 67 %, what "Automatic" draws.
+- **A ladder, not a slider.** Sizes a setting gives in display pixels are
+  converted when a graph is built (`FeatureSettings::insert_scaled`), so a
+  scale is a graph. Eight scales from 50 to 100 %, 19 to 25 % of the pixels
+  apart. Down after 32 frames of which a quarter miss the budget, straight to
+  the scale predicted to fit; up one step after 256 frames, when the next
+  step is predicted to fit in 90 % of the budget. The prediction takes all
+  time to be per pixel, which errs toward staying.
+- **No frame mixes two scales.** The graph that draws keeps its scale while
+  the next is built off the frame thread; targets, graph and camera change
+  together (`take_render_scale`).
+- **The picture stays.** TSR's histories are in output pixels and go to the new
+  graph (`TsrPass::inherit_persistent_state`), and so do the views history is
+  reprojected with. Histories in render pixels (the direct light's and the
+  gather's reservoirs, the denoiser's) start again: the first frames after a
+  step are noisier, under TSR's history.
+
+### What is open
+
+- Carrying the reservoirs and the denoiser's histories to another size.
+- Drawing into a part of larger targets, which makes a step free: it needs the
+  sizes given in display pixels to be read at draw time.

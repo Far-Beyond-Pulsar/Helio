@@ -129,6 +129,11 @@ pub struct Renderer {
     pub(crate) output_height: u32,
     /// The scale frames render at ([`Renderer::render_scale`]).
     pub(crate) render_scale: f32,
+    /// The scale asked for, which the next graph is built at
+    /// ([`Renderer::choose_render_scale`]).
+    pub(crate) next_render_scale: f32,
+    /// Moves the scale with the frame budget, under `TsrQuality::Dynamic`.
+    pub(crate) dynamic_resolution: Option<super::dynamic_resolution::DynamicResolution>,
     /// The host's scale for frames without temporal super resolution
     /// ([`Renderer::set_render_scale`]).
     pub(crate) host_render_scale: f32,

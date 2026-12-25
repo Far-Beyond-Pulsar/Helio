@@ -15,8 +15,11 @@ pub const NATIVE: f32 = 1.0;
 /// render scale's default draws without a temporal resolve, which pays for the
 /// resolve.
 pub const AUTOMATIC: f32 = BALANCED;
+/// `tsr_quality` = `dynamic`, before the first frames are measured.
+pub const DYNAMIC_START: f32 = AUTOMATIC;
 
-/// What `rendering` (the values of [`RENDERER`](crate::RENDERER)) renders at.
+/// What `rendering` (the values of [`RENDERER`](crate::RENDERER)) renders at:
+/// under `dynamic`, what it starts at.
 pub fn render_scale(rendering: &Resolved) -> f32 {
     match rendering.text("tsr_quality") {
         "performance" => PERFORMANCE,
@@ -24,6 +27,7 @@ pub fn render_scale(rendering: &Resolved) -> f32 {
         "quality" => QUALITY,
         "native" => NATIVE,
         "auto" => AUTOMATIC,
+        "dynamic" => DYNAMIC_START,
         _ => rendering.number("render_scale") as f32,
     }
 }
