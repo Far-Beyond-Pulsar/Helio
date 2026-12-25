@@ -69,6 +69,10 @@
 //!    a reader with a prior of its own leans on where it is short of
 //!    `denoise::SETTLED_SAMPLES` (`helio_frame_api::denoise`); the prior
 //!    never enters the history.
+//!    Before that prior, a pixel short of them (a surface thinner than a
+//!    pixel, which the jitter takes in and out of the image) borrows what it
+//!    misses from the records right beside it on other surfaces, turned to
+//!    its normal.
 //!
 //! **Outliers.** One sample past `DENOISE_OUTLIER` (64) times what the
 //! pixel's settled history holds is held to that, once, before it is kept or

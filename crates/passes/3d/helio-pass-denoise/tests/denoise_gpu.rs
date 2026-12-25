@@ -993,6 +993,69 @@ fn the_output_reports_the_samples_it_rests_on() {
     }
 }
 
+/// The top of a ledge thinner than a pixel, aslant across a wall: the jitter
+/// takes it in and out of the image, so few of a frame's samples lie on it.
+/// The light found on the wall right beside them makes up what its pixels
+/// lack: all but a few (whose nearest records lie off the wall) rest on half a
+/// settled estimate's samples at least (the wall's normal is square to
+/// theirs, so its samples hold half their hemisphere), not on their reader's
+/// prior.
+#[test]
+fn a_surface_thinner_than_a_pixel_takes_the_light_beside_it() {
+    let Some(gpu) = support::gpu() else { return };
+    let ledge = 1;
+    let scene = Scene::new(vec![
+        Quad::wall(DVec3::new(0.0, 0.0, -4.0), DVec2::new(30.0, 30.0)),
+        Quad::ground(DVec3::new(0.0, 0.0, -3.98), DVec2::new(20.0, 0.02)),
+    ]);
+    let jittered = |frame: u32| {
+        let at = |k: u32| random(frame, k) - 0.5;
+        let mut view = View::looking(DVec3::new(0.0, 2.0, 0.0), DVec3::new(0.0, -0.5, -1.0))
+            .with_jitter(DVec2::new(at(0), at(1)));
+        view.up = DVec3::new(0.3, 1.0, 0.0).normalize();
+        view
+    };
+    for block in [TraceBlock::Four, TraceBlock::Sixteen] {
+        let signal = Signal::irradiance("test_ledge", block);
+        let mut f = fixture(gpu, signal);
+        let p = Producer::new(gpu, signal, 0.5);
+        let mut worths = Vec::new();
+        let mut off = 0.0f64;
+        for n in 0..60 {
+            frame(
+                &mut f,
+                &p,
+                &scene,
+                &jittered(n),
+                DVec3::ZERO,
+                |_| Field::flat(1.0),
+                1.0,
+            );
+            if n < 40 {
+                continue;
+            }
+            let (_, out) = pass(&f).textures().expect("a frame ran");
+            let worth = support::read(f.gpu, &out[0]);
+            for (i, y) in denoised(&f).iter().enumerate() {
+                if f.texels[i].hit.is_some_and(|h| h.quad == ledge) {
+                    worths.push(worth[i][3]);
+                    off = off.max((y.unwrap() - 1.0).abs());
+                }
+            }
+        }
+        worths.sort_by(f32::total_cmp);
+        let seen = worths.len();
+        assert!(seen > 500, "{block:?}: only {seen} pixels of the ledge");
+        let most = worths[seen / 20];
+        println!("{block:?}: {seen} pixels, 95% rest on {most} samples, off by {off}");
+        assert!(
+            most >= 0.5 * denoise::SETTLED_SAMPLES,
+            "{block:?}: a pixel of the ledge in twenty rests on {most} samples"
+        );
+        assert!(off < 0.5, "{block:?}: off by {off}");
+    }
+}
+
 /// The same signals in the first frames after a disocclusion: the wall
 /// jumps between 4 and 6 m every 12 frames, so its history is rejected
 /// everywhere (checked: no pixel keeps more than one frame's weight) and

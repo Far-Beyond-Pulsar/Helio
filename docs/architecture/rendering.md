@@ -5950,6 +5950,58 @@ editor; a real-frames check of r4/r5 clients (none exists yet).
   built: the gate passes without it, and it changes what a hit means for
   every reader of a stream.
 
+#### A surface thinner than a pixel
+
+**The fault.** The gold lines and dots along the joints of the cathedral's
+paving (`interior_walk`, `HELIO_STAND_AT=60`, 480x270, settled for 180
+frames): blocks with 16 mm grooves 3 cm deep between them. The side of a
+groove is thinner than a pixel, so the camera's jitter takes it in and out of
+the image. Two things went wrong with it, neither at the rays (what they
+gathered there was dark, as it should be):
+
+- *It had no history.* A pixel's previous position was read at its 2x2 texels
+  only, and a frame later the groove lay beside them.
+- *What it lacked was guessed.* With one or two samples it leant on its
+  reader's prior, the probes, which stand far apart and light the side of a
+  groove as an open wall: 0.41 to 0.49 where the gathered light was a
+  quarter of that.
+
+**As others do it.** ReBLUR and SVGF give a pixel without history a wider
+spatial filter over its own surface (we do: the records' disc). Neither
+helps a surface no neighbouring pixel shows. Temporal anti-aliasing has long
+known the same trouble with thin features and searches around the pixel for
+the surface to follow (the nearest depth of its 3x3); this does so in the
+previous frame, and by the surface sought rather than the nearest one.
+
+**The design.**
+
+- *Where it was* (`history_pixels.wgsl`, `beside`). When the taps weigh less
+  than a whole one, the 4x4 texels around the position are tested the same
+  way, and the one whose surface was nearest in space is where the pixel was.
+  It is one texel, not a blend, so nothing blurs.
+- *What it borrows* (`irradiance.wgsl`, `gather_beside`). A pixel the records
+  leave short of a settled estimate takes what it misses, up to that, from
+  the records right beside it on other surfaces, turned to its own normal.
+  They count by the share of its hemisphere they saw, `(1 + cos) / 2`, by
+  their distance from its plane within a block's footprint, and only where
+  the screen shows nothing between. The reader's prior comes after.
+
+**Measured** (joint pixels brighter than their surroundings, lighting's set of
+25 December, the tone-mapped irradiance view):
+
+| | above 1.3x | above 1.6x |
+|---|---|---|
+| before | 609 | 223 |
+| history | 399 | 125 |
+| history and borrowed light | 27 | 0 |
+
+The joints now read 0.86 of the paving beside them; our path tracer reads
+about 0.92. Tests: `a_surface_thinner_than_a_pixel_keeps_its_history`
+(`pixels_gpu`) and `a_surface_thinner_than_a_pixel_takes_the_light_beside_it`
+(`denoise_gpu`). Cost: only pixels short of samples or of whole taps read
+more (4 records; 16 texels of the previous guides), so a settled pixel
+pays two comparisons.
+
 #### Bright discs in the editor: a reservoir's receiver at the frame's precision
 
 **The fault.** The editor on the example planet (`voxel_planet`, an Earth

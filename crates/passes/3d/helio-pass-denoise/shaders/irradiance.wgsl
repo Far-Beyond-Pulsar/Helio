@@ -1168,6 +1168,11 @@ fn gather_record(sum: ptr<function, Gathered>, q: vec2<i32>, p: vec2<i32>, g: Gu
     if w <= 0.0 || !seen(p, record.at, g, record.g) {
         return;
     }
+    add_record(sum, record, q, g, w);
+}
+
+// Adds `record`, block `q`'s, to `sum` by `w`, turned to the pixel of `g`.
+fn add_record(sum: ptr<function, Gathered>, record: Record, q: vec2<i32>, g: Guide, w: f32) {
     if DENOISE_VISIBILITY {
         (*sum).a += w * record.a;
     } else {
@@ -1182,6 +1187,24 @@ fn gather_record(sum: ptr<function, Gathered>, q: vec2<i32>, p: vec2<i32>, g: Gu
     }
     (*sum).spread += w * w / max(samples, 1e-6);
     (*sum).total += w;
+}
+
+// Adds block `q`'s record to `sum` as light found beside pixel `p` (guides
+// `g`, drawn face `face`) and not on its surface: by a tent of twice the
+// block's (a pixel where a record stands is beside the others too), as far as
+// the pixel lies within a block of the record's own surface, by the share of
+// the pixel's hemisphere the record's holds ((1 + cos) / 2,
+// `SURFACE_STOPS_NORMAL_SHARE`), and less what `gather_record` counted
+// already.
+fn gather_beside(sum: ptr<function, Gathered>, q: vec2<i32>, p: vec2<i32>, g: Guide, face: vec3<f32>) {
+    let record = record_at(q, p, g, true);
+    if record.g.sky { return; }
+    let off = abs(dot(record.g.nv, g.x - record.g.x)) / (f32(DENOISE_SIDE) * footprint(g));
+    let tent = max(1.0 - abs(vec2<f32>(p - record.at)) / f32(2u * DENOISE_SIDE), vec2<f32>(0.0));
+    let w = tent.x * tent.y * saturate(1.0 - off) * (0.5 + 0.5 * dot(g.n, record.g.n))
+        * (1.0 - surface_weight(g, face, record.g));
+    if w <= 0.0 || !seen(p, record.at, g, record.g) { return; }
+    add_record(sum, record, q, g, w);
 }
 
 // Whether the records of the 2x2 blocks from `first` hold visibility `own`.
@@ -1298,6 +1321,30 @@ fn reconstruct_pixel(p: vec2<i32>) {
                 a = vec4<f32>(mix(oa.x, sa.x, t), chroma, n_s + own);
                 b = mix(ob, sb, t);
             }
+        }
+    }
+    if !DENOISE_VISIBILITY && a.w < DENOISE_SETTLED_SAMPLES {
+        // A surface with few samples of its own (thinner than a pixel, the
+        // jitter takes it in and out of the image; or just come into view)
+        // takes what it misses of a settled estimate from the light found
+        // right beside it, turned to its normal, before its reader's prior:
+        // that prior knows nothing this small (probes a metre apart light the
+        // side of a paving's joint as an open wall, several times too much).
+        var beside: Gathered;
+        for (var i = 0; i < near_count(); i++) {
+            gather_beside(&beside, first + vec2<i32>(i & 1, i >> 1u), p, g, face);
+        }
+        if beside.total > 0.0 {
+            let has = max(a.w, 0.0);
+            let lent = min(min(beside.total, 1.0) * beside.total * beside.total / beside.spread, DENOISE_SETTLED_SAMPLES - has);
+            let t = lent / (has + lent);
+            let ba = beside.a / beside.total;
+            let bb = beside.b / beside.total;
+            let wy = (1.0 - t) * luma_at(a.x, b.xyz, g.n);
+            let wy_b = t * luma_at(ba.x, bb.xyz, g.n);
+            let chroma = select(a.yz, (wy * a.yz + wy_b * chroma_ratio(beside.a.yz, beside.luma)) / (wy + wy_b), wy + wy_b > 0.0);
+            a = vec4<f32>(mix(a.x, ba.x, t), chroma, has + lent);
+            b = mix(b, bb, t);
         }
     }
     textureStore(out_a_final, p, half4(a, p, 2u));
