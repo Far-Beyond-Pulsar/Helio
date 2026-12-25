@@ -34,6 +34,8 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
+use super::progress::BuildCounts;
+
 /// Names a pipeline a build used before it was built: that use waited for the
 /// compile, and a constructor that does so holds its build for it.
 struct UsedEarly<'a> {
@@ -299,20 +301,44 @@ fn places_while_building() -> usize {
 
 thread_local! {
     static CURRENT: RefCell<Option<Arc<Batch>>> = const { RefCell::new(None) };
-    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static BUILD: RefCell<ThisBuild> = const { RefCell::new(ThisBuild { cancel: None, counts: None }) };
+}
+
+/// What the build on this thread was given: its abandon flag and its progress
+/// counters.
+struct ThisBuild {
+    cancel: Option<Arc<AtomicBool>>,
+    counts: Option<Arc<BuildCounts>>,
 }
 
 /// Marks this thread's build as abandoned when `token` is set: pipelines not
 /// started compile no more and node builds stop at the next node
 /// ([`build_cancelled`]). `None` clears it.
 pub fn set_build_cancel(token: Option<Arc<AtomicBool>>) {
-    CANCEL.with(|cell| *cell.borrow_mut() = token);
+    BUILD.with(|cell| cell.borrow_mut().cancel = token);
+}
+
+/// Has this thread's build count its progress into `counts`. `None` clears it.
+pub fn set_build_counts(counts: Option<Arc<BuildCounts>>) {
+    BUILD.with(|cell| cell.borrow_mut().counts = counts);
+}
+
+/// Says `done` of the `total` graph nodes of this thread's build are built.
+pub fn report_build_nodes(done: usize, total: usize) {
+    if let Some(counts) = build_counts() {
+        counts.set_nodes(done, total);
+    }
+}
+
+fn build_counts() -> Option<Arc<BuildCounts>> {
+    BUILD.with(|cell| cell.borrow().counts.clone())
 }
 
 /// Whether the build running on this thread was abandoned.
 pub fn build_cancelled() -> bool {
-    CANCEL.with(|cell| {
+    BUILD.with(|cell| {
         cell.borrow()
+            .cancel
             .as_ref()
             .is_some_and(|token| token.load(Ordering::Acquire))
     })
@@ -323,7 +349,7 @@ pub fn build_cancelled() -> bool {
 /// reason, unless the build was abandoned: an abandoned build's pipelines
 /// that never started are not failures, and it returns its result quietly.
 pub fn batched<R>(build: impl FnOnce() -> R) -> R {
-    let cancel = CANCEL.with(|cell| cell.borrow().clone());
+    let cancel = BUILD.with(|cell| cell.borrow().cancel.clone());
     let batch = Arc::new(Batch {
         queue: Mutex::new(VecDeque::new()),
         active: AtomicUsize::new(0),
@@ -332,7 +358,12 @@ pub fn batched<R>(build: impl FnOnce() -> R) -> R {
     });
     let previous = CURRENT.with(|current| current.borrow_mut().replace(Arc::clone(&batch)));
     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build));
+    let outermost = previous.is_none();
     CURRENT.with(|current| *current.borrow_mut() = previous);
+    // The build has named its last pipeline: their total is final.
+    if let (true, Some(counts)) = (outermost, build_counts()) {
+        counts.close_pipelines();
+    }
     // Whatever the build did, nothing may compile after it returns: every lane
     // takes what is left, and the pipelines a job still holds are waited for.
     let started = std::time::Instant::now();
@@ -391,6 +422,17 @@ fn defer<T: Send + Sync + 'static>(label: String, job: Job<T>) -> Deferred<T> {
             Ok(pipeline) => Deferred::ready(pipeline),
             Err(reason) => panic!("pipeline `{label}` did not build: {reason}"),
         };
+    };
+    let job: Job<T> = match build_counts() {
+        Some(counts) => {
+            counts.pipeline_queued();
+            Box::new(move || {
+                let built = job();
+                counts.pipeline_done();
+                built
+            })
+        }
+        None => job,
     };
     let cell = Arc::new(Cell {
         job: Mutex::new(Some(job)),

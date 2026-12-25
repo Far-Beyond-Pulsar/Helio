@@ -20,15 +20,16 @@ use std::sync::Arc;
 
 use bytemuck::Zeroable;
 use glam::{DVec3, Mat4, Vec3};
+use helio_core::graph::ports::{Access, Buffer, Io, Port, PortDecl};
 use helio_core::{
-    GpuCameraUniforms, PassContext, RenderGraph, RenderPass, Result as HelioResult,
-    SceneBufferProjection, SceneInput,
+    GpuCameraUniforms, PassContext, PassIo, PortReads, RenderGraph, RenderPass,
+    Result as HelioResult, SceneBufferProjection, SceneInput,
 };
 use helio_feature_api::{BuildEnv, FeatureSet, FrameDesc, NodeBuild, NodeRegistry};
 use helio_frame_api::lighting::LightingSettings;
 use helio_frame_api::rays::light_samples::{self, LightRecords, LightSampler, RecordsFrame};
 use helio_frame_api::rays::stream::{self, RayClass, Stream, Tracer, TracerId};
-use helio_pass_reference::{ReferenceDisplay, ReferenceFeature, ReferenceSettings, REFERENCE_VIEW};
+use helio_pass_reference::{ReferenceFeature, ReferenceSettings, REFERENCE_HANDLE, REFERENCE_VIEW};
 
 const SIZE: u32 = 32;
 
@@ -191,6 +192,8 @@ fn publish() {
 /// The test kind's records pass: its two records written on the first
 /// frame, under the names the frame gave it.
 struct TestRecords {
+    decls: Vec<PortDecl>,
+    ports: [Port<Buffer>; 2],
     published: LightRecords,
     pipeline: wgpu::ComputePipeline,
     records: wgpu::Buffer,
@@ -261,7 +264,12 @@ impl TestRecords {
                 },
             ],
         });
+        let mut io = Io::default();
+        let ports = [published.records_contract(), published.changes_contract()]
+            .map(|c| io.publish(c.name, c));
         Self {
+            decls: io.into_ports(),
+            ports,
             published,
             pipeline,
             records,
@@ -276,8 +284,8 @@ impl RenderPass for TestRecords {
     fn name(&self) -> &'static str {
         "TestRecords"
     }
-    fn writes(&self) -> &'static [&'static str] {
-        helio_frame_api::static_names(&[self.published.records, self.published.changes])
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     fn prepare(&mut self, _: &helio_core::PrepareContext) -> HelioResult<()> {
         *self.published.frame.lock().unwrap() = RecordsFrame {
@@ -301,22 +309,21 @@ impl RenderPass for TestRecords {
         pass.dispatch_workgroups(1, 1, 1);
         Ok(())
     }
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        frame.write_buffer_binding(self.published.records, &self.records, "TestRecords");
-        frame.write_buffer_binding(self.published.changes, &self.changes, "TestRecords");
+    fn publish(&self, io: &mut PassIo<'_>) {
+        io.publish_buffer(self.ports[0], &self.records);
+        io.publish_buffer(self.ports[1], &self.changes);
     }
 }
 
-/// A compute pass of the test's (the tracer's or the sampler's): one
-/// indirect dispatch over `header`, its buffers by name.
+/// A compute pass of the test's tracer: one indirect dispatch over its
+/// stream's header, its buffers in binding order.
 struct TestPass {
     name: &'static str,
     pipeline: wgpu::ComputePipeline,
-    names: Vec<Option<&'static str>>,
+    decls: Vec<PortDecl>,
+    bound: Vec<Port<Buffer>>,
     scene: wgpu::Buffer,
     info: wgpu::Buffer,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl TestPass {
@@ -326,10 +333,9 @@ impl TestPass {
         name: &'static str,
         source: &str,
         entry: &str,
-        names: Vec<Option<&'static str>>,
+        stream: &Stream,
         scene: &wgpu::Buffer,
         info: [u32; 4],
-        writes: &[&'static str],
     ) -> Self {
         use wgpu::util::DeviceExt;
         let module = helio_core::shader::module_with(
@@ -353,7 +359,17 @@ impl TestPass {
             compilation_options: Default::default(),
             cache: None,
         });
-        let reads: Vec<&'static str> = names.iter().flatten().copied().collect();
+        let mut io = Io::default();
+        let header = stream.header_contract();
+        let rays = stream.rays_contract();
+        let hits = stream.hits_contract();
+        let header = io.read(header.name, header);
+        let rays = io.read(rays.name, rays);
+        let hits = io.modify(hits.name, hits, Access::StorageReadWrite);
+        // Occlusion streams have no surfaces: bind the hits twice.
+        let surfaces = stream
+            .surfaces_contract()
+            .map_or(hits, |c| io.modify(c.name, c, Access::StorageReadWrite));
         Self {
             name,
             pipeline,
@@ -363,9 +379,8 @@ impl TestPass {
                 usage: wgpu::BufferUsages::UNIFORM,
             }),
             scene: scene.clone(),
-            names,
-            reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(writes),
+            decls: io.into_ports(),
+            bound: vec![header, rays, hits, surfaces],
         }
     }
 }
@@ -374,32 +389,18 @@ impl RenderPass for TestPass {
     fn name(&self) -> &'static str {
         self.name
     }
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let mut buffers = Vec::new();
-        for name in &self.names {
-            match name {
-                Some(name) => match ctx.registry.buffer_binding(name) {
-                    Some(b) => buffers.push(Some(b.clone())),
-                    None => return Ok(()),
-                },
-                None => buffers.push(None),
-            }
-        }
-        let header = buffers[0].clone().unwrap();
+        let buffers: Vec<wgpu::Buffer> = self.bound.iter().map(|&p| ctx.buffer(p)).collect();
+        let header = buffers[0].clone();
         let mut entries = Vec::new();
         for (i, b) in buffers.iter().enumerate() {
-            if let Some(b) = b {
-                entries.push(wgpu::BindGroupEntry {
-                    binding: i as u32,
-                    resource: b.as_entire_binding(),
-                });
-            }
+            entries.push(wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: b.as_entire_binding(),
+            });
         }
         let n = buffers.len() as u32;
         entries.push(wgpu::BindGroupEntry {
@@ -433,24 +434,14 @@ fn tracer(scene: wgpu::Buffer) -> Tracer {
         supported: Arc::new(|_| true),
         trace: Arc::new(move |build, s: &Stream, id: TracerId| {
             let occlusion = s.class == RayClass::Occlusion;
-            // Occlusion streams have no surfaces: bind the hits twice.
-            let names = vec![
-                Some(s.header),
-                Some(s.rays),
-                Some(s.hits),
-                Some(s.surfaces.unwrap_or(s.hits)),
-            ];
-            let mut writes = vec![s.hits];
-            writes.extend(s.surfaces);
             let pass = TestPass::new(
                 build.env.device,
                 "TestTracer",
                 TRACER,
                 "trace",
-                names,
+                s,
                 &scene,
                 [id.0, u32::from(occlusion), 0, 0],
-                &writes,
             );
             build.graph.add_pass(Box::new(pass));
             Ok(())
@@ -602,7 +593,7 @@ fn render_with(
 struct Short {
     short: Arc<AtomicBool>,
     answers: Arc<stream::Answers>,
-    writes: &'static [&'static str],
+    decls: Vec<PortDecl>,
 }
 
 impl RenderPass for Short {
@@ -610,8 +601,8 @@ impl RenderPass for Short {
         "TestShort"
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, _ctx: &mut PassContext) -> HelioResult<()> {
@@ -683,10 +674,14 @@ fn render_held(
     let held = short.clone();
     test_tracer.surface = Arc::new(move |build: &mut NodeBuild<'_, '_>, s: &Stream, _| {
         let answers = stream::answers(build.env, s);
+        let mut io = Io::default();
+        if let Some(c) = s.surfaces_contract() {
+            io.modify(c.name, c, Access::StorageReadWrite);
+        }
         build.graph.add_pass(Box::new(Short {
             short: held.clone(),
             answers,
-            writes: helio_frame_api::static_names(&s.surfaces.into_iter().collect::<Vec<_>>()),
+            decls: io.into_ports(),
         }));
         Ok(())
     });
@@ -747,9 +742,8 @@ fn render_held(
         .flat_map(|&(frames, held)| std::iter::repeat_n(held, frames as usize))
     {
         short.store(held, Ordering::Relaxed);
-        let mut resources = helio_core::ResourceRegistry::empty();
         graph
-            .execute_with_registry(&input, &target, &depth_view, &mut resources)
+            .execute(&input, &target, &depth_view)
             .expect("the frame renders");
         gpu.device
             .poll(wgpu::PollType::wait_indefinitely())
@@ -757,8 +751,8 @@ fn render_held(
         input.frame += 1;
     }
     let image = graph
-        .find_pass::<ReferenceDisplay>()
-        .and_then(ReferenceDisplay::image)
+        .offered(REFERENCE_HANDLE)
+        .and_then(|reference| reference.image())
         .expect("the reference holds its image while its view is shown");
     let mut sums = read(gpu, &image.image);
     sums.truncate((SIZE * SIZE) as usize);

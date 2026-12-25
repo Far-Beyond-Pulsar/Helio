@@ -10,6 +10,7 @@
 //! kind: each kind that can be selected draws its own selected geometry, as
 //! it draws its shadow casters.
 
+use helio_core::graph::ports::{Contract, Tag, Texture, TextureType};
 use helio_core::BufferContract;
 
 /// One row per object entity (its index): non-zero while the object is
@@ -31,7 +32,10 @@ pub const OBJECT_SELECTED: BufferContract<ObjectSelectedRow> =
 /// view's projection **without** the temporal jitter (`jitter_frame.xy`), so
 /// the outline drawn from it holds still while the scene resolves
 /// temporally.
-pub const MASK_DEPTH: &str = "selection_depth";
+pub const MASK_DEPTH: Contract<Texture> = Contract::texture(
+    "selection_depth",
+    TextureType::internal(wgpu::TextureFormat::Depth32Float).tag(Tag::Depth),
+);
 
 /// One row per object entity: the outline color (`0x80RRGGBB`) while another
 /// participant of a shared editing session has the object selected, 0
@@ -52,7 +56,10 @@ pub const OBJECT_REMOTE_SELECTED: BufferContract<ObjectRemoteSelectedRow> =
 /// local selection is drawn, otherwise the remote row's `0x80RRGGBB`. The
 /// nearest selected surface wins, as in the depth. The outline takes its
 /// color from it.
-pub const MASK_OWNER: &str = "selection_owner";
+pub const MASK_OWNER: Contract<Texture> = Contract::texture(
+    "selection_owner",
+    TextureType::internal(wgpu::TextureFormat::R32Uint).tag(Tag::SurfaceId),
+);
 
 /// The mask value for an object with these rows: the local selection wins.
 /// (WGSL drawers do the same: `select(remote, 1u, local != 0u)`.)

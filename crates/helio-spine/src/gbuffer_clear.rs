@@ -10,101 +10,67 @@
 //! with no phase items queued. A preset places this pass only when the
 //! G-buffer phase has no opener, so with one installed nothing changes.
 
-use helio_core::graph::{ResourceBuilder, ResourceSize};
-use helio_core::{PassContext, RenderPass, ResourceKey, Result as HelioResult};
+use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Texture};
+use helio_core::graph::DescriptorContext;
+use helio_core::{PassContext, PortReads, RenderPass, Result as HelioResult};
 use helio_frame_api::gbuffer;
 
+/// The G-buffer and the depth, each drawn over.
+pub struct GBufferClearPorts {
+    targets: gbuffer::GBufferTargets,
+    depth: Port<Texture>,
+}
+
+impl Ports for GBufferClearPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            targets: gbuffer::GBufferTargets::declare(io),
+            depth: io.draw("depth", gbuffer::DEPTH),
+        }
+    }
+}
+
 /// Clears every G-buffer attachment and depth; records no draws.
-pub struct GBufferClearPass;
+pub struct GBufferClearPass {
+    decls: Vec<PortDecl>,
+    io: GBufferClearPorts,
+}
+
+impl Default for GBufferClearPass {
+    fn default() -> Self {
+        let (decls, io) = GBufferClearPorts::declared(Vec::new());
+        Self { decls, io }
+    }
+}
 
 impl RenderPass for GBufferClearPass {
     fn name(&self) -> &'static str {
         "GBufferClear"
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        // Declared as the frame's layout with the usages every G-buffer
-        // writer's attachments carry, so a drawer that loads them after this
-        // pass sees the same textures it would after a kind's opener.
-        builder.write_group(
-            gbuffer::GROUP,
-            gbuffer::GROUP_MEMBERS,
-            ResourceSize::MatchSurface,
-        );
-        builder.with_group_extra_usage(gbuffer::GROUP, wgpu::TextureUsages::STORAGE_BINDING);
-        builder.write_color_raw(
-            gbuffer::SURFACE,
-            wgpu::TextureFormat::Rg16Float,
-            ResourceSize::MatchSurface,
-        );
-        for name in [gbuffer::SSS, gbuffer::EXTRA, gbuffer::VELOCITY] {
-            builder.write_color_raw(
-                name,
-                wgpu::TextureFormat::Rgba16Float,
-                ResourceSize::MatchSurface,
-            );
-            builder.with_extra_usage(wgpu::TextureUsages::STORAGE_BINDING);
-        }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn publish_group<'a>(
-        &self,
-        group_name: &'static str,
-        views: &[&'a wgpu::TextureView],
-        frame: &mut helio_core::ResourceRegistry<'a>,
-    ) {
-        if group_name == gbuffer::GROUP {
-            if let [albedo, normal, orm, emissive] = *views {
-                frame.write(
-                    ResourceKey::new(gbuffer::GROUP),
-                    helio_core::ViewGroup::<4> {
-                        views: [albedo, normal, orm, emissive],
-                    },
-                    "GBufferClear",
-                );
-            }
-        }
-    }
-
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        let group = resources.read::<helio_core::ViewGroup<'_, 4>>(
-            ResourceKey::new(gbuffer::GROUP),
-            "GBufferClear",
-        )?;
-        let mut views: Vec<(&'a wgpu::TextureView, wgpu::Color)> = group
-            .views
-            .iter()
-            .zip(gbuffer::GROUP_MEMBERS)
-            .map(|(view, (name, _))| (*view, gbuffer::clear_value(name)))
-            .collect();
-        for name in [
-            gbuffer::SURFACE,
-            gbuffer::SSS,
-            gbuffer::EXTRA,
-            gbuffer::VELOCITY,
-        ] {
-            views.push((
-                resources.read(ResourceKey::new(name), "GBufferClear")?,
-                gbuffer::clear_value(name),
-            ));
-        }
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
             .retain_boxed_slice(
-                views
+                self.io
+                    .targets
+                    .ports()
                     .into_iter()
-                    .map(|(view, clear)| {
+                    .zip(gbuffer::TARGET_CLEARS)
+                    .map(|(port, clear)| {
                         Some(wgpu::RenderPassColorAttachment {
-                            view,
+                            view: ctx.ports.view(port),
                             resolve_target: None,
                             depth_slice: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(clear),
+                                load: ctx.load_op(port, clear),
                                 store: wgpu::StoreOp::Store,
                             },
                         })
@@ -116,9 +82,9 @@ impl RenderPass for GBufferClearPass {
             label: Some("GBufferClear"),
             color_attachments,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
+                view: ctx.ports.view(self.io.depth),
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(helio_core::depth::CLEAR),
+                    load: ctx.load_op(self.io.depth, helio_core::depth::CLEAR),
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,

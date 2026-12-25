@@ -8,11 +8,17 @@ use std::any::TypeId;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use super::binding::SceneColumn;
 use super::finish::{EncoderFinisher, FinishedCommands};
+use super::ports::{
+    BindError, Bindings, ColumnId, ColumnType, Direction, PortDecl, RunSet, Source, StandInReport,
+};
 use super::resource_lifetime::ResourceLifetime;
-use super::scheduling::{compute_parallel_layers, CachedPass, PrePassAction};
+use super::scheduling::{compute_parallel_layers, CachedPass};
+use super::slots::{Demands, PassIo, PassRead, PortMap, Slot};
 use super::stepping;
 use super::{DebugPassInfo, DebugResourceInfo, FrameDebugData};
+use crate::context::DescriptorContext;
 
 /// Per-frame vectors reused across successful frames. They are drained before
 /// they go back to the graph, so they keep capacity, never command buffers or
@@ -22,7 +28,6 @@ struct FrameScratch {
     compute: Vec<wgpu::CommandBuffer>,
     graphics: Vec<FinishedCommands>,
     segment_passes: Vec<&'static str>,
-    reflected_groups: Vec<Vec<wgpu::BindGroup>>,
 }
 
 /// How long `CommandEncoder::finish` took for one run of passes, recorded
@@ -55,44 +60,6 @@ const DEFAULT_FINISH_SEGMENT_BUDGET: std::time::Duration = std::time::Duration::
 /// frame's ([`RenderGraph::set_finisher`]).
 const DEFAULT_FINISH_WORKERS: usize = 4;
 
-/// What kind of object a declared resource is, where the pass says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeclaredKind {
-    /// Only a name (`reads()`, `writes()`): the declaration gives no kind.
-    Unknown,
-    Texture,
-    Depth,
-    /// `ResourceBuilder::write_buffer`.
-    Buffer,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeclaredResource {
-    pub name: &'static str,
-    pub kind: DeclaredKind,
-    /// The texture format a write declares (`None` for reads, buffers and
-    /// bare names).
-    pub format: Option<crate::graph::ResourceFormat>,
-    /// A read the pass does without when nothing writes it
-    /// ([`ResourceBuilder::read_optional`](crate::graph::ResourceBuilder::read_optional)).
-    pub optional: bool,
-}
-
-/// What one pass declares, see [`RenderGraph::pass_declaration`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PassDeclaration {
-    pub pass: &'static str,
-    /// The Rust type path of the pass ([`RenderPass::type_name`]).
-    pub type_name: &'static str,
-    pub reads: Vec<DeclaredResource>,
-    pub writes: Vec<DeclaredResource>,
-    /// SceneDB buffer keys the pass consumes ([`RenderPass::scene_buffers`]).
-    pub scene_buffers: Vec<&'static str>,
-    /// The pass produces the frame's image in the presented target
-    /// ([`RenderPass::writes_target`]).
-    pub writes_target: bool,
-}
-
 pub struct RenderGraph {
     /// The scheduled passes: the members of the current frame, in build
     /// order. Everything per pass (pipelines, caches, chains) is indexed by
@@ -100,33 +67,27 @@ pub struct RenderGraph {
     pub(crate) passes: Vec<Box<dyn RenderPass>>,
     /// Build-order slot of each scheduled pass, so a repartition can merge
     /// members and dormant passes back into build order.
-    member_slots: Vec<usize>,
+    pub(crate) member_slots: Vec<usize>,
     /// Passes that are not members of the frame (see
     /// [`RenderPass::is_member`]), with their build-order slots.
-    dormant: Vec<(usize, Box<dyn RenderPass>)>,
+    pub(crate) dormant: Vec<(usize, Box<dyn RenderPass>)>,
     next_slot: usize,
     /// The gate of each build-order slot's pass, if it was added under one
     /// ([`Self::set_member_gate`]).
     member_gates: Vec<Option<crate::graph::MemberGate>>,
+    /// Per build-order slot, what added the pass ([`Self::set_origin`]).
+    origins: Vec<Option<Arc<str>>>,
+    current_origin: Option<Arc<str>>,
     /// The video-memory owner each pass was built under (`crate::vram`), by
     /// the pass's address, which stays put while the box moves between
     /// `passes` and `dormant`. Its `prepare` and `execute` run in it.
     pass_owners: HashMap<usize, &'static str>,
     /// The gate passes added now are put under.
     current_gate: Option<crate::graph::MemberGate>,
-    /// Whether the passes added now do the frame's work
-    /// ([`Self::set_frame_work`]).
-    frame_work: bool,
-    /// What the frame's passes write: every view reads it.
-    frame_written: std::collections::HashSet<&'static str>,
-    /// What only the passes of this graph's own view write, as scheduled: a
-    /// view graph it runs takes none of it.
-    view_local: Vec<String>,
     /// Per-frame membership answers, kept to avoid an allocation a frame.
     membership_scratch: Vec<bool>,
     /// The readers behind [`SceneContent`](crate::graph::SceneContent).
     scene_rows: crate::graph::SceneRows,
-    pass_index_map: HashMap<TypeId, usize>,
     profiler: Profiler,
     pub(crate) pool: GraphTexturePool,
     pub(crate) transient_buffers: TransientBufferPool,
@@ -135,19 +96,6 @@ pub struct RenderGraph {
     /// [`PipelineFormatCache`] for why a `RefCell` here doesn't violate the
     /// "zero locks in the render path" guarantee.
     pub(crate) pipeline_cache: PipelineFormatCache,
-    pub(crate) reflected_pipelines: Vec<Option<crate::shader::ReflectedPipeline>>,
-    pub(crate) resources: HashMap<String, ResourceLifetime>,
-    /// `write_group` membership in declaration order: `(owning_pass_index,
-    /// group_name, member_names_in_declared_order)`. A plain `Vec`, not a
-    /// hash map, so member order is deterministic regardless of `resources`'
-    /// iteration order. Rebuilt every `collect_declarations()`. See
-    /// `docs/helio_3_0_spec.md` §5.
-    pub(crate) resource_groups: Vec<(usize, &'static str, Vec<&'static str>)>,
-    /// Owned storage for dynamically declared route names. The registry API
-    /// currently uses static keys, so graph-owned names must live as long as
-    /// the graph rather than being leaked on every rebuild.
-    pub(crate) route_names: Vec<Box<str>>,
-    pub(crate) pre_pass_actions: Vec<Vec<PrePassAction>>,
     pub(crate) device: std::sync::Arc<wgpu::Device>,
     pub(crate) internal_w: u32,
     pub(crate) internal_h: u32,
@@ -168,10 +116,6 @@ pub struct RenderGraph {
     /// Recording time after which the graphics encoder is cut into a new
     /// segment for the finish pool.
     finish_segment_budget: std::time::Duration,
-    /// Per pass, its reflected bind groups from the last frame and what they
-    /// bind, so an unchanged group is reused instead of recreated. A group's
-    /// key includes its layout, so a rebuilt pipeline invalidates it.
-    reflected_group_cache: Vec<Vec<Option<crate::shader::CachedReflectedGroup>>>,
     /// Whether to split the encoders at every pass boundary and time each
     /// segment's finish on the render thread instead. Diagnostic only: many
     /// small command buffers cost more in total than a few large ones.
@@ -189,7 +133,7 @@ pub struct RenderGraph {
     /// Generation counter incremented whenever chain membership changes.
     chain_generation: u64,
     last_bundle_chain_gen: Vec<u64>,
-    locked: bool,
+    pub(crate) locked: bool,
     pub(crate) xr_active: bool,
     pass_cache: Vec<Option<CachedPass>>,
     frame_count: u64,
@@ -198,7 +142,7 @@ pub struct RenderGraph {
     /// The views this graph's passes render ([`crate::view`]), retained per
     /// requesting pass and request key while the pass wants them
     /// ([`Self::free_unwanted_views`]).
-    views: HashMap<(&'static str, u64), ViewSlot>,
+    pub(crate) views: HashMap<(&'static str, u64), ViewSlot>,
     /// Builds the graphs of those views (the graph builder's).
     view_source: Option<Arc<dyn crate::ViewGraphSource>>,
     /// View graphs being built off the frame.
@@ -211,20 +155,14 @@ pub struct RenderGraph {
     view_frame: Arc<Mutex<crate::view::ViewFrame>>,
     /// What view this graph renders.
     view_description: crate::ViewDescription,
-    /// Resources supplied by whoever executes the graph, never allocated
-    /// (a capture's colour target, seeded as the scene colour).
-    imports: std::collections::HashSet<&'static str>,
     /// Host command buffers for the next frame's first submission
     /// ([`Self::submit_with_next_frame`]).
     host_work: Vec<FinishedCommands>,
-    /// Optional resources passes declared for the current frame; see
-    /// [`crate::FrameDemands`].
-    frame_demands: crate::FrameDemands,
     /// Set by [`set_render_size`](Self::set_render_size) and consumed only
     /// after the first successful frame at the new size. Passes use this
     /// one-frame pulse through [`PrepareContext::resize`] to rebuild resources
     /// that depend on graph-owned texture dimensions.
-    resize_pending: bool,
+    pub(crate) resize_pending: bool,
     /// Opaque storage for cross-crate data (e.g. a GraphRebuilder).
     /// Set by graph builders, consumed by the Renderer on construction.
     graph_data: Option<Box<dyn std::any::Any + Send + Sync>>,
@@ -243,13 +181,8 @@ pub struct RenderGraph {
     /// Scene buffers of drawn geometry the scene's ray tracing does not see,
     /// as the graph's features declared them.
     untraced_geometry: Vec<&'static str>,
-    /// Resource names registered via [`declare_external_input`](Self::declare_external_input) —
-    /// resources supplied by the host rather than written by any pass in the
-    /// graph. `validate_dependencies` treats every name in this set as
-    /// available from pass index 0. See `docs/helio_3_0_spec.md` §6.
-    external_inputs: std::collections::HashSet<&'static str>,
     /// Frame inputs features supply ([`Self::add_frame_input_publisher`]).
-    frame_input_publishers: Vec<Box<dyn crate::FrameInputPublisher>>,
+    pub(crate) frame_input_publishers: Vec<Box<dyn crate::FrameInputPublisher>>,
     /// Executor-owned transient descriptor storage. Passes that build dynamic
     /// attachment slices can retain them here for the duration of a frame.
     pub(crate) frame_storage: RenderFrameStorage,
@@ -257,12 +190,66 @@ pub struct RenderGraph {
     /// (`PrepareContext::write_buffer`), one upload copied ahead of the
     /// frame's work (`FrameUploads::defer`).
     pub(crate) uploads: crate::upload::FrameUploads,
+
+    /// Textures the graph allocated, by column.
+    pub(crate) resources: std::collections::BTreeMap<ColumnId, ResourceLifetime>,
+    /// The columns and every pass's bindings, in build order.
+    pub(crate) table: Bindings,
+    pub(crate) node_ids: Vec<String>,
+    pub(crate) node_decls: Vec<Vec<PortDecl>>,
+    pub(crate) node_blanks: Vec<Vec<Slot>>,
+    /// Wiring a graph file gave, and columns a view takes from its requester.
+    pub(crate) explicit: Option<Bindings>,
+    pub(crate) requester_columns: Vec<(&'static str, ColumnType)>,
+    pub(crate) bind_errors: Vec<BindError>,
+    /// One per column.
+    pub(crate) slots: Vec<Slot>,
+    /// Per column, decided at bind: the graph allocates it; a pass offers it.
+    pub(crate) allocated: Vec<bool>,
+    pub(crate) offered_columns: Vec<bool>,
+    /// The members' forwarded outputs.
+    pub(crate) forwarded: Vec<ColumnId>,
+    /// Which external columns this frame has (reused every frame).
+    pub(crate) external: Vec<bool>,
+    /// One per member, in `passes` order, with the table restricted to them.
+    pub(crate) port_maps: Vec<PortMap>,
+    pub(crate) member_table: Bindings,
+    pub(crate) publisher_maps: Vec<PortMap>,
+    pub(crate) scene_columns: Vec<SceneColumn>,
+    /// Which members run, and the external columns that was decided from.
+    pub(crate) run: RunSet,
+    /// `run` was decided from `external` for the current members.
+    pub(crate) run_present: bool,
+    pub(crate) report: StandInReport,
+    /// Per member, the columns to clear before it records.
+    pub(crate) clears: Vec<Vec<ColumnId>>,
+    demanded: Vec<ColumnId>,
+    pub(crate) scene_color_format: wgpu::TextureFormat,
+    pub(crate) layer_settings: Vec<(&'static str, u32)>,
+}
+
+/// One pass of a graph, as [`RenderGraph::pass_states`] reports it.
+#[derive(Clone, Debug)]
+pub struct PassState {
+    /// The node that added it, when the graph was compiled from a file.
+    pub origin: Option<Arc<str>>,
+    pub pass: &'static str,
+    pub state: RunState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunState {
+    Running,
+    /// Turned off: a required input has no producer and no blank.
+    Off(super::ports::StandIn),
+    /// The frame has nothing for it ([`RenderPass::is_member`]).
+    NotMember,
 }
 
 /// Where a graph holds one of its passes now: in its schedule, or among the
 /// passes the scene has nothing for.
 #[derive(Clone, Copy)]
-enum PassPlace {
+pub(crate) enum PassPlace {
     Member(usize),
     Dormant(usize),
 }
@@ -272,44 +259,20 @@ enum PassPlace {
 /// (see [`RenderGraph::swap_passes_from`]).
 #[derive(PartialEq)]
 struct PassInterface {
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
-    resources: Vec<crate::graph::ResourceDecl>,
-    aliases: Vec<(&'static str, &'static str)>,
+    ports: Vec<PortDecl>,
     chain_transparent: bool,
     requires_ray_tracing: bool,
     requires_camera_jitter: bool,
-    initializes_target: bool,
     debug_views: Vec<(&'static str, u32)>,
-}
-
-/// The pipeline of a pass whose bindings are reflected from its shader.
-fn reflected_pipeline(
-    device: &wgpu::Device,
-    pass: &dyn RenderPass,
-) -> std::result::Result<Option<crate::shader::ReflectedPipeline>, String> {
-    let Some(shader) = pass.reflected_shader() else {
-        return Ok(None);
-    };
-    let mut pipeline = crate::shader::create_reflected_pipeline(device, pass.name(), shader)
-        .map_err(|error| format!("{}: reflected shader setup failed: {error}", pass.name()))?;
-    pass.declare_bindings(&mut pipeline.overrides);
-    Ok(Some(pipeline))
 }
 
 impl PassInterface {
     fn of(pass: &dyn RenderPass) -> Self {
-        let mut builder = crate::graph::ResourceBuilder::new();
-        pass.declare_resources(&mut builder);
         Self {
-            reads: pass.reads(),
-            writes: pass.writes(),
-            resources: builder.declarations().to_vec(),
-            aliases: builder.published_aliases.clone(),
+            ports: pass.ports().to_vec(),
             chain_transparent: pass.chain_transparent(),
             requires_ray_tracing: pass.requires_ray_tracing(),
             requires_camera_jitter: pass.requires_camera_jitter(),
-            initializes_target: pass.initializes_target(),
             debug_views: pass
                 .debug_views()
                 .iter()
@@ -318,42 +281,10 @@ impl PassInterface {
         }
     }
 }
+
 impl RenderGraph {
     pub fn requires_ray_tracing(&self) -> bool {
         self.passes.iter().any(|pass| pass.requires_ray_tracing())
-    }
-
-    fn create_reflected_groups(
-        &mut self,
-        pass_index: usize,
-        registry: &crate::ResourceRegistry<'_>,
-        groups: &mut Vec<wgpu::BindGroup>,
-    ) -> Result<()> {
-        let Some(pipeline) = self
-            .reflected_pipelines
-            .get(pass_index)
-            .and_then(Option::as_ref)
-        else {
-            groups.clear();
-            return Ok(());
-        };
-        if self.reflected_group_cache.len() < self.passes.len() {
-            self.reflected_group_cache
-                .resize_with(self.passes.len(), Vec::new);
-        }
-        crate::shader::reflection::reuse_or_create_reflected_bind_groups_into(
-            self.passes[pass_index].name(),
-            &pipeline.bindings,
-            &pipeline.layouts,
-            &pipeline.overrides,
-            registry,
-            &self.device,
-            &mut self.reflected_group_cache[pass_index],
-            groups,
-        )
-        .map_err(|error| {
-            crate::Error::ResourceNotFound(format!("{}: {error}", self.passes[pass_index].name()))
-        })
     }
 
     pub fn new(device: &std::sync::Arc<wgpu::Device>, queue: &wgpu::Queue) -> Self {
@@ -364,23 +295,16 @@ impl RenderGraph {
             dormant: Vec::new(),
             next_slot: 0,
             member_gates: Vec::new(),
+            origins: Vec::new(),
+            current_origin: None,
             pass_owners: HashMap::new(),
             current_gate: None,
-            frame_work: false,
-            frame_written: std::collections::HashSet::new(),
-            view_local: Vec::new(),
             membership_scratch: Vec::new(),
             scene_rows: Default::default(),
-            pass_index_map: HashMap::new(),
             profiler: Profiler::new(device, queue),
             pool: GraphTexturePool::new(),
             transient_buffers: TransientBufferPool::new(),
             pipeline_cache: PipelineFormatCache::with_device(device),
-            reflected_pipelines: Vec::new(),
-            resources: HashMap::new(),
-            resource_groups: Vec::new(),
-            route_names: Vec::new(),
-            pre_pass_actions: Vec::new(),
             device: device.clone(),
             internal_w: 0,
             internal_h: 0,
@@ -396,7 +320,6 @@ impl RenderGraph {
             parallel_layers: Vec::new(),
             finisher: None,
             finish_segment_budget: DEFAULT_FINISH_SEGMENT_BUDGET,
-            reflected_group_cache: Vec::new(),
             finish_breakdown_enabled: std::env::var_os(FINISH_BREAKDOWN_ENV)
                 .is_some_and(|value| value != "0"),
             finish_breakdown: Vec::new(),
@@ -418,9 +341,7 @@ impl RenderGraph {
             blocking_view_builds: true,
             view_frame: Arc::clone(&view_frame),
             view_description: crate::ViewDescription::PRIMARY,
-            imports: std::collections::HashSet::new(),
             host_work: Vec::new(),
-            frame_demands: crate::FrameDemands::default(),
             resize_pending: false,
             graph_data: None,
             swap_policy: None,
@@ -428,10 +349,33 @@ impl RenderGraph {
             built_pipelines: None,
             scene_derivations: Vec::new(),
             untraced_geometry: Vec::new(),
-            external_inputs: std::collections::HashSet::new(),
             frame_input_publishers: Vec::new(),
             frame_storage: RenderFrameStorage::new(),
             uploads: crate::upload::FrameUploads::new(device, queue, "graph uploads"),
+            resources: Default::default(),
+            table: Default::default(),
+            node_ids: Vec::new(),
+            node_decls: Vec::new(),
+            node_blanks: Vec::new(),
+            explicit: None,
+            requester_columns: Vec::new(),
+            bind_errors: Vec::new(),
+            slots: Vec::new(),
+            allocated: Vec::new(),
+            offered_columns: Vec::new(),
+            forwarded: Vec::new(),
+            external: Vec::new(),
+            port_maps: Vec::new(),
+            member_table: Default::default(),
+            publisher_maps: Vec::new(),
+            scene_columns: Vec::new(),
+            run: Default::default(),
+            run_present: false,
+            report: Default::default(),
+            clears: Vec::new(),
+            demanded: Vec::new(),
+            scene_color_format: wgpu::TextureFormat::Rgba16Float,
+            layer_settings: Vec::new(),
         }
     }
 
@@ -611,7 +555,7 @@ impl RenderGraph {
     }
 
     /// Where each pass is now, in build order.
-    fn build_order(&self) -> Vec<PassPlace> {
+    pub(crate) fn build_order(&self) -> Vec<PassPlace> {
         let members = self.member_slots.iter().enumerate();
         let dormant = self.dormant.iter().enumerate();
         let mut order: Vec<(usize, PassPlace)> = members
@@ -622,7 +566,7 @@ impl RenderGraph {
         order.into_iter().map(|(_, place)| place).collect()
     }
 
-    fn pass_at(&self, place: PassPlace) -> &dyn RenderPass {
+    pub(crate) fn pass_at(&self, place: PassPlace) -> &dyn RenderPass {
         match place {
             PassPlace::Member(index) => &*self.passes[index],
             PassPlace::Dormant(index) => &*self.dormant[index].1,
@@ -741,10 +685,7 @@ impl RenderGraph {
     /// on the schedule).
     fn reallocate_textures(&mut self) {
         self.pool.clear();
-        // Cached reflected groups may bind the textures just dropped.
-        self.reflected_group_cache.clear();
         self.collect_declarations();
-        self.view_local = self.view_local_names();
         for rl in self.resources.values_mut() {
             rl.chain_local = self
                 .subpass_chains
@@ -759,16 +700,14 @@ impl RenderGraph {
 
     pub fn init_transients(&mut self, width: u32, height: u32) {
         self.set_size(crate::graph::RenderSize::uniform(width, height));
+        self.bind_columns();
         self.allocate_transients();
     }
 
     /// Allocates the graph textures of a graph that is not locked.
     fn allocate_transients(&mut self) {
         self.pool.clear();
-        // Cached reflected groups may bind the textures just dropped.
-        self.reflected_group_cache.clear();
         self.collect_declarations();
-        self.view_local = self.view_local_names();
         let (writes, reads, _) = self.chain_read_write_sets();
         self.parallel_layers = compute_parallel_layers(&writes, &reads);
         self.allocate_textures();
@@ -777,32 +716,33 @@ impl RenderGraph {
         self.rebuild_gpu_render_bundles();
     }
 
-    /// Registers `name` as supplied by the host rather than by any pass in
-    /// the graph. Called once at graph-build time by whoever writes the
-    /// value every frame (the host, for the inputs features declare).
-    ///
-    /// `validate_dependencies()` treats every registered external input as
-    /// available from pass index 0, replacing the hardcoded literal list —
-    /// a resource that no `declare_external_input` call and no pass's
-    /// `write_group`/`write_color` covers is now a real validation error
-    /// instead of a silent hardcoded exception.
-    pub fn declare_external_input(&mut self, name: &'static str) {
-        self.external_inputs.insert(name);
-    }
-
-    /// Takes `name` from whoever executes the graph instead of allocating it,
-    /// even where a pass writes it (a capture's colour target is the scene
-    /// colour of its graph; [`crate::view`]). A `write_group` name imports
-    /// its members. Call before `lock`.
-    pub fn import_resource(&mut self, name: &'static str) {
-        self.external_inputs.insert(name);
-        self.imports.insert(name);
-    }
-
-    /// Whether `name` is supplied by the graph's executor
-    /// ([`Self::import_resource`]).
-    pub(crate) fn is_imported(&self, name: &str) -> bool {
-        self.imports.contains(name)
+    /// Tells each member what is produced before it, then works out the
+    /// textures' lifetimes.
+    pub(crate) fn collect_declarations(&mut self) {
+        self.build_port_maps();
+        let mut written: Vec<bool> = self
+            .table
+            .columns
+            .iter()
+            .map(|c| c.source != Source::Passes)
+            .collect();
+        for (pass, map) in self.passes.iter_mut().zip(&self.port_maps) {
+            pass.on_schedule(&|port| {
+                map.bound
+                    .get(port)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|b| written[b.column])
+            });
+            for (decl, binding) in map.decls.iter().zip(&map.bound) {
+                if let Some(binding) = binding {
+                    if decl.direction != Direction::Input {
+                        written[binding.column] = true;
+                    }
+                }
+            }
+        }
+        self.build_resource_lifetimes();
     }
 
     /// Submits `work` ahead of everything the next
@@ -879,41 +819,11 @@ impl RenderGraph {
         Ok(())
     }
 
-    /// Marks the passes added from now on as doing the frame's work, once
-    /// whatever views it renders (the shadow maps, the object batches, the
-    /// atmosphere's tables), until turned off. What they write is the frame's,
-    /// and a view graph reads it from its requester. Everything any other
-    /// pass writes is of the requester's view (its screen, its history) and
-    /// is not inherited ([`crate::view`]).
-    pub fn set_frame_work(&mut self, frame_work: bool) {
-        self.frame_work = frame_work;
-    }
-
-    /// Declares `name` the frame's although a per-view pass publishes it (the
-    /// world's data a pass serves beside its view's work): view graphs read
-    /// it from their requester ([`Self::set_frame_work`]). Call before `lock`.
-    pub fn declare_frame_resource(&mut self, name: &'static str) {
-        self.frame_written.insert(name);
-    }
-
     pub fn add_pass(&mut self, pass: Box<dyn RenderPass>) {
         assert!(!self.locked, "RenderGraph: cannot add_pass() after lock()");
-        if self.frame_work {
-            let mut declared = crate::graph::ResourceBuilder::new();
-            pass.declare_resources(&mut declared);
-            self.frame_written.extend(pass.writes());
-            self.frame_written.extend(
-                declared
-                    .declarations()
-                    .iter()
-                    .filter(|d| d.access == crate::graph::ResourceAccess::Write)
-                    .map(|d| d.name),
-            );
+        if let Some(table) = &mut self.explicit {
+            table.ports.push(vec![None; pass.ports().len()]);
         }
-        let type_id = pass.as_any().type_id();
-        self.pass_index_map
-            .entry(type_id)
-            .or_insert(self.passes.len());
         // The owner the pass is built under (its node's, `crate::vram`), or the
         // renderer's when it is added outside any.
         let owner =
@@ -922,6 +832,7 @@ impl RenderGraph {
         self.passes.push(pass);
         self.member_slots.push(self.next_slot);
         self.member_gates.push(self.current_gate.clone());
+        self.origins.push(self.current_origin.clone());
         self.next_slot += 1;
         self.gpu_render_bundles.push(None);
     }
@@ -966,63 +877,9 @@ impl RenderGraph {
         if let Some(pass) = self.passes.last_mut() {
             pass.on_resize(&self.device, size);
         }
+        self.bind_columns();
         self.schedule();
         self.resize_pending = true;
-    }
-
-    /// The first pass of type `T`, scheduled or dormant (see
-    /// [`RenderPass::is_member`]): configuration reaches a pass whether or not
-    /// the current scene uses it.
-    pub fn find_pass_mut<T: RenderPass + 'static>(&mut self) -> Option<&mut T> {
-        let slot = self.first_slot_of(TypeId::of::<T>())?;
-        self.pass_at_slot_mut(slot)?
-            .as_any_mut()
-            .downcast_mut::<T>()
-    }
-
-    pub fn find_pass<T: RenderPass + 'static>(&self) -> Option<&T> {
-        let slot = self.first_slot_of(TypeId::of::<T>())?;
-        self.all_passes()
-            .find(|(s, _)| *s == slot)
-            .and_then(|(_, pass)| pass.as_any().downcast_ref::<T>())
-    }
-
-    /// The first pass of type `T`, scheduled or dormant, matching `predicate`,
-    /// in build order.
-    pub fn find_pass_matching<T: RenderPass + 'static>(
-        &self,
-        mut predicate: impl FnMut(&T) -> bool,
-    ) -> Option<&T> {
-        self.all_passes()
-            .filter_map(|(_, pass)| pass.as_any().downcast_ref::<T>())
-            .find(|pass| predicate(pass))
-    }
-
-    /// Build-order slot of the first pass of `type_id`, scheduled or dormant.
-    fn first_slot_of(&self, type_id: TypeId) -> Option<usize> {
-        let member = self
-            .pass_index_map
-            .get(&type_id)
-            .map(|&index| self.member_slots[index]);
-        let dormant = self
-            .dormant
-            .iter()
-            .find(|(_, pass)| pass.as_any().type_id() == type_id)
-            .map(|(slot, _)| *slot);
-        match (member, dormant) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-    }
-
-    fn pass_at_slot_mut(&mut self, slot: usize) -> Option<&mut Box<dyn RenderPass>> {
-        if let Some(index) = self.member_slots.iter().position(|&s| s == slot) {
-            return self.passes.get_mut(index);
-        }
-        self.dormant
-            .iter_mut()
-            .find(|(s, _)| *s == slot)
-            .map(|(_, pass)| pass)
     }
 
     /// Every pass with its build-order slot: the scheduled ones, then the
@@ -1103,6 +960,42 @@ impl RenderGraph {
             .collect()
     }
 
+    /// Passes added from now on came from `origin`, a graph file's node, so
+    /// that [`Self::pass_states`] can report them under it.
+    pub fn set_origin(&mut self, origin: Option<&str>) {
+        self.current_origin = origin.map(Arc::from);
+    }
+
+    /// Every pass in build order, with where it came from and whether it ran
+    /// in the last frame: what an editor shows on its nodes. `pass` is also
+    /// the name its CPU and GPU times are recorded under.
+    pub fn pass_states(&self) -> Vec<PassState> {
+        let slot_of = |place: PassPlace| match place {
+            PassPlace::Member(index) => self.member_slots[index],
+            PassPlace::Dormant(index) => self.dormant[index].0,
+        };
+        self.build_order()
+            .into_iter()
+            .map(|place| {
+                let slot = slot_of(place);
+                let state = match place {
+                    PassPlace::Dormant(_) => RunState::NotMember,
+                    PassPlace::Member(_) => self
+                        .run
+                        .off
+                        .iter()
+                        .find(|off| self.node_ids.get(slot) == Some(&off.node))
+                        .map_or(RunState::Running, |off| RunState::Off(off.clone())),
+                };
+                PassState {
+                    origin: self.origins.get(slot).cloned().flatten(),
+                    pass: self.pass_at(place).name(),
+                    state,
+                }
+            })
+            .collect()
+    }
+
     /// Number of passes that are not members of the current frame.
     pub fn dormant_count(&self) -> usize {
         self.dormant.len()
@@ -1176,13 +1069,6 @@ impl RenderGraph {
         self.passes.iter().position(|p| p.name() == name)
     }
 
-    /// Find the index of the first pass matching type `T`.
-    pub fn pass_index_of<T: RenderPass + 'static>(&self) -> Option<usize> {
-        self.passes
-            .iter()
-            .position(|p| (*p).as_any().downcast_ref::<T>().is_some())
-    }
-
     /// Propagate a game/editor-mode toggle to every pass via
     /// `RenderPass::set_editor_mode` — a plain virtual dispatch, no downcasting,
     /// so this works without the graph (or its caller) knowing which concrete
@@ -1214,28 +1100,11 @@ impl RenderGraph {
     /// anything reads it (see [`RenderPass::initializes_target`]), so the
     /// host need not clear the target first.
     pub fn initializes_target(&self) -> bool {
-        self.passes.iter().any(|pass| pass.initializes_target())
-    }
-
-    pub fn publish_frame_inputs<'a>(
-        &self,
-        camera: &crate::GpuCameraUniforms,
-        registry: &mut crate::ResourceRegistry<'a>,
-    ) {
-        let frame_ptr = registry as *mut crate::ResourceRegistry<'a>;
-        for pass in &self.passes {
-            unsafe {
-                pass.publish_frame_inputs(camera, &mut *frame_ptr);
-            }
-        }
-        for publisher in &self.frame_input_publishers {
-            // The same lifetime bridge as the passes' publications: the
-            // publishers live in the graph, which outlives the frame's
-            // registry, and nothing mutates them until the next update.
-            let publisher: &'a dyn crate::FrameInputPublisher =
-                unsafe { &*(publisher.as_ref() as *const dyn crate::FrameInputPublisher) };
-            publisher.publish(unsafe { &mut *frame_ptr });
-        }
+        self.port_maps.iter().any(|map| {
+            map.decls
+                .iter()
+                .any(|d| d.column == "target" && d.direction == Direction::Output)
+        })
     }
 
     /// Replace the pass at `index` with a new one.
@@ -1255,11 +1124,9 @@ impl RenderGraph {
             self.passes[index] = pass;
             // Replacing one type can also expose a later instance of the old
             // type. Rebuild the first-instance map rather than patching one key.
-            self.pass_index_map.clear();
-            for (i, pass) in self.passes.iter().enumerate() {
-                self.pass_index_map
-                    .entry(pass.as_any().type_id())
-                    .or_insert(i);
+            if let Some(table) = &mut self.explicit {
+                let node = self.member_slots[index];
+                table.ports[node].resize(self.passes[index].ports().len(), None);
             }
             // The replacement can publish different resources to later passes.
             // Chain membership alone cannot detect stale dependent bundles.
@@ -1269,10 +1136,12 @@ impl RenderGraph {
             if self.locked {
                 self.passes[index].on_resize(&self.device, size);
                 self.locked = false;
+                self.bind_columns();
                 self.schedule();
                 self.resize_pending = true;
             } else if self.resources_allocated {
                 self.passes[index].on_resize(&self.device, size);
+                self.bind_columns();
                 self.allocate_transients();
                 self.resize_pending = true;
             }
@@ -1303,9 +1172,7 @@ impl RenderGraph {
             // passes published; rebuilding it needs the whole schedule.
             return Err("the graph has prebuilt render bundles".into());
         }
-        if self.pass_cache.len() != self.passes.len()
-            || self.reflected_pipelines.len() != self.passes.len()
-        {
+        if self.pass_cache.len() != self.passes.len() {
             return Err("the graph's per-pass tables are out of step with its passes".into());
         }
         let (ours, theirs) = (self.build_order(), replacement.build_order());
@@ -1329,12 +1196,6 @@ impl RenderGraph {
             if PassInterface::of(old) != PassInterface::of(fresh) {
                 return Err(format!(
                     "pass '{}' declares different resources or scheduling after the edit",
-                    old.name()
-                ));
-            }
-            if old.reflected_shader().is_some() != fresh.reflected_shader().is_some() {
-                return Err(format!(
-                    "pass '{}' changed its reflected bindings",
                     old.name()
                 ));
             }
@@ -1362,19 +1223,7 @@ impl RenderGraph {
     ) -> std::result::Result<(), String> {
         self.check_swap(replacement, picks)?;
 
-        let (ours, theirs) = (self.build_order(), replacement.build_order());
-        // The replacement reflected its members; the rest is made here, before
-        // the first pass moves, as it can fail.
-        let mut reflected = Vec::with_capacity(picks.len());
-        for &(live, new) in picks {
-            reflected.push(match (ours[live], theirs[new]) {
-                (PassPlace::Member(_), PassPlace::Dormant(_)) => {
-                    reflected_pipeline(&self.device, replacement.pass_at(theirs[new]))?
-                }
-                _ => None,
-            });
-        }
-
+        let ours = self.build_order();
         let mut incoming: Vec<(usize, Option<Box<dyn RenderPass>>)> =
             std::mem::take(&mut replacement.member_slots)
                 .into_iter()
@@ -1384,7 +1233,7 @@ impl RenderGraph {
                 .collect();
         incoming.sort_by_key(|(slot, _)| *slot);
         let (device, size) = (self.device.clone(), self.render_size());
-        for (&(live, new), reflected) in picks.iter().zip(reflected) {
+        for &(live, new) in picks {
             let mut fresh = incoming[new]
                 .1
                 .take()
@@ -1395,28 +1244,15 @@ impl RenderGraph {
             }
             let name = old.name();
             *old = fresh;
+            let slot = match ours[live] {
+                PassPlace::Member(index) => self.member_slots[index],
+                PassPlace::Dormant(index) => self.dormant[index].0,
+            };
+            self.origins[slot] = replacement.origins.get(incoming[new].0).cloned().flatten();
             self.pipeline_cache.invalidate_pass(name);
-            if let PassPlace::Member(live) = ours[live] {
-                self.reflected_pipelines[live] = match theirs[new] {
-                    PassPlace::Member(new) => replacement
-                        .reflected_pipelines
-                        .get_mut(new)
-                        .and_then(Option::take),
-                    PassPlace::Dormant(_) => reflected,
-                };
-                if let Some(cache) = self.reflected_group_cache.get_mut(live) {
-                    // Keyed by layout, which the new pipeline owns.
-                    cache.clear();
-                }
-            }
         }
+        self.offer_values();
         Ok(())
-    }
-
-    /// Every pass of type `T`, scheduled or dormant.
-    pub fn iter_passes_mut<T: RenderPass + 'static>(&mut self) -> impl Iterator<Item = &mut T> {
-        self.all_passes_mut()
-            .filter_map(|p| p.as_any_mut().downcast_mut::<T>())
     }
 
     /// The debug views of every pass, dormant ones included: a view joins its
@@ -1460,56 +1296,6 @@ impl RenderGraph {
         }
     }
 
-    pub fn validate_dependencies(&self) -> std::result::Result<(), String> {
-        use std::collections::HashSet;
-        let mut available: HashSet<&str> = HashSet::new();
-        available.extend(self.external_inputs.iter().copied());
-
-        for (i, pass) in self.passes.iter().enumerate() {
-            let name = pass.name();
-            let (reads, writes) = self.dependency_declarations(pass.as_ref());
-            for resource in reads {
-                if !available.contains(resource) {
-                    return Err(format!(
-                        "RenderGraph validation failed: pass '{}' (index {}) reads '{}' \
-                         but no prior pass writes it. Available: {:?}",
-                        name, i, resource, available
-                    ));
-                }
-            }
-            for resource in writes {
-                available.insert(resource);
-            }
-        }
-        Ok(())
-    }
-
-    fn dependency_declarations<'a>(
-        &self,
-        pass: &'a dyn RenderPass,
-    ) -> (Vec<&'a str>, Vec<&'a str>) {
-        let mut reads = pass.reads().to_vec();
-        let mut writes = pass.writes().to_vec();
-        let mut builder = crate::graph::ResourceBuilder::new();
-        pass.declare_resources(&mut builder);
-        for declaration in builder.declarations() {
-            let target = match declaration.access {
-                crate::graph::ResourceAccess::Read => &mut reads,
-                crate::graph::ResourceAccess::Write => &mut writes,
-            };
-            if !target.contains(&declaration.name) {
-                target.push(declaration.name);
-            }
-        }
-        (reads, writes)
-    }
-
-    /// Resources declared with [`declare_external_input`](Self::declare_external_input):
-    /// supplied by the host each frame rather than written by a pass.
-    pub fn external_input_names(&self) -> Vec<&'static str> {
-        self.external_inputs.iter().copied().collect()
-    }
-
     /// Number of passes added so far.
     pub fn pass_count(&self) -> usize {
         self.passes.len()
@@ -1520,26 +1306,6 @@ impl RenderGraph {
     /// the pool, so read it now and then, not per frame.
     pub fn texture_bytes(&self) -> u64 {
         self.pool.physical_vram_bytes()
-    }
-
-    /// What the graph's passes route to the presented output: every pass in
-    /// build order (scheduled or dormant) against the host-supplied inputs.
-    /// See [`check_routing`](crate::graph::check_routing).
-    pub fn routing_issues(&self) -> Vec<crate::graph::RoutingIssue> {
-        let units: Vec<crate::graph::RoutingUnit> = self
-            .build_order_declarations()
-            .into_iter()
-            .enumerate()
-            .map(|(index, (declaration, _))| {
-                crate::graph::RoutingUnit::from_declaration(index, &declaration)
-            })
-            .collect();
-        let host_inputs = self
-            .external_input_names()
-            .into_iter()
-            .map(String::from)
-            .collect();
-        crate::graph::check_routing(&units, &host_inputs)
     }
 
     /// The size passes are prepared and recorded at, set by
@@ -1569,145 +1335,6 @@ impl RenderGraph {
         changed
     }
 
-    /// What every pass declares, scheduled or dormant, in build order, with
-    /// whether it is a member of the current frame: a graph's whole pass
-    /// list whatever the scene holds (tools, preset snapshots).
-    pub fn build_order_declarations(&self) -> Vec<(PassDeclaration, bool)> {
-        let mut all: Vec<(usize, PassDeclaration, bool)> = self
-            .member_slots
-            .iter()
-            .zip(&self.passes)
-            .map(|(slot, pass)| (*slot, Self::declaration_of(pass.as_ref()), true))
-            .chain(
-                self.dormant
-                    .iter()
-                    .map(|(slot, pass)| (*slot, Self::declaration_of(pass.as_ref()), false)),
-            )
-            .collect();
-        all.sort_by_key(|(slot, _, _)| *slot);
-        all.into_iter()
-            .map(|(_, declaration, member)| (declaration, member))
-            .collect()
-    }
-
-    /// The resource declarations pass `index` makes in `declare_resources`,
-    /// group members one by one (contract checks compare their formats).
-    pub fn pass_resources(&self, index: usize) -> Vec<crate::graph::ResourceDecl> {
-        let Some(pass) = self.passes.get(index) else {
-            return Vec::new();
-        };
-        let mut builder = crate::graph::ResourceBuilder::new();
-        pass.declare_resources(&mut builder);
-        builder.declarations().to_vec()
-    }
-
-    /// What pass `index` declares, for tools: the resources it reads and
-    /// writes (from `reads()`/`writes()` and `declare_resources`) with their
-    /// kind where the pass declares one, and the SceneDB buffers it consumes.
-    pub fn pass_declaration(&self, index: usize) -> Option<PassDeclaration> {
-        Some(Self::declaration_of(self.passes.get(index)?.as_ref()))
-    }
-
-    fn declaration_of(pass: &dyn RenderPass) -> PassDeclaration {
-        let mut declaration = PassDeclaration {
-            pass: pass.name(),
-            type_name: pass.type_name(),
-            reads: Vec::new(),
-            writes: Vec::new(),
-            scene_buffers: pass.scene_buffers().to_vec(),
-            writes_target: pass.writes_target(),
-        };
-        let push = |list: &mut Vec<DeclaredResource>,
-                    name: &'static str,
-                    kind: DeclaredKind,
-                    format: Option<crate::graph::ResourceFormat>,
-                    optional: bool| {
-            match list.iter_mut().find(|existing| existing.name == name) {
-                Some(existing) => {
-                    // A precise kind beats the unknown one a bare name implies.
-                    if existing.kind == DeclaredKind::Unknown {
-                        existing.kind = kind;
-                        existing.format = format;
-                    }
-                    // Required by any declaration is required.
-                    existing.optional &= optional;
-                }
-                None => list.push(DeclaredResource {
-                    name,
-                    kind,
-                    format,
-                    optional,
-                }),
-            }
-        };
-        for &name in pass.reads() {
-            push(
-                &mut declaration.reads,
-                name,
-                DeclaredKind::Unknown,
-                None,
-                false,
-            );
-        }
-        for &name in pass.writes() {
-            push(
-                &mut declaration.writes,
-                name,
-                DeclaredKind::Unknown,
-                None,
-                false,
-            );
-        }
-        let mut builder = crate::graph::ResourceBuilder::new();
-        pass.declare_resources(&mut builder);
-        for resource in builder.declarations() {
-            match resource.access {
-                crate::graph::ResourceAccess::Read => push(
-                    &mut declaration.reads,
-                    resource.name,
-                    DeclaredKind::Unknown,
-                    None,
-                    resource.optional,
-                ),
-                crate::graph::ResourceAccess::Write => {
-                    let kind = match resource.format {
-                        None => DeclaredKind::Buffer,
-                        Some(crate::graph::ResourceFormat::Depth32Float) => DeclaredKind::Depth,
-                        Some(_) => DeclaredKind::Texture,
-                    };
-                    // A group member is published under the group's name, which
-                    // is what readers ask for.
-                    push(
-                        &mut declaration.writes,
-                        resource.group.unwrap_or(resource.name),
-                        kind,
-                        resource.format,
-                        false,
-                    );
-                }
-            }
-        }
-        declaration
-    }
-
-    pub fn dump_dependency_graph(&self) {
-        eprintln!("digraph RenderGraph {{");
-        for (i, pass) in self.passes.iter().enumerate() {
-            eprintln!("  {} [label=\"{}\"];", i, pass.name());
-            let (reads, _) = self.dependency_declarations(pass.as_ref());
-            for resource in reads {
-                for j in (0..i).rev() {
-                    let (_, writes) = self.dependency_declarations(self.passes[j].as_ref());
-                    if writes.contains(&resource) {
-                        eprintln!("  {} -> {} [label=\"{}\"];", j, i, resource);
-                        break;
-                    }
-                }
-            }
-        }
-        eprintln!("}}");
-    }
-
     pub fn profiler(&self) -> &Profiler {
         &self.profiler
     }
@@ -1726,9 +1353,9 @@ impl RenderGraph {
         data.delta_time = self.delta_time;
 
         let mut total_bytes = 0u64;
-        let mut alias_groups: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut alias_groups: HashMap<&str, Vec<ColumnId>> = HashMap::new();
 
-        for (name, rl) in &self.resources {
+        for (column, rl) in &self.resources {
             let bpp = format_bpp(rl.format);
             let bytes =
                 rl.width as u64 * rl.height as u64 * rl.depth_or_array_layers as u64 * bpp as u64
@@ -1739,10 +1366,10 @@ impl RenderGraph {
                 alias_groups
                     .entry(rl.alias_group.as_ref().unwrap())
                     .or_default()
-                    .push(name);
+                    .push(*column);
             }
             data.resources.push(DebugResourceInfo {
-                name: name.clone(),
+                name: rl.name.clone(),
                 width: rl.width,
                 height: rl.height,
                 layers: rl.depth_or_array_layers,
@@ -1761,7 +1388,7 @@ impl RenderGraph {
             let t: u64 = members
                 .iter()
                 .filter_map(|n| {
-                    self.resources.get(*n).map(|rl| {
+                    self.resources.get(n).map(|rl| {
                         let bpp = format_bpp(rl.format);
                         rl.width as u64
                             * rl.height as u64
@@ -1798,15 +1425,17 @@ impl RenderGraph {
         for (i, pass) in self.passes.iter().enumerate() {
             let writes: Vec<String> = self
                 .resources
-                .iter()
-                .filter(|(_, rl)| rl.first_write_pass == i)
-                .map(|(n, _)| n.clone())
+                .values()
+                .filter(|rl| rl.first_write_pass == i)
+                .map(|rl| rl.name.clone())
                 .collect();
-            let reads: Vec<String> = self
-                .dependency_declarations(pass.as_ref())
-                .0
-                .into_iter()
-                .map(str::to_owned)
+            let map = &self.port_maps[i];
+            let reads: Vec<String> = map
+                .decls
+                .iter()
+                .zip(&map.bound)
+                .filter(|(d, _)| d.direction != Direction::Output)
+                .filter_map(|(_, b)| b.map(|b| self.table.columns[b.column].name.clone()))
                 .collect();
             let r_or_c = if writes.is_empty() { "C" } else { "R" };
             let marker = match pass_chain[i] {
@@ -1897,30 +1526,8 @@ impl RenderGraph {
         target: &wgpu::TextureView,
         depth: &wgpu::TextureView,
     ) -> Result<Option<wgpu::SubmissionIndex>> {
-        let mut registry = crate::ResourceRegistry::empty();
-        self.execute_with_registry(scene, target, depth, &mut registry)
-    }
-
-    /// Executes the graph against the host-provided transient resource registry.
-    ///
-    /// External inputs are written with typed [`crate::ResourceKey`] values
-    /// before execution, and every pass observes the same registry through
-    /// `PassContext::registry` and `PrepareContext::registry`.
-    ///
-    /// Returns the frame's submission, or `None` when wgpu refused it (the
-    /// device's error handler has the reason).
-    pub fn execute_with_registry(
-        &mut self,
-        scene: &dyn SceneInput,
-        target: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
-        registry: &mut crate::ResourceRegistry<'_>,
-    ) -> Result<Option<wgpu::SubmissionIndex>> {
-        // Descriptor slices retained by passes are frame-scoped. Reuse the
-        // executor-owned arena before recording begins; it remains alive until
-        // this method returns and the command buffers have been submitted.
         #[cfg(not(target_arch = "wasm32"))]
-        profiling::profile_scope!("RenderGraph::execute_with_registry");
+        profiling::profile_scope!("RenderGraph::execute");
         self.frame_storage.reset();
         self.transient_buffers.begin_frame();
         assert!(
@@ -1979,18 +1586,9 @@ impl RenderGraph {
         // work duration.
         self.profiler
             .begin_gpu_pass(&mut compute_encoder, "__graph_compute");
-        registry.reset_tracking("RenderGraph");
-        // Resolves every pass's reflected bind groups, reusing last frame's
-        // where they bind the same resources.
-        let mut reflected_groups = std::mem::take(&mut self.frame_scratch.reflected_groups);
-        reflected_groups.resize_with(self.passes.len(), Vec::new);
-        {
-            #[cfg(not(target_arch = "wasm32"))]
-            profiling::profile_scope!("RenderGraph: create_reflected_groups");
-            for (pass_index, groups) in reflected_groups.iter_mut().enumerate() {
-                self.create_reflected_groups(pass_index, registry, groups)?;
-            }
-        }
+        self.begin_columns(scene.scene_buffers(), target, depth);
+        self.decide_run_set();
+        let scene_signature = scene.scene_buffers().content_signature();
         let resized_this_frame = self.resize_pending;
 
         let mut chain_rp: Option<std::mem::ManuallyDrop<wgpu::RenderPass<'_>>> = None;
@@ -2036,7 +1634,6 @@ impl RenderGraph {
             compute: mut compute_segments,
             graphics: mut graphics_segments,
             mut segment_passes,
-            reflected_groups: _,
         } = std::mem::take(&mut self.frame_scratch);
         let mut segment_recording = std::time::Duration::ZERO;
         let new_encoder = |label: &'static str| {
@@ -2090,63 +1687,49 @@ impl RenderGraph {
         self.profiler
             .begin_gpu_pass(&mut encoder, "__graph_graphics");
 
-        {
-            // Every pass declares the optional resources it will read before
-            // any pass executes, so producers earlier in the graph can skip
-            // outputs nobody needs this frame.
-            #[cfg(not(target_arch = "wasm32"))]
-            let demands_scope =
-                profiling::ProfileScope::new_static("RenderGraph: declare frame demands");
-            self.frame_demands.clear();
-            // A view this graph renders reads what the frame produces once,
-            // so what its passes need is this frame's need too.
-            let view_passes = self
-                .views
-                .values_mut()
-                .flat_map(|slot| slot.graph.passes.iter_mut());
-            for pass in self.passes.iter_mut().chain(view_passes) {
-                let plan_ctx = PrepareContext {
-                    device: scene.device(),
-                    queue: scene.queue(),
-                    frame_num: scene.frame_count(),
-                    camera: scene.camera(),
-                    camera_data: scene.camera_data(),
-                    camera_generation: scene.camera_generation(),
-                    world_origin: scene.world_origin(),
-                    scene_buffers: scene.scene_buffers(),
-                    registry: &*registry,
-                    resize: resized_this_frame,
-                    width: self.internal_w,
-                    height: self.internal_h,
-                    delta_time: self.delta_time,
-                    time: self.frame_time,
-                    time_delta: self.frame_time_delta,
-                    owns_device: self.owns_device,
-                    uploads: Some(&self.uploads),
-                };
-                pass.declare_frame_demands(&plan_ctx, &mut self.frame_demands);
+        // Every running pass says what it will use before any prepares.
+        self.demanded.clear();
+        for (i, pass) in self.passes.iter_mut().enumerate() {
+            if !self.run.active[i] {
+                continue;
             }
-            // SAFETY: `frame_demands` is graph-owned and not modified again
-            // until the next frame's `execute_with_registry`; the registry
-            // entry is frame-scoped (same lifetime bridge as `publish`).
-            let demands: &crate::FrameDemands = unsafe { &*std::ptr::addr_of!(self.frame_demands) };
-            registry.write(
-                crate::ResourceKey::new(crate::FRAME_DEMANDS),
-                demands,
-                "RenderGraph",
+            let map = &self.port_maps[i];
+            let plan_ctx = PrepareContext {
+                device: scene.device(),
+                queue: scene.queue(),
+                frame_num: scene.frame_count(),
+                camera: scene.camera(),
+                camera_data: scene.camera_data(),
+                camera_generation: scene.camera_generation(),
+                world_origin: scene.world_origin(),
+                scene_signature,
+                ports: PassRead {
+                    slots: &self.slots,
+                    map,
+                },
+                resize: resized_this_frame,
+                width: self.internal_w,
+                height: self.internal_h,
+                delta_time: self.delta_time,
+                time: self.frame_time,
+                time_delta: self.frame_time_delta,
+                owns_device: self.owns_device,
+                uploads: Some(&self.uploads),
+            };
+            pass.declare_frame_demands(
+                &plan_ctx,
+                &mut Demands {
+                    columns: &mut self.demanded,
+                    map,
+                },
             );
-            // Raw pointer, not a borrow: `self.passes.iter_mut()` below holds
-            // `self.passes` mutably for the loop body, and `pre_pass_actions`
-            // is graph-owned and immutable for the duration of execution -- each
-            // `unsafe { &*pre_pass_actions_ptr }` reborrow gets its own
-            // inferred lifetime, long enough to satisfy `publish_group`'s
-            // `'a` (tied to `registry`) rather than the shorter, unrelated
-            // lifetime a plain `self.pre_pass_actions.get(..)` borrow would carry.
-            let pre_pass_actions_ptr: *const Vec<Vec<PrePassAction>> = &self.pre_pass_actions;
-            let pass_count = self.passes.len();
+        }
+        for &column in &self.demanded {
+            self.slots[column].demanded = true;
+        }
+        let pass_count = self.passes.len();
 
-            // prepare() and the graph-owned outputs it publishes, before
-            // execute().
+        {
             macro_rules! prepare_pass {
                 ($pass:expr, $pass_index:expr) => {{
                     let _scope = self.profiler.scope($pass.name());
@@ -2158,8 +1741,11 @@ impl RenderGraph {
                         camera_data: scene.camera_data(),
                         camera_generation: scene.camera_generation(),
                         world_origin: scene.world_origin(),
-                        scene_buffers: scene.scene_buffers(),
-                        registry: &*registry,
+                        scene_signature,
+                        ports: PassRead {
+                            slots: &self.slots,
+                            map: &self.port_maps[$pass_index],
+                        },
                         resize: resized_this_frame,
                         width: self.internal_w,
                         height: self.internal_h,
@@ -2176,49 +1762,29 @@ impl RenderGraph {
                     let _vram_owner =
                         crate::vram::root_scope(pass_owner(&self.pass_owners, &**$pass));
                     $pass.prepare(&prepare_ctx)?;
-                }
-
-                // Populate graph-owned output textures into ResourceRegistry BEFORE execute().
-                if let Some(actions) = unsafe { &*pre_pass_actions_ptr }.get($pass_index) {
-                    for action in actions {
-                        match action {
-                            PrePassAction::Route { name, view } => {
-                                // A declared external input may also be the
-                                // attachment supplied to a writer (for
-                                // example an imported camera target). Keep the
-                                // seeded view in that case so the graph routes
-                                // the caller-owned target through the writer.
-                                let external_view = self.external_inputs.contains(name)
-                                    && registry
-                                        .get(crate::ResourceKey::<&wgpu::TextureView>::new(name))
-                                        .is_some();
-                                if !external_view {
-                                    registry.route_named_texture(name, view, "Graph");
-                                }
-                            }
-                            PrePassAction::Group { name, members } => {
-                                // Generic: the core resolves a `write_group`'s
-                                // members to concrete views but has no notion of
-                                // what they mean — only the owning pass (this
-                                // pass, since `Group` actions are always stored
-                                // at their group's first-write pass index) knows
-                                // how to publish them into its own bespoke
-                                // `ResourceRegistry` field (e.g. `.gbuffer`).
-                                let views: Vec<&wgpu::TextureView> =
-                                    members.iter().map(|(_, v)| v).collect();
-                                $pass.publish_group(*name, &views, registry);
-                            }
-                        }
-                    }
                 }};
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            drop(demands_scope);
             // Encloses every pass's spans: its own time is the graph's work between them
             // (attachment descriptors, chain passes, contexts).
             #[cfg(not(target_arch = "wasm32"))]
             profiling::profile_scope!("RenderGraph: record passes");
             for (pass_index, pass) in self.passes.iter_mut().enumerate() {
+                // Turned off: a required input has no producer and no blank.
+                if !self.run.active[pass_index] {
+                    if self
+                        .pass_cache
+                        .get(pass_index)
+                        .and_then(|c| c.as_ref())
+                        .is_some_and(|c| !c.chain_range.is_empty())
+                    {
+                        close_chain!();
+                    }
+                    continue;
+                }
+                if !self.clears[pass_index].is_empty() {
+                    close_chain!();
+                    Self::clear_columns(&self.pool, &self.clears[pass_index], &mut encoder);
+                }
                 // A chain's passes share one render pass on the encoder, so
                 // they stay in one segment until it closes. The final pass
                 // always starts a segment of its own: the render thread
@@ -2238,13 +1804,15 @@ impl RenderGraph {
                 if let Some(bundle) = &self.gpu_render_bundles[pass_index] {
                     let pass_name = pass.name();
                     let execute_start = std::time::Instant::now();
-                    let desc = pass.render_pass_descriptor_with_pool_and_storage(
+                    let descriptor_ctx = DescriptorContext {
                         target,
-                        depth,
-                        &*registry,
-                        &self.pool,
-                        &mut self.frame_storage,
-                    );
+                        ports: PassRead {
+                            slots: &self.slots,
+                            map: &self.port_maps[pass_index],
+                        },
+                    };
+                    let desc =
+                        pass.render_pass_descriptor(&descriptor_ctx, &mut self.frame_storage);
                     if let Some(desc) = desc {
                         self.profiler.begin_gpu_pass(&mut encoder, pass_name);
                         self.profiler
@@ -2260,37 +1828,31 @@ impl RenderGraph {
                             queue: scene.queue(),
                             compute_encoder_ptr: std::ptr::addr_of_mut!(compute_encoder),
                             target,
-                            depth,
                             camera: scene.camera(),
                             camera_data: scene.camera_data(),
                             camera_generation: scene.camera_generation(),
                             world_origin: scene.world_origin(),
-                            scene_buffers: scene.scene_buffers(),
+                            scene_signature,
                             profiler: &mut self.profiler,
                             frame_num: scene.frame_count(),
                             width: self.internal_w,
                             height: self.internal_h,
                             device: scene.device(),
-                            registry: &*registry,
+                            ports: PassIo {
+                                slots: &mut self.slots,
+                                map: &self.port_maps[pass_index],
+                            },
                             owns_device: self.owns_device,
-                            resource_pool: &self.pool,
                             transient_buffers: &self.transient_buffers,
                             subpass_index: 0,
                             subpass_count: 0,
                             active_render_pass: None,
                             active_compute_pass: None,
                             pipeline_cache: &self.pipeline_cache,
-                            reflected_bind_groups: &reflected_groups[pass_index],
-                            reflected_pipeline: self.reflected_pipelines[pass_index].as_ref(),
                             uploads: &self.uploads,
                             #[cfg(debug_assertions)]
                             chain_transparent: false,
                         };
-                        {
-                            #[cfg(not(target_arch = "wasm32"))]
-                            profiling::profile_scope!("RenderGraph: apply reflected bind groups");
-                            ctx.apply_reflected_bind_groups();
-                        }
                         #[cfg(not(target_arch = "wasm32"))]
                         let _pass_scope = profiling::ProfileScope::new_static(pass.name());
                         let _vram_owner =
@@ -2306,10 +1868,13 @@ impl RenderGraph {
                         let _publish_scope = profiling::is_profiling_enabled().then(|| {
                             profiling::ProfileScope::new(format!("{}::publish", pass.name()))
                         });
-                        pass.publish(registry);
+                        pass.publish(&mut PassIo {
+                            slots: &mut self.slots,
+                            map: &self.port_maps[pass_index],
+                        });
+                        Self::mark_written(&mut self.slots, &self.port_maps[pass_index]);
                     }
-                    self.transient_buffers
-                        .end_pass(pass_index, |name| registry.remove(name));
+                    self.transient_buffers.end_pass(pass_index, |_| {});
                     let recorded = execute_start.elapsed();
                     segment_recording += recorded;
                     self.profiler
@@ -2334,7 +1899,6 @@ impl RenderGraph {
                         builds: &mut self.view_builds,
                         blocking: self.blocking_view_builds,
                         source: self.view_source.as_ref(),
-                        view_local: &self.view_local,
                         frame: &self.view_frame,
                         stats: self.profiler.frame_stats().cloned(),
                         requester: pass.name(),
@@ -2361,7 +1925,11 @@ impl RenderGraph {
                         camera_data: scene.camera_data(),
                         world_origin: scene.world_origin(),
                         scene_buffers: scene.scene_buffers(),
-                        registry: &*registry,
+                        ports: PassRead {
+                            slots: &self.slots,
+                            map: &self.port_maps[pass_index],
+                        },
+                        columns: &self.table.columns,
                         frame_num: scene.frame_count(),
                         width: self.internal_w,
                         height: self.internal_h,
@@ -2379,13 +1947,14 @@ impl RenderGraph {
                 let execute_start = std::time::Instant::now();
 
                 // Migrated path: executor manages render pass (pass implements render_pass_descriptor).
-                let desc = pass.render_pass_descriptor_with_pool_and_storage(
+                let descriptor_ctx = DescriptorContext {
                     target,
-                    depth,
-                    &*registry,
-                    &self.pool,
-                    &mut self.frame_storage,
-                );
+                    ports: PassRead {
+                        slots: &self.slots,
+                        map: &self.port_maps[pass_index],
+                    },
+                };
+                let desc = pass.render_pass_descriptor(&descriptor_ctx, &mut self.frame_storage);
                 // Which encoders get this pass's own begin/end timestamps.
                 let mut timed_main = false;
                 let mut timed_compute = false;
@@ -2451,20 +2020,21 @@ impl RenderGraph {
                             queue: scene.queue(),
                             compute_encoder_ptr: std::ptr::addr_of_mut!(compute_encoder),
                             target,
-                            depth,
                             camera: scene.camera(),
                             camera_data: scene.camera_data(),
                             camera_generation: scene.camera_generation(),
                             world_origin: scene.world_origin(),
-                            scene_buffers: scene.scene_buffers(),
+                            scene_signature,
                             profiler: &mut self.profiler,
                             frame_num: scene.frame_count(),
                             width: self.internal_w,
                             height: self.internal_h,
                             device: scene.device(),
-                            registry: &*registry,
+                            ports: PassIo {
+                                slots: &mut self.slots,
+                                map: &self.port_maps[pass_index],
+                            },
                             owns_device: self.owns_device,
-                            resource_pool: &self.pool,
                             transient_buffers: &self.transient_buffers,
                             subpass_index: c.subpass_index,
                             subpass_count: c.subpass_count,
@@ -2473,17 +2043,10 @@ impl RenderGraph {
                                 .map(|rp| &mut **rp as *mut _ as *mut _),
                             active_compute_pass: None,
                             pipeline_cache: &self.pipeline_cache,
-                            reflected_bind_groups: &reflected_groups[pass_index],
-                            reflected_pipeline: self.reflected_pipelines[pass_index].as_ref(),
                             uploads: &self.uploads,
                             #[cfg(debug_assertions)]
                             chain_transparent: false,
                         };
-                        {
-                            #[cfg(not(target_arch = "wasm32"))]
-                            profiling::profile_scope!("RenderGraph: apply reflected bind groups");
-                            ctx.apply_reflected_bind_groups();
-                        }
                         #[cfg(not(target_arch = "wasm32"))]
                         let _pass_scope = profiling::ProfileScope::new_static(pass.name());
                         let _vram_owner =
@@ -2527,45 +2090,39 @@ impl RenderGraph {
                             let enc = &mut *std::ptr::addr_of_mut!(encoder);
                             enc.begin_render_pass(&standalone_desc)
                         };
+                        // The views borrow the slots the pass publishes into.
+                        drop(standalone_atts);
                         {
                             let mut ctx = PassContext {
                                 encoder_ptr: std::ptr::addr_of_mut!(encoder),
                                 queue: scene.queue(),
                                 compute_encoder_ptr: std::ptr::addr_of_mut!(compute_encoder),
                                 target,
-                                depth,
                                 camera: scene.camera(),
                                 camera_data: scene.camera_data(),
                                 camera_generation: scene.camera_generation(),
                                 world_origin: scene.world_origin(),
-                                scene_buffers: scene.scene_buffers(),
+                                scene_signature,
                                 profiler: &mut self.profiler,
                                 frame_num: scene.frame_count(),
                                 width: self.internal_w,
                                 height: self.internal_h,
                                 device: scene.device(),
-                                registry: &*registry,
+                                ports: PassIo {
+                                    slots: &mut self.slots,
+                                    map: &self.port_maps[pass_index],
+                                },
                                 owns_device: self.owns_device,
-                                resource_pool: &self.pool,
                                 transient_buffers: &self.transient_buffers,
                                 subpass_index: 0,
                                 subpass_count: 0,
                                 active_render_pass: Some(&mut rp as *mut _ as *mut _),
                                 active_compute_pass: None,
                                 pipeline_cache: &self.pipeline_cache,
-                                reflected_bind_groups: &reflected_groups[pass_index],
-                                reflected_pipeline: self.reflected_pipelines[pass_index].as_ref(),
                                 uploads: &self.uploads,
                                 #[cfg(debug_assertions)]
                                 chain_transparent: false,
                             };
-                            {
-                                #[cfg(not(target_arch = "wasm32"))]
-                                profiling::profile_scope!(
-                                    "RenderGraph: apply reflected bind groups"
-                                );
-                                ctx.apply_reflected_bind_groups();
-                            }
                             #[cfg(not(target_arch = "wasm32"))]
                             let _pass_scope = profiling::ProfileScope::new_static(pass.name());
                             let _vram_owner =
@@ -2601,37 +2158,31 @@ impl RenderGraph {
                         queue: scene.queue(),
                         compute_encoder_ptr: std::ptr::addr_of_mut!(compute_encoder),
                         target,
-                        depth,
                         camera: scene.camera(),
                         camera_data: scene.camera_data(),
                         camera_generation: scene.camera_generation(),
                         world_origin: scene.world_origin(),
-                        scene_buffers: scene.scene_buffers(),
+                        scene_signature,
                         profiler: &mut self.profiler,
                         frame_num: scene.frame_count(),
                         width: self.internal_w,
                         height: self.internal_h,
                         device: scene.device(),
-                        registry: &*registry,
+                        ports: PassIo {
+                            slots: &mut self.slots,
+                            map: &self.port_maps[pass_index],
+                        },
                         owns_device: self.owns_device,
-                        resource_pool: &self.pool,
                         transient_buffers: &self.transient_buffers,
                         subpass_index: 0,
                         subpass_count: 0,
                         active_render_pass: None,
                         active_compute_pass: None,
                         pipeline_cache: &self.pipeline_cache,
-                        reflected_bind_groups: &reflected_groups[pass_index],
-                        reflected_pipeline: self.reflected_pipelines[pass_index].as_ref(),
                         uploads: &self.uploads,
                         #[cfg(debug_assertions)]
                         chain_transparent: bridged,
                     };
-                    {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        profiling::profile_scope!("RenderGraph: apply reflected bind groups");
-                        ctx.apply_reflected_bind_groups();
-                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     let _pass_scope = profiling::ProfileScope::new_static(pass.name());
                     let _vram_owner =
@@ -2656,10 +2207,13 @@ impl RenderGraph {
                     let _publish_scope = profiling::is_profiling_enabled()
                         .then(|| profiling::ProfileScope::new(format!("{}::publish", pass.name())));
 
-                    pass.publish(registry);
+                    pass.publish(&mut PassIo {
+                        slots: &mut self.slots,
+                        map: &self.port_maps[pass_index],
+                    });
+                    Self::mark_written(&mut self.slots, &self.port_maps[pass_index]);
                 }
-                self.transient_buffers
-                    .end_pass(pass_index, |name| registry.remove(name));
+                self.transient_buffers.end_pass(pass_index, |_| {});
                 let recorded = execute_start.elapsed();
                 segment_recording += recorded;
                 self.profiler
@@ -2741,14 +2295,10 @@ impl RenderGraph {
             }
         };
         segment_passes.clear();
-        for groups in &mut reflected_groups {
-            groups.clear();
-        }
         self.frame_scratch = FrameScratch {
             compute: command_buffers,
             graphics: graphics_segments,
             segment_passes,
-            reflected_groups,
         };
         {
             #[cfg(not(target_arch = "wasm32"))]
@@ -2804,6 +2354,7 @@ impl RenderGraph {
     pub fn lock_sized(&mut self, size: crate::graph::RenderSize) {
         assert!(!self.locked, "RenderGraph::lock() called twice");
         self.set_size(size);
+        self.bind_columns();
         let mut content = self.scene_rows.content(None, None, None, self.frame_count);
         let gates = &self.member_gates;
         let stay: Vec<bool> = self
@@ -2831,9 +2382,11 @@ impl RenderGraph {
         self.pool.retire();
         self.locked = false;
         self.schedule_reporting(false);
-        let changed = before
-            .iter()
-            .any(|(name, view)| self.pool.get_view(name).is_some_and(|now| now != view));
+        let changed = before.iter().any(|(column, view)| {
+            self.pool
+                .column(*column)
+                .is_some_and(|now| now.view != *view)
+        });
         if changed {
             let size = self.render_size();
             let device = self.device.clone();
@@ -2853,7 +2406,7 @@ impl RenderGraph {
     }
 
     /// [`schedule_reporting`](Self::schedule_reporting), printing the schedule.
-    fn schedule(&mut self) {
+    pub(crate) fn schedule(&mut self) {
         self.schedule_reporting(true);
     }
 
@@ -2910,12 +2463,8 @@ impl RenderGraph {
             all.push((slot, pass, joins));
         }
         all.sort_by_key(|(slot, _, _)| *slot);
-        self.pass_index_map.clear();
         for (slot, pass, member) in all {
             if member {
-                self.pass_index_map
-                    .entry(pass.as_any().type_id())
-                    .or_insert(self.passes.len());
                 self.passes.push(pass);
                 self.member_slots.push(slot);
             } else {
@@ -2930,45 +2479,15 @@ impl RenderGraph {
         self.last_bundle_chain_gen.clear();
     }
 
-    /// The names of this graph's own view: what its members write, graph
-    /// textures and their groups included, less what the frame's passes write
-    /// and what the graph's executor supplies.
-    fn view_local_names(&self) -> Vec<String> {
-        let written = self
-            .passes
-            .iter()
-            .flat_map(|pass| pass.writes().iter().copied());
-        let groups = self.resource_groups.iter().map(|(_, group, _)| *group);
-        written
-            .chain(groups)
-            .chain(self.resources.keys().map(String::as_str))
-            .filter(|name| {
-                !self.frame_written.contains(*name) && !self.external_inputs.contains(*name)
-            })
-            .map(str::to_owned)
-            .collect()
-    }
-
     /// Schedules the current members: their declared resources, chains,
     /// pipelines and textures. Sizes are the graph's current ones. `report`
     /// prints the schedule.
     fn schedule_reporting(&mut self, report: bool) {
         assert!(!self.locked, "RenderGraph::lock() called twice");
         self.pool.clear();
-        // Cached reflected groups may bind the textures just dropped.
-        self.reflected_group_cache.clear();
         self.collect_declarations();
-        self.view_local = self.view_local_names();
         let (writes, reads, _) = self.chain_read_write_sets();
         self.parallel_layers = compute_parallel_layers(&writes, &reads);
-
-        self.reflected_pipelines = self
-            .passes
-            .iter()
-            .map(|pass| {
-                reflected_pipeline(&self.device, &**pass).unwrap_or_else(|error| panic!("{error}"))
-            })
-            .collect();
 
         // Phase 1: first texture allocation (no alias groups).
         self.allocate_textures();
@@ -2979,25 +2498,6 @@ impl RenderGraph {
         // named routes via `route_named_texture`, and any `write_group`
         // bundle via the owning pass's `publish_group` — core never
         // special-cases a specific group's name here.
-        let mut canon = crate::ResourceRegistry::empty();
-        for (pi, actions) in self.pre_pass_actions.iter().enumerate() {
-            let Some(pass) = self.passes.get(pi) else {
-                continue;
-            };
-            for action in actions {
-                match action {
-                    PrePassAction::Route { name, view } => {
-                        canon.route_named_texture(name, view, "Graph");
-                    }
-                    PrePassAction::Group { name, members } => {
-                        let views: Vec<&wgpu::TextureView> =
-                            members.iter().map(|(_, v)| v).collect();
-                        pass.publish_group(*name, &views, &mut canon);
-                    }
-                }
-            }
-        }
-
         let dummy_target = {
             let tex = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Lock Dummy Target"),
@@ -3016,41 +2516,19 @@ impl RenderGraph {
             });
             tex.create_view(&wgpu::TextureViewDescriptor::default())
         };
-        let dummy_depth = self
-            .pool
-            .get_view(crate::resource_keys::DEPTH)
-            .cloned()
-            .unwrap_or_else(|| {
-                let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("Lock Dummy Depth"),
-                    size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Depth32Float,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                });
-                tex.create_view(&wgpu::TextureViewDescriptor::default())
-            });
-
         let probes: Vec<Option<(usize, Vec<usize>)>> = self
             .passes
             .iter()
             .enumerate()
             .map(|(index, pass)| {
-                let desc = pass.render_pass_descriptor_with_pool_and_storage(
-                    &dummy_target,
-                    &dummy_depth,
-                    &canon,
-                    &self.pool,
-                    &mut self.frame_storage,
-                )?;
+                let ctx = DescriptorContext {
+                    target: &dummy_target,
+                    ports: PassRead {
+                        slots: &self.slots,
+                        map: &self.port_maps[index],
+                    },
+                };
+                let desc = pass.render_pass_descriptor(&ctx, &mut self.frame_storage)?;
                 let color_len = desc.color_attachments.len();
                 let mut signature: Vec<usize> = desc
                     .color_attachments
@@ -3080,8 +2558,6 @@ impl RenderGraph {
             .map(|p| p.as_ref().map(|(_, sig)| sig.clone()))
             .collect();
 
-        drop(canon);
-
         // Phase 2: detect chains and compute chain_local BEFORE final allocation.
         // Save previous membership so incremental bundle rebuild can find
         // the first divergent pass and rebuild from there.
@@ -3109,8 +2585,6 @@ impl RenderGraph {
 
         // Phase 4: re-allocate textures with chain-aware alias groups.
         self.pool.clear();
-        // Cached reflected groups may bind the textures just dropped.
-        self.reflected_group_cache.clear();
         self.allocate_textures();
         self.resources_allocated = true;
 
@@ -3161,30 +2635,13 @@ impl RenderGraph {
         self.pool.drop_retired();
 
         if report {
-            let mut w_set: Vec<Vec<&str>> = Vec::with_capacity(self.passes.len());
-            let mut r_set: Vec<Vec<&str>> = Vec::with_capacity(self.passes.len());
-            for p in self.passes.iter() {
-                let mut w: Vec<&str> = p.writes().to_vec();
-                let mut r: Vec<&str> = p.reads().to_vec();
-                let mut b = crate::graph::ResourceBuilder::new();
-                p.declare_resources(&mut b);
-                for d in b.declarations() {
-                    match d.access {
-                        crate::graph::ResourceAccess::Read => {
-                            if !r.contains(&d.name) {
-                                r.push(d.name);
-                            }
-                        }
-                        crate::graph::ResourceAccess::Write => {
-                            if !w.contains(&d.name) {
-                                w.push(d.name);
-                            }
-                        }
-                    }
-                }
-                w_set.push(w);
-                r_set.push(r);
-            }
+            let (w_set, r_set, _) = self.chain_read_write_sets();
+            let names = |columns: &[ColumnId]| -> Vec<&str> {
+                columns
+                    .iter()
+                    .map(|&c| self.table.columns[c].name.as_str())
+                    .collect()
+            };
             eprintln!(
                 "[RenderGraph] {} passes, {} chain(s):",
                 self.passes.len(),
@@ -3201,19 +2658,21 @@ impl RenderGraph {
                 } else {
                     "           "
                 };
-                let w_str = if w_set[i].is_empty() {
+                let w_str = if names(&w_set[i]).is_empty() {
                     "–".to_string()
                 } else {
-                    w_set[i].join(",")
+                    names(&w_set[i]).join(",")
                 };
-                let r_str = if r_set[i].is_empty() {
+                let r_str = if names(&r_set[i]).is_empty() {
                     "–".to_string()
                 } else {
-                    r_set[i].join(",")
+                    names(&r_set[i]).join(",")
                 };
                 eprintln!("  {:>2}. {:<28} W: {}  R: {}", i, name, w_str, r_str);
                 if i + 1 < self.passes.len() {
-                    let can_fuse = w_set[i].iter().any(|w| r_set[i + 1].contains(w));
+                    let can_fuse = names(&w_set[i])
+                        .iter()
+                        .any(|w| names(&r_set[i + 1]).contains(w));
                     let is_fused = self
                         .subpass_chains
                         .iter()
@@ -3227,16 +2686,16 @@ impl RenderGraph {
                         );
                     } else {
                         let why = if can_fuse {
-                            let common: Vec<&str> = w_set[i]
+                            let common: Vec<&str> = names(&w_set[i])
                                 .iter()
-                                .filter(|w| r_set[i + 1].contains(w))
+                                .filter(|w| names(&r_set[i + 1]).contains(w))
                                 .copied()
                                 .collect();
                             format!("fusable via {}", common.join(","))
                         } else {
                             let mut reasons = Vec::new();
-                            for w in &w_set[i] {
-                                if !r_set[i + 1].contains(w) {
+                            for w in &names(&w_set[i]) {
+                                if !names(&r_set[i + 1]).contains(w) {
                                     reasons.push(format!("{} not read by next", w));
                                 }
                             }
@@ -3261,84 +2720,66 @@ impl RenderGraph {
     /// Rebuild all GPU render bundles from scratch.
     fn rebuild_gpu_render_bundles(&mut self) {
         self.gpu_render_bundles.clear();
-        let mut base = crate::ResourceRegistry::empty();
-        for pass in &mut self.passes {
-            let bundle = pass.build_gpu_render_bundle(&self.device, &base);
-            self.gpu_render_bundles.push(bundle);
-            pass.publish(&mut base);
-        }
-        drop(base);
+        self.build_bundles_from(0);
         self.last_bundle_chain_gen = vec![self.chain_generation; self.passes.len()];
     }
 
-    /// Incrementally rebuild bundles from the first pass whose chain
-    /// membership changed.  When membership is stable (chains haven't
-    /// changed) and the bundle count matches, this is a no-op —
-    /// `set_render_size()` doesn't force a rebuild.
+    fn build_bundles_from(&mut self, start: usize) {
+        for (i, pass) in self.passes.iter_mut().enumerate() {
+            let map = &self.port_maps[i];
+            if i >= start {
+                let bundle = pass.build_gpu_render_bundle(
+                    &self.device,
+                    PassRead {
+                        slots: &self.slots,
+                        map,
+                    },
+                );
+                self.gpu_render_bundles.push(bundle);
+            }
+            pass.publish(&mut PassIo {
+                slots: &mut self.slots,
+                map,
+            });
+        }
+    }
+
     fn rebuild_gpu_render_bundles_incremental(&mut self) {
-        if self.passes.is_empty() {
+        if self.passes.is_empty() || self.gpu_render_bundles.len() != self.passes.len() {
             self.rebuild_gpu_render_bundles();
             return;
         }
-
-        // First lock: bundle vec hasn't been sized yet — full rebuild.
-        if self.gpu_render_bundles.len() != self.passes.len() {
-            self.rebuild_gpu_render_bundles();
-            return;
-        }
-
-        // Find the first pass whose chain membership diverged from the
-        // previous frame.  Only passes at or after this index need
-        // rebuilding because earlier passes' publishing is unchanged.
         let first_dirty = self
             .prev_chain_membership
             .iter()
             .zip(&self.chain_membership)
             .position(|(old, new)| old != new);
-
-        // If `prev_chain_membership` and `chain_membership` have different
-        // lengths (passes added or removed) the zipped scan won't detect it,
-        // so fall back to the boundary at the shorter length.
         let start = first_dirty.unwrap_or_else(|| {
             self.prev_chain_membership
                 .len()
                 .min(self.chain_membership.len())
         });
-
         if start == self.passes.len() {
             return; // no change — existing bundles are valid
         }
-
-        // Rebuild from `start` to end.  Passes before `start` keep
-        // their existing bundles.  Rebuild the cumulative base from
-        // the surviving prefix.
-        let mut base = crate::ResourceRegistry::empty();
-        let (prefix, suffix) = self.passes.split_at_mut(start);
-        for pass in prefix.iter_mut() {
-            pass.publish(&mut base);
-        }
         self.gpu_render_bundles.truncate(start);
-        for pass in suffix.iter_mut() {
-            let bundle = pass.build_gpu_render_bundle(&self.device, &base);
-            self.gpu_render_bundles.push(bundle);
-            pass.publish(&mut base);
-        }
+        self.build_bundles_from(start);
         self.last_bundle_chain_gen.truncate(start);
-        drop(base);
         self.last_bundle_chain_gen
             .resize(self.passes.len(), self.chain_generation);
     }
 }
 
-/// A view a pass renders, retained across frames ([`crate::view`]).
-struct ViewSlot {
+pub(crate) struct ViewSlot {
     graph: RenderGraph,
     /// The view's camera (two cameras, as the primary's buffer).
     camera_buffer: wgpu::Buffer,
     camera: crate::GpuCameraUniforms,
     camera_generation: u64,
     description: crate::ViewDescription,
-    imports: Vec<&'static str>,
+    seeds: Vec<(&'static str, ColumnType)>,
+    /// `(view column, requester column)` copied before each run.
+    links: Vec<(ColumnId, ColumnId)>,
     /// The scene frame it last rendered.
     rendered_frame: u64,
 }
@@ -3387,7 +2828,7 @@ impl SceneInput for ViewScene<'_> {
 #[cfg(not(target_arch = "wasm32"))]
 struct ViewGraphBuild {
     description: crate::ViewDescription,
-    imports: Vec<&'static str>,
+    seeds: Vec<(&'static str, ColumnType)>,
     camera_buffer: wgpu::Buffer,
     /// The last scene frame a pass asked for it.
     requested_frame: u64,
@@ -3403,7 +2844,7 @@ struct ViewGraphInputs {
     description: crate::ViewDescription,
     width: u32,
     height: u32,
-    imports: Vec<&'static str>,
+    seeds: Vec<(&'static str, ColumnType)>,
     camera_buffer: wgpu::Buffer,
     stats: crate::FrameStats,
 }
@@ -3419,9 +2860,7 @@ impl ViewGraphInputs {
             camera_buffer: &self.camera_buffer,
             stats: &self.stats,
         })?;
-        for name in &self.imports {
-            graph.import_resource(name);
-        }
+        graph.requester_columns.extend(self.seeds.iter().copied());
         graph.view_description = self.description;
         graph.view_source = Some(self.source);
         graph.view_frame = self.frame;
@@ -3496,8 +2935,6 @@ struct GraphViews<'g> {
     blocking: bool,
     recorded: RecordedStreams<'g>,
     source: Option<&'g Arc<dyn crate::ViewGraphSource>>,
-    /// What the requesting graph's view alone writes.
-    view_local: &'g [String],
     frame: &'g Arc<Mutex<crate::view::ViewFrame>>,
     stats: Option<crate::FrameStats>,
     requester: &'static str,
@@ -3517,24 +2954,25 @@ impl GraphViews<'_> {
         frame_num: u64,
         source: &Arc<dyn crate::ViewGraphSource>,
         description: crate::ViewDescription,
-        imports: Vec<&'static str>,
+        seeds: Vec<(&'static str, ColumnType)>,
         (width, height): (u32, u32),
     ) -> Result<Option<(RenderGraph, wgpu::Buffer)>> {
-        let inputs = |camera_buffer: wgpu::Buffer, imports: Vec<&'static str>| ViewGraphInputs {
-            device: Arc::clone(self.device),
-            queue: Arc::clone(self.queue),
-            source: Arc::clone(source),
-            frame: Arc::clone(self.frame),
-            description,
-            width,
-            height,
-            imports,
-            camera_buffer,
-            stats: self
-                .stats
-                .clone()
-                .unwrap_or_else(|| crate::FrameStats::new(self.device)),
-        };
+        let inputs =
+            |camera_buffer: wgpu::Buffer, seeds: Vec<(&'static str, ColumnType)>| ViewGraphInputs {
+                device: Arc::clone(self.device),
+                queue: Arc::clone(self.queue),
+                source: Arc::clone(source),
+                frame: Arc::clone(self.frame),
+                description,
+                width,
+                height,
+                seeds,
+                camera_buffer,
+                stats: self
+                    .stats
+                    .clone()
+                    .unwrap_or_else(|| crate::FrameStats::new(self.device)),
+            };
         let camera_buffer = || {
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("View camera"),
@@ -3556,10 +2994,10 @@ impl GraphViews<'_> {
             let outdated = self
                 .builds
                 .get(&key)
-                .is_none_or(|build| build.description != description || build.imports != imports);
+                .is_none_or(|build| build.description != description || build.seeds != seeds);
             if outdated {
                 let camera_buffer = camera_buffer();
-                let inputs = inputs(camera_buffer.clone(), imports.clone());
+                let inputs = inputs(camera_buffer.clone(), seeds.clone());
                 let graph = crate::compile::Compiling::start(
                     self.device,
                     format!("{:?} view graph of {}", description.kind, key.0),
@@ -3575,7 +3013,7 @@ impl GraphViews<'_> {
                     key,
                     ViewGraphBuild {
                         description,
-                        imports,
+                        seeds,
                         camera_buffer,
                         requested_frame: frame_num,
                         graph,
@@ -3596,7 +3034,7 @@ impl GraphViews<'_> {
         }
         let _ = frame_num;
         let camera_buffer = camera_buffer();
-        let graph = inputs(camera_buffer.clone(), imports)
+        let graph = inputs(camera_buffer.clone(), seeds)
             .build()
             .map_err(refused)?;
         Ok(Some((graph, camera_buffer)))
@@ -3635,19 +3073,23 @@ impl crate::view::ViewRunner for GraphViews<'_> {
         let mut camera = request.camera;
         camera.view_info = [0, description.flags(), description.depth, 0];
         let (width, height) = (request.width.max(1), request.height.max(1));
-        let imports: Vec<&'static str> = request.seeds.iter().map(|(name, _)| *name).collect();
+        let seeds: Vec<(&'static str, ColumnType)> = request
+            .seeds
+            .iter()
+            .map(|(c, _, _)| (c.name, c.ty))
+            .collect();
         let key = (self.requester, request.key);
         let stale = self
             .views
             .get(&key)
-            .is_none_or(|slot| slot.description != description || slot.imports != imports);
+            .is_none_or(|slot| slot.description != description || slot.seeds != seeds);
         if stale {
             let Some((graph, camera_buffer)) = self.view_graph(
                 key,
                 parent.frame_num,
                 source,
                 description,
-                imports.clone(),
+                seeds.clone(),
                 (width, height),
             )?
             else {
@@ -3661,7 +3103,8 @@ impl crate::view::ViewRunner for GraphViews<'_> {
                     camera,
                     camera_generation: 0,
                     description,
-                    imports,
+                    seeds,
+                    links: Vec::new(),
                     rendered_frame: parent.frame_num,
                 },
             );
@@ -3700,28 +3143,43 @@ impl crate::view::ViewRunner for GraphViews<'_> {
             scene_buffers: parent.scene_buffers,
             world_origin: parent.world_origin,
         };
-        let mut registry = parent.registry.inherit();
-        for name in self.view_local {
-            registry.remove(name);
+        // The requester's columns the view shares.
+        if slot.links.is_empty() {
+            slot.links = slot
+                .graph
+                .table
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    matches!(c.source, Source::Requester | Source::Host)
+                        && c.name != "target"
+                        && c.name != "depth"
+                })
+                .filter_map(|(mine, c)| {
+                    let theirs = parent
+                        .columns
+                        .iter()
+                        .position(|p| p.name == c.name && p.ty == c.ty)?;
+                    Some((mine, theirs))
+                })
+                .collect();
         }
-        for (name, view) in request.seeds {
-            registry.route_named_texture(name, view, "View request");
+        for &(mine, theirs) in &slot.links {
+            slot.graph.slots[mine] = parent.ports.slots[theirs].clone();
         }
-        // The view's depth is its own: what copies the graph's depth target
-        // (the Hi-Z pyramid) copies the view's.
-        registry.write(
-            crate::ResourceKey::<&wgpu::Texture>::new(crate::resource_keys::DEPTH_TEXTURE),
-            request.depth_texture,
-            "View request",
-        );
-        // Frame inputs (the coordinate spaces, a texture table) are the
-        // frame's: the view inherits what the primary graph published and
-        // publishes none of its own.
+        for (contract, texture, view) in request.seeds {
+            if let Some(column) = slot.graph.host(*contract) {
+                slot.graph.set_texture(column, texture, view);
+            }
+        }
+        if let Some(depth) = slot.graph.host(super::host::DEPTH) {
+            slot.graph.slots_texture(depth, request.depth_texture);
+        }
         slot.graph.set_pass_stepping(self.step_passes);
         slot.graph.set_finisher(Arc::clone(self.finisher));
         slot.graph.blocking_view_builds = self.blocking;
-        slot.graph
-            .execute_with_registry(&scene, request.target, request.depth, &mut registry)?;
+        slot.graph.execute(&scene, request.target, request.depth)?;
         Ok(true)
     }
 }

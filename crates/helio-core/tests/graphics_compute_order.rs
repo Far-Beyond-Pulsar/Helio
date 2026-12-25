@@ -1,19 +1,29 @@
 //! A post-lighting compute consumer must observe this frame, even at motion.
-use helio_core::{PassContext, RenderGraph, RenderPass, ResourceKey, ResourceRegistry, Result};
+use helio_core::graph::ports::{Contract, Port, PortDecl, Texture, TextureType};
+use helio_core::{PassContext, PassIo, PortReads, RenderGraph, RenderPass, Result};
 use std::sync::Arc;
 mod support;
 
-struct Producer(wgpu::TextureView);
+const LIGHTING: Contract<Texture> = Contract::texture(
+    "test_lighting",
+    TextureType::internal(wgpu::TextureFormat::Rgba16Float),
+);
+
+struct Producer {
+    view: wgpu::TextureView,
+    ports: Vec<PortDecl>,
+    out: Port<Texture>,
+}
 impl RenderPass for Producer {
     fn name(&self) -> &'static str {
         "changing graphics producer"
     }
-    fn writes(&self) -> &'static [&'static str] {
-        &["test_lighting"]
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
     }
     fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
         let attachments = [Some(wgpu::RenderPassColorAttachment {
-            view: &self.0,
+            view: &self.view,
             resolve_target: None,
             depth_slice: None,
             ops: wgpu::Operations {
@@ -33,8 +43,8 @@ impl RenderPass for Producer {
         drop(ctx.begin_render_pass(&desc));
         Ok(())
     }
-    fn publish<'a>(&self, frame: &mut ResourceRegistry<'a>) {
-        frame.route_named_texture("test_lighting", &self.0, self.name());
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish_view(self.out, &self.view);
     }
 }
 
@@ -42,26 +52,25 @@ struct Consumer {
     pipeline: wgpu::ComputePipeline,
     output: wgpu::Buffer,
     ordered: bool,
+    ports: Vec<PortDecl>,
+    input: Port<Texture>,
 }
 impl RenderPass for Consumer {
     fn name(&self) -> &'static str {
         "post graphics capture"
     }
-    fn reads(&self) -> &'static [&'static str] {
-        &["test_lighting"]
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
     }
     fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
-        let input = ctx
-            .registry
-            .texture_view(ResourceKey::new("test_lighting"))
-            .unwrap();
+        let input = ctx.view(self.input);
         let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(input),
+                    resource: wgpu::BindingResource::TextureView(&input),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -143,11 +152,19 @@ fn graphics_compute_reads_current_frame_with_previous_frame_negative_control() {
                 mapped_at_creation: false,
             });
             let mut graph = RenderGraph::new(&device, &queue);
-            graph.add_pass(Box::new(Producer(view.clone())));
+            let (ports, out) = support::declared(|io| io.publish("lighting", LIGHTING));
+            graph.add_pass(Box::new(Producer {
+                view: view.clone(),
+                ports,
+                out,
+            }));
+            let (ports, input) = support::declared(|io| io.read("lighting", LIGHTING));
             graph.add_pass(Box::new(Consumer {
                 pipeline: pipeline.clone(),
                 output: output.clone(),
                 ordered,
+                ports,
+                input,
             }));
             graph.lock(1, 1);
             graph.set_pass_stepping(stepped);

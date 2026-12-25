@@ -47,15 +47,6 @@
 //!         "MyPass" // Used for profiling labels
 //!     }
 //!
-//!     fn render_pass_descriptor<'a>(
-//!         &'a self,
-//!         _: &'a wgpu::TextureView,
-//!         _: &'a wgpu::TextureView,
-//!         _: &'a helio_core::ResourceRegistry<'a>,
-//!     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-//!         None
-//!     }
-//!
 //!     fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
 //!         // CPU scope created automatically by RenderGraph
 //!         // GPU timestamps injected automatically by begin_render_pass

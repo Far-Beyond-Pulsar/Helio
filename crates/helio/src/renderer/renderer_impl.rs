@@ -121,6 +121,8 @@ pub struct Renderer {
     /// ([`Renderer::origin_for`]).
     pub(crate) world_origin: glam::DVec3,
     pub(crate) depth_texture: wgpu::Texture,
+    /// The ray columns the last frame's ray scene filled.
+    pub(crate) ray_columns: Vec<helio_core::graph::ports::Contract<helio_core::graph::ports::Buffer>>,
     pub(crate) depth_view: wgpu::TextureView,
     pub(crate) output_width: u32,
     pub(crate) output_height: u32,
@@ -200,6 +202,8 @@ pub struct Renderer {
     /// Whether the graph is a pipeline's, or the status screen's
     /// ([`Renderer::pipeline_status`]).
     pub(crate) pipeline_status: PipelineStatus,
+    /// Where the build in flight is published ([`Renderer::build_monitor`]).
+    pub(crate) build_monitor: helio_core::shader::BuildMonitor,
     /// The id of the pipeline the renderer was last given, whether it built or not.
     pub(crate) pipeline_id: Option<String>,
     /// A pipeline change waiting for the next frame boundary
@@ -256,16 +260,6 @@ pub struct Renderer {
     /// OpenXR swapchain whose images are wrapped as wgpu textures.
     pub(crate) xr_swapchain: Option<helio_xr::swapchain::XrSwapchain>,
     #[cfg(not(target_arch = "wasm32"))]
-    /// Two-layer array depth texture for the multiview render pass. Distinct
-    /// from `depth_texture` (single-layer, used by passes that *sample* scene
-    /// depth as a plain `texture_depth_2d`).
-    pub(crate) xr_depth_texture: Option<wgpu::Texture>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) xr_depth_view: Option<wgpu::TextureView>,
-    #[cfg(not(target_arch = "wasm32"))]
-    /// Layer-0 `D2` view of `xr_depth_texture` for depth-sampling passes.
-    pub(crate) xr_depth_view_layer0: Option<wgpu::TextureView>,
-    #[cfg(not(target_arch = "wasm32"))]
     /// Consecutive frames skipped because the session was not focused/visible or
     /// the runtime asked us not to render. Used to rate-limit diagnostic logs.
     pub(crate) xr_idle_skips: u64,
@@ -291,12 +285,9 @@ impl Renderer {
     /// Raw depth-buffer texture (`Depth32Float`, already `COPY_SRC`) for
     /// external debug capture (e.g. an example dumping it to a PNG to
     /// answer "is anything actually being rasterized"). Every other
-    /// render-graph buffer (G-buffer, shadow atlas, etc.) is privately
-    /// owned inside its own pass crate and only reachable as a
-    /// `wgpu::TextureView` via `ResourceRegistry` -- no path back to the
-    /// owning `Texture` a GPU readback needs -- so this is deliberately
-    /// the one buffer `Renderer` itself still owns directly, not a general
-    /// "every buffer" debug API.
+    /// render-graph buffer is a column of the graph
+    /// ([`RenderGraph::columns`]); this is the one texture the renderer
+    /// itself owns.
     pub fn debug_depth_texture(&self) -> &wgpu::Texture {
         &self.depth_texture
     }
@@ -781,14 +772,6 @@ impl Renderer {
         self.graph_revision += 1;
     }
 
-    pub fn find_pass_mut<T: RenderPass + 'static>(&mut self) -> Option<&mut T> {
-        self.graph.find_pass_mut::<T>()
-    }
-
-    pub fn graph_pass_index<T: RenderPass + 'static>(&self) -> Option<usize> {
-        self.graph.pass_index_of::<T>()
-    }
-
     pub fn replace_graph_pass(&mut self, index: usize, pass: Box<dyn RenderPass>) {
         self.graph.replace_pass_at(index, pass);
         self.graph_revision += 1;
@@ -808,22 +791,31 @@ impl Renderer {
         self.graph.texture_bytes()
     }
 
-    /// What the graph's passes route to the presented output, from their
-    /// declarations (see [`RenderGraph::routing_issues`]). A host that knows
-    /// the pipeline's id logs these with it.
-    pub fn routing_issues(&self) -> Vec<helio_core::RoutingIssue> {
-        self.graph.routing_issues()
-    }
-
-    pub fn find_pass<T: RenderPass + 'static>(&self) -> Option<&T> {
-        self.graph.find_pass::<T>()
-    }
-
-    pub fn find_pass_matching<T: RenderPass + 'static>(
+    /// The handle a pass of the current graph offers under `contract`
+    /// ([`RenderGraph::offered`]): `None` when no pass of the graph offers it.
+    /// It belongs to this graph; ask again after a rebuild.
+    pub fn offered<T: std::any::Any + Send + Sync>(
         &self,
-        predicate: impl FnMut(&T) -> bool,
-    ) -> Option<&T> {
-        self.graph.find_pass_matching::<T>(predicate)
+        contract: helio_core::graph::ports::Contract<helio_core::graph::ports::Value<T>>,
+    ) -> Option<Arc<T>> {
+        self.graph.offered(contract)
+    }
+
+    /// The texture of the current graph's `contract` column, as the last
+    /// frame left it; `None` when no pass names the column or nothing is in it.
+    pub fn view_of(
+        &self,
+        contract: helio_core::graph::ports::Contract<helio_core::graph::ports::Texture>,
+    ) -> Option<&wgpu::TextureView> {
+        self.graph.view_of(self.graph.host(contract)?)
+    }
+
+    /// [`Self::view_of`] for a buffer column.
+    pub fn buffer_of(
+        &self,
+        contract: helio_core::graph::ports::Contract<helio_core::graph::ports::Buffer>,
+    ) -> Option<&wgpu::Buffer> {
+        self.graph.buffer_of(self.graph.host(contract)?)
     }
 
     /// The CPU payloads the scene's content publishes for the features that

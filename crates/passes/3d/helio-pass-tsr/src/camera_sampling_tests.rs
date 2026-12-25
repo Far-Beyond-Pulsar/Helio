@@ -14,14 +14,12 @@ fn prepare_uploads_the_actual_camera_sample() {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let scene_buffers = helio_core::SceneBufferProjection::empty();
     let mut pass = TsrPass::new(
         &device,
         32,
         16,
         64,
         32,
-        wgpu::TextureFormat::Rgba8Unorm,
         TsrQuality::Quality,
     );
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -101,8 +99,8 @@ fn prepare_uploads_the_actual_camera_sample() {
             camera: &camera_buffer,
             camera_data: &camera,
             camera_generation: 0,
-            scene_buffers: &scene_buffers,
-            registry: &helio_core::ResourceRegistry::empty(),
+            scene_signature: 0,
+            ports: helio_core::StandalonePorts::new(pass.ports()).read(),
             width: size[0],
             height: size[1],
             frame_num: frame,
@@ -157,20 +155,16 @@ fn resolved_view_publication_follows_resize() {
         16,
         64,
         32,
-        wgpu::TextureFormat::Rgba8Unorm,
         TsrQuality::Quality,
-    )
-    .with_intermediate_output();
+    );
     let old = pass.output_view.clone();
     for size in [None, Some((96, 48))] {
         if let Some((width, height)) = size {
             pass.on_resize(&device, helio_core::RenderSize::uniform(width, height));
         }
-        let mut frame = helio_core::ResourceRegistry::empty();
-        pass.publish(&mut frame);
-        let published: &wgpu::TextureView = frame
-            .get(helio_core::ResourceKey::new("tsr_color"))
-            .unwrap();
+        let mut ports = helio_core::StandalonePorts::new(pass.ports());
+        pass.publish(&mut ports.io());
+        let published = ports.read().view(pass.io.out);
         assert_eq!(published, &pass.output_view);
         for history in &pass.histories {
             for texture in [
@@ -183,7 +177,7 @@ fn resolved_view_publication_follows_resize() {
             }
         }
         if size.is_some() {
-            assert_ne!(published, &old);
+            assert_ne!(pass.output_view, old);
         }
     }
 }

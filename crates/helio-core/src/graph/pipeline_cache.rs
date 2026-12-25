@@ -31,6 +31,19 @@ pub(crate) struct DriverCacheRecord {
     persist_lock: Arc<Mutex<()>>,
 }
 
+/// The file a device of `backend` keeps its driver cache in, where a host
+/// names `path`: the API's name goes before the extension. No API can use
+/// another's data, so with one file for all a machine that changes its API
+/// loses what the other had compiled, every time.
+pub fn driver_cache_file(path: &std::path::Path, backend: wgpu::Backend) -> std::path::PathBuf {
+    let mut extension = std::ffi::OsString::from(backend.to_str());
+    if let Some(own) = path.extension() {
+        extension.push(".");
+        extension.push(own);
+    }
+    path.with_extension(extension)
+}
+
 // The driver's cache on this machine (std-fs-allowed.txt).
 #[allow(clippy::disallowed_methods)]
 fn shared_driver_cache(
@@ -50,8 +63,10 @@ fn shared_driver_cache(
                 device.features()
             );
         });
-        return (None, requested_path, None);
+        return (None, None, None);
     }
+    let requested_path =
+        requested_path.map(|path| driver_cache_file(&path, device.adapter_info().backend));
 
     // All graphs and pass constructors using one Device share this cache.
     // Keep a weak registry entry so closing a renderer releases its Device.
@@ -87,8 +102,7 @@ fn shared_driver_cache(
         }
     }
 
-    let path = requested_path
-        .or_else(|| std::env::var_os("PULSAR_PIPELINE_CACHE").map(std::path::PathBuf::from));
+    let path = requested_path;
     let data = path.as_ref().and_then(|path| std::fs::read(path).ok());
     log::info!(
         target: "helio::pipeline",
@@ -152,55 +166,11 @@ pub(crate) fn driver_cache_for_device(device: &wgpu::Device) -> Option<Arc<wgpu:
     shared_driver_cache(device, path).0
 }
 
-/// Explicit shader-variable to resource-name override used by reflected
-/// binding generation. Normal bindings use the shader variable name directly.
-#[derive(Clone, Default)]
-pub struct BindingOverrideBuilder {
-    entries: HashMap<&'static str, &'static str>,
-}
-
-impl BindingOverrideBuilder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn map(&mut self, shader_variable: &'static str, resource_name: &'static str) {
-        assert!(
-            self.entries
-                .insert(shader_variable, resource_name)
-                .is_none(),
-            "duplicate binding override for '{shader_variable}'"
-        );
-    }
-
-    pub fn resolve<'a>(&self, shader_variable: &'a str) -> std::borrow::Cow<'a, str> {
-        if let Some(resource) = self.entries.get(shader_variable).copied() {
-            return std::borrow::Cow::Borrowed(resource);
-        }
-        // Shader authors commonly prefix resource variables with their
-        // binding kind (`t_`, `s_`, `b_`, or `u_`). Strip only that explicit
-        // vocabulary; arbitrary names remain untouched.
-        if shader_variable.len() > 2 && matches!(&shader_variable[..2], "t_" | "s_" | "b_" | "u_") {
-            return std::borrow::Cow::Borrowed(&shader_variable[2..]);
-        }
-        std::borrow::Cow::Borrowed(shader_variable)
-    }
-}
-
 #[cfg(test)]
 mod binding_tests {
-    use super::{BindingOverrideBuilder, PipelineFormatCache};
+    use super::PipelineFormatCache;
 
     fn assert_sync<T: Sync>() {}
-
-    #[test]
-    fn overrides_are_explicit_and_default_to_name_matching() {
-        let mut bindings = BindingOverrideBuilder::new();
-        bindings.map("t_history", "taa_history");
-        assert_eq!(bindings.resolve("t_history").as_ref(), "taa_history");
-        assert_eq!(bindings.resolve("depth").as_ref(), "depth");
-        assert_eq!(bindings.resolve("t_pre_aa").as_ref(), "pre_aa");
-    }
 
     #[test]
     fn pipeline_cache_is_safe_to_share_with_recording_workers() {
@@ -210,7 +180,26 @@ mod binding_tests {
 
 #[cfg(test)]
 mod driver_cache_tests {
-    use super::create_driver_cache;
+    use super::{create_driver_cache, driver_cache_file};
+    use std::path::Path;
+
+    #[test]
+    fn each_graphics_api_has_a_cache_file_of_its_own() {
+        let named = Path::new("cache/pipeline_cache.bin");
+        let of = |backend| driver_cache_file(named, backend);
+        assert_eq!(
+            of(wgpu::Backend::Dx12),
+            Path::new("cache/pipeline_cache.dx12.bin")
+        );
+        assert_eq!(
+            of(wgpu::Backend::Vulkan),
+            Path::new("cache/pipeline_cache.vulkan.bin")
+        );
+        assert_eq!(
+            driver_cache_file(Path::new("cache/pipelines"), wgpu::Backend::Vulkan),
+            Path::new("cache/pipelines.vulkan")
+        );
+    }
 
     fn device() -> Option<wgpu::Device> {
         let instance = wgpu::Instance::default();

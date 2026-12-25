@@ -1,12 +1,12 @@
 //! Sections: groups of nodes shown as one named node.
 //!
-//! A section is organisation only, like a buffer ([`crate::buffers`]). The
+//! A section is organisation only. The
 //! editor shows it as a collapsed node that opens onto its own graph; before the
 //! graph is checked or built, [`expand`] puts its nodes back in place and joins
 //! the wires that crossed its boundary, so the pipeline is the one the nodes
 //! make unboxed.
 //!
-//! A section is placed by one node of kind `section:<id>`. Wires cross its
+//! A section is placed by one node of kind `section:<id>`. Flow wires cross its
 //! boundary through ports: inside, the pseudo node [`SECTION_ENTRY`] is the
 //! source of the wires leaving the section's input pins, and [`SECTION_EXIT`] the
 //! target of the wires reaching its output pins.
@@ -20,8 +20,7 @@ use crate::asset::{
 use crate::core_nodes::{ON_FRAME_START, OUTPUT};
 use crate::layout::LANE_PREFIX;
 use crate::validate::{Diagnostic, Severity};
-use helio_feature_api::PinDesc;
-use helio_feature_api::{NodePins, NodeRegistry};
+use helio_feature_api::NodeRegistry;
 
 /// The id of the section a node kind stands for.
 pub fn section_id(kind: &str) -> Option<&str> {
@@ -31,14 +30,6 @@ pub fn section_id(kind: &str) -> Option<&str> {
 /// The kind of the node that places the section `id`.
 pub fn section_kind(id: &str) -> String {
     format!("{SECTION_PREFIX}{id}")
-}
-
-/// The pins of a section's node: its ports.
-pub fn section_pins(section: &GraphSection) -> NodePins {
-    NodePins {
-        inputs: section.inputs.iter().map(SectionPort::to_pin).collect(),
-        outputs: section.outputs.iter().map(SectionPort::to_pin).collect(),
-    }
 }
 
 /// How deeply sections can hold sections; a section holding itself stops here.
@@ -172,116 +163,84 @@ pub fn sectionize(asset: &mut GraphAsset, registry: &NodeRegistry) {
         if members.is_empty() {
             continue;
         }
-        let id = format!("section_{lane_index}");
-        let wires = std::mem::take(&mut asset.connections);
-        let pin_of = |node: &str, pin: &str, input: bool| -> PinDesc {
-            asset
-                .nodes
-                .iter()
-                .find(|n| n.id == node)
-                .and_then(|n| registry.get(&n.kind).map(|d| d.pins(&n.params)))
-                .and_then(|pins| {
-                    let list = if input { pins.inputs } else { pins.outputs };
-                    list.into_iter().find(|p| p.name == pin)
-                })
-                .unwrap_or_else(|| PinDesc::flow(pin))
-        };
-
-        let mut section = GraphSection {
-            id: id.clone(),
-            name: lane.text.clone(),
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            nodes: Vec::new(),
-            connections: Vec::new(),
-            zip_ties: Vec::new(),
-        };
-        let mut outer: Vec<Connection> = Vec::new();
-        let node_id = format!("node_{id}");
-
-        // A port per member pin that a wire crosses at, shared by every such wire.
-        let port_for = |section: &mut GraphSection, pin: PinDesc, input: bool, key: &str| {
-            let list = if input {
-                &mut section.inputs
-            } else {
-                &mut section.outputs
-            };
-            let name = format!("{}{key}", if input { "in_" } else { "out_" });
-            if !list.iter().any(|p| p.name == name) {
-                list.push(SectionPort {
-                    name: name.clone(),
-                    ty: pin.ty,
-                    resource: pin.resource,
-                });
-            }
-            name
-        };
-
-        for wire in wires {
-            let from_in = members.contains(&wire.from.node);
-            let to_in = members.contains(&wire.to.node);
-            match (from_in, to_in) {
-                (true, true) => section.connections.push(wire),
-                (false, false) => outer.push(wire),
-                (false, true) => {
-                    let pin = pin_of(&wire.to.node, &wire.to.pin, true);
-                    let key = format!("{}_{}", wire.to.node, wire.to.pin);
-                    let port = port_for(&mut section, pin, true, &key);
-                    section.connections.push(Connection {
-                        from: PinRef::new(SECTION_ENTRY, &port),
-                        to: wire.to,
-                    });
-                    outer.push(Connection {
-                        from: wire.from,
-                        to: PinRef::new(&node_id, port),
-                    });
-                }
-                (true, false) => {
-                    let pin = pin_of(&wire.from.node, &wire.from.pin, false);
-                    let key = format!("{}_{}", wire.from.node, wire.from.pin);
-                    let port = port_for(&mut section, pin, false, &key);
-                    section.connections.push(Connection {
-                        from: wire.from,
-                        to: PinRef::new(SECTION_EXIT, &port),
-                    });
-                    outer.push(Connection {
-                        from: PinRef::new(&node_id, port),
-                        to: wire.to,
-                    });
-                }
-            }
-        }
-        asset.connections = outer;
-
-        let (moved, kept): (Vec<NodeInstance>, Vec<NodeInstance>) =
-            std::mem::take(&mut asset.nodes)
-                .into_iter()
-                .partition(|n| members.contains(&n.id));
-        asset.nodes = kept;
-        section.nodes = moved;
-        asset.nodes.push(NodeInstance {
-            id: node_id,
-            kind: section_kind(&id),
-            params: Default::default(),
-            position: [0.0; 2],
-        });
-        asset.sections.push(section);
+        box_nodes(asset, format!("section_{lane_index}"), lane.text.clone(), &members);
     }
     crate::layout::auto_layout(asset, registry);
+}
+
+/// Moves `members` into a new section named `name`, placed by one node in
+/// their stead: the flow wires crossing its edge go through its ports.
+pub(crate) fn box_nodes(asset: &mut GraphAsset, id: String, name: String, members: &HashSet<String>) {
+    let wires = std::mem::take(&mut asset.connections);
+    let mut section = GraphSection {
+        id: id.clone(),
+        name,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        nodes: Vec::new(),
+        connections: Vec::new(),
+        zip_ties: Vec::new(),
+    };
+    let mut outer: Vec<Connection> = Vec::new();
+    let node_id = format!("node_{id}");
+
+    // One port each way, shared by every wire crossing the edge.
+    let port = |list: &mut Vec<SectionPort>, name: &str| {
+        if !list.iter().any(|p| p.name == name) {
+            list.push(SectionPort { name: name.into() });
+        }
+        name.to_string()
+    };
+
+    for wire in wires {
+        let from_in = members.contains(&wire.from.node);
+        let to_in = members.contains(&wire.to.node);
+        match (from_in, to_in) {
+            (true, true) => section.connections.push(wire),
+            (false, false) => outer.push(wire),
+            (false, true) => {
+                let port = port(&mut section.inputs, "in");
+                section.connections.push(Connection {
+                    from: PinRef::new(SECTION_ENTRY, &port),
+                    to: wire.to,
+                });
+                outer.push(Connection {
+                    from: wire.from,
+                    to: PinRef::new(&node_id, port),
+                });
+            }
+            (true, false) => {
+                let port = port(&mut section.outputs, "out");
+                section.connections.push(Connection {
+                    from: wire.from,
+                    to: PinRef::new(SECTION_EXIT, &port),
+                });
+                outer.push(Connection {
+                    from: PinRef::new(&node_id, port),
+                    to: wire.to,
+                });
+            }
+        }
+    }
+    outer.dedup();
+    asset.connections = outer;
+
+    let (moved, kept): (Vec<NodeInstance>, Vec<NodeInstance>) =
+        std::mem::take(&mut asset.nodes)
+            .into_iter()
+            .partition(|n| members.contains(&n.id));
+    asset.nodes = kept;
+    section.nodes = moved;
+    asset.nodes.push(NodeInstance::new(node_id, section_kind(&id)));
+    asset.sections.push(section);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helio_feature_api::PinType;
 
     fn node(id: &str, kind: &str) -> NodeInstance {
-        NodeInstance {
-            id: id.into(),
-            kind: kind.into(),
-            params: Default::default(),
-            position: [0.0; 2],
-        }
+        NodeInstance::new(id, kind)
     }
 
     fn wire(from: (&str, &str), to: (&str, &str)) -> Connection {
@@ -292,11 +251,7 @@ mod tests {
     }
 
     fn sample() -> GraphAsset {
-        let port = |name: &str| SectionPort {
-            name: name.into(),
-            ty: PinType::FLOW,
-            resource: String::new(),
-        };
+        let port = |name: &str| SectionPort { name: name.into() };
         GraphAsset {
             nodes: vec![
                 node("start", ON_FRAME_START),

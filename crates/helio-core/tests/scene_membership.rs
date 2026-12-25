@@ -5,15 +5,27 @@
 //! while it is open; and each member learns what the ones before it write.
 
 use bytemuck::Zeroable;
-use helio_core::graph::{ResourceBuilder, ResourceFormat, ResourceSize};
+use helio_core::graph::ports::{Access, Contract, Extent, Port, PortDecl, Texture, TextureType};
 use helio_core::{
-    BufferHandle, BufferKey, GpuCameraUniforms, PassContext, PrepareContext, RenderGraph,
-    RenderPass, RenderSize, Result as HelioResult, SceneBufferProjection, SceneContent, SceneInput,
+    BufferHandle, BufferKey, GpuCameraUniforms, PassContext, PortReads, PrepareContext,
+    RenderGraph, RenderPass, RenderSize, Result as HelioResult, SceneBufferProjection,
+    SceneContent, SceneInput,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod support;
+
 const ROWS: &str = "test_rows";
+
+const fn color(name: &'static str) -> Contract<Texture> {
+    Contract::texture(name, TextureType::internal(wgpu::TextureFormat::Rgba8Unorm))
+}
+
+const PRESENTED: Contract<Texture> = Contract::texture(
+    "presented",
+    TextureType::internal(wgpu::TextureFormat::Rgba8Unorm).extent(Extent::Output(1)),
+);
 
 /// A scene whose `test_rows` buffer the test writes.
 struct RowScene {
@@ -115,23 +127,38 @@ struct MainPass {
     counters: Arc<Counters>,
     views: Arc<Mutex<Vec<wgpu::TextureView>>>,
     sizes: Arc<Mutex<Vec<(wgpu::Extent3d, wgpu::Extent3d)>>>,
+    ports: Vec<PortDecl>,
+    outputs: [Port<Texture>; 2],
+}
+
+impl MainPass {
+    fn new(
+        counters: Arc<Counters>,
+        views: Arc<Mutex<Vec<wgpu::TextureView>>>,
+        sizes: Arc<Mutex<Vec<(wgpu::Extent3d, wgpu::Extent3d)>>>,
+    ) -> Self {
+        let (ports, outputs) = support::declared(|io| {
+            [
+                io.write("main", color("main"), Access::ColorAttachment),
+                io.write("presented", PRESENTED, Access::ColorAttachment),
+            ]
+        });
+        Self {
+            counters,
+            views,
+            sizes,
+            ports,
+            outputs,
+        }
+    }
 }
 
 impl RenderPass for MainPass {
     fn name(&self) -> &'static str {
         "Main"
     }
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.write_color(
-            "main",
-            ResourceFormat::Rgba8Unorm,
-            ResourceSize::MatchSurface,
-        );
-        builder.write_color(
-            "presented",
-            ResourceFormat::Rgba8Unorm,
-            ResourceSize::Output,
-        );
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
     }
     fn on_resize(&mut self, _device: &wgpu::Device, size: RenderSize) {
         self.counters.resized.lock().unwrap().push(size);
@@ -141,14 +168,10 @@ impl RenderPass for MainPass {
         Ok(())
     }
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let view = ctx.resource_pool.get_view("main").expect("main").clone();
-        self.views.lock().unwrap().push(view);
-        let main = ctx.resource_pool.get_texture("main").expect("main").size();
-        let presented = ctx
-            .resource_pool
-            .get_texture("presented")
-            .expect("presented")
-            .size();
+        let [main, presented] = self.outputs;
+        self.views.lock().unwrap().push(ctx.view(main));
+        let main = ctx.texture(main).expect("main").size();
+        let presented = ctx.texture(presented).expect("presented").size();
         self.sizes.lock().unwrap().push((main, presented));
         Ok(())
     }
@@ -157,6 +180,20 @@ impl RenderPass for MainPass {
 /// A member while `test_rows` holds a live row; writes its own texture.
 struct ContentPass {
     counters: Arc<Counters>,
+    ports: Vec<PortDecl>,
+    out: Port<Texture>,
+}
+
+impl ContentPass {
+    fn new(counters: Arc<Counters>) -> Self {
+        let (ports, out) =
+            support::declared(|io| io.write("content", color("content"), Access::ColorAttachment));
+        Self {
+            counters,
+            ports,
+            out,
+        }
+    }
 }
 
 impl RenderPass for ContentPass {
@@ -172,12 +209,8 @@ impl RenderPass for ContentPass {
     fn on_resize(&mut self, _device: &wgpu::Device, size: RenderSize) {
         self.counters.resized.lock().unwrap().push(size);
     }
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.write_color(
-            "content",
-            ResourceFormat::Rgba8Unorm,
-            ResourceSize::MatchSurface,
-        );
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
     }
     fn prepare(&mut self, _ctx: &PrepareContext) -> HelioResult<()> {
         self.counters.prepared.fetch_add(1, Ordering::Relaxed);
@@ -185,7 +218,7 @@ impl RenderPass for ContentPass {
     }
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         assert!(
-            ctx.resource_pool.get_view("content").is_some(),
+            ctx.texture(self.out).is_some(),
             "a member's graph texture exists"
         );
         Ok(())
@@ -289,24 +322,18 @@ fn a_pass_joins_while_its_rows_are_live_and_other_textures_stay() {
     let content = Arc::new(Counters::default());
     let views = Arc::new(Mutex::new(Vec::new()));
     let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
-    graph.add_pass(Box::new(MainPass {
-        counters: Arc::clone(&main),
-        views: Arc::clone(&views),
-        sizes: Default::default(),
-    }));
-    graph.add_pass(Box::new(ContentPass {
-        counters: Arc::clone(&content),
-    }));
+    graph.add_pass(Box::new(MainPass::new(
+        Arc::clone(&main),
+        Arc::clone(&views),
+        Default::default(),
+    )));
+    graph.add_pass(Box::new(ContentPass::new(Arc::clone(&content))));
     graph.lock(32, 24);
 
     // No scene yet at lock: the content pass starts dormant, and empty rows
     // keep it there.
     assert_eq!(graph.member_names(), ["Main"]);
     assert_eq!(graph.dormant_count(), 1);
-    assert!(
-        graph.find_pass::<ContentPass>().is_some(),
-        "dormant passes stay findable"
-    );
     run(&mut graph, &mut scene, [32, 24], 4);
     assert_eq!(content.prepared.load(Ordering::Relaxed), 0);
     assert_eq!(graph.member_names(), ["Main"]);
@@ -357,14 +384,12 @@ fn resize_keeps_passes_and_gives_both_resolutions() {
     let content = Arc::new(Counters::default());
     let sizes = Arc::new(Mutex::new(Vec::new()));
     let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
-    graph.add_pass(Box::new(MainPass {
-        counters: Arc::clone(&main),
-        views: Default::default(),
-        sizes: Arc::clone(&sizes),
-    }));
-    graph.add_pass(Box::new(ContentPass {
-        counters: Arc::clone(&content),
-    }));
+    graph.add_pass(Box::new(MainPass::new(
+        Arc::clone(&main),
+        Default::default(),
+        Arc::clone(&sizes),
+    )));
+    graph.add_pass(Box::new(ContentPass::new(Arc::clone(&content))));
     graph.lock_sized(RenderSize::new([24, 16], [48, 32]));
     run(&mut graph, &mut scene, [48, 32], 1);
 
@@ -459,41 +484,30 @@ fn passes_under_a_gate_run_only_while_it_is_open() {
     assert_eq!(gated.prepared.load(Ordering::Relaxed), prepared);
 }
 
-/// Adds to `shared`: allocates it when nothing before it does, loads it
-/// otherwise (as the reactive mask's writers do).
+/// One of the writers of `shared` (as the reactive mask's writers are).
 struct SharedWriter {
     rows: Option<&'static str>,
-    first: bool,
     told: Arc<Mutex<Vec<bool>>>,
+    ports: Vec<PortDecl>,
+    shared: Port<Texture>,
 }
 
 impl RenderPass for SharedWriter {
     fn name(&self) -> &'static str {
         "Shared Writer"
     }
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
+    }
     fn is_member(&mut self, scene: &mut SceneContent<'_>) -> bool {
         self.rows.is_none_or(|rows| scene.holds_rows(rows))
     }
-    fn on_schedule(&mut self, written_before: &dyn Fn(&str) -> bool) {
-        self.first = !written_before("shared");
-        self.told.lock().unwrap().push(self.first);
-    }
-    fn writes(&self) -> &'static [&'static str] {
-        &["shared"]
-    }
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        if self.first {
-            builder.write_color(
-                "shared",
-                ResourceFormat::Rgba8Unorm,
-                ResourceSize::MatchSurface,
-            );
-        } else {
-            builder.read("shared");
-        }
+    fn on_schedule(&mut self, written_before: &dyn Fn(usize) -> bool) {
+        let first = !written_before(self.shared.index());
+        self.told.lock().unwrap().push(first);
     }
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        assert!(ctx.resource_pool.get_view("shared").is_some());
+        assert!(ctx.texture(self.shared).is_some());
         Ok(())
     }
 }
@@ -511,10 +525,14 @@ fn each_schedule_tells_a_member_what_is_written_before_it() {
     let last = |of: &Arc<Mutex<Vec<bool>>>| *of.lock().unwrap().last().expect("told");
     let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
     for (rows, told) in [Some(ROWS), None].into_iter().zip(&told) {
+        let (ports, shared) = support::declared(|io| {
+            io.contribute("shared", color("shared"), Access::ColorAttachment)
+        });
         graph.add_pass(Box::new(SharedWriter {
             rows,
-            first: false,
             told: Arc::clone(told),
+            ports,
+            shared,
         }));
     }
     graph.lock(32, 24);
@@ -540,9 +558,7 @@ fn a_pass_is_swapped_wherever_the_scene_has_put_it() {
     let mut scene = RowScene::new(Arc::clone(&gpu.device), Arc::clone(&gpu.queue));
     let build = |content: &Arc<Counters>| {
         let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
-        graph.add_pass(Box::new(ContentPass {
-            counters: Arc::clone(content),
-        }));
+        graph.add_pass(Box::new(ContentPass::new(Arc::clone(content))));
         graph.add_pass(Box::new(Named("After", Arc::default())));
         graph.lock(16, 16);
         graph

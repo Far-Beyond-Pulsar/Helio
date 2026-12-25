@@ -23,6 +23,7 @@ fn fixture(gpu: &'static support::Gpu) -> Fixture {
     Fixture::new(
         gpu,
         SIZE,
+        Vec::new(),
         |env| history::offer(env, helio_pass_history::publisher()),
         |build| {
             assert!(history::request(build, Need::Pixels)?);
@@ -33,13 +34,16 @@ fn fixture(gpu: &'static support::Gpu) -> Fixture {
     )
 }
 
+fn probe(f: &Fixture) -> std::sync::Arc<helio_pass_history::HistoryProbe> {
+    f.graph
+        .offered(helio_pass_history::PROBE)
+        .expect("the graph holds the history")
+}
+
 /// The `PIXELS` texture of the frame just run.
 fn pixels(f: &Fixture) -> Vec<[f32; 4]> {
-    let pass = f
-        .graph
-        .find_pass::<helio_pass_history::HistoryPixelsPass>()
-        .expect("the graph holds the pixels pass");
-    support::read(f.gpu, &pass.pixels_texture().expect("a frame ran"))
+    let probe = probe(f);
+    support::read(f.gpu, &probe.pixels_texture().expect("a frame ran"))
 }
 
 /// Checks every pixel of the frame just run against `expected` (given the
@@ -475,17 +479,14 @@ fn a_clear_coat_s_roughness_guides_the_filters() {
         );
         if coated {
             f.run(&[
-                (helio_frame_api::gbuffer::SSS, &sss),
-                (helio_frame_api::gbuffer::EXTRA, &extra),
+                (helio_frame_api::gbuffer::SSS.name, &sss),
+                (helio_frame_api::gbuffer::EXTRA.name, &extra),
             ]);
         } else {
             f.run(&[]);
         }
-        let pass = f
-            .graph
-            .find_pass::<helio_pass_history::HistoryPixelsPass>()
-            .expect("the graph holds the pixels pass");
-        let guides = support::read(gpu, &pass.normal_texture().expect("a frame ran"));
+        let probe = probe(&f);
+        let guides = support::read(gpu, &probe.normal_texture().expect("a frame ran"));
         for (i, (texel, guide)) in f.texels.iter().zip(&guides).enumerate() {
             if texel.hit.is_none() {
                 continue;

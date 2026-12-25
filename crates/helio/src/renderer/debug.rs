@@ -2,6 +2,9 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 
+use helio_core::graph::host;
+use helio_core::graph::ports::{Io, Opt, Port, PortDecl, Ports, Texture};
+use helio_core::graph::DescriptorContext;
 use helio_core::{PassContext, PrepareContext, RenderCmds, RenderPass, Result as HelioResult};
 
 use super::renderer_impl::Renderer;
@@ -503,10 +506,6 @@ pub struct DebugPass {
     tri_buf: wgpu::Buffer,
     pub tri_count: u32,
     depth_test_enabled: bool,
-    /// Test against the internal-res scene depth (and therefore draw into the
-    /// internal-res lit image) rather than the output-res dummy depth.
-    /// Required for real occlusion — see `render_pass_descriptor`.
-    use_scene_depth: bool,
 }
 
 impl DebugPass {
@@ -744,14 +743,7 @@ impl DebugPass {
             tri_buf,
             tri_count: 0,
             depth_test_enabled: depth_test,
-            use_scene_depth: false,
         }
-    }
-
-    /// Occlude against real scene geometry instead of drawing over everything.
-    /// Only meaningful with depth testing on.
-    pub fn set_use_scene_depth(&mut self, enabled: bool) {
-        self.use_scene_depth = enabled;
     }
 
     /// Uploads line vertices (pairs), growing the buffer to fit up to
@@ -854,87 +846,7 @@ impl DebugPass {
     }
 }
 
-impl RenderPass for DebugPass {
-    fn name(&self) -> &'static str {
-        "DebugDraw"
-    }
-
-    fn render_pass_descriptor_with_storage<'a>(
-        &'a self,
-        target: &'a wgpu::TextureView,
-        depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
-        storage: &'a mut helio_core::RenderFrameStorage,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        // `pre_aa` is internal-resolution (render-scaled); `target` is full
-        // output resolution. `use_scene_depth` wants internal-res depth
-        // paired with internal-res color, but that pairing only holds when
-        // `pre_aa` is actually available -- if it isn't, color must fall
-        // back to full-res `target` and depth must follow it to
-        // `full_res_depth`, or wgpu rejects the pass for mismatched
-        // attachment extents whenever render_scale < 1.0.
-        let pre_aa = if self.use_scene_depth {
-            resources.get(helio_core::ResourceKey::new(
-                helio_frame_api::color::SCENE_COLOR,
-            ))
-        } else {
-            None
-        };
-        let depth_attachment = if self.depth_test_enabled {
-            // `full_res_depth` is a dummy: it is allocated so that passes
-            // drawing at output resolution have a correctly-sized depth
-            // attachment, but no pass ever renders scene depth into it. Testing
-            // against it rejects every fragment. Real occlusion has to use the
-            // internal-res scene depth, which means drawing at internal res too
-            // — see `use_scene_depth` and BillboardPass::occluded_by_geometry,
-            // which makes the same trade.
-            let depth_view = if self.use_scene_depth && pre_aa.is_some() {
-                depth
-            } else if let Some(frd) = resources.get(helio_core::ResourceKey::new(
-                helio_frame_api::depth::FULL_RES_DEPTH,
-            )) {
-                frd
-            } else {
-                depth
-            };
-            Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            })
-        } else {
-            None
-        };
-        // Scene depth is internal-res, so the colour target must be too, or the
-        // attachments disagree in size.
-        let color_view = pre_aa.unwrap_or(target);
-        let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
-            .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })]));
-        Some(wgpu::RenderPassDescriptor {
-            label: Some("DebugDraw"),
-            color_attachments,
-            depth_stencil_attachment: depth_attachment,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        })
-    }
-
-    fn prepare(&mut self, _ctx: &PrepareContext) -> HelioResult<()> {
-        Ok(())
-    }
-
+impl DebugPass {
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         if self.vertex_count == 0 && self.tri_count == 0 {
             return Ok(());
@@ -951,12 +863,54 @@ impl RenderPass for DebugPass {
     }
 }
 
+/// The editor's overlay inside the scene: drawn into the lit image, tested
+/// against the scene's depth.
+pub struct DebugScenePorts {
+    color: Port<Texture>,
+    depth: Port<Texture>,
+}
+
+impl Ports for DebugScenePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            color: io.draw("pre_aa", helio_frame_api::color::SCENE_COLOR),
+            depth: io.draw("scene_depth", helio_frame_api::gbuffer::DEPTH),
+        }
+    }
+}
+
+/// Debug geometry over the output.
+pub struct DebugOutputPorts {
+    target: Port<Texture>,
+    /// An output-sized depth, when the renderer keeps one (render scale
+    /// below 1); else the frame's depth is output-sized.
+    full_res_depth: Opt<Texture>,
+    depth: Port<Texture>,
+}
+
+impl Ports for DebugOutputPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            target: io.host_target("target", host::TARGET),
+            full_res_depth: io.host_maybe("full_res_depth", helio_frame_api::depth::FULL_RES_DEPTH),
+            depth: io.draw("depth", host::DEPTH),
+        }
+    }
+}
+
+enum DebugDrawPorts {
+    Scene(DebugScenePorts),
+    Output(DebugOutputPorts),
+}
+
 /// How many frames the user debug draw stays in the graph with nothing to
 /// draw: a few seconds.
 const USER_LINGER_CHECKS: u32 = 240;
 
 pub struct DebugDrawPass {
     pass: DebugPass,
+    decls: Vec<PortDecl>,
+    io: DebugDrawPorts,
     state: Arc<Mutex<DebugDrawState>>,
     editor_mode: bool,
     grid_pipeline: wgpu::RenderPipeline,
@@ -987,10 +941,16 @@ impl DebugDrawPass {
         depth_test: bool,
         editor_mode: bool,
     ) -> Self {
-        let mut pass = DebugPass::new(device, camera_buf, surface_format, depth_test);
+        let pass = DebugPass::new(device, camera_buf, surface_format, depth_test);
         // The editor overlay is meant to sit inside the scene, so it occludes
         // against real geometry rather than painting over it.
-        pass.set_use_scene_depth(editor_mode && depth_test);
+        let (decls, io) = if editor_mode && depth_test {
+            let (decls, io) = DebugScenePorts::declared(Vec::new());
+            (decls, DebugDrawPorts::Scene(io))
+        } else {
+            let (decls, io) = DebugOutputPorts::declared(Vec::new());
+            (decls, DebugDrawPorts::Output(io))
+        };
 
         let grid_shader = helio_core::shader::module(
             device,
@@ -1070,6 +1030,8 @@ impl DebugDrawPass {
         });
         Self {
             pass,
+            decls,
+            io,
             state,
             editor_mode,
             grid_pipeline,
@@ -1165,24 +1127,57 @@ impl RenderPass for DebugDrawPass {
         self.editor_last_volume_gen = None;
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        target: &'a wgpu::TextureView,
-        depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        self.pass.render_pass_descriptor(target, depth, resources)
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        target: &'a wgpu::TextureView,
-        depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        self.pass
-            .render_pass_descriptor_with_storage(target, depth, resources, storage)
+        // Scene depth is internal-resolution, so the editor overlay draws into
+        // the internal-resolution lit image with it; anything else draws over
+        // the output with an output-sized depth.
+        let ports = ctx.ports;
+        let (color, depth) = match &self.io {
+            DebugDrawPorts::Scene(io) => (ports.view(io.color), ports.view(io.depth)),
+            DebugDrawPorts::Output(io) => (
+                ports.view(io.target),
+                ports
+                    .try_view(io.full_res_depth)
+                    .unwrap_or_else(|| ports.view(io.depth)),
+            ),
+        };
+        let depth_attachment =
+            self.pass
+                .depth_test_enabled
+                .then(|| wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                });
+        let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
+            .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
+                view: color,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })]));
+        Some(wgpu::RenderPassDescriptor {
+            label: Some("DebugDraw"),
+            color_attachments,
+            depth_stencil_attachment: depth_attachment,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {

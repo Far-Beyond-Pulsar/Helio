@@ -39,7 +39,27 @@
 //! ```rust,no_run
 //! use helio_core::{RenderPass, PassContext, Result};
 //!
+//! use helio_core::graph::ports::{Access, Contract, Io, Port, PortDecl, Ports, Texture, TextureType};
+//! use helio_core::PortReads;
+//!
+//! const COLOR: Contract<Texture> = Contract::texture(
+//!     "color",
+//!     TextureType::internal(wgpu::TextureFormat::Rgba8Unorm),
+//! );
+//!
+//! struct MyPorts {
+//!     color: Port<Texture>,
+//! }
+//!
+//! impl Ports for MyPorts {
+//!     fn declare(io: &mut Io) -> Self {
+//!         Self { color: io.write("color", COLOR, Access::ColorAttachment) }
+//!     }
+//! }
+//!
 //! struct MyPass {
+//!     ports: MyPorts,
+//!     decls: Vec<PortDecl>,
 //!     pipeline: wgpu::RenderPipeline,
 //! }
 //!
@@ -48,62 +68,42 @@
 //!         "MyPass"
 //!     }
 //!
-//!     fn render_pass_descriptor<'a>(
-//!         &'a self,
-//!         _: &'a wgpu::TextureView,
-//!         _: &'a wgpu::TextureView,
-//!         _: &'a helio_core::ResourceRegistry<'a>,
-//!     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-//!         None
+//!     fn ports(&self) -> &[PortDecl] {
+//!         &self.decls
 //!     }
 //!
 //!     fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
-//!         // Access render target and depth buffer
-//!         let target = ctx.target;
-//!         let depth = ctx.depth;
-//!
-//!         // Access scene resources (zero-copy)
-//!         // let light_buffer = ctx.scene.lights.buffer();
-//!         // let mesh_buffer = ctx.scene.meshes.buffer();
-//!
-//!         // Record GPU commands with automatic profiling
+//!         let color = ctx.view(self.ports.color);
 //!         let color_attachments = [Some(wgpu::RenderPassColorAttachment {
-//!                 view: target,
-//!                 resolve_target: None,
-//!                 depth_slice: None,
-//!                 ops: wgpu::Operations {
-//!                     load: wgpu::LoadOp::Load,
-//!                     store: wgpu::StoreOp::Store,
-//!                 },
-//!             })];
+//!             view: &color,
+//!             resolve_target: None,
+//!             depth_slice: None,
+//!             ops: wgpu::Operations {
+//!                 load: wgpu::LoadOp::Load,
+//!                 store: wgpu::StoreOp::Store,
+//!             },
+//!         })];
 //!         let descriptor = wgpu::RenderPassDescriptor {
 //!             label: Some("MyPass"),
 //!             color_attachments: &color_attachments,
-//!             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-//!                 view: depth,
-//!                 depth_ops: Some(wgpu::Operations {
-//!                     load: wgpu::LoadOp::Clear(helio_core::depth::CLEAR),
-//!                     store: wgpu::StoreOp::Store,
-//!                 }),
-//!                 stencil_ops: None,
-//!             }),
+//!             depth_stencil_attachment: None,
 //!             timestamp_writes: None,
 //!             occlusion_query_set: None,
 //!             multiview_mask: None,
 //!         };
 //!         let mut pass = ctx.begin_render_pass(&descriptor);
-//!
 //!         pass.set_pipeline(&self.pipeline);
 //!         pass.draw(0..3, 0..1);
-//!
 //!         Ok(())
 //!     }
 //! }
 //! ```
 
 use crate::cmd::{CommandRecorder, ComputeCmds, RenderCmds};
+use crate::graph::ports::{Buffer, Port, Texture, Value};
+use crate::graph::{PassIo, PassRead, PortReads};
 use crate::GpuCameraUniforms;
-use crate::{Profiler, SceneBufferProjection};
+use crate::Profiler;
 
 /// Context passed to `RenderPass::execute()` for recording GPU commands.
 ///
@@ -144,19 +144,9 @@ use crate::{Profiler, SceneBufferProjection};
 ///         "MyPass"
 ///     }
 ///
-///     fn render_pass_descriptor<'a>(
-///         &'a self,
-///         _: &'a wgpu::TextureView,
-///         _: &'a wgpu::TextureView,
-///         _: &'a helio_core::ResourceRegistry<'a>,
-///     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-///         None
-///     }
-///
 ///     fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
 ///         // Access render targets
 ///         let target = ctx.target;
-///         let depth = ctx.depth;
 ///
 ///         // Access frame metadata
 ///         let frame_num = ctx.frame_num;
@@ -211,8 +201,8 @@ pub struct PassContext<'a> {
     /// Color render target (main framebuffer or offscreen texture).
     pub target: &'a wgpu::TextureView,
 
-    /// Depth/stencil buffer.
-    pub depth: &'a wgpu::TextureView,
+    /// Changes when the scene's buffers report new contents.
+    pub scene_signature: u64,
 
     /// The active camera's GPU-bound uniform buffer -- see
     /// `SceneInput::camera`'s doc for why this is a first-class field rather
@@ -230,17 +220,6 @@ pub struct PassContext<'a> {
     /// coordinates world positions minus this.
     pub world_origin: glam::DVec3,
 
-    /// Type-erased SceneDB GPU columns supplied by the frontend. The sole
-    /// scene-data seam: `helio-core` has zero knowledge of any specific
-    /// scene-object type past this point -- a pass resolves its own
-    /// `BufferKey`s and interprets the bytes itself. (Formerly there was
-    /// also a `scene: SceneResources<'a>` field here with named fields per
-    /// type -- lights, camera, materials, shadow matrices, coordinate
-    /// spaces, voxels, portals -- removed; every such field's replacement
-    /// data source, if one exists yet, lives behind a `BufferKey` or a
-    /// `crate::ResourceRegistry` slot published by the pass that owns it.)
-    pub scene_buffers: &'a SceneBufferProjection,
-
     /// Profiler (automatic - injected by RenderGraph).
     pub(crate) profiler: &'a mut Profiler,
 
@@ -256,8 +235,8 @@ pub struct PassContext<'a> {
     /// Device reference for creating bind groups in execute() if needed (rare).
     pub device: &'a wgpu::Device,
 
-    /// Open typed per-frame resource registry.
-    pub registry: &'a crate::ResourceRegistry<'a>,
+    /// The pass's ports over this frame's columns.
+    pub ports: PassIo<'a>,
 
     /// Subpass index within a fused render-pass chain.
     pub subpass_index: u32,
@@ -270,9 +249,6 @@ pub struct PassContext<'a> {
     /// When `false`, Helio does not own the wgpu device.
     pub owns_device: bool,
 
-    /// Graph-owned texture pool.
-    pub resource_pool: &'a crate::graph::GraphTexturePool,
-
     /// Graph-owned transient buffer aliasing pool (disjoint stages within a
     /// frame reuse the same physical `wgpu::Buffer`s).
     pub transient_buffers: &'a crate::graph::TransientBufferPool,
@@ -282,6 +258,7 @@ pub struct PassContext<'a> {
     /// this instead of calling begin_render_pass().
     pub(crate) active_render_pass: Option<*mut wgpu::RenderPass<'static>>,
     /// Active compute pass, or None if not in a compute pass.
+    #[allow(dead_code)]
     pub(crate) active_compute_pass: Option<*mut wgpu::ComputePass<'static>>,
 
     /// Dynamic-rendering pipeline cache, keyed by runtime attachment
@@ -296,28 +273,43 @@ pub struct PassContext<'a> {
     /// [`crate::graph::attachment_format`].
     pub pipeline_cache: &'a crate::graph::PipelineFormatCache,
 
-    /// Bind groups created by the executor from the pass's reflected shader.
-    /// Empty for legacy/manual passes. Groups are ordered by WGSL group index.
-    pub reflected_bind_groups: &'a [wgpu::BindGroup],
-
-    /// Executor-owned reflection products. The layout and directives are
-    /// available to passes that use the reflected bind groups to construct a
-    /// pipeline without duplicating layout or fixed-function declarations.
-    pub reflected_pipeline: Option<&'a crate::shader::ReflectedPipeline>,
-
     /// The graph's uploads ([`Self::write_buffer`]).
     pub(crate) uploads: &'a crate::upload::FrameUploads,
 }
 
 impl<'a> PassContext<'a> {
-    /// A buffer of at least `size` bytes for the graph resource `name`, which
-    /// this pass declares it writes and publishes: shared with the frame's
-    /// other stages, this one's until the last pass that declares `name`.
-    /// Take it in `execute` every frame and keep it only for `publish`; it
-    /// holds what its last user left, and work with it is recorded on
-    /// [`Self::graphics_cmds`] ([`crate::graph::TransientBufferPool::lease`]).
-    pub fn lease_buffer(&self, name: &'static str, label: &'static str, size: u64) -> wgpu::Buffer {
-        self.transient_buffers.lease(self.device, name, label, size)
+    /// A transient buffer for the column the pass publishes on `port`, held
+    /// until its last reader has recorded.
+    pub fn lease_buffer(&self, port: Port<Buffer>, label: &'static str, size: u64) -> wgpu::Buffer {
+        crate::graph::lease(
+            self.transient_buffers,
+            self.device,
+            self.ports.read(),
+            port,
+            label,
+            size,
+        )
+    }
+
+    pub fn publish_view(&mut self, port: Port<Texture>, view: &wgpu::TextureView) {
+        self.ports.publish_view(port, view);
+    }
+
+    pub fn publish_buffer(&mut self, port: Port<Buffer>, buffer: &wgpu::Buffer) {
+        self.ports.publish_buffer(port, buffer);
+    }
+
+    pub fn publish_value<T: std::any::Any + Send + Sync>(
+        &mut self,
+        port: Port<Value<T>>,
+        value: T,
+    ) {
+        self.ports.publish(port, value);
+    }
+
+    /// Makes `output` the input's own resource for this frame.
+    pub fn forward<K>(&mut self, output: Port<K>, input: Port<K>) {
+        self.ports.forward(output, input);
     }
 
     /// Upload bytes into a GPU buffer, as `Queue::write_buffer` (before the
@@ -374,57 +366,6 @@ impl<'a> PassContext<'a> {
         self.profiler.end_gpu_pass_cmds(cmds, name);
     }
 
-    /// Returns an executor-created reflected bind group by group index.
-    pub fn reflected_bind_group(&self, group: usize) -> Option<&wgpu::BindGroup> {
-        self.reflected_bind_groups.get(group)
-    }
-
-    pub fn reflected_pipeline_layout(&self) -> Option<&wgpu::PipelineLayout> {
-        self.reflected_pipeline
-            .map(|pipeline| &pipeline.pipeline_layout)
-    }
-
-    pub fn reflected_directives(&self) -> Option<&crate::shader::PipelineDirectives> {
-        self.reflected_pipeline.map(|pipeline| &pipeline.directives)
-    }
-
-    pub fn reflected_primitive_state(&self) -> Option<wgpu::PrimitiveState> {
-        self.reflected_pipeline
-            .map(crate::shader::ReflectedPipeline::primitive_state)
-    }
-
-    pub fn reflected_blend_state(&self) -> Option<wgpu::BlendState> {
-        self.reflected_pipeline
-            .and_then(crate::shader::ReflectedPipeline::blend_state)
-    }
-
-    pub fn reflected_depth_stencil_state(
-        &self,
-        format: wgpu::TextureFormat,
-    ) -> Option<wgpu::DepthStencilState> {
-        self.reflected_pipeline
-            .and_then(|pipeline| pipeline.depth_stencil_state(format))
-    }
-
-    /// Applies all executor-created reflected groups to the active pass.
-    /// This is a no-op for self-managed/manual passes and for passes that did
-    /// not opt into reflection.
-    pub fn apply_reflected_bind_groups(&mut self) {
-        if let Some(ptr) = self.active_render_pass {
-            // The executor establishes this pointer immediately before the
-            // callback and keeps the render pass alive until it returns.
-            let pass = unsafe { &mut *ptr };
-            for (group, bind_group) in self.reflected_bind_groups.iter().enumerate() {
-                pass.set_bind_group(group as u32, bind_group, &[]);
-            }
-        }
-        if let Some(ptr) = self.active_compute_pass {
-            let pass = unsafe { &mut *ptr };
-            for (group, bind_group) in self.reflected_bind_groups.iter().enumerate() {
-                pass.set_bind_group(group as u32, bind_group, &[]);
-            }
-        }
-    }
     /// The render pass the graph opened for this pass (or its fused chain):
     /// `Some` when the pass returned a render-pass descriptor.
     ///
@@ -492,12 +433,6 @@ impl<'a> PassContext<'a> {
     /// # struct MyPass;
     /// # impl RenderPass for MyPass {
     /// #     fn name(&self) -> &'static str { "MyPass" }
-    /// #     fn render_pass_descriptor<'a>(
-    /// #         &'a self,
-    /// #         _: &'a wgpu::TextureView,
-    /// #         _: &'a wgpu::TextureView,
-    /// #         _: &'a helio_core::ResourceRegistry<'a>,
-    /// #     ) -> Option<wgpu::RenderPassDescriptor<'a>> { None }
     /// fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
     ///     let color_attachments = [Some(wgpu::RenderPassColorAttachment {
     ///             view: ctx.target,
@@ -566,12 +501,6 @@ impl<'a> PassContext<'a> {
     /// # struct MyComputePass { pipeline: wgpu::ComputePipeline }
     /// # impl RenderPass for MyComputePass {
     /// #     fn name(&self) -> &'static str { "MyComputePass" }
-    /// #     fn render_pass_descriptor<'a>(
-    /// #         &'a self,
-    /// #         _: &'a wgpu::TextureView,
-    /// #         _: &'a wgpu::TextureView,
-    /// #         _: &'a helio_core::ResourceRegistry<'a>,
-    /// #     ) -> Option<wgpu::RenderPassDescriptor<'a>> { None }
     /// fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
     ///     let mut pass = ctx.begin_compute_pass(&wgpu::ComputePassDescriptor {
     ///         label: Some("MyComputePass"),
@@ -653,15 +582,6 @@ impl<'a> PassContext<'a> {
 ///         "MyPass"
 ///     }
 ///
-///     fn render_pass_descriptor<'a>(
-///         &'a self,
-///         _: &'a wgpu::TextureView,
-///         _: &'a wgpu::TextureView,
-///         _: &'a helio_core::ResourceRegistry<'a>,
-///     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-///         None
-///     }
-///
 ///     fn prepare(&mut self, ctx: &PrepareContext) -> Result<()> {
 ///         // Upload per-frame uniforms
 ///         let uniforms = MyUniforms {
@@ -730,12 +650,12 @@ pub struct PrepareContext<'a> {
     /// See `PassContext::camera_generation`'s doc.
     pub camera_generation: u64,
 
-    /// Type-erased SceneDB GPU columns supplied by the frontend -- see
-    /// `PassContext::scene_buffers`'s doc; the same field, same removal.
-    pub scene_buffers: &'a SceneBufferProjection,
+    /// Changes when the scene's buffers report new contents.
+    pub scene_signature: u64,
 
-    /// Open typed per-frame resource registry.
-    pub registry: &'a crate::ResourceRegistry<'a>,
+    /// The pass's ports: what exists before the frame's passes run (host,
+    /// scene and offered columns, and last frame's).
+    pub ports: PassRead<'a>,
 
     /// True if the render target was resized this frame.
     pub resize: bool,
@@ -811,5 +731,30 @@ impl<'a> PrepareContext<'a> {
         size: wgpu::Extent3d,
     ) {
         crate::upload::write_texture(self.queue, texture, data, data_layout, size);
+    }
+}
+
+impl PortReads for PassContext<'_> {
+    fn reads(&self) -> PassRead<'_> {
+        self.ports.read()
+    }
+}
+
+impl PortReads for PrepareContext<'_> {
+    fn reads(&self) -> PassRead<'_> {
+        self.ports
+    }
+}
+
+/// What [`RenderPass::render_pass_descriptor`](crate::RenderPass::render_pass_descriptor)
+/// reads: the frame's target and the pass's ports.
+pub struct DescriptorContext<'a> {
+    pub target: &'a wgpu::TextureView,
+    pub ports: PassRead<'a>,
+}
+
+impl PortReads for DescriptorContext<'_> {
+    fn reads(&self) -> PassRead<'_> {
+        self.ports
     }
 }

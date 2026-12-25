@@ -2,8 +2,30 @@ pub mod feature;
 pub use feature::{PlanarReflectionFeature, PlanarReflectionSettings};
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::{ResourceBuilder, ResourceSize};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Texture};
+use helio_core::{PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult};
+use helio_frame_api::{color, gbuffer, lighting};
+
+/// What the trace reads of the frame, and the indirect-specular layer it adds
+/// to the frame's list.
+#[derive(Clone, Copy)]
+pub struct PlanarReflectionPorts {
+    normal: Port<Texture>,
+    depth: Port<Texture>,
+    color: Port<Texture>,
+    layer: Port<Texture>,
+}
+
+impl Ports for PlanarReflectionPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            normal: io.read("gbuffer_normal", gbuffer::NORMAL),
+            depth: io.read("depth", gbuffer::DEPTH),
+            color: io.read("pre_aa", color::SCENE_COLOR),
+            layer: io.entry("indirect_specular", lighting::INDIRECT_SPECULAR_LAYERS),
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -18,6 +40,8 @@ struct PlanarGlobals {
 }
 
 pub struct PlanarReflectionPass {
+    decls: Vec<PortDecl>,
+    io: PlanarReflectionPorts,
     pipeline: wgpu::ComputePipeline,
     bgl_1: wgpu::BindGroupLayout,
     bg_0: wgpu::BindGroup,
@@ -25,11 +49,8 @@ pub struct PlanarReflectionPass {
     bg_1_key: Option<[wgpu::TextureView; 4]>,
     linear_sampler: wgpu::Sampler,
     globals_buf: wgpu::Buffer,
-    width: u32,
-    height: u32,
-    /// The indirect-specular layer it writes
-    /// (`helio_frame_api::lighting::INDIRECT_SPECULAR_LAYERS`).
-    output: &'static str,
+    /// The layer the trace writes, and its size (the internal resolution).
+    target: Option<([u32; 2], wgpu::TextureView)>,
 }
 
 impl PlanarReflectionPass {
@@ -38,6 +59,7 @@ impl PlanarReflectionPass {
         camera_buf: &wgpu::Buffer,
         _surface_format: wgpu::TextureFormat,
     ) -> Self {
+        let (decls, io) = PlanarReflectionPorts::declared(Vec::new());
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Planar Linear Sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -112,6 +134,8 @@ impl PlanarReflectionPass {
         });
 
         Self {
+            decls,
+            io,
             pipeline,
             bgl_1,
             bg_0,
@@ -119,16 +143,8 @@ impl PlanarReflectionPass {
             bg_1_key: None,
             linear_sampler,
             globals_buf,
-            width: 0,
-            height: 0,
-            output: helio_frame_api::lighting::INDIRECT_SPECULAR_LAYERS[1],
+            target: None,
         }
-    }
-
-    /// Writes the reflections into `layer`.
-    pub fn with_output(mut self, layer: &'static str) -> Self {
-        self.output = layer;
-        self
     }
 }
 
@@ -137,38 +153,12 @@ impl RenderPass for PlanarReflectionPass {
         "PlanarReflection"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            helio_frame_api::gbuffer::GROUP,
-            helio_frame_api::gbuffer::DEPTH,
-            helio_frame_api::color::SCENE_COLOR,
-        ]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.write_color_raw(
-            self.output,
-            wgpu::TextureFormat::Rgba16Float,
-            ResourceSize::MatchSurface,
-        );
-        builder.with_extra_usage(
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
-    fn on_resize(&mut self, _device: &wgpu::Device, size: helio_core::RenderSize) {
-        let [width, height] = size.internal;
-        self.width = width;
-        self.height = height;
+    fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::RenderSize) {
+        self.target = None;
         self.bg_1 = None;
         self.bg_1_key = None;
     }
@@ -188,34 +178,44 @@ impl RenderPass for PlanarReflectionPass {
             _pad2: 0.0,
         };
         ctx.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+
+        let size = [ctx.width.max(1), ctx.height.max(1)];
+        if self.target.as_ref().is_none_or(|(s, _)| *s != size) {
+            let view = ctx
+                .device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Planar layer"),
+                    size: wgpu::Extent3d {
+                        width: size[0],
+                        height: size[1],
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+                .create_view(&Default::default());
+            self.target = Some((size, view));
+        }
         Ok(())
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let gbuffer = match ctx.registry.read::<helio_core::ViewGroup<'_, 4>>(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
-            "PlanarReflection",
-        ) {
-            Some(g) => g,
-            None => return Ok(()),
+        let Some((size, planar_tex)) = self.target.clone() else {
+            return Ok(());
         };
-        let depth_view = ctx.depth;
-        let pre_aa_view =
-            match ctx
-                .registry
-                .get::<&wgpu::TextureView>(helio_core::ResourceKey::new(
-                    helio_frame_api::color::SCENE_COLOR,
-                )) {
-                Some(v) => v,
-                None => return Ok(()),
-            };
-        let planar_tex = match ctx.resource_pool.get_view(self.output) {
-            Some(v) => v,
-            None => return Ok(()),
-        };
+        let normal_view = ctx.view(self.io.normal);
+        let depth_view = ctx.view(self.io.depth);
+        let pre_aa_view = ctx.view(self.io.color);
+        ctx.publish_view(self.io.layer, &planar_tex);
 
         let key = [
-            gbuffer.views[1].clone(),
+            normal_view.clone(),
             depth_view.clone(),
             pre_aa_view.clone(),
             planar_tex.clone(),
@@ -226,19 +226,19 @@ impl RenderPass for PlanarReflectionPass {
                 label: Some("Planar BG1"),
                 layout: &self.bgl_1,
                 entries: &[
-                    texture_view_entry(0, gbuffer.views[1]),
+                    texture_view_entry(0, &normal_view),
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(depth_view),
+                        resource: wgpu::BindingResource::TextureView(&depth_view),
                     },
-                    texture_view_entry(2, pre_aa_view),
+                    texture_view_entry(2, &pre_aa_view),
                     wgpu::BindGroupEntry {
                         binding: 3,
                         resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: wgpu::BindingResource::TextureView(planar_tex),
+                        resource: wgpu::BindingResource::TextureView(&planar_tex),
                     },
                 ],
             }));
@@ -253,7 +253,7 @@ impl RenderPass for PlanarReflectionPass {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bg_0, &[]);
         pass.set_bind_group(1, self.bg_1.as_ref().unwrap(), &[]);
-        pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+        pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
 
         Ok(())
     }

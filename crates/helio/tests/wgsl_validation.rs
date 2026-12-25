@@ -100,11 +100,11 @@ fn unknown_markers(source: &str) -> Vec<String> {
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 fn workspace_root() -> PathBuf {
-    // crates/helio-core -> repo root
+    // crates/helio -> repo root
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
-        .expect("helio-core should live at <root>/crates/helio-core")
+        .expect("helio-core should live at <root>/crates/helio")
         .to_path_buf()
 }
 

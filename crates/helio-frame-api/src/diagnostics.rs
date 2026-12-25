@@ -9,6 +9,7 @@
 //! overlay names no kind's buffer and models no kind's shading; without the
 //! kind there is no such view, and nothing stands in for it.
 
+use helio_core::graph::ports::{Buffer, Contract, Layout};
 use helio_core::shader::ShaderSnippet;
 use helio_feature_api::BuildEnv;
 
@@ -35,13 +36,21 @@ pub const HEATMAP_MARKER: &str = "//!use frame_heatmap";
 pub const HEATMAP_SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(HEATMAP_MARKER, "shaders/heatmap.wgsl");
 
+/// The counts a [`TileCounter`] describes: one `u32` per screen tile of the
+/// internal resolution, row-major.
+pub const TILE_COUNTS: Contract<Buffer> = Contract::buffer(
+    "tile_counts",
+    Layout {
+        id: "helio.u32",
+        stride: 4,
+    },
+);
+
 /// A per-screen-tile count the overlay's tile view and a kind's shading-cost
 /// view read (a lighting model's light-loop count, say).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TileCounter {
-    /// A buffer resource: one `u32` per `tile_px`-square screen tile of the
-    /// internal resolution, row-major.
-    pub resource: &'static str,
+    /// The side of the screen tile each count of [`TILE_COUNTS`] is for.
     pub tile_px: u32,
 }
 

@@ -1,4 +1,6 @@
 use super::execution::RenderGraph;
+use super::ports::{ColumnId, Direction};
+use super::resource_lifetime::pass_uses;
 
 /// Pre-computed per-pass data populated at graph lock time.
 pub(crate) struct CachedPass {
@@ -39,26 +41,6 @@ pub(crate) fn chain_label(names: &[&'static str]) -> &'static str {
     label
 }
 
-/// An action to perform on the transient resource registry before a pass executes.
-#[derive(Clone)]
-pub(crate) enum PrePassAction {
-    Route {
-        name: &'static str,
-        view: wgpu::TextureView,
-    },
-    /// A `write_group` declaration's members, resolved to concrete views and
-    /// combined into one action — order-preserving, matching declaration
-    /// order. Arity-generic: covers GBuffer's 4-view bundle today and any
-    /// future compound resource with zero new code here (see
-    /// `docs/helio_3_0_spec.md` §5). The core never interprets `name` or
-    /// `members`; it only hands them to the owning pass's
-    /// `RenderPass::publish_group`.
-    Group {
-        name: &'static str,
-        members: Vec<(&'static str, wgpu::TextureView)>,
-    },
-}
-
 /// Pure chain-detection algorithm, factored out of `RenderGraph::detect_subpass_chains`
 /// so it can be unit-tested without a GPU device.
 ///
@@ -95,9 +77,9 @@ pub(crate) enum PrePassAction {
 ///
 /// Only skipped-over `transparent` passes are exempt from both requirements,
 /// since they never try to hold, open, or draw into the chain's render pass.
-fn compute_chains(
-    writes: &[Vec<&str>],
-    reads: &[Vec<&str>],
+fn compute_chains<T: Eq + std::hash::Hash>(
+    writes: &[Vec<T>],
+    reads: &[Vec<T>],
     transparent: &[bool],
     attachments: &[Option<Vec<usize>>],
 ) -> Vec<std::ops::Range<usize>> {
@@ -144,9 +126,9 @@ fn compute_chains(
 /// layer have no declared read/write dependency between them. Reported per
 /// pass in the graph's debug data (`DebugPassInfo::parallel_layer`); the
 /// executor records passes serially, in graph order.
-pub(crate) fn compute_parallel_layers(
-    writes: &[Vec<&str>],
-    reads: &[Vec<&str>],
+pub(crate) fn compute_parallel_layers<T: Eq + std::hash::Hash>(
+    writes: &[Vec<T>],
+    reads: &[Vec<T>],
 ) -> Vec<Vec<usize>> {
     assert_eq!(writes.len(), reads.len());
     let mut predecessors = vec![Vec::<usize>::new(); writes.len()];
@@ -205,27 +187,23 @@ impl RenderGraph {
         self.subpass_chains = compute_chains(&writes_set, &reads_set, &transparent, attachments);
     }
 
-    pub(crate) fn chain_read_write_sets(&self) -> (Vec<Vec<&str>>, Vec<Vec<&str>>, Vec<bool>) {
-        let mut writes_set: Vec<Vec<&str>> = Vec::with_capacity(self.passes.len());
-        let mut reads_set: Vec<Vec<&str>> = Vec::with_capacity(self.passes.len());
-        let mut transparent: Vec<bool> = Vec::with_capacity(self.passes.len());
-        for pass in self.passes.iter() {
-            let mut w: Vec<&str> = pass.writes().to_vec();
-            let mut r: Vec<&str> = pass.reads().to_vec();
-            let mut builder = crate::graph::ResourceBuilder::new();
-            pass.declare_resources(&mut builder);
-            for d in builder.declarations() {
-                match d.access {
-                    crate::graph::ResourceAccess::Read => {
-                        if !r.contains(&d.name) {
-                            r.push(d.name);
-                        }
-                    }
-                    crate::graph::ResourceAccess::Write => {
-                        if !w.contains(&d.name) {
-                            w.push(d.name);
-                        }
-                    }
+    /// Per member, the columns it writes and reads, and whether a chain may
+    /// bridge it.
+    pub(crate) fn chain_read_write_sets(
+        &self,
+    ) -> (Vec<Vec<ColumnId>>, Vec<Vec<ColumnId>>, Vec<bool>) {
+        let mut writes_set = Vec::with_capacity(self.passes.len());
+        let mut reads_set = Vec::with_capacity(self.passes.len());
+        let mut transparent = Vec::with_capacity(self.passes.len());
+        for (pass, map) in self.passes.iter().zip(&self.port_maps) {
+            let mut w = Vec::new();
+            let mut r = Vec::new();
+            for (column, decl, _) in pass_uses(&map.decls, &map.bound, &map.lists) {
+                if decl.direction != Direction::Input {
+                    w.push(column);
+                }
+                if decl.direction != Direction::Output {
+                    r.push(column);
                 }
             }
             writes_set.push(w);

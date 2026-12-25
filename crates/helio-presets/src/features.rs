@@ -17,14 +17,13 @@ use std::sync::{Arc, Mutex};
 use helio::{DebugDrawState, RendererConfig};
 use helio_feature_api::{
     pass_node, Feature, FeatureRegistrar, FeatureSet, NodeBuild, NodeDescriptor, NodeRegistry,
-    ParamDesc, Params, PinDesc,
+    ParamDesc, Params,
 };
 use helio_frame_api::color::{ReactiveMask, TemporalResolve};
 use helio_frame_api::lighting::{model as model_ids, LightingModel, LightingModelId};
 use helio_frame_api::{FrameNode, Phase, PhaseList, Slot};
 
 pub use helio_feature_api::{pass_kind as kind, SceneColorFormat};
-pub use helio_frame_api::{host_kind, HOST_INPUTS};
 
 /// Helio's features, in registration order: the spine, then every feature
 /// that joins the frame's slots and phases, then the renderer's own nodes.
@@ -105,7 +104,6 @@ pub(crate) fn frame_setup_node(models: Vec<LightingModel>) -> NodeDescriptor {
     )
     .with_param(ParamDesc::text("model", "Lighting model", model_ids::DEFERRED))
     .with_param(ParamDesc::boolean("reactive_mask", "Reactive mask", false))
-    .with_pins(vec![PinDesc::flow("in")], vec![PinDesc::flow("out")])
 }
 
 /// Kind of the anti-aliasing node that follows the project's setting.
@@ -162,6 +160,10 @@ fn antialiasing_node() -> NodeDescriptor {
         &["fxaa", "none"],
         "fxaa",
     ))
+    // Its pins are both resolves': they share the chain's columns, and whichever
+    // runs takes the records by port.
+    .with_ports::<helio_pass_tsr::TsrPorts>()
+    .with_ports::<helio_pass_fxaa::FxaaPorts>()
 }
 
 /// The renderer's nodes and the config bridge.
@@ -226,6 +228,7 @@ impl Feature for RendererNodes {
                     Ok(())
                 },
             )
+            .with_ports::<helio::DebugScenePorts>()
             .editor_only()
             .drawer(Phase::Overlay, 40),
         );
@@ -249,6 +252,7 @@ impl Feature for RendererNodes {
                     Ok(())
                 },
             )
+            .with_ports::<helio::DebugOutputPorts>()
             .in_slot(Slot::Display, 30),
         );
     }

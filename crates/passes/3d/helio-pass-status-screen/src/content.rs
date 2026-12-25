@@ -1,5 +1,7 @@
 //! What a status screen says, before it is laid out for a size.
 
+use helio_core::shader::BuildSnapshot;
+
 /// How serious one detail line is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
@@ -60,12 +62,14 @@ impl Detail {
 /// How alarmed the screen looks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tone {
-    /// Something failed: the edge and the kicker are red.
+    /// Something failed: the accent line, the icon and the kicker are red.
     #[default]
     Alert,
     /// Nothing is wrong, there is just nothing to draw (no pipeline): the
-    /// same panel with a dimmer edge, a dashed icon and a quieter kicker.
+    /// same panel with a dashed grey icon, a quieter kicker and no accent.
     Idle,
+    /// A pipeline is building: a progress card, neutral, with no icon.
+    Progress,
 }
 
 /// The text of a status screen. [`crate::layout::compute`] lays it out for a
@@ -85,6 +89,8 @@ pub struct StatusContent {
     pub hint: String,
     /// The pipeline is built again when a shader, plugin or its asset changes.
     pub rebuilds: bool,
+    /// The build [`Tone::Progress`] shows, as last read from the monitor.
+    pub progress: Option<BuildSnapshot>,
 }
 
 #[cfg(test)]
