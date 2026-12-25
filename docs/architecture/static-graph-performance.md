@@ -94,6 +94,9 @@ arrays pay for every texture in them. Whether that matters is a question for the
 CPU: allocations and string work are microseconds (guess: under 0.1 ms together). Bind-once removes hashing and
 occasional object creation (guess: 0.1 to 0.5 ms on a heavy graph; the earlier `GpuCache` work already removed the
 worst creations). GPU: none.
+Measured since: `GpuCache::bind_group` finds a group by hash without copying what it binds. 200 lookups of 12
+resources take 0.05 ms (a release build in a container). With the copies they took 0.14 ms, and 0.44 ms while two
+other threads counted references to the same resources. What is left for bind-once is those 0.05 ms.
 
 Measure: a new per-frame counter of bind groups created and `bind` calls (`stats.rs`, must be zero on a still
 frame); CPU time of `RenderGraph::execute` and per pass `execute` from a profiler recording; images identical.

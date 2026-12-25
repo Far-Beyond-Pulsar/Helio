@@ -41,7 +41,7 @@
 //! dropped, for readbacks consumed in order.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 /// Frames an unused entry is kept: longer than anything bound periodically
@@ -55,14 +55,12 @@ const MAX_ENTRIES: usize = 4096;
 /// The largest buffer [`GpuCache::buffer_init`] shares by contents.
 const MAX_SHARED_BYTES: usize = 4096;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
 struct Binding {
     buffer: wgpu::Buffer,
     offset: u64,
     size: Option<wgpu::BufferSize>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
 enum Bound {
     Buffer(Binding),
     Buffers(Vec<Binding>),
@@ -75,7 +73,6 @@ enum Bound {
 }
 
 /// What a bind group binds, by the resources' identity, and its layout.
-#[derive(PartialEq, Eq, Hash)]
 pub(crate) struct GroupKey {
     layout: wgpu::BindGroupLayout,
     entries: Vec<(u32, Bound)>,
@@ -106,7 +103,8 @@ struct Entry<V> {
 #[derive(Default)]
 pub(crate) struct Caches {
     frame: u64,
-    groups: HashMap<GroupKey, Entry<wgpu::BindGroup>>,
+    /// By [`group_hash`]; an entry's own key says whether it is the one asked for.
+    groups: HashMap<u64, Entry<HeldGroup>>,
     views: HashMap<ViewKey, Entry<wgpu::TextureView>>,
     buffers: HashMap<BufferKey, Entry<wgpu::Buffer>>,
     created: Created,
@@ -184,7 +182,7 @@ pub fn release_replaced_buffer(buffer: &wgpu::Buffer) {
         .filter_map(std::sync::Weak::upgrade)
         .collect();
     for cache in caches {
-        lock(&cache).groups.retain(|key, _| !key.binds(buffer));
+        lock(&cache).groups.retain(|_, e| !e.value.0.binds(buffer));
     }
     let slots: Vec<_> = lock(&shared.bind_group_slots)
         .iter()
@@ -263,8 +261,8 @@ impl Caches {
 
     /// Drops the bind groups and views over a texture `gone` names.
     fn drop_over(&mut self, gone: impl Fn(&wgpu::Texture) -> bool) {
-        self.groups.retain(|key, _| {
-            !key.entries.iter().any(|(_, bound)| match bound {
+        self.groups.retain(|_, held| {
+            !held.value.0.entries.iter().any(|(_, bound)| match bound {
                 Bound::View(view) => gone(view.texture()),
                 Bound::Views(views) => views.iter().any(|view| gone(view.texture())),
                 _ => false,
@@ -272,6 +270,17 @@ impl Caches {
         });
         self.views.retain(|key, _| !gone(&key.texture));
     }
+}
+
+/// In a full map, the least recently used half goes.
+fn make_room<K: Hash + Eq, V>(map: &mut HashMap<K, Entry<V>>) {
+    if map.len() < MAX_ENTRIES {
+        return;
+    }
+    let mut used: Vec<u64> = map.values().map(|e| e.used).collect();
+    let (_, median, _) = used.select_nth_unstable(map.len() / 2);
+    let cut = *median;
+    map.retain(|_, e| e.used > cut);
 }
 
 fn get<K: Hash + Eq, V: Clone>(
@@ -284,13 +293,7 @@ fn get<K: Hash + Eq, V: Clone>(
         entry.used = frame;
         return (entry.value.clone(), false);
     }
-    if map.len() >= MAX_ENTRIES {
-        // The least recently used half goes.
-        let mut used: Vec<u64> = map.values().map(|e| e.used).collect();
-        let (_, median, _) = used.select_nth_unstable(map.len() / 2);
-        let cut = *median;
-        map.retain(|_, e| e.used > cut);
-    }
+    make_room(map);
     let value = make();
     map.insert(
         key,
@@ -300,6 +303,35 @@ fn get<K: Hash + Eq, V: Clone>(
         },
     );
     (value, true)
+}
+
+/// The hash of what `desc` binds, by identity, without a copy of it: a copy
+/// counts a reference up and down on every resource, which other threads
+/// finishing encoders do to the same ones. `None` as for [`group_key`].
+fn group_hash(state: &impl BuildHasher, desc: &wgpu::BindGroupDescriptor<'_>) -> Option<u64> {
+    let mut hasher = state.build_hasher();
+    let buffer = |b: &wgpu::BufferBinding<'_>, hasher: &mut _| {
+        b.buffer.hash(hasher);
+        (b.offset, b.size).hash(hasher);
+    };
+    desc.layout.hash(&mut hasher);
+    for entry in desc.entries {
+        entry.binding.hash(&mut hasher);
+        match &entry.resource {
+            wgpu::BindingResource::Buffer(b) => buffer(b, &mut hasher),
+            wgpu::BindingResource::BufferArray(bs) => {
+                bs.iter().for_each(|b| buffer(b, &mut hasher));
+            }
+            wgpu::BindingResource::Sampler(s) => s.hash(&mut hasher),
+            wgpu::BindingResource::SamplerArray(ss) => ss.hash(&mut hasher),
+            wgpu::BindingResource::TextureView(v) => v.hash(&mut hasher),
+            wgpu::BindingResource::TextureViewArray(vs) => vs.hash(&mut hasher),
+            wgpu::BindingResource::AccelerationStructure(t) => t.hash(&mut hasher),
+            wgpu::BindingResource::AccelerationStructureArray(ts) => ts.hash(&mut hasher),
+            _ => return None,
+        }
+    }
+    Some(hasher.finish())
 }
 
 /// What `desc` binds, by identity; `None` over external textures, which are
@@ -450,15 +482,25 @@ impl GpuCache {
         device: &wgpu::Device,
         desc: &wgpu::BindGroupDescriptor<'_>,
     ) -> wgpu::BindGroup {
-        let Some(key) = group_key(desc) else {
+        let mut caches = self.lock();
+        let Some(hash) = group_hash(caches.groups.hasher(), desc) else {
             return device.create_bind_group(desc);
         };
-        let mut caches = self.lock();
         let frame = caches.frame;
-        let (group, made) = get(&mut caches.groups, frame, key, || {
-            device.create_bind_group(desc)
-        });
-        caches.created.bind_groups += u64::from(made);
+        if let Some(entry) = caches.groups.get_mut(&hash) {
+            let (key, group) = &entry.value;
+            if key.describes(desc) {
+                entry.used = frame;
+                return group.clone();
+            }
+        }
+        let group = device.create_bind_group(desc);
+        if let Some(key) = group_key(desc) {
+            make_room(&mut caches.groups);
+            let value = (key, group.clone());
+            caches.groups.insert(hash, Entry { value, used: frame });
+        }
+        caches.created.bind_groups += 1;
         group
     }
 
@@ -745,7 +787,25 @@ mod tests {
             cache.end_frame();
         }
         assert_ne!(group(&cache, &device, &layout, &b), first);
-        assert_eq!(cache.created().bind_groups, 2);
+        // Another part of the same buffer is another group.
+        let part = cache.bind_group(
+            &device,
+            &wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &a,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(16),
+                    }),
+                }],
+            },
+        );
+        assert_ne!(part, first);
+        assert_eq!(group(&cache, &device, &layout, &a), first);
+        assert_eq!(cache.created().bind_groups, 3);
         // The same contents, the same immutable buffer.
         let init = |contents: &[u8]| {
             cache.buffer_init(
