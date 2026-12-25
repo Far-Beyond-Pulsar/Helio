@@ -318,10 +318,27 @@ pub struct HistoryPublisher {
 #[derive(Default)]
 struct Publisher {
     publisher: Option<HistoryPublisher>,
-    reprojection: bool,
-    pixels: bool,
-    lit: bool,
+    reprojection: Part,
+    pixels: Part,
+    lit: Part,
     kept: bool,
+}
+
+/// One part of the history: whether its passes are in the graph, and who
+/// asked for it.
+#[derive(Default)]
+struct Part {
+    added: bool,
+    askers: helio_core::SharedGate,
+}
+
+impl Part {
+    /// Counts what is being built among the askers. The first is answered
+    /// with the gate to add the part's passes under.
+    fn ask(&mut self, graph: &helio_core::RenderGraph) -> Option<helio_core::SharedGate> {
+        self.askers.ask(graph);
+        (!std::mem::replace(&mut self.added, true)).then(|| self.askers.clone())
+    }
 }
 
 /// What the spine registers its publisher through.
@@ -361,14 +378,17 @@ pub fn keep_lit(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
 fn add_keep_lit(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
     let debug = crate::lighting::lighting_settings(build.env).debug_mode != 0;
     let state = build.env.shared(Publisher::default);
-    if debug || !state.lit || state.kept {
+    if debug || !state.lit.added || state.kept {
         return Ok(());
     }
     let Some(publisher) = state.publisher.clone() else {
         return Ok(());
     };
     state.kept = true;
-    (publisher.keep_lit)(build).map_err(|e| format!("keeping the lit colour: {e}"))
+    let askers = state.lit.askers.clone();
+    build
+        .for_askers(&askers, |build| (publisher.keep_lit)(build))
+        .map_err(|e| format!("keeping the lit colour: {e}"))
 }
 
 /// Offers `publisher` to the graph being built ([`RegisterHistory`] does it
@@ -401,17 +421,24 @@ fn add_request(build: &mut NodeBuild<'_, '_>, need: Need) -> Result<bool, String
     let Some(publisher) = state.publisher.clone() else {
         return Ok(false);
     };
-    let add_reprojection = !std::mem::replace(&mut state.reprojection, true);
-    let add_pixels = need >= Need::Pixels && !std::mem::replace(&mut state.pixels, true);
-    let add_lit = need == Need::Lit && !std::mem::replace(&mut state.lit, true);
-    if add_reprojection {
-        (publisher.reprojection)(build).map_err(|e| format!("the history's reprojection: {e}"))?;
+    let ask = |part: &mut Part, needed: bool| needed.then(|| part.ask(build.graph)).flatten();
+    let reprojection = ask(&mut state.reprojection, true);
+    let pixels = ask(&mut state.pixels, need >= Need::Pixels);
+    let lit = ask(&mut state.lit, need == Need::Lit);
+    if let Some(askers) = reprojection {
+        build
+            .for_askers(&askers, |build| (publisher.reprojection)(build))
+            .map_err(|e| format!("the history's reprojection: {e}"))?;
     }
-    if add_pixels {
-        (publisher.pixels)(build).map_err(|e| format!("the history's pixels: {e}"))?;
+    if let Some(askers) = pixels {
+        build
+            .for_askers(&askers, |build| (publisher.pixels)(build))
+            .map_err(|e| format!("the history's pixels: {e}"))?;
     }
-    if add_lit {
-        (publisher.lit)(build).map_err(|e| format!("the history's lit colour: {e}"))?;
+    if let Some(askers) = lit {
+        build
+            .for_askers(&askers, |build| (publisher.lit)(build))
+            .map_err(|e| format!("the history's lit colour: {e}"))?;
     }
     Ok(true)
 }

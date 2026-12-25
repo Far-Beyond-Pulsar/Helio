@@ -312,6 +312,19 @@ impl NodeBuild<'_, '_> {
         added
     }
 
+    /// Runs `add`, whose passes the graph holds once for everyone counted in
+    /// `askers`, under their shared gate instead of this node's.
+    pub fn for_askers<T>(
+        &mut self,
+        askers: &helio_core::SharedGate,
+        add: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let outer = self.graph.set_member_gate(Some(askers.gate()));
+        let added = add(self);
+        self.graph.set_member_gate(outer);
+        added
+    }
+
     pub fn text(&self, key: &str) -> String {
         self.params
             .get(key)

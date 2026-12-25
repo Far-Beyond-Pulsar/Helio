@@ -404,6 +404,8 @@ pub struct LightBatch {
     pub name: &'static str,
     /// The most points it holds.
     pub capacity: u32,
+    /// Whether its consumer's shadow rays cross media ([`Self::through_media`]).
+    pub media: bool,
     /// `StreamHeader`, one: the dispatch over the points (groups of
     /// [`super::stream::GROUP`]) and their count.
     pub header: &'static str,
@@ -492,10 +494,20 @@ impl LightBatch {
         Self {
             name,
             capacity,
+            media: false,
             header: resource("light_header"),
             queries: resource("light_queries"),
             samples: resource("light_samples"),
         }
+    }
+
+    /// A batch whose consumer sends its shadow rays through the media
+    /// ([`Stream::through_media`]): what a medium takes of a light stops
+    /// those rays, so the samples hold none of the media's published shadow
+    /// ([`LightEvaluation::through_media`]).
+    pub fn through_media(mut self) -> Self {
+        self.media = true;
+        self
     }
 }
 
@@ -892,6 +904,12 @@ pub trait SamplerBinder: Send + Sync {
     /// pass that makes them may be dormant, and scene columns) into the
     /// consuming pass's ports, keeping the handles.
     fn declare(&mut self, _io: &mut Io) {}
+
+    /// The consumer's shadow rays cross the media
+    /// ([`LightEvaluation::through_media`]): from here on the sampler's lights
+    /// arrive as if there were none. A sampler that reads no published shadow
+    /// of the media has nothing to do.
+    fn through_media(&mut self) {}
 
     /// Updates any per-frame CPU-prepared uniform/state before `bind`.
     fn prepare(&mut self, _ctx: &helio_core::PrepareContext<'_>) {}
@@ -1484,6 +1502,16 @@ impl LightEvaluation {
         }
     }
 
+    /// For a consumer whose shadow rays cross the media: its lights arrive
+    /// undimmed by what the media publish of their shadow, which the rays
+    /// find themselves.
+    pub fn through_media(mut self) -> Self {
+        for sampler in &mut self.samplers {
+            sampler.binder.through_media();
+        }
+        self
+    }
+
     /// Updates the frame uniform (`eye`) and each sampler binder.
     pub fn prepare(&mut self, ctx: &helio_core::PrepareContext<'_>) {
         let eye = ctx.camera_data.position_near;
@@ -1725,7 +1753,7 @@ struct Samplers(Vec<LightSampler>);
 struct Tree {
     tree: Option<LightTree>,
     added: bool,
-    users: Arc<Mutex<Vec<Option<helio_core::MemberGate>>>>,
+    users: helio_core::SharedGate,
 }
 
 /// What a feature registers its kind's light sampler through.
@@ -1888,38 +1916,23 @@ fn add_tree(build: &mut NodeBuild<'_, '_>) -> Result<bool, String> {
     if samplers.is_empty() {
         return Ok(false);
     }
-    let gate = build.graph.member_gate();
     let state = build.env.shared(Tree::default);
     let Some(tree) = state.tree.clone() else {
         return Err("the frame has no light tree".to_string());
     };
-    state.users.lock().unwrap().push(gate);
+    let users = state.users.clone();
+    users.ask(build.graph);
     if !std::mem::replace(&mut state.added, true) {
-        let users = state.users.clone();
-        let any: helio_core::MemberGate = Arc::new(move || {
-            users
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|gate| gate.as_ref().is_none_or(|open| open()))
-        });
-        let outer = build.graph.set_member_gate(Some(any));
-        let mut published = Vec::with_capacity(samplers.len());
-        let mut built = Ok(());
-        for (id, sampler) in &samplers {
-            let records = LightRecords::of(*id);
-            built = (sampler.records)(build, &records, *id)
-                .map_err(|error| format!("{}'s light records: {error}", sampler.name));
-            if built.is_err() {
-                break;
+        build.for_askers(&users, |build| {
+            let mut published = Vec::with_capacity(samplers.len());
+            for (id, sampler) in &samplers {
+                let records = LightRecords::of(*id);
+                (sampler.records)(build, &records, *id)
+                    .map_err(|error| format!("{}'s light records: {error}", sampler.name))?;
+                published.push((*id, records));
             }
-            published.push((*id, records));
-        }
-        if built.is_ok() {
-            built = (tree.build)(build, &published).map_err(|e| format!("the light tree: {e}"));
-        }
-        build.graph.set_member_gate(outer);
-        built?;
+            (tree.build)(build, &published).map_err(|e| format!("the light tree: {e}"))
+        })?;
     }
     Ok(true)
 }
