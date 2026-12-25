@@ -4,7 +4,9 @@ use std::time::Instant;
 use web_time::Instant;
 
 use helio_core::RenderGraph;
+use helio_pass_tsr::TsrQuality;
 
+use super::dynamic_resolution::DynamicResolution;
 use super::pipeline_status::PipelineStatus;
 use super::renderer_impl::Renderer;
 
@@ -28,9 +30,42 @@ impl Renderer {
         let height = height.max(1);
         let resize_start = Instant::now();
 
-        let internal_w = (((width as f32) * self.render_scale).ceil() as u32).max(1);
-        let internal_h = (((height as f32) * self.render_scale).ceil() as u32).max(1);
+        (self.output_width, self.output_height) = (width, height);
+        self.replace_depth_targets();
+        self.clear_target_next_frame = true;
 
+        // The graph resizes its textures in place and keeps every pass (and
+        // its state); only a configuration change rebuilds it. A rebuild that
+        // blocks this frame builds at the new size and replaces the graph
+        // before it draws, so only then is the old graph left alone. A build
+        // off the frame thread (or a pipeline change) leaves the old graph
+        // drawing until it installs, against the depth just made at the new
+        // size: it resizes too.
+        let replaced_this_frame = self.blocking_builds
+            && self.pending_rebuild
+            && self.pipeline_build.is_none()
+            && self.pending_pipeline.is_none();
+        if !replaced_this_frame {
+            self.graph.resize(self.render_size());
+        }
+
+        self.last_resize_ms = resize_start.elapsed().as_secs_f64() * 1000.0;
+        log::trace!("apply_resize_now: total resize {}ms", self.last_resize_ms);
+    }
+
+    /// The sizes frames render at and are shown at.
+    pub(crate) fn render_size(&self) -> helio_core::RenderSize {
+        let internal = |side: u32| (((side as f32) * self.render_scale).ceil() as u32).max(1);
+        helio_core::RenderSize::new(
+            [internal(self.output_width), internal(self.output_height)],
+            [self.output_width, self.output_height],
+        )
+    }
+
+    /// Makes the renderer's depth targets for the sizes frames now have.
+    fn replace_depth_targets(&mut self) {
+        let size = self.render_size();
+        let ([internal_w, internal_h], [width, height]) = (size.internal, size.output);
         let depth_start = Instant::now();
         // The depth targets replaced below, which passes' caches bind.
         let mut replaced = vec![self.depth_texture.clone()];
@@ -45,7 +80,7 @@ impl Renderer {
         self.depth_texture = depth_texture;
         self.depth_view = depth_view;
         log::trace!(
-            "apply_resize_now: internal depth {}x{} {}ms",
+            "replace_depth_targets: internal depth {}x{} {}ms",
             internal_w,
             internal_h,
             depth_start.elapsed().as_secs_f64() * 1000.0
@@ -61,29 +96,6 @@ impl Renderer {
         }
 
         helio_core::gpu_cache::release_replaced(&replaced, &old_sizes);
-        self.clear_target_next_frame = true;
-
-        // The graph resizes its textures in place and keeps every pass (and
-        // its state); only a configuration change rebuilds it. A rebuild that
-        // blocks this frame builds at the new size and replaces the graph
-        // before it draws, so only then is the old graph left alone. A build
-        // off the frame thread (or a pipeline change) leaves the old graph
-        // drawing until it installs, against the depth just made at the new
-        // internal size: it resizes too, or its targets and the depth differ
-        // (a render scale change, such as a new TSR preset, panicked the frame).
-        let replaced_this_frame = self.blocking_builds
-            && self.pending_rebuild
-            && self.pipeline_build.is_none()
-            && self.pending_pipeline.is_none();
-        if !replaced_this_frame {
-            self.graph.resize(helio_core::RenderSize::new(
-                [internal_w, internal_h],
-                [width, height],
-            ));
-        }
-
-        self.last_resize_ms = resize_start.elapsed().as_secs_f64() * 1000.0;
-        log::trace!("apply_resize_now: total resize {}ms", self.last_resize_ms);
     }
 
     /// How long the last resize took on the CPU, in milliseconds.
@@ -121,41 +133,95 @@ impl Renderer {
     /// frame; only a change does anything.
     pub fn set_render_scale(&mut self, scale: f32) {
         self.host_render_scale = scale.clamp(0.25, 1.0);
-        self.apply_render_scale();
+        self.choose_render_scale();
     }
 
     /// Change temporal resolve when scene content becomes available after the
     /// renderer was constructed. Rebuild even if the window size is unchanged:
     /// the pass set and internal attachment sizes both depend on this choice.
-    pub fn set_tsr_quality(&mut self, quality: Option<helio_pass_tsr::TsrQuality>) {
+    pub fn set_tsr_quality(&mut self, quality: Option<TsrQuality>) {
         if self.tsr_quality == quality {
             return;
         }
         self.tsr_quality = quality;
+        self.dynamic_resolution = (quality == Some(TsrQuality::Dynamic))
+            .then(|| DynamicResolution::starting_at(TsrQuality::Dynamic.render_scale()));
         self.pending_rebuild = true;
-        self.apply_render_scale();
+        self.choose_render_scale();
     }
 
     /// The scale frames render at: the TSR preset's, else the host's
-    /// ([`Self::set_render_scale`]).
+    /// ([`Self::set_render_scale`]). A new choice shows here once the graph
+    /// built for it draws.
     pub fn render_scale(&self) -> f32 {
         self.render_scale
     }
 
-    /// The one place the effective scale is decided; resizes when it changed, and rebuilds:
-    /// a graph is built with its sizes on screen in render pixels
-    /// (`FeatureSettings::insert_scaled`), all its passes with the same ones.
-    fn apply_render_scale(&mut self) {
-        let scale = self.tsr_quality.map_or(
-            self.host_render_scale,
-            helio_pass_tsr::TsrQuality::render_scale,
-        );
-        if (self.render_scale - scale).abs() < f32::EPSILON {
+    /// Under [`TsrQuality::Dynamic`], moves the scale by the GPU time of the
+    /// frames measured since the last call, against the host's budget
+    /// ([`Self::set_frame_budget`]). Without a budget it stays.
+    pub(crate) fn follow_frame_budget(&mut self) {
+        let (Some(resolution), Some(budget)) = (&mut self.dynamic_resolution, self.frame_budget_ms)
+        else {
+            return;
+        };
+        // One step at a time: what is measured meanwhile is of the old scale.
+        if self.pending_rebuild || self.pipeline_build.is_some() {
             return;
         }
-        self.render_scale = scale;
+        let profiler = self.graph.profiler();
+        let (Some(ms), Some(frame)) = (
+            profiler.gpu_frame_ms(),
+            profiler.timing_snapshot().gpu_frame_index,
+        ) else {
+            return;
+        };
+        let frame = (profiler.instance_id(), frame);
+        if let Some(scale) = resolution.observe(frame, ms, budget) {
+            log::debug!(
+                target: "helio::resolution",
+                "render scale {scale}: frames of {ms:.2} ms for a budget of {budget:.2}"
+            );
+            self.choose_render_scale();
+        }
+    }
+
+    /// The one place the scale is decided. Another scale is another graph: a
+    /// graph is built with its sizes on screen in render pixels
+    /// (`FeatureSettings::insert_scaled`), all its passes with the same ones.
+    /// The graph that draws keeps its scale until that one takes its place
+    /// ([`Self::take_render_scale`]), so no frame mixes the two.
+    fn choose_render_scale(&mut self) {
+        let scale = match (&self.dynamic_resolution, self.tsr_quality) {
+            (Some(resolution), _) => resolution.scale(),
+            (None, Some(quality)) => quality.render_scale(),
+            (None, None) => self.host_render_scale,
+        };
+        if (self.next_render_scale - scale).abs() < f32::EPSILON {
+            return;
+        }
+        self.next_render_scale = scale;
         self.pending_rebuild = true;
-        self.pending_resize = Some((self.output_width, self.output_height));
+    }
+
+    /// Makes `scale`, which a graph about to draw is built at, the one frames
+    /// render at.
+    pub(crate) fn take_render_scale(&mut self, scale: f32) {
+        if self.render_scale != scale {
+            self.render_scale = scale;
+            self.replace_depth_targets();
+            self.clear_target_next_frame = true;
+        }
+    }
+
+    /// Resizes the graph that draws to the scale asked for when no build
+    /// brings one that has it: a host's own graph, which has no rebuilder, or
+    /// a pipeline that no longer builds.
+    pub(crate) fn settle_render_scale(&mut self) {
+        if self.pipeline_build.is_none() && self.render_scale != self.next_render_scale {
+            self.take_render_scale(self.next_render_scale);
+            self.graph.resize(self.render_size());
+        }
     }
 }
 

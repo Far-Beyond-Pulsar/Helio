@@ -12257,3 +12257,50 @@ through Sponza at Performance keeps 0.61 of the settled picture's fine detail
 trails about as it did (`moving_edges_leave_no_trails`,
 `emissive_object_over_foliage_leaves_no_trail`: 0.9 pixels a frame at most in the
 second, from 0.4). Outlines are clipped as before.
+
+## 11. r9: dynamic resolution
+
+### The problem
+
+Almost all of a lit frame's GPU time is per internal pixel: in
+`emissive_scenes` `tunnel` 17 of 19.4 ms, in `indoor_cathedral_gi` 13 of 15.2
+ms (RTX Spark N1X, 2240x1260 shown, 1680x945 rendered). What a scene costs
+varies by ten times from one to the next, and a fixed preset either misses the
+frame rate in one or wastes the GPU in the other.
+
+### How others do it
+
+Unreal (`r.DynamicRes.OperationMode`) and Frostbite draw into a part of
+targets made for the largest size and move the size every few frames by the GPU
+time of the last ones against a budget, with headroom; the temporal upscaler
+takes any input size. Moving the size costs nothing there, and histories in
+render pixels are read by their old size.
+
+### As built
+
+- **One owner.** `helio::Renderer` decides the scale (`choose_render_scale`):
+  the host's, a preset's, or for `TsrQuality::Dynamic` that of
+  `renderer/dynamic_resolution.rs`, which goes by the GPU time of the frames
+  drawn against the host's `set_frame_budget` (the engine gives its output's
+  frame interval). Without a budget it stays at 67 %, what "Automatic" draws.
+- **A ladder, not a slider.** Sizes a setting gives in display pixels are
+  converted when a graph is built (`FeatureSettings::insert_scaled`), so a
+  scale is a graph. Eight scales from 50 to 100 %, 19 to 25 % of the pixels
+  apart. Down after 32 frames of which a quarter miss the budget, straight to
+  the scale predicted to fit; up one step after 256 frames, when the next
+  step is predicted to fit in 90 % of the budget. The prediction takes all
+  time to be per pixel, which errs toward staying.
+- **No frame mixes two scales.** The graph that draws keeps its scale while
+  the next is built off the frame thread; targets, graph and camera change
+  together (`take_render_scale`).
+- **The picture stays.** TSR's histories are in output pixels and go to the new
+  graph (`TsrPass::inherit_persistent_state`), and so do the views history is
+  reprojected with. Histories in render pixels (the direct light's and the
+  gather's reservoirs, the denoiser's) start again: the first frames after a
+  step are noisier, under TSR's history.
+
+### What is open
+
+- Carrying the reservoirs and the denoiser's histories to another size.
+- Drawing into a part of larger targets, which makes a step free: it needs the
+  sizes given in display pixels to be read at draw time.

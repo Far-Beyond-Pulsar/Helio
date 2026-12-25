@@ -165,3 +165,55 @@ fn the_camera_jitters_exactly_while_tsr_is_on() {
         );
     }
 }
+
+
+/// A build off the frame thread takes frames: until its graph draws, the old
+/// one does at its own scale.
+#[test]
+fn a_new_scale_shows_with_the_graph_built_for_it() {
+    let _serial = gpu_serial();
+    let Some(gpu) = common::gpu() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let mut renderer = gpu.renderer([64, 64], Some(empty_pipeline()));
+    frame(&gpu, &mut renderer, None, 1.0);
+    renderer.set_blocking_builds(false);
+    let revision = renderer.graph_revision();
+    for _ in 0..1000 {
+        frame(&gpu, &mut renderer, Some(TsrQuality::Performance), 1.0);
+        let swapped = renderer.graph_revision() != revision;
+        assert_eq!(renderer.render_scale(), if swapped { 0.5 } else { 1.0 });
+        if swapped {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("the graph for the new scale never drew");
+}
+
+/// `TsrQuality::Dynamic` ends at its lowest scale under a budget nothing
+/// fits, and stays where it is without one.
+#[test]
+fn the_dynamic_scale_follows_the_frame_budget() {
+    let _serial = gpu_serial();
+    let Some(gpu) = common::gpu() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let mut renderer = gpu.renderer([64, 64], Some(empty_pipeline()));
+    let dynamic = Some(TsrQuality::Dynamic);
+    for _ in 0..100 {
+        frame(&gpu, &mut renderer, dynamic, 1.0);
+    }
+    assert_eq!(renderer.render_scale(), TsrQuality::Dynamic.render_scale());
+    if renderer.gpu_frame_ms().is_none_or(|ms| ms <= 0.0) {
+        eprintln!("skipping: no GPU frame time");
+        return;
+    }
+    renderer.set_frame_budget(Some(std::time::Duration::from_nanos(1)));
+    for _ in 0..200 {
+        frame(&gpu, &mut renderer, dynamic, 1.0);
+    }
+    assert_eq!(renderer.render_scale(), 0.5);
+}

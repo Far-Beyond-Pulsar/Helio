@@ -87,16 +87,22 @@ pub enum TsrQuality {
 
     /// 1.0× internal resolution: no upscaling, TSR still runs for temporal AA.
     Native,
+
+    /// 0.50× to 1.0×: the renderer moves the resolution to keep the GPU
+    /// within the host's frame budget (`helio::Renderer::set_frame_budget`).
+    Dynamic,
 }
 
 impl TsrQuality {
-    /// Recommended `render_scale` (internal / display) for this preset.
+    /// Recommended `render_scale` (internal / display) for this preset; for
+    /// [`Self::Dynamic`], the one it starts at.
     pub fn render_scale(self) -> f32 {
         match self {
             Self::Performance => helio_settings::upscale::PERFORMANCE,
             Self::Balanced => helio_settings::upscale::BALANCED,
             Self::Quality => helio_settings::upscale::QUALITY,
             Self::Native => helio_settings::upscale::NATIVE,
+            Self::Dynamic => helio_settings::upscale::DYNAMIC_START,
         }
     }
 }
@@ -1037,12 +1043,41 @@ impl RenderPass for TsrPass {
         true
     }
 
+    /// The picture accumulated so far outlives the graph: a rebuild (another
+    /// render scale, a changed setting) goes on from it. The right eye of
+    /// sequential XR starts again.
+    fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
+        let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
+            return false;
+        };
+        if (self.output_width, self.output_height)
+            != (previous.output_width, previous.output_height)
+        {
+            return false;
+        }
+        // The bind groups are over these histories and this uniform.
+        std::mem::swap(&mut self.histories, &mut previous.histories);
+        std::mem::swap(&mut self.uniform_buf, &mut previous.uniform_buf);
+        std::mem::swap(
+            &mut self.sharpen_bind_groups,
+            &mut previous.sharpen_bind_groups,
+        );
+        self.write = previous.write;
+        self.first_frame = previous.first_frame;
+        self.previous_jitter_uv = previous.previous_jitter_uv;
+        self.previous_view_id = previous.previous_view_id;
+        true
+    }
+
     fn on_resize(&mut self, device: &wgpu::Device, size: helio_core::RenderSize) {
         // Histories and the resolve are at the output resolution; the input
         // is read at whatever size the graph renders it.
         let [width, height] = size.output;
         if let Some(right) = &mut self.xr_right {
             right.on_resize(device, size);
+        }
+        if (self.output_width, self.output_height) == (width.max(1), height.max(1)) {
+            return;
         }
         self.output_width = width.max(1);
         self.output_height = height.max(1);
