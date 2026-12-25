@@ -7,7 +7,10 @@ use helio_core::Profiler;
 fn whole_frame_timestamp_spans_both_encoders_and_nested_scopes() {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
-        let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+        let Ok(adapter) = instance.request_adapter(&Default::default()).await else {
+            eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: whole frame timing");
+            return;
+        };
         let features =
             wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
         assert!(
