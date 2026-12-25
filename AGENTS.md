@@ -27,7 +27,11 @@ only point to it, so change the skill rather than copying rules here.
 
 | File | What |
 |---|---|
-| `docs/architecture/layered-rewrite.md` | Layers, rules, buffer contracts, extension points, and why this shape |
+| `README.md` | What Helio is, its layers, and every seam a plugin plugs into |
+| `docs/custom-render-pass.md` | Writing a pass and putting it in a pipeline |
+| `docs/architecture/rendering.md` | How the frame is lit; start with "The frame today" |
+| `docs/architecture/typed-bindings.md` | Ports and columns: how a pass gets what it reads |
+| `docs/architecture/layered-rewrite.md` | Layers, rules, buffer contracts, and why this shape |
 | `docs/architecture/plugin-migration.md` | Every object kind is a plugin; what Helio is; the plugin table; "As built" notes per phase |
 | `architecture/layers.toml` | The layer gate (`just arch`); `architecture/layer-violations.txt` only shrinks |
 | `architecture/std-fs-allowed.txt` | The files that may touch the real disk (`clippy.toml` bans it elsewhere; `just arch`); only shrinks |

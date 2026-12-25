@@ -43,11 +43,11 @@ Every workspace crate has a layer in [`architecture/layers.toml`](architecture/l
 | scene | `helio-scene-join`, `helio-scene-derivations` | Scene input building blocks no kind owns: the generic GPU row join (`RowJoin`) and the hierarchy resolve. |
 | feature_api | `helio-feature-api`, `helio-frame-api` | What a feature registers (`Feature`, `FeatureRegistrar`, `NodeDescriptor`, `BuildEnv`) and the frame it registers into (slots, phases, G-buffer, colour chain, lighting inputs, views, rays). |
 | api | (none in Helio) | A kind's contracts. Each lives in its plugin (`helio-light-api`, `helio-mesh-api`, ...). |
-| spine | `helio-spine`, `helio-pass-hiz`, `helio-pass-tsr`, `helio-pass-postprocess`, `helio-pass-debug-overlay`, `helio-pass-status-screen` | The passes every pipeline is built around: background, depth pyramid, unlit stand-in, TSR, tone map, on-screen text, the status screen. |
-| feature | `helio-pass-ssr`, `helio-pass-planar-reflection`, `helio-pass-fxaa`, `helio-pass-perf-overlay`, `helio-pass-buffer-view`, `helio-pass-selection-outline` | Kind-agnostic features: screen-space and planar reflections, FXAA, the performance overlay, buffer views, the editor's selection outline. |
+| spine | `helio-spine`, `helio-pass-hiz`, `helio-pass-history`, `helio-pass-tsr`, `helio-pass-postprocess`, `helio-pass-debug-overlay`, `helio-pass-status-screen` | The passes every pipeline is built around: background, depth pyramid, the pixels' history, unlit stand-in, TSR, tone map, on-screen text, the status screen. |
+| feature | `helio-pass-` + `denoise`, `light-tree`, `gtao`, `ssr`, `planar-reflection`, `media-composite`, `air-light`, `fxaa`, `reference`, `perf-overlay`, `buffer-view`, `selection-outline`, `editor-markers` | Kind-agnostic features: the denoiser, the light tree, ambient occlusion, screen-space and planar reflections, the composite of every participating medium, the light in the air, FXAA, the reference path tracer, the performance overlay, buffer views, the editor's selection outline and markers. |
 | renderer | `helio`, `helio-xr` | The facade: `Renderer`, `RendererBuilder`, `RendererConfig`, cameras, the frame loop, surfaces, the coordinate-space table, debug draw, OpenXR. It knows no feature. |
 | preset | `helio-presets`, `helio-graph-asset` | Graphs as data, node registries, the shipped presets (`Preset::Deferred`, `DeferredFxaa`, `Forward`) and the feature list they build from. |
-| host | `examples`, `helio-components`, `helio-controls`, `helio-wasm` | Helio's own hosts: examples, row components tied to their contract rows (`same_layout!`, for Helio's tests and the plugins' host rows), camera controllers, the wasm runner. |
+| host | `examples`, `helio-components`, `helio-controls`, `helio-wasm`, `helio-capture`, `helio-sampling-gen`, `helio-bsdf-fit` | Helio's own hosts: examples, row components tied to their contract rows (`same_layout!`, for Helio's tests and the plugins' host rows), camera controllers, the wasm runner, frame capture for the regression suite, and the generators of the sampling masks and the specular fit. |
 
 The crates are in [`crates/`](crates/), the pass crates in [`crates/passes/3d/`](crates/passes/3d/).
 
@@ -106,27 +106,34 @@ In Pulsar, the plugin's root crate hands its features to the engine through `Ren
 
 A contract is the seam between a component and the passes that read its data. The consumer's api crate owns the row ABI, because its shaders read it.
 
-- `BufferContract<R>` (`helio_core::scene_input`) is a key and a row type. `resolve` checks a published buffer's stride against `R` and names the contract on a mismatch. A producer asserts its layout at compile time with `assert_producer`.
+- `BufferContract<R>` (`helio_core::scene_input`) is a key and a row type. The graph checks a published buffer's stride against `R` and names the contract on a mismatch. A producer asserts its layout at compile time with `assert_producer`.
 - `PoolContract<T>` is the same type, for variable-length pools (vertices, indices).
-- `PayloadContract<T>` is a key and a CPU type for payloads a host hands the renderer (`Renderer::set_scene_payloads`), read by passes from `ctx.scene_buffers.payload(..)`.
+- `PayloadContract<T>` is a key and a CPU type for payloads a host hands the renderer (`Renderer::set_scene_payloads`).
 - The version lives in the plugin's `pulsar-plugin.toml`: each `provides` entry has an `id`, a `kind` (`buffer`, `api`, `class`, `trait`), its `members` (buffer keys or crate names) and an integer `version`. A `requires` entry names a contract id, and one that pins a version needs exactly that one.
 - Row ABIs carry layout tests in their api crates (the meshes api checks each row against its WGSL struct). Pulsar's `one_owner` test fails a WGSL copy of another owner's snippet and a key named by string literal.
 
+### Typed ports
+
+A pass says what it reads and writes with **ports**, one for each contract it uses: a texture, a buffer or a Rust value (`helio_core::graph::ports`). The graph wires them, allocates the textures, orders the passes and hands each pass handles, so no name is looked up in a frame. An input with no producer reads as an empty stand-in, or turns its pass off when the type has none. That is how a pipeline keeps working with a plugin disabled.
+
+[`docs/custom-render-pass.md`](docs/custom-render-pass.md) has a whole pass with its node.
+
 ### Extension points
 
-The original plan's extension-point traits (`GBufferContributor`, `PostEffect`, ...) were not built as traits, and `LightingContributor` and `ShadowCaster` do not exist: a light kind plugs in through `LightSampler`, direct lighting flows through the frame's denoiser signals into the composite, and shadows are `RayClass::Occlusion` ray streams answered by every registered `Tracer` (`Phase::ShadowCasters` is drawn only where the shadow atlas is built — on the no-ray-query tier, in `DirectQuality::Analytic`, for captures, or when a pass explicitly demands `ShadowAtlasDemand`). Each seam is a place in the frame or a contract in `helio-frame-api`:
+Each seam is a place in the frame or a contract in `helio-frame-api`:
 
-| Seam | What it is on main |
+| Seam | What it is |
 |---|---|
 | G-buffer surfaces | A drawer of `Phase::GBuffer`, writing the layout in `helio_frame_api::gbuffer` |
-| Light kinds & direct light | A `LightSampler` (`helio_frame_api::rays::light_samples`) publishing records into the frame's two-level light tree and inline `frame_light_evaluate` snippet; the direct-light pass writes diffuse/specular/visibility signals through `helio_frame_api::denoise`, read by the deferred composite (and lighting inputs at `Slot::LightingInputs`: `INDIRECT_DIFFUSE`, `INDIRECT_SPECULAR_LAYERS`, `DIRECTIONAL_VISIBILITY`, `SUN_VISIBILITY`, `TRANSMISSION`, `INDIRECT_OCCLUSION`) |
+| Light kinds & direct light | A `LightSampler` (`helio_frame_api::rays::light_samples`) publishing records into the frame's two-level light tree and inline `frame_light_evaluate` snippet; the direct-light pass writes diffuse/specular/visibility signals through `helio_frame_api::denoise`, read by the deferred composite (and lighting inputs at `Slot::LightingInputs`: `INDIRECT_DIFFUSE`, `INDIRECT_SPECULAR_LAYERS`, `DIRECTIONAL_VISIBILITY`, `SUN_VISIBILITY`, `TRANSMISSION`, `indirect_occlusion::TEXTURE`) |
 | Shadows & ray tracing | Every kind registers a `Tracer` (`helio_frame_api::rays::stream`: `RayClass::Nearest` and `RayClass::Occlusion`, plus `helio_frame_api::rays::SCENE_RAYS` for the TLAS); `Phase::ShadowCasters` is opened by `lights` (`ShadowViewsFeature`) and drawn by casters only where the shadow atlas is built (no-ray-query tier, `Analytic`, captures, or explicit `ShadowAtlasDemand`) |
 | Participating media | A publisher of `helio_frame_api::media` at `Slot::Media` |
-| Post effects | A node on the scene colour chain (`helio_frame_api::color::current` and `advance`) at `Slot::Resolved` or `Slot::Display` |
+| Post effects | A node on the scene colour chain at `Slot::Resolved`: it reads one link and writes the next (`helio_frame_api::color::SCENE_COLOR`, or `SCENE_COLOR_OUTPUT` after the upscaler) |
+| Denoisers and upscalers | `helio_frame_api::denoise` and `helio_frame_api::upscale`: a feature registers one, and consumers and hosts name none |
 | Surface queries | No frame seam: a kind that offers its surface implements the reader's api (foliage's ground, `helio-foliage-api`, which voxel terrain and meshes implement) |
-| History & reprojection | Frame pixel history (`helio_frame_api::history`: `HistoryReprojection`, `HistoryPixels`) plus TSR (`TsrPass::reset_history`) and the G-buffer reactive/stochastic masks |
+| History & reprojection | Frame pixel history (`helio_frame_api::history`: `HistoryReprojection`, `HistoryPixels`) plus the upscaler's own (`helio_frame_api::upscale`, `UpscaleControl::reset_history`) and the reactive mask (`color::REACTIVE_MASK`) |
 
-Slots (`helio_frame_api::Slot`): `Prepare`, `Visibility`, `Geometry`, `LightingInputs`, `Lighting`, `Media`, `Resolved`, `Display`, `Output`. A node joins one with `FrameNode::in_slot(slot, order)`. Host inputs, resources a host supplies every frame, are declared by the feature that reads them (`helio_frame_api::host_input`, placed at `HOST_INPUTS`).
+Slots (`helio_frame_api::Slot`): `Prepare`, `Visibility`, `Geometry`, `Feedback`, `LightingInputs`, `Lighting`, `Media`, `Resolved`, `Canvas` (2D presets only), `Display`, `Output`. A node joins one with `FrameNode::in_slot(slot, order)`. What a host supplies every frame is a port too, declared by the pass that reads it (`Io::host`, `Io::host_maybe`).
 
 ### Draw phases
 
@@ -138,13 +145,13 @@ A graph holds every pass its pipeline can use. Each frame it schedules only its 
 
 ### Views
 
-A frame renders its primary view and the captures features ask for (`helio_core::view`). A pass that renders views returns `true` from `RenderPass::renders_views`. At that pass boundary the graph calls its `render_views` with a `ViewContext`, and `ViewContext::render_view` runs a view graph the preset composed from the frame's members (`Preset::view_nodes`). Nodes marked `once_per_frame` run once for the frame, and views read their outputs. `ViewBudget` bounds view depth and count. A drawer reads the view's facts (winding, clip) from `helio_frame_api::view` when it builds. A planar reflection is a capture.
+A frame renders its primary view and the captures features ask for (`helio_core::view`). A pass that renders views returns `true` from `RenderPass::renders_views`. At that pass boundary the graph calls its `render_views` with a `ViewContext`, and `ViewContext::render_view` runs a view graph: the running graph's own nodes, parameters and wires, less what a view must not run. Nodes marked `once_per_frame` run once for the frame, and views read their outputs. Nodes marked `main_only` (screen stages: media, anti-aliasing, overlays) are left out. `ViewBudget` bounds view depth and count. A drawer reads the view's facts (winding, clip) from `helio_frame_api::view` when it builds. A planar reflection is a capture.
 
 ### Coordinate spaces and portals
 
 A portal is not a view. It is a rigid map between coordinate spaces, drawn in the frame's own G-buffer.
 
-- The renderer owns the frame's coordinate-space table (slot 0 the frame's own space, then the host's spaces, current and previous frame), published as `helio_core::CoordinateSpacesFrameData`. Every kind's culling and drawers place an instance through its space.
+- The renderer owns the frame's coordinate-space table (slot 0 the frame's own space, then the host's spaces, current and previous frame), published as `helio_core::frame_values::COORDINATE_SPACES` and `COORDINATE_SPACES_PREV`. Every kind's culling and drawers place an instance through its space.
 - World positions are f64 (`Camera::eye`). Each frame renders about an origin the renderer picks near the camera (`Renderer::origin_for`), and pass rows are relative to it.
 - A portals plugin publishes its chains through its own api crate. Each drawer draws its content through them. The pixels a chain draws carry its remap (`helio_frame_api::lighting::VIEW_REMAPS`), so lighting and decals take them back to their own world.
 
@@ -198,9 +205,15 @@ The wasm runner is `helio-wasm`. The web and Android demos are scenes of meshes,
 
 - [`AGENTS.md`](AGENTS.md): the rules every change follows, and the key commands.
 - The [`helio-architecture` skill](.agents/skills/helio-architecture/SKILL.md): the steps for any change to Helio or a plugin's rendering (read, find the owner, design note, invariants, verify).
-- [`docs/architecture/layered-rewrite.md`](docs/architecture/layered-rewrite.md): layers, rules, buffer contracts, extension points and why this shape.
+- [`docs/custom-render-pass.md`](docs/custom-render-pass.md): writing a pass and putting it in a pipeline.
+- [`docs/architecture/rendering.md`](docs/architecture/rendering.md): how the frame is lit, from ray streams to upscaling. Start with "The frame today".
+- [`docs/architecture/typed-bindings.md`](docs/architecture/typed-bindings.md): ports, columns and what the graph does with them.
+- [`docs/architecture/layered-rewrite.md`](docs/architecture/layered-rewrite.md): layers, rules, buffer contracts and why this shape.
 - [`docs/architecture/plugin-migration.md`](docs/architecture/plugin-migration.md): every object kind is a plugin, what Helio is, the plugin table and the "As built" notes per phase.
-- [`docs/custom-render-pass.md`](docs/custom-render-pass.md) and [`docs/custom-pass-pipeline.md`](docs/custom-pass-pipeline.md): writing a `RenderPass` and composing passes into a graph.
+- [`docs/local-exposure.md`](docs/local-exposure.md): exposure, film settings and the tone curve.
+- [`docs/shader-hot-reload.md`](docs/shader-hot-reload.md): editing shaders while the app runs.
+- [`docs/xr_application_integration.md`](docs/xr_application_integration.md): OpenXR.
+- [`docs/architecture/static-graph-performance.md`](docs/architecture/static-graph-performance.md): a plan, not built.
 - [Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native): the engine and editor, and the plugins at `plugins/vendor/`.
 - [Far-Beyond-Pulsar/Plugins](https://github.com/Far-Beyond-Pulsar/Plugins): the plugins registry.
 
