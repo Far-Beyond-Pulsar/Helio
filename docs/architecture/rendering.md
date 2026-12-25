@@ -843,6 +843,27 @@ BSDF sample, Russian roulette after a few bounces, accumulated over frames
 while the camera holds still. A technique is judged by its error against the
 reference on fixed poses.
 
+**Media on a stream.** Fog, smoke and clouds are met by the reference's rays
+as surfaces are, each by its own kind's tracer
+(`RegisterRayTracer::medium_tracer`), which answers only streams that ask
+(`Stream::through_media`) and runs after every surface's. It draws one
+distance by its medium's density (delta tracking, `medium_track`) and takes
+the row if that is nearer than what the row holds, with a `SceneMedium` in
+the surface row; an occlusion ray is stopped there. The nearest of
+independent draws is a draw from the media together, so media overlap in any
+number and any order without knowing each other, and no list of them exists:
+`stream::media(env)` only tells a consumer which tracers are media. A path
+scatters at the point by the phase function, is lit there from every side by
+the same samplers, and counts the meeting as one of its depths: what is still
+inside a thick medium after `max_depth` meetings is missing from the image.
+Its shadow rays find what the media take of a light, so its light batches
+say so (`LightBatch::through_media`) and the samplers leave the media's
+published shadow (`sun_transmittance`) out: it would count twice.
+The frame's own passes never cross media this way; they read the media's
+published volumes. Checked in `tests/reference_gpu.rs`: transmittance through
+overlapping boxes in both orders, white media in an even light, and light
+scattered once against its integral.
+
 #### What scales with what
 
 - Rays: 32 bytes a ray, 16 a hit, 36 a surface (84 a nearest ray, written
@@ -884,6 +905,8 @@ lists the snippet):
 | `//!use gbuffer_output` | `gbuffer::OUTPUT_SNIPPET` | adds `gbuffer_output(surface, tag, motion)` and `gbuffer_depth_output(.., depth)` (with `frame_surface`) |
 | `//!use frame_ray_stream` | `rays::stream::SNIPPET` | the rays, hits, packings; `scene_ray_cone(width, spread, mask)` (every space), `scene_cone_in_space(cone, space)`, `scene_ray_space(ray)`, `SCENE_SPACE_ANY`, `scene_space_of_slot`, `scene_ray_sees_space(ray, slot)`; needs nothing else |
 | `//!use frame_ray_surface` | `rays::stream::SURFACE_SNIPPET` | `SceneSurface`, `scene_surface_pack(surface, face)`, `scene_surface_unpack(row)`, `scene_surface_face(row)`, `scene_way_through(hit, surface)` (with `frame_ray_stream` and `frame_surface`) |
+| `//!use frame_ray_medium` | `rays::stream::MEDIUM_SNIPPET` | `SceneMedium` (albedo, mean cosine, emission), `scene_medium_pack(m)`, `scene_medium_unpack(row)`, `medium_phase(cosine, g)`, `medium_scatter(dir, g, u)`, `medium_seed(ray, tracer)`, `medium_unit(seed, k)` (with `frame_ray_stream`, `frame_ray_surface` and `frame_hash`) |
+| `//!use frame_ray_medium_track` | `rays::stream::MEDIUM_TRACK_SNIPPET` | `medium_track(ray, from_t, to_t, most, seed)` over the shader's own `medium_extinction(p)` (with `frame_ray_medium`) |
 | `//!use frame_light_samples` | `rays::light_samples::SNIPPET` | the rows, `light_query_point`, `light_query_uniform(q, k)`, `light_query_position_uniforms`, `light_query_space`, `light_query_sees_space`, `light_query_faces`, `light_sample_of`, `light_sample_offer(row, offer, q, sampler)`, `light_sample_found`, `light_sample_dir`, `light_sample_distance`, `light_sample_radiance`, `light_sample_pdf` (with `frame_ray_stream`) |
 
 **Rust**: `SceneRay::new(origin, t_max, dir, cone)`, `SceneRay::cone(width,
@@ -1710,9 +1733,15 @@ tracer over the streams and light batches, knowing no kind:
   (`stream::trace`) and its batches' sampler passes
   (`light_samples::sample`) under one gate, open while debug view 62
   (`REFERENCE_VIEW`, the image) or 63 (`REFERENCE_DIFFUSE_VIEW`, the light
-  that reached the camera's hit by a first bounce off a diffuse lobe) is
-  shown; its buffers are freed when it leaves. The light grid, shared by
-  every batch, is a member while any of its batches can be. indoor_cathedral_gi
+  that reached the camera's hit by a first bounce off a diffuse lobe, less
+  what that bounce met of a sampler's lights: direct light, the BSDF's share
+  of it) is
+  shown; its buffers are freed when it leaves. What a graph holds once for
+  whoever asks (the light grid, the sampling masks, the history, the air's
+  light, the sun's transmittance maps) is a member while any asker can be
+  (`SharedGate`, `NodeBuild::for_askers`): under the gate of the first to
+  ask, the masks left with the sun and took the clouds' march with them.
+  indoor_cathedral_gi
   with the reference off: 35 passes scheduled and 55 dormant, against 80
   scheduled in the first version; the 45 that left are the reference's own
   39 (each idle at the timer's 0.003 ms floor before) and its batches' 6
@@ -1958,11 +1987,7 @@ binds nothing new.
 
 **Consumers.** The path tracer's throughput, a reflection path's, a probe's
 and a cache ray's light (emission taken from the light samplers included).
-The pixels' gather keeps its samples' light as it is before the glass, since a
-reservoir's sample is handed to receivers that see it through other glass or
-none: the ray that finds each receiver's visibility of a reused sample already
-brings that receiver's tint, and a sample found through glass (a bit of the
-reservoir) sends the same ray for its own receiver.
+The pixels' gather tints a ray's light when it writes the signal.
 
 **Cost.** The meshes' trace lists the rays that passed a sheet before their
 hit; the way pass is a dispatch over that list alone, one more query a listed
@@ -3747,8 +3772,8 @@ only: the G-buffer, a ray stream (`gi_pixels`, `SurfaceDetail::Diffuse`:
 every registered tracer answers, the terrain's walk on any device, the
 meshes' TLAS with ray queries), the radiance cache, the frame's history
 (`Need::Pixels`), the denoiser (`denoise::filter`), and for the hits' own
-light the frame's light samplers (`light_samples`) and two occlusion
-streams (`gi_pixels_shadow`, `gi_pixels_visibility`). It names no kind. How
+light the frame's light samplers (`light_samples`) and an occlusion
+stream (`gi_pixels_shadow`). It names no kind. How
 a hit is lit (the cache's irradiance times the albedo, the transmission
 share of the far side's cell, the emission; the probes standing in where
 the cache has no cell; the sky on a miss; a hit's direct light from a light
@@ -3772,15 +3797,17 @@ one copy for the probes', the cache's and the pixels' rays.
    8), over the material occlusion where that is the surface's own (the
    lighting multiplies it in itself). No floor, no division of the signal.
    *Rays* (a traced texel): the traced pixel is the denoiser's
-   (`denoise_traced_pixel`, the graph's frame number), its ray
+   (`denoise_traced_pixel`, the graph's frame number), its ray drawn by the
+   guide ("As built: Rays go where the light comes from", below) or
    cosine-distributed about the G-buffer normal by Roberts' R2 over frames
    shifted by a hash of the texel (32-bit fixed point: exact at any frame
    number), from `gi_ray_offset` off the surface, as wide as the block's
    footprint there (the patch the estimate stands for) and spreading by
    `GI_RAY_SPREAD` (`sqrt(2 pi / 32)`: a 32-frame history's share of the
-   hemisphere), in the camera's coordinate space; and for one texel in
-   `RETRACE_PERIOD` (4), a second ray from its previous reservoir's
-   receiver along its kept sample, after every texel's row.
+   hemisphere), in the camera's coordinate space; for one texel in
+   `RETRACE_PERIOD` (4), its previous frame's ray again, after every texel's
+   row; the lamps' rays, and further rays for texels new to the view ("No
+   sample passes between pixels", below).
 2. The tracers (`stream::trace`).
 3. `GIGatherHits` (a texel, 64 a workgroup): each hit's light. *(The rule
    below moved behind the cache's read in "GI on the merged tree": the
@@ -3803,57 +3830,18 @@ one copy for the probes', the cache's and the pixels' rays.
    function in `gi_hit.wgsl`), waiting on a shadow ray from the light's
    side (`gi_shadow_ray`, likewise shared), compacted into the occlusion
    stream `gi_pixels_shadow`. The tracers answer.
-5. `GIGatherShade`, three dispatches over the traced texels:
-   - *validate*: a re-traced sample's cache light now against the luminance
-     kept with it. The same point (the hit within `2 gi_ray_offset + t /
-     256` of where the sample was) keeps the sample, its light scaled by
-     the change; the relative change beyond the cache's own noise
-     (`1 / sqrt(32)`; 0 for the sky) lowers the confidence written for the
-     denoiser (`1 - (change - noise) / (1 - noise)`) and the reservoir's M by
-     the same factor; anything else drops the reservoir, confidence 0.
-   - *temporal*: this frame's hit as a reservoir (M 1, W = pi / G: the
-     cosine density in the sample's measure) combined by generalised RIS
-     with the reservoir of the previous block the traced pixel's surface was
-     in (the history's tap of largest weight, its receiver within a block's
-     diagonal and a pixel, the denoiser's normal and plane stops, and no
-     surface the depth buffer shows between the two receivers: a block
-     across an occluder's foot is the reprojection's rejection), its M
-     capped at `M_CAP` (8); balance-heuristic weights over both receivers'
-     target functions (luminance times the geometry term). The previous
-     sample was traced from this surface point: no visibility ray, its
-     validity over time the re-trace's (as ReSTIR GI). A result that brings
-     over 20 times its 8x8 group's mean is limited to that and left one
-     sample's worth (`reservoir_boil_limit`). Only these reservoirs carry
-     over.
-   - *spatial*: combined with up to 4 neighbours' (a disc of
-     `SPATIAL_RADIUS` = 3 texels turned each frame; the same stops, and no
-     surface the depth buffer shows nearer the eye than the straight line
-     between the two receivers: a neighbour on the same plane across an
-     occluder is not taken), balance heuristic over their receivers
-     (geometry terms), the integrand at the receiver's exact surface (the
-     G-buffer's position and normal: W was taken with the exact cosines).
-     Where the sample chosen is a neighbour's, a visibility ray from this
-     receiver to it, into the occlusion stream `gi_pixels_visibility`.
-   Reservoirs are 32 bytes: the receiver as a distance and a 16:16
-   octahedral direction from the eye (the previous frame's eye moved into
-   this frame's space carries an origin change), its normal 8:8 (the
-   resampling's weights only) and the kept cache luminance a half; the
-   sample as a direction and distance from the receiver (below 0: the sky),
-   its normal 12:12 (8 bits an axis put a grazing sample's light where its
-   sampling put none) and M in 8 bits (16ths); the light
-   (`scene_pack_radiance`) and W.
-6. The tracers answer the visibility stream.
-7. `GIGatherSignal`: the chosen sample's estimate `L G W` times what its
-   visibility ray let through; where nothing got through, this frame's own
-   sample's plain estimate (`pi L`, traced from here); where the texel has
-   no sample, the probes' irradiance at its pixel (confidence 1: a sample of
-   no light would be taken as dark). Written undivided as the signal
-   (`denoise_irradiance_add`, the direction toward the sample), its hit
-   distance this frame's ray's, no nearer than the block's footprint; its
-   confidence the reused reservoir's validation.
-8. `Denoise` (`Signal::irradiance("gi_pixels", block).with_confidence()`,
+5. `GIGatherSignal`, two dispatches over the traced texels: *validate* (the
+   re-traced rays' light against what it was: the confidence written for the
+   denoiser) and *signal* (each texel's own rays' light and what the lamps'
+   rays bring it; the probes' irradiance where it has no ray), written
+   undivided (`denoise_irradiance_add`), its hit distance no nearer than the
+   block's footprint. *(Until "No sample passes between pixels" (below) a
+   pass before this one, `GIGatherShade`, resampled the texels' samples over
+   time and between neighbours, ReSTIR GI's way, with a visibility stream of
+   its own; it is gone, and the notes on it further down are its history.)*
+6. `Denoise` (`Signal::irradiance("gi_pixels", block).with_confidence()`,
    and `.with_filtered_history()` since "Lamp light stays in its pool").
-9. `GIResolve` (`gi_resolve_pixels`): the filtered irradiance at the pixel's
+7. `GIResolve` (`gi_resolve_pixels`): the filtered irradiance at the pixel's
    normal times its near-field factor, divided by pi, into
    `INDIRECT_DIFFUSE`; the probes' where the gather has no light yet or a
    remap put the pixel's content in another space. Debug view 37 shows the
@@ -3866,13 +3854,11 @@ averaged over light from every direction above, a fit within 0.001 of its
 quadrature, `bsdf_gpu`), no longer by base colour.
 
 Short frames (a tracer answered a stream short, `Answers`; one word a
-stream in `gather_answer`, written by the first pass that reads it): no new
-sample is taken where the rays or shadow rays were short (the reservoirs
-hold), and where the visibility rays were short the texel takes the probes'
-irradiance with its history kept. An origin change: the reservoirs hold
-their receivers from the eye, and the previous frame's eye is moved into
-this frame's space by the previous origin minus this one (whole 1024 m
-steps, exact in f32).
+stream in `gather_answer`, written by the first pass that reads it): the
+texel takes the probes' irradiance with its history kept. An origin change:
+the kept rays hold where they left from, from the eye, and the previous
+frame's eye is moved into this frame's space by the previous origin minus
+this one (whole 1024 m steps, exact in f32).
 
 **The near field and `indirect_occlusion`.** One ray a block resolves the
 light a block receives; occlusion whose scale is under a block's footprint
@@ -3907,40 +3893,14 @@ test checks each derivation):
 
 | Constant | Value | Derivation |
 |---|---|---|
-| `M_CAP` | 8 | a kept sample stays about M + 1 frames, so the denoiser's 32-frame history rests on at least 32 / 9 = 3.6 independent samples, while resampling still chooses among 8 samples' worth |
-| `RETRACE_PERIOD` | 4 | a light switched on or off reaches every reservoir's confidence within 4 frames (67 ms at 60 Hz), for a quarter more rays |
-| `SPATIAL_RADIUS` | 3 texels | the denoiser's reach at full history (its a-trous steps of 1 and 2 blocks): reuse correlates texels no farther than the denoiser averages anyway |
-| neighbours | 4 | 4 x `M_CAP` covers the radius's 28 texels over the frames a sample stays |
-| `CACHE_NOISE` | 1 / sqrt(32) | a settled cell's mean of 32 updates of about their own size each |
+| `RETRACE_PERIOD` | 4 | a light switched on or off reaches every texel's confidence within 4 frames (67 ms at 60 Hz), for a quarter more rays |
+| `MORE_RAYS` | 7 | a texel new to the view is worth 8 of the 32 frames the history holds: twice a settled texel's noise, not 5.7 times |
+| `LAMP_RAYS` | 128 | over 32 frames 4096 directions for a lamp alone in the scene, a patch 5 cm across at a metre each; under a thousandth of the view's rays |
+| `LAMPS_WEIGHED` | 4 | one drawn of four by what it brings; one shadow ray |
 | `GI_RAY_SPREAD` | sqrt(2 pi / 32) | a 32-frame history's share of the hemisphere |
 | ray width | the block's footprint | the patch one ray's estimate stands for |
 | `OCCLUSION_START` | 2 mm | `gi_ray_offset`'s constant part |
 | `NEAR_SLICES` | 4 (8 azimuths) | every pixel within the block's side along them: 8 x side taps, deterministic, no history of its own |
-| `RESERVOIR_BYTES` | 48 | the layout above (the receiver as three f32 since "Bright discs in the editor"; the sample's point as three f32, its normal at 16:16 and the geometry term W was taken against since "The editor's discs", section 6) |
-
-**The visibility decision** (measured, `pixel_gather`'s two occluder
-tests: a room halved by a wall to half its height, a glowing panel on one
-side, the floor on both sides in view, the camera still and swaying across
-the wall; the gather's own estimate before the denoiser, a block of 4, the
-far side's pixels within two blocks of the near side's against one plain
-ray a pixel; bound 1.15):
-
-| | camera still | camera swaying |
-|---|---|---|
-| the gather (a neighbour's sample gets a visibility ray, an occluded one none; the temporal stage rejects a receiver across the wall) | 0.92-1.05 | 0.98-1.00 |
-| no visibility ray | 1.49-1.53 | |
-| the temporal stage's rejection off | 1.00 | 1.18, 1.03 (two runs) |
-
-The near side's light agrees within 3.3% in every row. The swaying test does
-not reliably fail with the rejection off: the sway carries few blocks' history
-across the wall within the far side's band, so one run of two stayed under the
-bound; a sharper case (an occluder that moves across a lit receiver) is open. A temporal sample
-needs no visibility ray once the reprojection rejects a different surface
-point (ReSTIR GI's rule); a spatial one does. A texel that keeps its own sample
-has that ray to spare: it asks a neighbour whether it sees the sample, and
-takes back the share that neighbour kept where it does not ("What a moving
-camera showed"). Everything after the
-denoiser moves more and is the denoiser's (below).
 
 **Against the others** (section 5, "How others do it"):
 
@@ -3953,8 +3913,8 @@ denoiser moves more and is the denoiser's (below).
   SIGGRAPH 2022): the screen-probe gather about 2 ms at 1080p
   on a PS5/RTX 2080-class GPU, "High" scalability. Ours keeps the same
   ray budget a pixel at `pixels_16` (one ray a 4x4 block, as one probe
-  texel a 16x16 tile's 64 rays) but as reservoirs a traced pixel, whose
-  samples converge to the reference as the budget rises (`pixels_1` is a
+  texel a 16x16 tile's 64 rays) but as a traced pixel's own samples, which
+  converge to the reference as the budget rises (`pixels_1` is a
   ray a pixel) instead of a fixed hemisphere resolution, and the same
   short-range term, as a near field that moves the rays' estimate between
   a block's pixels rather than an AO multiplied on top. Hits are lit from a hash of hit
@@ -3962,47 +3922,38 @@ denoiser moves more and is the denoiser's (below).
 - **AMD GI-1.0** (Boissé et al. 2023): screen probes spawned and reused by
   reservoirs, hits lit from a world hash grid; about 2.5-3 ms at 1080p on an
   RX 7900 XTX (its paper's own timings, "GI-1.0: A Fast Scalable Two-Level
-  Radiance Caching Scheme"). The closest design: ours resamples per traced
-  pixel rather than per probe and shares its cache with the probes and
-  every other reader.
+  Radiance Caching Scheme"). Ours takes a ray at the traced pixel and
+  no reservoir, and shares its cache with the probes and every other
+  reader.
 - **ReSTIR GI** (Ouyang et al. 2021; Wyman et al., the ReSTIR course
   2023): a ray a pixel at half resolution, temporal then spatial
   resampling, visibility rays on spatial reuse in the unbiased variant;
   about 8-9 ms at 1080p on an RTX 3090 including path tracing of the
-  hits. Ours lights hits from the cache (no secondary path), feeds back
-  only the temporal reservoirs (the spatial ones only resolve, which the
-  course notes give as the remedy for boiling), caps M at 8 from the
-  denoiser's history, keeps a neighbour or a previous receiver across an
-  occluder the depth buffer shows out of the reuse and traces a visibility
-  ray to a neighbour's sample only, discarding an occluded one (ReSTIR GI's
-  rule and its biased form; measured above). Reuse is in area measure: a
-  sample is a point with its normal, the target the light times the
-  geometry term at each receiver (both cosines and the distance), so the
-  reconnection Jacobian is in the target itself and in the balance
-  heuristic's weights over every receiver, and needs no clamp.
+  hits. Ours was this until "No sample passes between pixels" (below):
+  it made the picture noisier here.
 - **Kajiya** (Stachowiak 2022): ReSTIR GI at half resolution over an
   irradiance cache, its reservoirs validated by re-tracing in turn (one in
-  4 frames there too) and invalidated on a radiance change. The same
-  structure; its cache is camera-centred cascades, ours a hash of world
-  cells.
+  4 frames there too) and invalidated on a radiance change. Ours keeps the
+  re-trace, for the denoiser's confidence; its cache is camera-centred
+  cascades, ours a hash of world cells.
 - **RTXGI / SHaRC + NRD** (NVIDIA): a ray a pixel, paths ended in the hash
   cache, the denoiser taking a confidence from the producer, and SHaRC's
   rule that a path ends in the cache only where the cell is small against
-  the path's length. Ours is that at `pixels_1` (the same rule at every
-  setting, with the hit's own light sampled where the cell is too coarse),
-  with the denoiser's contract built for it.
+  the path's length. The design ours is, at every setting, with the hit's
+  own light sampled, the lamps' rays beside a texel's own (theirs leaves a
+  lamp's near patch to the denoiser's firefly filter), and the denoiser's
+  contract built for it.
 
 What scales with what: the near field with internal pixels times the
-block's side (8 x side taps from workgroup memory); the rays, their
-shading and the reservoirs with internal pixels / side^2 (plus a quarter
-for the re-traced samples), the shadow and visibility rays with the texels
-whose hit needs its own light and whose sample was reused; the denoiser
-with internal pixels (its records with traced texels); memory a traced
-texel 396 bytes (36 a reservoir twice, 16 each of texel state, signal, the
-chosen estimate and the hit's light, 80 a row of the pixels' stream at 1.25
-rows, 48 a row of the shadow and of the visibility streams, 64 a light
-query and its sample) and 8 a pixel for the near field: at 1920x1080,
-68 MB at a sixteenth, 223 MB at a quarter, 838 MB at every pixel, plus the
+block's side (8 x side taps from workgroup memory); the rays and their
+shading with internal pixels / side^2 (plus a quarter for the re-traced
+rays, and at most as many again on a frame that shows new surface, plus the
+lamps' 128), the shadow rays with the texels whose hit needs its own light
+and those a lamp's hit reaches; the denoiser with internal pixels (its
+records with traced texels). Memory a traced texel: 28 a kept ray twice, 16
+each of texel state and signal, and at 1.5 rows a texel 32 of hit light, 80
+of the pixels' stream, 48 of the shadow stream and 64 of a light query and
+its sample; and 8 a pixel for the near field; plus the
 denoiser's (142-232 MB). Nothing scales with the scene, the lights or the
 world's size: an Earth costs what a room does.
 
@@ -4127,12 +4078,8 @@ world's size: an Earth costs what a room does.
     (mean relative error 0.078), a sixteenth 0.924 (0.076), a quarter 0.954
     (0.046), every pixel 0.958 (0.045); bound 10% (the cache's closed box
     reads 5-8% low). Blocks with a closed pixel: 0.913 / 0.959 / 0.961.
-  - *The reservoirs against one plain ray a pixel* (a lit room with a
-    pillar, 128 frames a ray a pixel): 0.9996-1.0023, worst 8x8 tile 5.1%.
-  - *Reuse across an occluder*, the camera still and swaying (above): the
-    far side beside the wall 0.92-1.05 of the plain rays before the
-    denoiser (1.49-1.53 with no visibility ray; 1.18 and 1.03 in two
-    swaying runs with the temporal rejection off), the near side 0.97-1.01.
+  - *A lamp close under a ceiling, with and without a screen in the way*:
+    "No sample passes between pixels", below.
   - *A light switched off*: a confidence under 1/2 within 4-5 frames; the
     indirect diffuse under 10% of its light after 177-184 frames (the
     cache's own decay).
@@ -9141,9 +9088,7 @@ hit's tracer and payload without `SCENE_HIT_INSIDE`), read back with
 `scene_hit_tracer`, `scene_hit_payload` and `scene_occlusion_light`. A
 cleared row says neither. GI's shadow rows (the gather's hits, the probes'
 and cache rays' hits; a cache cell's ray leaves no surface, origin 0) and the
-reference's now ask about their sample's light and name the hit they leave;
-GI's reservoir visibility stream (`gi_pixels_visibility`) asks about no light
-and stays cleared.
+reference's now ask about their sample's light and name the hit they leave.
 
 **A pixel's origin**: the G-buffer cannot name its drawer's tracer. Its
 surface channel holds a kind tag (`GBUFFER_TAG_PLAIN`, `_OWN_OCCLUSION`,
@@ -11667,7 +11612,7 @@ the eye itself, so every surface within the first slice took half of that slice'
 blue, albedo-independent haze (0.29, 0.58, 1.37)e-3 on everything, shade included (it showed as the "direct" view's
 whole value in shade). In-scatter grows with distance and slices are quadratic in distance, so the share is the
 squared index distance to the eye (`aerial_near_fade` in `frame_sky.wgsl`, used by the composite and the cloud
-trace). No pass, no cost (Atmosphere 0.25 ms before and after).
+trace; "The haze in a room" measures it from where the haze begins). No pass, no cost (Atmosphere 0.25 ms before and after).
 
 Result (nave/colonnade/atrium, 4090): darkest-quarter cells' ratio to Cycles 5.2 / 2.5 / 2.1 -> 2.5 / 1.2 / 1.1;
 display-space range of cell luminance (p90/p10, EV +4) 6.5 / 5.3 -> 7.7 / 6.4 stops (Cycles 10.4 / 8.0).
@@ -12587,6 +12532,166 @@ render pixels are read by their old size.
 - Carrying the reservoirs and the denoiser's histories to another size.
 - Drawing into a part of larger targets, which makes a step free: it needs the
   sizes given in display pixels to be read at draw time.
+
+## As built: No sample passes between pixels
+
+Bright dots in Bistro's rooms and the cathedral's vaults, most of all after
+the camera moved. Three things made them, and none was the denoiser.
+
+**What a lamp lights close by.** A lamp without extent lights a surface at
+distance d by 1/d^2. The hand's breadth of vault over a chandelier's candle
+holds much of what a nave gets back from it, and a texel's ray finds it once
+in hundreds of frames, bringing hundreds of times its mean: a dot each. A few
+rays a frame now leave the lamps themselves (128, a lamp drawn from
+the frame's light tree by its power as it falls off toward the camera), and each texel weighs four of their hits as
+samples of its own light beside its ray's, by the balance heuristic over the
+two densities (`gather_lamps`, `lamps_weighed` in `gi_gather.wgsl`; Veach's
+bidirectional estimator cut at one vertex, as an instant radiosity's lights
+are, with the near singularity weighted away instead of clamped). The mean
+stays the integral's. In `pixel_gather`'s lamp 10 cm under a white ceiling a
+texel's estimate spreads by 0.52 of its mean, from 12.5 times.
+A bulb that is a glowing mesh (all of Bistro's) sends its rays from the ball
+round it and is sampled at what they meet, with a shadow ray. There a texel's
+own hit asks whether the lamp's rays reach it, one more ray, and only where a
+patch that near the lamp would be found by one ray of the texel's in 32: the
+rows stay few and the two ways to a point still add up to one. The test's
+bulb, a cube 2 cm wide: 0.988 of the integral.
+
+**Reuse.** The gather resampled each texel's samples over time and between
+neighbours (ReSTIR GI). At a ray a 4x4 block under a denoiser of 32 frames it
+bought nothing and cost much: a reused sample is one sample shown to many
+texels, so an outlier became a blotch the size of the reuse's reach that the
+denoiser had no independent neighbours left to average away, and what a texel
+took back for its neighbours' blind spots made the darks darker. The reservoirs,
+their two passes, their visibility rays and stream, their limits and the
+setting `gi.pixel_reuse` are gone.
+
+**Confidence.** The denoiser's history was cut wherever a re-traced ray's
+cached light differed by more than an assumed noise, and the cache's light is
+noisier than that in a dark room: histories restarted for nothing, and each
+restart was a blotch. The gather asks the cache itself now: a cell counts its
+updates, and one that started over (its count dropped) or a ray that meets
+something else is a change; the confidence is the share of the light round a
+texel (8x8 texels, the grid shifted each frame) that did not change.
+
+A texel on a surface no texel saw last frame sends up to seven more rays, so
+what a moving camera uncovers starts at twice a settled texel's noise and not at
+5.7 times.
+
+| Bounced light alone (view 23) | before | now | path tracer |
+|---|---:|---:|---:|
+| cathedral, mean | 0.0139 | 0.0157 | 0.0152 |
+| cathedral, spread between frames at a blotch's scale | 5.5% | 1.3% | |
+| Bistro's bar, mean, without the haze (below) | | 0.0346 | 0.0399 |
+
+(320x180 and 480x270 on lavapipe; Bistro's at frame 24, before it settles.)
+The pass it removes took 0.31 ms of a frame in Sponza on the laptop, besides
+its visibility rays.
+
+**The haze in a room.** Over all of Bistro's bar lay an even blue light, three
+times what bounces there, that the path tracer lacks. It was the sky's aerial
+perspective: its volume is sunlit air and knows no roof, and a sun of 40 over a
+bar lit at some thousandths makes five metres of clear air outshine its walls.
+Aerial perspective begins at 100 m now (`AERIAL_START_KM`, the component's
+`aerial_haze_start_m`, as Unreal's Sky Atmosphere), and
+`aerial_near_fade` measures a near point's share from there: before it, a start
+of any distance still left a share of the first slice's haze on the nearest
+wall.
+
+## As built: Rays go where the light comes from
+
+After "No sample passes between pixels" Bistro's bar still had soft discs of
+light on its walls and ceiling, some while the camera stood. Renders with the
+sources coloured apart named them: spots the *sun* leaves indoors, a hand wide
+and thousands of times brighter than the room. A cosine ray finds one in
+thousands, each hit is as many times too bright, and the denoiser spreads it
+into a disc.
+
+**The guide** (`gi_guide.wgsl`, GI's README, "The guide"). All the rays that
+leave one part of a room see much the same places. A hash of 2048 world cells
+(half a radian wide from the eye, one of six sides) keeps up to 8 places each,
+learned from the cell's own rays; a ray goes to one of them or by the cosine,
+and counts by the density of the mixture. So the mean is the integral's
+whatever the cells hold. Cells share what they find through a coarser one.
+What one sample brings over 4 times what its texel got of late, before its
+place is known, the lamps' rays' too, is taken from it and goes back to the
+cell's texels over what each kept: no light lost, none a dot. The cell keeps an
+account of it. Its running mean, tried first, gave a new cell's first finds back
+three times over: rooms were too bright for a second after each move.
+
+**By whose measure a sample is too bright.** At first the cell's: 8 times what
+its texels get in the mean. Two faults, both plain in Bistro. In a dim room 8
+times the mean, a few such in a texel's history, still is a soft dot; and where
+a cell holds a sunlit wall and a dark doorway, the wall's rightful light was
+over the limit and lay in blotches on the doorway. Each texel keeps the mean of
+its own late frames now (32 at most, carried with its surface like its ray), and
+the cell's counts for 8 frames beside it. Spread at a spot's size after a walk
+through the bar, standing still for 80 to 160 frames (view 23, 480x270):
+
+| | before | now |
+|---|---:|---:|
+| the ceiling: spread | 15 to 35% | 7 to 10% |
+| its brightest spot over the middle value | 1.5 to 3.5 | 1.2 to 1.3 |
+| the red wall by the door: brightest spot | 1.3 to 2.8 | 1.3 to 1.4 |
+
+What it costs: in a cell across a shadow's edge the lit side takes some of the
+shade's light. In `pixel_gather`'s lamp test the floor behind the screen gets
+0.70 to 0.81 of its integral, which is 0.2 to 0.3% of the light on the open
+floor beside it; that floor gets 0.99 to 1.00.
+
+**Rays into their own surface.** The hemisphere about a normal map's normal
+dips below the drawn face. Such a ray met the floor from inside and brought
+its light back, bright lines along the cathedral floor's joints; it is a
+sample of no light now, as in the reference.
+
+| | before | now | |
+|---|---:|---:|---|
+| the sun through a 10 cm hole: a sample's spread | 75 | 2.4 | of the mean, after 90 frames of 4096 rays |
+| the same: the floor's light | | 1.02 | of the integral |
+| Bistro's bar, camera moving: spread between frames | 0.45 | 0.35 | view 23, 480x270, frames 36 to 52 |
+
+(lavapipe; not timed on a GPU yet.)
+
+Compared: Unreal's Lumen sends its screen probes' rays by last frame's
+radiance (Wright et al., SIGGRAPH 2022's Advances course); real-time path
+guiding learns lobes in a hash of world cells ("Real-Time Markov Chain Path
+Guiding for Global Illumination and Single Scattering", KIT). This is the
+second, with a place kept as a point and a width and not as a direction, so
+all the surfaces of a wide cell aim at the same spot.
+
+**The reference's indirect diffuse holds no direct light.** View 63 (the path
+tracer's bounced light) counted a glowing mesh its first bounce met, which the
+direct pass samples and view 23 leaves out: a room lit by glowing meshes read
+as if GI lost most of its light. It is left out of the diffuse image where the
+direct light holds it.
+
+## As built: Bounced light settles with the budget
+
+The light a cell's rays find on other cells (its bounced part) waits for those
+cells, and theirs for others. At one update in 21 frames and 16 updates a
+history, a closed room of albedo 1/2 took 1,059 frames to come within 1% of
+its light, whatever was left of the budget. No cell can tell: a few percent
+left to come are less than its own noise.
+
+All of them can. An update's fast mean and slow mean are of the same samples,
+so where light holds still their differences average to zero over the cells
+(`gi_cache.wgsl`, `bounced_drift`; the bias of dividing by the slow mean is
+taken out). While the average is over 0.5%, or over what so few cells' noise
+allows, the settled cells are lit again in turn with what the new and the
+converging ones leave of the budget, instead of once in 21 frames. The verdict is one word of the cache's plan, on the GPU.
+
+| | before | now |
+|---|---:|---:|
+| closed room, albedo 1/2, within 1% | 1,059 frames | 219 |
+
+A settled scene costs what it did; one that settles, up to the budget it had
+for new cells. (lavapipe; not timed on a GPU yet.)
+
+**A bumpy floor does not reflect itself.** A normal map can mirror the view
+into the drawn face. The reflection ray met the floor it had left and showed
+its light along every bump (0.19 of what the floor sends out, in the test).
+It goes on as the face mirrors it, as Cycles bends such a normal
+(`ensure_valid_specular_reflection`), and leaves along the face's normal.
 
 ## A sun the roof keeps out does not take the lamps' samples
 

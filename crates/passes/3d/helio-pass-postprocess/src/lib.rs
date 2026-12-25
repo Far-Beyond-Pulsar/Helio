@@ -54,6 +54,8 @@ mod local_exposure_tests;
 #[cfg(test)]
 mod motion_blur_tests;
 #[cfg(test)]
+mod test_gpu;
+#[cfg(test)]
 mod tonemap_tests;
 
 const BLOOM_MIPS: u32 = 5;

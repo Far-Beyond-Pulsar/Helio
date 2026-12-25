@@ -350,6 +350,11 @@ fn half(v: f32) -> u16 {
 /// edge (no halo), and an image of one luminance is left as it is.
 #[test]
 fn dark_half_lifts_toward_grey_without_halos_and_uniform_images_hold() {
+    if crate::test_gpu::no_adapter(
+        "dark_half_lifts_toward_grey_without_halos_and_uniform_images_hold",
+    ) {
+        return;
+    }
     let probe = Probe::new();
     let settings = PostProcessSettings::default();
     let (width, height) = (256u32, 144u32);
@@ -424,6 +429,9 @@ fn dark_half_lifts_toward_grey_without_halos_and_uniform_images_hold() {
 /// that hold it, what the meter read beyond them moves nothing.
 #[test]
 fn a_held_exposure_holds_the_metered_pivot() {
+    if crate::test_gpu::no_adapter("a_held_exposure_holds_the_metered_pivot") {
+        return;
+    }
     let probe = Probe::new();
     let settings = PostProcessSettings {
         local_exposure_pivot: LocalExposurePivot::MeteredAverage,
@@ -447,6 +455,9 @@ fn a_held_exposure_holds_the_metered_pivot() {
 /// region's mean moves, its pixels move together.
 #[test]
 fn detail_inside_a_region_keeps_its_contrast() {
+    if crate::test_gpu::no_adapter("detail_inside_a_region_keeps_its_contrast") {
+        return;
+    }
     let probe = Probe::new();
     let settings = PostProcessSettings::default();
     let (width, height) = (256u32, 144u32);
@@ -477,6 +488,9 @@ fn detail_inside_a_region_keeps_its_contrast() {
 /// shade 2 to 8 EV deep and penumbrae of 4 to 48 pixels.
 #[test]
 fn penumbrae_never_reverse_gradients() {
+    if crate::test_gpu::no_adapter("penumbrae_never_reverse_gradients") {
+        return;
+    }
     let probe = Probe::new();
     let settings = PostProcessSettings::default();
     let (width, height) = (256u32, 144u32);

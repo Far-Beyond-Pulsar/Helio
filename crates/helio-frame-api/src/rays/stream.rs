@@ -80,6 +80,26 @@ pub const SURFACE_MARKER: &str = "//!use frame_ray_surface";
 pub const SURFACE_SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(SURFACE_MARKER, "../shaders/ray_surface.wgsl");
 
+/// Marker opting a shader into [`MEDIUM_SNIPPET`].
+pub const MEDIUM_MARKER: &str = "//!use frame_ray_medium";
+/// A medium on a stream (`shaders/ray_medium.wgsl`, with [`SNIPPET`],
+/// [`SURFACE_SNIPPET`] and [`crate::sampling::HASH_SNIPPET`]): `SceneMedium`,
+/// what a medium's tracer ([`RegisterRayTracer::medium_tracer`]) writes in
+/// the surface row where a ray meets its medium, `scene_medium_pack` and
+/// `scene_medium_unpack`, the phase function (`medium_phase`,
+/// `medium_scatter`) and a tracer's random numbers (`medium_seed`,
+/// `medium_unit`).
+pub const MEDIUM_SNIPPET: ShaderSnippet =
+    helio_core::wgsl_snippet!(MEDIUM_MARKER, "../shaders/ray_medium.wgsl");
+
+/// Marker opting a shader into [`MEDIUM_TRACK_SNIPPET`].
+pub const MEDIUM_TRACK_MARKER: &str = "//!use frame_ray_medium_track";
+/// The walk of a medium's tracer (`shaders/ray_medium_track.wgsl`, with
+/// [`MEDIUM_SNIPPET`]): `medium_track` over the shader's own
+/// `medium_extinction(p)`.
+pub const MEDIUM_TRACK_SNIPPET: ShaderSnippet =
+    helio_core::wgsl_snippet!(MEDIUM_TRACK_MARKER, "../shaders/ray_medium_track.wgsl");
+
 /// Invocations of a tracer's workgroup: [`StreamHeader::groups`] is the
 /// dispatch for workgroups this size (`RAY_STREAM_GROUP` in WGSL).
 pub const GROUP: u32 = 64;
@@ -586,6 +606,8 @@ pub struct Stream {
     /// a tracer whose every surface is a sampled light (the lights' shapes
     /// and a sun's disc) answers only such streams.
     pub meets_lights: bool,
+    /// Whether its rays meet the media they cross ([`Self::through_media`]).
+    pub media: bool,
     /// Whether the kinds that draw shadow maps are answered from them
     /// ([`Self::from_shadow_maps`]).
     pub shadow_maps: bool,
@@ -614,6 +636,7 @@ impl Stream {
             run: 1,
             detail: SurfaceDetail::Full,
             meets_lights: false,
+            media: false,
             shadow_maps: false,
             header: resource("ray_header"),
             rays: resource("rays"),
@@ -761,6 +784,19 @@ impl Stream {
     /// twice.
     pub fn meeting_lights(mut self) -> Self {
         self.meets_lights = true;
+        self
+    }
+
+    /// A stream whose rays meet the media they cross (fog, smoke, clouds) as
+    /// they meet surfaces: at a distance drawn by the medium's density, one
+    /// draw a ray, so what a consumer learns is right in the mean of many
+    /// rays. A nearest hit whose tracer is one of [`media`]'s is a point in a
+    /// medium, its row a `SceneMedium` ([`MEDIUM_SNIPPET`]); an occlusion
+    /// ray is stopped there. For a consumer that takes means and can wait for
+    /// them (the reference); the frame's own passes read the media's
+    /// published pictures instead.
+    pub fn through_media(mut self) -> Self {
+        self.media = true;
         self
     }
 
@@ -1011,6 +1047,9 @@ enum TracerKind {
     Geometry,
     /// Light surfaces only: answers `Nearest` streams with `meets_lights`.
     Lights,
+    /// A medium: answers the streams that cross media ([`Stream::media`]),
+    /// both classes, after every other tracer.
+    Medium,
     /// Occlusion-only tracer (e.g., shadow-atlas fallback on no-RQ hardware):
     /// answers `Occlusion` streams only, never `Nearest`.
     Occlusion,
@@ -1033,6 +1072,19 @@ pub trait RegisterRayTracer {
     /// ([`traced`] does not count it).
     fn light_tracer(&mut self, tracer: Tracer);
 
+    /// Registers a medium's tracer, for every graph built with this feature:
+    /// it answers only streams that cross media ([`Stream::through_media`]).
+    /// Its trace passes run after every surface's tracer, so a row holds how
+    /// far the ray goes (`scene_hit_reach`). It draws where the ray meets its
+    /// own medium before that (`medium_track`) and, if it does, takes the row
+    /// (`scene_nearest`, and a `SceneMedium` in the surface row, written in
+    /// the same pass), or stops the occlusion ray (`scene_occlusion_at`).
+    ///
+    /// Media need no order and do not know each other: the nearest of
+    /// independent draws is a draw from the media together, where they
+    /// overlap too.
+    fn medium_tracer(&mut self, tracer: Tracer);
+
     /// Registers an occlusion-only tracer (for example, a shadow-atlas
     /// occlusion fallback, active when hardware ray queries are unavailable or
     /// a stream asks for the maps: [`Stream::from_shadow_maps`]).
@@ -1049,6 +1101,12 @@ impl RegisterRayTracer for FeatureRegistrar<'_> {
 
     fn light_tracer(&mut self, tracer: Tracer) {
         self.prepare(Arc::new(move |env| offer_light_tracer(env, tracer.clone())));
+    }
+
+    fn medium_tracer(&mut self, tracer: Tracer) {
+        self.prepare(Arc::new(move |env| {
+            offer_medium_tracer(env, tracer.clone())
+        }));
     }
 
     fn occlusion_tracer(&mut self, tracer: Tracer) {
@@ -1075,6 +1133,15 @@ pub fn offer(env: &mut BuildEnv<'_>, tracer: Tracer) {
 /// Past [`MAX_TRACERS`] tracers.
 pub fn offer_light_tracer(env: &mut BuildEnv<'_>, tracer: Tracer) {
     push(env, tracer, TracerKind::Lights);
+}
+
+/// Offers a medium's tracer ([`RegisterRayTracer::medium_tracer`]).
+///
+/// # Panics
+///
+/// Past [`MAX_TRACERS`] tracers.
+pub fn offer_medium_tracer(env: &mut BuildEnv<'_>, tracer: Tracer) {
+    push(env, tracer, TracerKind::Medium);
 }
 
 /// Offers an occlusion-only tracer ([`RegisterRayTracer::occlusion_tracer`]).
@@ -1132,6 +1199,16 @@ pub fn traced_occlusion(env: &mut BuildEnv<'_>) -> usize {
         .count()
 }
 
+/// The media's tracers in this graph, bit `n` for tracer `n`: how a consumer
+/// of a stream that crosses media tells a point in one from a surface
+/// (`scene_hit_tracer`).
+pub fn media(env: &mut BuildEnv<'_>) -> u32 {
+    supported_all(env)
+        .iter()
+        .filter(|(_, _, kind)| *kind == TracerKind::Medium)
+        .fold(0, |bits, (id, _, _)| bits | 1 << id.0)
+}
+
 /// The id the tracer registered as `name` writes into its hits in this
 /// graph (`None`: not registered, or unsupported here): how a kind's light
 /// sampler knows its own tracer's hits.
@@ -1154,9 +1231,10 @@ pub fn tracer_names(env: &mut BuildEnv<'_>) -> Vec<&'static str> {
 /// Adds every tracer's passes for `stream`, after the consumer's generator
 /// pass and before whatever reads the hits: each tracer's trace passes in
 /// registration order (the lights' surfaces' only for a stream that meets
-/// lights; occlusion-only tracers only for [`RayClass::Occlusion`]), then
-/// (for [`RayClass::Nearest`]) each one's surface passes, then each one's
-/// way passes.
+/// lights; occlusion-only tracers only for [`RayClass::Occlusion`]; the
+/// media's last, only for a stream that crosses them), then
+/// (for [`RayClass::Nearest`]) each one's surface passes,
+/// then each one's way passes.
 /// Returns how many tracers answered (`Geometry` for `Nearest`,
 /// `Geometry | Occlusion` for `Occlusion`).
 pub fn trace(build: &mut NodeBuild<'_, '_>, stream: &Stream) -> Result<usize, String> {
@@ -1165,14 +1243,17 @@ pub fn trace(build: &mut NodeBuild<'_, '_>, stream: &Stream) -> Result<usize, St
 
 /// [`trace`]'s passes: the requesting node's pins are not theirs.
 fn add_trace(build: &mut NodeBuild<'_, '_>, stream: &Stream) -> Result<usize, String> {
-    let tracers: Vec<(TracerId, Tracer, TracerKind)> = supported_all(build.env)
+    let mut tracers: Vec<(TracerId, Tracer, TracerKind)> = supported_all(build.env)
         .into_iter()
         .filter(|(_, _, kind)| match kind {
             TracerKind::Geometry => true,
             TracerKind::Lights => stream.meets_lights && stream.class == RayClass::Nearest,
             TracerKind::Occlusion => stream.class == RayClass::Occlusion,
+            TracerKind::Medium => stream.media,
         })
         .collect();
+    // A medium's draw ends at the nearest surface.
+    tracers.sort_by_key(|(_, _, kind)| *kind == TracerKind::Medium);
     for (id, tracer, _) in &tracers {
         (tracer.trace)(build, stream, *id)
             .map_err(|error| format!("{}'s tracer of `{}`: {error}", tracer.name, stream.name))?;
@@ -1190,7 +1271,7 @@ fn add_trace(build: &mut NodeBuild<'_, '_>, stream: &Stream) -> Result<usize, St
     }
     Ok(tracers
         .iter()
-        .filter(|(_, _, kind)| *kind != TracerKind::Lights)
+        .filter(|(_, _, kind)| !matches!(kind, TracerKind::Lights | TracerKind::Medium))
         .count())
 }
 
