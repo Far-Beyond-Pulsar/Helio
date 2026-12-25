@@ -12472,24 +12472,141 @@ render pixels are read by their old size.
   `renderer/dynamic_resolution.rs`, which goes by the GPU time of the frames
   drawn against the host's `set_frame_budget` (the engine gives its output's
   frame interval). Without a budget it stays at 67 %, what "Automatic" draws.
-- **A ladder, not a slider.** Sizes a setting gives in display pixels are
-  converted when a graph is built (`FeatureSettings::insert_scaled`), so a
-  scale is a graph. Eight scales from 50 to 100 %, 19 to 25 % of the pixels
-  apart. Down after 32 frames of which a quarter miss the budget, straight to
-  the scale predicted to fit; up one step after 256 frames, when the next
-  step is predicted to fit in 90 % of the budget. The prediction takes all
-  time to be per pixel, which errs toward staying.
-- **No frame mixes two scales.** The graph that draws keeps its scale while
-  the next is built off the frame thread; targets, graph and camera change
-  together (`take_render_scale`).
-- **The picture stays.** TSR's histories are in output pixels and go to the new
-  graph (`TsrPass::inherit_persistent_state`), and so do the views history is
-  reprojected with. Histories in render pixels (the direct light's and the
-  gather's reservoirs, the denoiser's) start again: the first frames after a
-  step are noisier, under TSR's history.
+- **A ladder, not a slider.** Histories in render pixels start again at a new
+  scale, so a step has to be worth it. Eight scales from 50 to 100 %, 19 to
+  25 % of the pixels apart. Down after 32 frames of which a quarter miss the
+  budget, straight to the scale predicted to fit; up one step after 256
+  frames, when the next step is predicted to fit in 90 % of the budget. The
+  prediction takes all time to be per pixel, which errs toward staying.
+- **A step is the next frame's.** The graph resizes in place, as when a window
+  does (`settle_render_scale`), and keeps its passes and pipelines. Targets,
+  graph and camera change together, before the frame starts. Only turning the
+  upscaler on or off builds another graph.
+- **Sizes on screen are the display's.** A setting's size is a
+  `helio_core::DisplayPixels`, held as such by every pass, which converts it
+  with the frame's `render_scale()` where it uses it. In a shader that is a
+  constant in display pixels times a uniform, so one that is 0 still compiles
+  away. What a shadow map holds does not depend on the scale: its drawer
+  compares in display pixels, and a step redraws no cached face.
+- **The picture stays.** TSR's histories are in output pixels and stay, and so
+  do the views history is reprojected with. Histories in render pixels (the
+  direct light's and the gather's reservoirs, the denoiser's) start again: the
+  first frames after a step are noisier, under TSR's history.
 
 ### What is open
 
 - Carrying the reservoirs and the denoiser's histories to another size.
-- Drawing into a part of larger targets, which makes a step free: it needs the
-  sizes given in display pixels to be read at draw time.
+- Drawing into a part of larger targets, so a step also makes no textures.
+
+## 12. r9: one contract for upscalers
+
+### The problem
+
+TSR was the only temporal upscaler, and its name was in many places: the
+anti-aliasing node (which picked TSR or FXAA by hand), the camera's jitter, the
+control the renderer tunes every frame, and three mappings of the same preset
+names. A second upscaler would have added its own `match` to each of them. DLSS
+and FSR do the same job with the same inputs, so they need no place of their
+own in the frame.
+
+### What the others ask for
+
+| | TSR | DLSS (`dlss_wgpu` 7.0) | FSR 3.1 and later |
+|---|---|---|---|
+| Colour, depth, motion | internal, linear | the same | the same |
+| Motion vectors | unjittered, UV | unjittered, any scale | unjittered, any scale |
+| Pixels to trust less | `REACTIVE_MASK` | bias mask | reactive mask |
+| Exposure | none | 1x1 texture, or its own | 1x1 texture, or its own |
+| Jitter | R1/R2, endless | Halton, `8 * ratio^2` long, 32 at least | Halton, `ceil(8 * ratio^2)` long |
+| Texture bias | `log2(scale)` | `log2(scale) - 1` | `log2(scale) - 1` |
+| A part of the input | no | yes, the size a frame | yes, the size a frame |
+| Commands | the graph's | its own command buffer, right after the graph's | a raw command list |
+| Device | nothing | instance and device extensions, Vulkan only | nothing, or a backend's |
+
+### The design
+
+`helio_frame_api::upscale`, the shape of `denoise`:
+
+- **`Upscaler`**: an id (`helio.tsr`), `supports` (the device and the view)
+  and `build`, which adds its passes. A feature registers one with
+  `registrar.upscaler(..)`; the spine registers TSR.
+- **`UpscalePorts`**: the inputs and the output above. The anti-aliasing node
+  shows them, whatever runs.
+- **`UpscaleControl`**, which the running upscaler offers under
+  `upscale::CONTROL`: what a host controls (drop the history, trust it less, the
+  tuning, of which an upscaler reads what it has) and the **`CameraSampling`**
+  it reconstructs from, its jitter and its texture bias. The renderer reads
+  both there and names no upscaler.
+- **The choice** is `UpscalerChoice`, an id in the build's settings. Without
+  one it is the first registered upscaler that supports the graph, which is
+  TSR; so is one that is missing or not supported, with a warning.
+- **The resolution** is not the upscaler's: `helio_settings::upscale` owns the
+  presets (`TsrQuality`, their names and scales), and an upscaler reads the
+  size it is given. The setting keeps its key, `tsr_quality`: projects have
+  saved it, and no one reads a key.
+
+The project setting that fills `UpscalerChoice` comes with the first upscaler
+there is to choose besides TSR.
+
+A vendor's upscaler is a plugin outside Helio, because its files have their
+own licence and an engine without them must build and run the same. It needs
+two things from the core that nothing else does:
+
+- **Commands of its own.** A pass declares that it records into a raw
+  encoder. The graph ends the open segment there and submits the pass's
+  command buffer between that one and the next, in graph order.
+- **Extensions at device creation.** `helio_core` has one place that creates
+  the instance and the device for every host, and a list of callbacks that
+  add extensions there. A plugin adds its callback before the device exists,
+  and one that is refused leaves the upscaler unsupported.
+
+NVIDIA's ray reconstruction is not an `Upscaler`: it takes the noisy light
+and replaces the denoiser as well. It gets its own contract when it is built.
+
+### What scales with what
+
+A frame runs one upscaler, whose cost is by output pixels. Registered ones
+that were not chosen cost nothing: they add no pass and no texture.
+
+### Changing the scale
+
+A new scale is the next frame's, in the graph that already draws. The sizes
+come from the graph's descriptor, so `RenderGraph::resize` makes the
+transient textures and the histories at the new size and no pass, shader or
+pipeline is built. The histories start over, as after a resize of the window.
+A frame waits only when a graph is being built at that moment: the scale is
+then applied when that graph is in.
+
+That holds because no pass keeps a size in internal pixels. What a user sets,
+or what decides a hand-over, is in **display pixels** (`DisplayPixels`), and a
+pass multiplies it by the frame's `render_scale()` where it uses it. So a mesh
+gives way to its impostor at the same place on the display at every scale,
+and a step invalidates no cached shadow face.
+
+Only turning the upscaler on or off builds a graph: it adds or removes passes.
+
+Measured with the maps tier at 480x270 on a software Vulkan driver (debug
+build), for steps among the presets:
+
+| A step of the scale | A new graph | In place |
+|---|---|---|
+| Until it is drawn | 42 to 134 s, 77 frames | the same frame |
+| Its first frame | 1.6 to 1.9 s | 171 to 192 ms (123 to 189 at rest) |
+| Memory at the peak, from 548 MB | 1006 MB | 572 MB |
+| Mean error of the first frame, of 255 | 60.8 (no geometry) | 0.3 to 0.6 |
+| Mean error after 8 frames | 27 (no shadow maps) | under 0.6 |
+
+The times are a processor's, not a graphics card's; that no frame waits and
+that no pipeline is built does not depend on the device. The measurement is
+`what_a_step_of_the_render_scale_costs` in Pulsar-Native's
+`ray_tier_acceptance`.
+
+### Steps
+
+1. The contract with TSR as its first user, and the hosts. **Built**: a
+   stand-in upscaler takes TSR's place in the deferred preset by registering
+   and being chosen (`graph_parity`), the camera takes its jitter
+   (`render_scale`), and every preset builds the passes it built before.
+2. A step of the scale, measured, and made in place. **Built**.
+3. Raw commands and device extensions, then DLSS on Vulkan.
+4. FSR.

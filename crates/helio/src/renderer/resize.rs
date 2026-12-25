@@ -4,7 +4,7 @@ use std::time::Instant;
 use web_time::Instant;
 
 use helio_core::RenderGraph;
-use helio_pass_tsr::TsrQuality;
+use helio_settings::upscale::TsrQuality;
 
 use super::dynamic_resolution::DynamicResolution;
 use super::pipeline_status::PipelineStatus;
@@ -136,23 +136,23 @@ impl Renderer {
         self.choose_render_scale();
     }
 
-    /// Change temporal resolve when scene content becomes available after the
-    /// renderer was constructed. Rebuild even if the window size is unchanged:
-    /// the pass set and internal attachment sizes both depend on this choice.
+    /// Changes the upscaling preset, or turns temporal upscaling on or off.
+    /// Only the latter changes the graph's passes, and so rebuilds it; another
+    /// preset is another scale ([`Self::render_scale`]).
     pub fn set_tsr_quality(&mut self, quality: Option<TsrQuality>) {
         if self.tsr_quality == quality {
             return;
         }
+        self.pending_rebuild |= self.tsr_quality.is_some() != quality.is_some();
         self.tsr_quality = quality;
         self.dynamic_resolution = (quality == Some(TsrQuality::Dynamic))
             .then(|| DynamicResolution::starting_at(TsrQuality::Dynamic.render_scale()));
-        self.pending_rebuild = true;
         self.choose_render_scale();
     }
 
     /// The scale frames render at: the TSR preset's, else the host's
-    /// ([`Self::set_render_scale`]). A new choice shows here once the graph
-    /// built for it draws.
+    /// ([`Self::set_render_scale`]). A new choice shows here from the next
+    /// frame, or from the first one of the graph a build in flight brings.
     pub fn render_scale(&self) -> f32 {
         self.render_scale
     }
@@ -186,22 +186,15 @@ impl Renderer {
         }
     }
 
-    /// The one place the scale is decided. Another scale is another graph: a
-    /// graph is built with its sizes on screen in render pixels
-    /// (`FeatureSettings::insert_scaled`), all its passes with the same ones.
-    /// The graph that draws keeps its scale until that one takes its place
-    /// ([`Self::take_render_scale`]), so no frame mixes the two.
+    /// The one place the scale is decided. The next frame takes it
+    /// ([`Self::settle_render_scale`]).
     fn choose_render_scale(&mut self) {
         let scale = match (&self.dynamic_resolution, self.tsr_quality) {
             (Some(resolution), _) => resolution.scale(),
             (None, Some(quality)) => quality.render_scale(),
             (None, None) => self.host_render_scale,
         };
-        if (self.next_render_scale - scale).abs() < f32::EPSILON {
-            return;
-        }
         self.next_render_scale = scale;
-        self.pending_rebuild = true;
     }
 
     /// Makes `scale`, which a graph about to draw is built at, the one frames
@@ -214,9 +207,12 @@ impl Renderer {
         }
     }
 
-    /// Resizes the graph that draws to the scale asked for when no build
-    /// brings one that has it: a host's own graph, which has no rebuilder, or
-    /// a pipeline that no longer builds.
+    /// Resizes the graph that draws to the scale asked for, before a frame
+    /// starts: its passes keep their pipelines and convert their sizes on
+    /// screen each frame (`PrepareContext::render_scale`), so none mixes two
+    /// scales. A build in flight brings a graph at the scale it was asked for
+    /// (turning the upscaler on moves both), and what was chosen since is
+    /// taken after it.
     pub(crate) fn settle_render_scale(&mut self) {
         if self.pipeline_build.is_none() && self.render_scale != self.next_render_scale {
             self.take_render_scale(self.next_render_scale);

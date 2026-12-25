@@ -20,14 +20,15 @@
 //! [`SpineSettings`], which a graph's builder sets (Helio's presets map
 //! their renderer config into it).
 
-use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar, ParamDesc};
-use helio_frame_api::history::{self, Need, RegisterHistory};
+use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar};
+use helio_frame_api::history::RegisterHistory;
 use helio_frame_api::lighting::{model, LightingModel, RegisterLightingModel, Shading};
 use helio_frame_api::sampling::RegisterSampling;
+use helio_frame_api::upscale::{RegisterUpscaler, UpscalePorts};
 use helio_frame_api::{FrameNode, Slot};
 use helio_pass_hiz::{HiZBuildPass, HiZPorts};
 use helio_pass_postprocess::{PostProcessPass, PostProcessPorts};
-use helio_pass_tsr::{TsrPass, TsrPorts, TsrQuality};
+use helio_pass_tsr::TsrPass;
 
 mod background;
 mod gbuffer_clear;
@@ -57,16 +58,6 @@ fn settings(env: &BuildEnv<'_>) -> SpineSettings {
     env.setting::<SpineSettings>().cloned().unwrap_or_default()
 }
 
-fn tsr_quality(name: &str) -> TsrQuality {
-    match name {
-        "performance" => TsrQuality::Performance,
-        "quality" => TsrQuality::Quality,
-        "native" => TsrQuality::Native,
-        "dynamic" => TsrQuality::Dynamic,
-        _ => TsrQuality::Balanced,
-    }
-}
-
 /// The spine's nodes.
 pub struct SpineFeature;
 
@@ -86,6 +77,7 @@ impl Feature for SpineFeature {
         registrar.swappable::<PostProcessPass>();
         registrar.history(helio_pass_history::publisher());
         registrar.sampling(sampling::publisher());
+        registrar.upscaler(helio_pass_tsr::upscaler());
         register_scene_prep(registrar);
         register_lighting(registrar);
         register_post(registrar);
@@ -164,36 +156,10 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
             "tsr",
             "Anti-Aliasing: TSR",
             CATEGORY,
-            "Temporal anti-aliasing and upscaling. The renderer's internal resolution follows the project's TSR setting.",
-            |build| {
-                // TSR reprojects through the frame's history (its own
-                // history is at the output resolution).
-                if !history::request(build, Need::Reprojection)? {
-                    return Err("TSR needs the frame's history, which the spine publishes".into());
-                }
-                let (iw, ih) = build.env.internal_size();
-                let frame = build.env.frame;
-                let quality = tsr_quality(&build.text("quality"));
-                let tsr = TsrPass::new(
-                    build.env.device,
-                    iw,
-                    ih,
-                    frame.width,
-                    frame.height,
-                    quality,
-                )
-                .with_motion_vectors();
-                build.graph.add_pass(Box::new(tsr));
-                Ok(())
-            },
+            "Temporal anti-aliasing and upscaling. The renderer's internal resolution follows the project's upscaling setting.",
+            |build| (helio_pass_tsr::upscaler().build)(build),
         )
-        .with_param(ParamDesc::choice(
-            "quality",
-            "Quality",
-            &["performance", "balanced", "quality", "native", "dynamic"],
-            "balanced",
-        ))
-        .with_ports::<TsrPorts>()
+        .with_ports::<UpscalePorts>()
         .main_only(),
     );
 
