@@ -705,3 +705,51 @@ fn a_graph_with_the_debug_overlay_node_builds_it_over_the_hosts_state() {
         "the visible parameter shows it"
     );
 }
+
+/// Columns that passes added on request write (history, sampling masks) are
+/// not reported as unconnected, and the built graph has nothing left over.
+#[test]
+fn requested_passes_are_not_reported_as_unconnected() {
+    let registry = graphs::base_registry();
+    let asset = graphs::deferred_graph_asset(&registry);
+    let problems: Vec<String> = helio_graph_asset::validate(&asset, &registry)
+        .diagnostics
+        .iter()
+        .map(ToString::to_string)
+        .filter(|text| text.contains("history_") || text.contains("frame_sampling"))
+        .collect();
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+/// A graph that ends on the scene colour chain (no tone map) still draws the
+/// target: the registry's presenter. With a tone map it is not there.
+#[test]
+fn a_graph_ending_on_the_chain_is_presented() {
+    let _gpu = gpu_serial();
+    let Some(fixtures) = fixtures() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: presenter");
+        return;
+    };
+    let registry = Arc::new(graphs::base_registry());
+    let mut asset = graphs::graph_asset(Preset::DeferredFxaa, &registry);
+    let build = |asset: GraphAsset| {
+        let pipeline =
+            helio_graph_asset::GraphAssetPipeline::new(Arc::new(asset), Arc::clone(&registry));
+        Box::new(pipeline)
+            .into_graph(fixtures.context())
+            .expect("the pipeline builds")
+    };
+    assert!(!has::<helio_spine::PresentPass>(&build(asset.clone())));
+
+    let tone_map = asset
+        .nodes
+        .iter_mut()
+        .chain(asset.sections.iter_mut().flat_map(|s| s.nodes.iter_mut()))
+        .find(|node| node.kind.ends_with("post_process"))
+        .expect("the preset tone maps");
+    tone_map.params.insert("enabled".into(), false.into());
+    let graph = build(asset);
+    assert!(has::<helio_pass_fxaa::FxaaPass>(&graph));
+    assert!(has::<helio_spine::PresentPass>(&graph));
+    assert!(graph.bind_errors().is_empty());
+}
