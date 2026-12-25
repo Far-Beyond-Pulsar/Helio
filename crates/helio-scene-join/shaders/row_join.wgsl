@@ -46,9 +46,11 @@ struct JoinUniforms {
     gate_word: u32,
     /// The gate word's bits that place a row (every bit for a plain gate).
     gate_bits: u32,
+    /// Records each source row holds, each placed on its own.
+    records: u32,
+    /// Words of one record.
+    record_words: u32,
     _pad1: u32,
-    _pad2: u32,
-    _pad3: u32,
     // The frame's world origin (hi + lo): placed positions are written
     // relative to it, the frame's space every pass draws in.
     origin_hi: vec4<f32>,
@@ -76,8 +78,16 @@ const WORKGROUP: u32 = 64u;
 // The owners' content's local bounding spheres, keyed like `owners`.
 @group(0) @binding(8) var<storage, read> owner_bounds: array<vec4<f32>>;
 
+// The record of its source row the invocation is placing.
+var<private> join_record: u32 = 0u;
+
+/// The first word of the placed record of source `row`.
+fn record_base(row: u32) -> u32 {
+    return row * u.source_words + join_record * u.record_words;
+}
+
 fn source_base(row: u32) -> u32 {
-    return row * u.source_words + u.source_offset;
+    return record_base(row) + u.source_offset;
 }
 
 fn source_size(row: u32) -> vec3<f32> {
@@ -100,7 +110,7 @@ fn placed(row: u32) -> bool {
         return false;
     }
     if u.gate_word != NO_GATE_WORD
-        && (sources[row * u.source_words + u.gate_word] & u.gate_bits) == 0u {
+        && (sources[record_base(row) + u.gate_word] & u.gate_bits) == 0u {
         return false;
     }
     let owner = owners[row];
@@ -170,7 +180,7 @@ fn write_row(row: u32, slot: u32) {
         output_header = 8u;
     }
     var count = min(
-        u.source_words - u.source_offset - source_header,
+        u.record_words - u.source_offset - source_header,
         u.output_words - output_header,
     );
     if u.copy_words != 0u {
@@ -193,8 +203,8 @@ fn cs_join_rows(@builtin(global_invocation_id) gid: vec3<u32>) {
 var<workgroup> wg_placed: array<u32, 64>;
 var<workgroup> wg_base: u32;
 
-/// One workgroup walks the source rows in order, 64 at a time; each placed
-/// row takes the next output slot until `capacity` is reached. The order is
+/// One workgroup walks the source rows' records in order, 64 at a time; each
+/// placed record takes the next output slot until `capacity` is reached. The order is
 /// the source row order, so a volume keeps its slot from frame to frame
 /// while the rows before it are unchanged.
 @compute @workgroup_size(64)
@@ -203,9 +213,11 @@ fn cs_compact_rows(@builtin(local_invocation_index) lid: u32) {
         wg_base = 0u;
     }
     workgroupBarrier();
-    let chunks = (u.rows + WORKGROUP - 1u) / WORKGROUP;
+    let chunks = (u.rows * u.records + WORKGROUP - 1u) / WORKGROUP;
     for (var chunk = 0u; chunk < chunks; chunk++) {
-        let row = chunk * WORKGROUP + lid;
+        let item = chunk * WORKGROUP + lid;
+        let row = item / u.records;
+        join_record = item % u.records;
         let keep = placed(row);
         wg_placed[lid] = select(0u, 1u, keep);
         workgroupBarrier();

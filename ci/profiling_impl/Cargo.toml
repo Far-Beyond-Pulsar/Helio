@@ -1,0 +1,19 @@
+# `profiling_impl`, built in this workspace so that its tests find it beside their executables: the
+# profiler's API loads it at run time and nothing depends on it. Pulsar-Native builds its own copy from
+# its Pulsar-Profiling submodule and does not include this crate.
+[package]
+name = "helio-profiling-impl"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+# The name the API loads, without the platform's prefix and extension.
+name = "profiling_impl"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+# The rlib of the implementation's sources (cargo links no cdylib-only package).
+implementation = { package = "profiling_impl_web", git = "https://github.com/Far-Beyond-Pulsar/Pulsar-Profiling" }

@@ -26,7 +26,7 @@ pub use executor::{
     GraphTimelinePass, RenderGraph,
 };
 pub(crate) use membership::SceneRows;
-pub use membership::{MemberGate, RenderSize, SceneContent, SharedGate};
+pub use membership::{DisplayPixels, MemberGate, RenderSize, SceneContent, SharedGate};
 pub use pipeline_cache::{driver_cache_file, PipelineFormatCache, PipelineFormatKey};
 pub(crate) use pipeline_cache::{driver_cache_for_device, DriverCacheRecord};
 pub use resource::{GraphTexture, GraphTexturePool, ResSize, TextureDescriptor};

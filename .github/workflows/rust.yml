@@ -19,15 +19,20 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+    # The workspace's libraries link `std` dynamically, and rustdoc's test
+    # executables are not given the toolchain's library folder by cargo.
+    - name: Find the standard library
+      run: echo "LD_LIBRARY_PATH=$(rustc --print target-libdir)" >> "$GITHUB_ENV"
     - name: Build
       run: cargo build --verbose
     # Helio opens no file and creates no shader module by itself (clippy.toml).
     # Tests, benches and examples may.
     - name: No direct file access
       run: cargo clippy --workspace --lib --bins -- -A clippy::all -D clippy::disallowed_methods
-    # First, on its own: `cargo test` below stops at the first test that needs
-    # a graphics adapter, which the runner does not have.
+    # First, on its own, so a broken shader is named.
     - name: Validate the shaders
       run: cargo test --verbose -p helio --test wgsl_validation
+    # The runner has no graphics adapter: tests that need one skip. The tests
+    # load `scenedb_impl` and `profiling_impl`, which `ci/` builds.
     - name: Run tests
-      run: cargo test --verbose
+      run: cargo test --verbose --no-fail-fast

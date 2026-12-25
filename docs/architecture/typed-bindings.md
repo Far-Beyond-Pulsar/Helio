@@ -741,7 +741,7 @@ is off and why, or is not a member).
 
 | Was | Now |
 |---|---|
-| `Renderer::find_pass` / `find_pass_mut` / `replace_graph_pass` | Deleted. TSR settings go through `graph.offered(helio_pass_tsr::CONTROL)`; post-process custom params through `helio_pass_postprocess::CONTROL`; post settings are the `POST_SETTINGS` column |
+| `Renderer::find_pass` / `find_pass_mut` / `replace_graph_pass` | Deleted. An upscaler's settings go through `graph.offered(helio_frame_api::upscale::CONTROL)`; post-process custom params through `helio_pass_postprocess::CONTROL`; post settings are the `POST_SETTINGS` column |
 | Frame values written to a registry | `set_frame_columns`: `ENVIRONMENT`, `EDITOR_GUIDES`, `COORDINATE_SPACES` / `_PREV`, `FULL_RES_DEPTH`, and each `SceneRays` buffer under its contract (cleared with `RenderGraph::clear_host` when a frame has none). Depth is the `depth` host column `execute` takes |
 | `RenderGraph::routing_issues` | Deleted with the by-name routing check. A new graph logs `validate_dependencies` errors and "no pass writes the output" (`helio::wiring`) |
 | `DebugDrawPass` reading names | `DebugScenePorts` (editor overlay in the lit image, against scene depth) or `DebugOutputPorts` |
