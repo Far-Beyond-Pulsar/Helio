@@ -14,6 +14,8 @@
 //!   the previous guides), published by the spine for a view's readers.
 //! - [`denoise`]: the denoiser contract every noisy signal is filtered
 //!   through, whichever denoiser the frame has.
+//! - [`upscale`]: the upscaler contract, from the render resolution to the
+//!   output's, whichever upscaler the frame has.
 //! - [`media`]: the participating medium integrated along view rays, for
 //!   what composites at its own depth.
 //! - [`collision`]: the scene's colliders as every effect reads them: one
@@ -67,6 +69,7 @@ pub mod rays;
 pub mod reservoir;
 pub mod sampling;
 pub mod selection;
+pub mod upscale;
 pub mod view;
 
 /// The scene buffers the frame defines, by key: any feature may read them,

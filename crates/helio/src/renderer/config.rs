@@ -378,18 +378,10 @@ pub struct RendererConfig {
     /// sample per pixel, versus SSR's per-pixel Hi-Z trace.
     pub enable_environment_reflections: bool,
 
-    /// Temporal Super-Resolution quality preset.
-    ///
-    /// When `Some`, the graph builder replaces `FxaaPass` (and the old bilinear
-    /// TAA upscale) with a full [`TsrPass`](helio_pass_tsr::TsrPass).  The preset
-    /// controls the neighbourhood tap count and temporal accumulation rate.
-    ///
-    /// Setting this automatically adjusts the recommended `render_scale`:
-    /// call [`with_tsr_quality`](Self::with_tsr_quality) instead of setting
-    /// this field directly so that `render_scale` is kept consistent.
-    ///
-    /// `None` (default) keeps the existing FXAA-only path.
-    pub tsr_quality: Option<helio_pass_tsr::TsrQuality>,
+    /// The temporal upscaling preset; `None` (default) does not resolve
+    /// temporally. It decides [`Self::render_scale`]: set both through
+    /// [`with_tsr_quality`](Self::with_tsr_quality).
+    pub tsr_quality: Option<helio_settings::upscale::TsrQuality>,
 
     /// How finely cameras with motion blur sample it (the host's
     /// `motion_blur_quality`). Default 16 taps.
@@ -495,16 +487,15 @@ impl RendererConfig {
     /// This sets [`tsr_quality`](Self::tsr_quality) and automatically adjusts
     /// [`render_scale`](Self::render_scale) to the preset's recommended value.
     ///
-    /// When TSR is enabled the graph builder inserts a [`TsrPass`](helio_pass_tsr::TsrPass)
-    /// in place of the simple bilinear upscale, and FXAA / SMAA are disabled
-    /// (TSR's temporal accumulation provides superior anti-aliasing).
+    /// The graph's anti-aliasing is then the frame's upscaler
+    /// (`helio_frame_api::upscale`) in place of FXAA.
     ///
     /// ## Example
     /// ```rust,ignore
     /// let config = RendererConfig::new(1920, 1080, surface_format)
     ///     .with_tsr_quality(TsrQuality::Quality);
     /// ```
-    pub fn with_tsr_quality(mut self, quality: helio_pass_tsr::TsrQuality) -> Self {
+    pub fn with_tsr_quality(mut self, quality: helio_settings::upscale::TsrQuality) -> Self {
         self.render_scale = quality.render_scale();
         self.tsr_quality = Some(quality);
         self

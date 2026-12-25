@@ -20,14 +20,15 @@
 //! [`SpineSettings`], which a graph's builder sets (Helio's presets map
 //! their renderer config into it).
 
-use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar, ParamDesc};
-use helio_frame_api::history::{self, Need, RegisterHistory};
+use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar};
+use helio_frame_api::history::RegisterHistory;
 use helio_frame_api::lighting::{model, LightingModel, RegisterLightingModel, Shading};
 use helio_frame_api::sampling::RegisterSampling;
+use helio_frame_api::upscale::{RegisterUpscaler, UpscalePorts};
 use helio_frame_api::{FrameNode, Slot};
 use helio_pass_hiz::{HiZBuildPass, HiZPorts};
 use helio_pass_postprocess::{PostProcessPass, PostProcessPorts};
-use helio_pass_tsr::{TsrPass, TsrPorts, TsrQuality};
+use helio_pass_tsr::TsrPass;
 
 mod background;
 mod gbuffer_clear;
@@ -76,6 +77,7 @@ impl Feature for SpineFeature {
         registrar.swappable::<PostProcessPass>();
         registrar.history(helio_pass_history::publisher());
         registrar.sampling(sampling::publisher());
+        registrar.upscaler(helio_pass_tsr::upscaler());
         register_scene_prep(registrar);
         register_lighting(registrar);
         register_post(registrar);
@@ -97,18 +99,20 @@ fn register_scene_prep(registry: &mut FeatureRegistrar<'_>) {
     )
     .with_ports::<GBufferClearPorts>());
 
-    registry.node(pass_node(
-        "background",
-        "Scene: Clear Background",
-        CATEGORY,
-        "Clears the scene colour to the background the sky and lighting draw over.",
-        |build| {
-            let pass = BackgroundPass::new(settings(build.env).background_color);
-            build.graph.add_pass(Box::new(pass));
-            Ok(())
-        },
-    )
-    .with_ports::<BackgroundPorts>());
+    registry.node(
+        pass_node(
+            "background",
+            "Scene: Clear Background",
+            CATEGORY,
+            "Clears the scene colour to the background the sky and lighting draw over.",
+            |build| {
+                let pass = BackgroundPass::new(settings(build.env).background_color);
+                build.graph.add_pass(Box::new(pass));
+                Ok(())
+            },
+        )
+        .with_ports::<BackgroundPorts>(),
+    );
 
     registry.node(
         pass_node(
@@ -132,18 +136,20 @@ fn register_lighting(registry: &mut FeatureRegistrar<'_>) {
     // The stand-in model: what a preset gets when the model it chose is not
     // registered. Its pass is placed by the preset (it has no point).
     registry.lighting_model(LightingModel::new(model::UNLIT, Shading::GBuffer));
-    registry.node(pass_node(
-        "unlit",
-        "Lighting: Unlit (No Lighting Model)",
-        "Passes: Lighting",
-        "Draws the G-buffer unlit (albedo + emissive) when no lighting model is installed.",
-        |build| {
-            let pass = UnlitPass::new(build.env.device, build.env.scene_format());
-            build.graph.add_pass(Box::new(pass));
-            Ok(())
-        },
-    )
-    .with_ports::<UnlitPorts>());
+    registry.node(
+        pass_node(
+            "unlit",
+            "Lighting: Unlit (No Lighting Model)",
+            "Passes: Lighting",
+            "Draws the G-buffer unlit (albedo + emissive) when no lighting model is installed.",
+            |build| {
+                let pass = UnlitPass::new(build.env.device, build.env.scene_format());
+                build.graph.add_pass(Box::new(pass));
+                Ok(())
+            },
+        )
+        .with_ports::<UnlitPorts>(),
+    );
 }
 
 fn register_post(registry: &mut FeatureRegistrar<'_>) {
@@ -154,75 +160,50 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
             "tsr",
             "Anti-Aliasing: TSR",
             CATEGORY,
-            "Temporal anti-aliasing and upscaling. The renderer's internal resolution follows the project's TSR setting.",
-            |build| {
-                // TSR reprojects through the frame's history (its own
-                // history is at the output resolution).
-                if !history::request(build, Need::Reprojection)? {
-                    return Err("TSR needs the frame's history, which the spine publishes".into());
-                }
-                let (iw, ih) = build.env.internal_size();
-                let frame = build.env.frame;
-                let quality =
-                    TsrQuality::from_name(&build.text("quality")).unwrap_or(TsrQuality::Balanced);
-                let tsr = TsrPass::new(
-                    build.env.device,
-                    iw,
-                    ih,
-                    frame.width,
-                    frame.height,
-                    quality,
-                )
-                .with_motion_vectors();
-                build.graph.add_pass(Box::new(tsr));
-                Ok(())
-            },
+            "Temporal anti-aliasing and upscaling. The renderer's internal resolution follows the project's upscaling setting.",
+            |build| (helio_pass_tsr::upscaler().build)(build),
         )
-        .with_param(ParamDesc::choice(
-            "quality",
-            "Quality",
-            &TsrQuality::ALL.map(TsrQuality::name),
-            "balanced",
-        ))
-        .with_ports::<TsrPorts>()
+        .with_ports::<UpscalePorts>()
         .main_only(),
     );
 
-    registry.node(pass_node(
-        "post_process",
-        "Post: Tone Map + Grade",
-        CATEGORY,
-        "Bloom, exposure, tone mapping and colour grading into the output.",
-        |build| {
-            let frame = build.env.frame;
-            let effects = build
-                .env
-                .setting::<helio_pass_postprocess::UserEffects>()
-                .map(|effects| effects.0);
-            build.graph.add_pass(Box::new(
-                PostProcessPass::new_configured(
-                    build.env.device,
-                    build.env.queue,
-                    frame.width,
-                    frame.height,
-                    frame.surface_format,
-                    effects,
-                    build
-                        .env
-                        .setting::<helio_pass_postprocess::MotionBlurQuality>()
-                        .copied()
-                        .unwrap_or_default(),
-                )
-                .with_color_grading_lut(
-                    build
-                        .env
-                        .setting::<helio_pass_postprocess::ColorGradingLut>()
-                        .map(|lut| lut.0.clone()),
-                ),
-            ));
-            Ok(())
-        },
-    )
-    .with_ports::<PostProcessPorts>()
-    .main_only());
+    registry.node(
+        pass_node(
+            "post_process",
+            "Post: Tone Map + Grade",
+            CATEGORY,
+            "Bloom, exposure, tone mapping and colour grading into the output.",
+            |build| {
+                let frame = build.env.frame;
+                let effects = build
+                    .env
+                    .setting::<helio_pass_postprocess::UserEffects>()
+                    .map(|effects| effects.0);
+                build.graph.add_pass(Box::new(
+                    PostProcessPass::new_configured(
+                        build.env.device,
+                        build.env.queue,
+                        frame.width,
+                        frame.height,
+                        frame.surface_format,
+                        effects,
+                        build
+                            .env
+                            .setting::<helio_pass_postprocess::MotionBlurQuality>()
+                            .copied()
+                            .unwrap_or_default(),
+                    )
+                    .with_color_grading_lut(
+                        build
+                            .env
+                            .setting::<helio_pass_postprocess::ColorGradingLut>()
+                            .map(|lut| lut.0.clone()),
+                    ),
+                ));
+                Ok(())
+            },
+        )
+        .with_ports::<PostProcessPorts>()
+        .main_only(),
+    );
 }

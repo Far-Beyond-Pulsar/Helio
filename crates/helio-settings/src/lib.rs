@@ -97,7 +97,7 @@ pub enum Applies {
     /// allocations depend on it).
     Rebuild,
     /// At once in part; the renderer rebuilds its graph itself for the rest
-    /// (the resolution frames render at: what the graph sized by it follows).
+    /// (whether frames go through an upscaler: a pass of the graph).
     LiveThenRebuild,
     /// When the application starts again.
     Restart,
@@ -106,9 +106,9 @@ pub enum Applies {
 /// What a number counts, where its label alone would leave that open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unit {
-    /// Pixels of the output, whatever resolution frames render at. The graph's
-    /// builder converts them (`helio_feature_api::FeatureSettings::insert_scaled`),
-    /// so no reader sees them.
+    /// Pixels of the output, whatever resolution frames render at. The passes
+    /// hold them as `helio_core::DisplayPixels` and convert them with the
+    /// frame's scale.
     DisplayPixels,
     Metres,
 }
@@ -498,7 +498,7 @@ pub static RENDERER: Group = Group {
              instead, with noisier light. Sizes given in display pixels stay the same \
              on screen at every choice",
         )),
-        only_when("tsr_quality", "off", live_then_rebuild(number(
+        only_when("tsr_quality", "off", live(number(
             "render_scale",
             "Render Scale",
             "Quality",

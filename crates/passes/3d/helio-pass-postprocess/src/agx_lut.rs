@@ -95,13 +95,17 @@ fn f32_to_f16_bits(value: f32) -> u16 {
 }
 
 /// Baked `R16Float` texels (`AGX_LUT_WIDTH * AGX_LUT_HEIGHT` elements, row-major).
+/// Each row only rises: Catmull-Rom dips where flat knots meet a step (below
+/// zero in the toe), and a tone curve must not.
 pub fn agx_lut_f16() -> Vec<u16> {
     let w = AGX_LUT_WIDTH as usize;
     let mut out = Vec::with_capacity(w * AGX_LUT_HEIGHT as usize);
     for table in [&AGX_BASE_LUT, &AGX_PUNCHY_LUT] {
+        let mut highest = 0.0f32;
         for x in 0..w {
             let t = x as f32 / (w - 1) as f32;
-            out.push(f32_to_f16_bits(catmull_rom(table, t)));
+            highest = highest.max(catmull_rom(table, t));
+            out.push(f32_to_f16_bits(highest));
         }
     }
     out

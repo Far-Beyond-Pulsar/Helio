@@ -111,7 +111,9 @@ impl RenderPass for DecalPass {
         let _remaps: Option<Arc<Vec<u32>>> = ctx.try_value(self.io.remaps);
         let _load = ctx.load_op(self.io.albedo, wgpu::Color::BLACK);
         let _view = ctx.view(self.io.albedo);
-        self.stats.frames.fetch_add(self.rows + 1, Ordering::Relaxed);
+        self.stats
+            .frames
+            .fetch_add(self.rows + 1, Ordering::Relaxed);
         Ok(())
     }
 }

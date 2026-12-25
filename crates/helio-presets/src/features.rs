@@ -21,6 +21,7 @@ use helio_feature_api::{
 };
 use helio_frame_api::color::{ReactiveMask, TemporalResolve};
 use helio_frame_api::lighting::{model as model_ids, LightingModel, LightingModelId};
+use helio_frame_api::upscale;
 use helio_frame_api::{FrameNode, Phase, PhaseList, Slot};
 
 pub use helio_feature_api::{pass_kind as kind, SceneColorFormat};
@@ -110,41 +111,35 @@ pub(crate) fn frame_setup_node(models: Vec<LightingModel>) -> NodeDescriptor {
 pub const ANTIALIASING: &str = "helio.pass.antialiasing";
 
 /// The scene-linear chain's anti-aliasing as the renderer's config chooses it:
-/// the TSR node at the config's quality when the project resolves temporally,
-/// otherwise its `fallback` (the FXAA node, or nothing). It runs the TSR and
-/// FXAA nodes' own constructors, so a graph that names it is the same data
-/// whatever the project's setting, and follows the setting as a preset does.
+/// the frame's upscaler (`helio_frame_api::upscale`) when the project resolves
+/// temporally, otherwise its `fallback` (the FXAA node, or nothing). A graph
+/// that names it is the same data whatever the project's setting, and follows
+/// the setting as a preset does.
 fn antialiasing_node() -> NodeDescriptor {
-    // The nodes it chooses between, as their owners register them.
+    // The FXAA node, as its owner registers it.
     let mut owners = NodeRegistry::new();
     FeatureSet::new()
-        .with(helio_spine::SpineFeature)
         .with(helio_pass_fxaa::FxaaFeature)
         .register_into(&mut owners);
-    let tsr = owners.get(&kind("tsr")).cloned();
     let fxaa = owners.get(&kind("fxaa")).cloned();
     pass_node(
         "antialiasing",
         "Anti-Aliasing: Project Setting",
         "Passes: Post",
-        "TSR at the project's quality when the project enables temporal resolve, otherwise the fallback (FXAA or none).",
+        "The frame's upscaler when the project enables temporal upscaling, otherwise the fallback (FXAA or none).",
         move |build| {
-            let quality = build
+            let temporal = build
                 .env
                 .setting::<RendererConfig>()
-                .and_then(|config| config.tsr_quality)
-                .map(helio::TsrQuality::name);
-            let (node, params) = match quality {
-                Some(quality) => {
-                    let mut params = Params::default();
-                    params.insert("quality".into(), quality.into());
-                    (tsr.as_ref(), params)
-                }
-                None if build.text("fallback") == "fxaa" => (fxaa.as_ref(), Params::default()),
-                None => return Ok(()),
-            };
-            let node = node.ok_or("the TSR or FXAA node is not registered")?;
-            let params = node.effective_params(&params);
+                .is_some_and(|config| config.tsr_quality.is_some());
+            if temporal {
+                return upscale::add(build);
+            }
+            if build.text("fallback") != "fxaa" {
+                return Ok(());
+            }
+            let node = fxaa.as_ref().ok_or("the FXAA node is not registered")?;
+            let params = node.effective_params(&Params::default());
             let mut chosen = NodeBuild {
                 graph: &mut *build.graph,
                 env: &mut *build.env,
@@ -156,13 +151,13 @@ fn antialiasing_node() -> NodeDescriptor {
     )
     .with_param(ParamDesc::choice(
         "fallback",
-        "Without TSR",
+        "Without upscaling",
         &["fxaa", "none"],
         "fxaa",
     ))
     // Its pins are both resolves': they share the chain's columns, and whichever
     // runs takes the records by port.
-    .with_ports::<helio_pass_tsr::TsrPorts>()
+    .with_ports::<upscale::UpscalePorts>()
     .with_ports::<helio_pass_fxaa::FxaaPorts>()
 }
 
