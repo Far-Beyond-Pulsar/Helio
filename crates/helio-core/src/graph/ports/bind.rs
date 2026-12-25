@@ -538,11 +538,14 @@ pub fn view_bindings(table: &Bindings, nodes: &[Node<'_>], policy: &[ViewPolicy]
             .collect(),
     };
     for (id, column) in view.columns.iter_mut().enumerate() {
-        let mine = table.writers(nodes, id).any(|w| kept.contains(&w));
-        let shared = table
+        // Whoever makes the column is its first writer that runs. What a view's
+        // own node only adds to (the clouds' cover, in the frame's sky) is
+        // still the shared node's.
+        let made_by = table
             .writers(nodes, id)
-            .any(|w| policy[w] == ViewPolicy::Shared);
-        if column.source == Source::Passes && !mine && shared {
+            .map(|w| policy[w])
+            .find(|p| *p != ViewPolicy::MainOnly);
+        if column.source == Source::Passes && made_by == Some(ViewPolicy::Shared) {
             column.source = Source::Requester;
         }
     }

@@ -146,6 +146,63 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+/// An even medium in a box.
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct Fog {
+    lo: [f32; 3],
+    extinction: f32,
+    hi: [f32; 3],
+    /// The mean cosine of the scattering.
+    g: f32,
+    albedo: [f32; 4],
+    emission: [f32; 4],
+}
+
+const MEDIUM_TRACER: &str = r#"//!use frame_hash
+//!use frame_ray_stream
+//!use frame_surface
+//!use frame_ray_surface
+//!use frame_ray_medium
+//!use frame_ray_medium_track
+struct Fog { lo: vec3<f32>, extinction: f32, hi: vec3<f32>, g: f32, albedo: vec4<f32>, emission: vec4<f32> }
+@group(0) @binding(0) var<storage, read> header: RayStreamHeader;
+@group(0) @binding(1) var<storage, read> rays: array<SceneRay>;
+@group(0) @binding(2) var<storage, read_write> hits: array<SceneHit>;
+@group(0) @binding(3) var<storage, read_write> surfaces: array<SceneSurface>;
+@group(0) @binding(4) var<uniform> fog: Fog;
+@group(0) @binding(5) var<uniform> info: vec4<u32>;
+
+fn medium_extinction(p: vec3<f32>) -> f32 {
+    return fog.extinction;
+}
+
+@compute @workgroup_size(RAY_STREAM_GROUP)
+fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
+    let row = ray_stream_row(id);
+    if row >= header.count { return; }
+    let ray = rays[row];
+    if ray.t_max <= 0.0 || (info.y == 1u && hits[row].t > 0.0) { return; }
+    let t0 = (fog.lo - ray.origin) / ray.dir;
+    let t1 = (fog.hi - ray.origin) / ray.dir;
+    let near = min(t0, t1);
+    let far = max(t0, t1);
+    let from_t = max(max(near.x, max(near.y, near.z)), 0.0);
+    // A nearest hit bounds the walk; what an occlusion row holds does not.
+    let end = select(scene_hit_reach(ray, hits[row]), ray.t_max, info.y == 1u);
+    let to_t = min(min(far.x, min(far.y, far.z)), end);
+    // Twice the density it has: the walk is as right for a loose bound.
+    let t = medium_track(ray, from_t, to_t, 2.0 * fog.extinction, medium_seed(ray, info.x));
+    if t < 0.0 { return; }
+    if info.y == 1u {
+        hits[row] = scene_occlusion_at(hits[row], vec3<f32>(0.0), t);
+        return;
+    }
+    hits[row] = scene_nearest(info.x, t, false, 0u, 0u, 0u);
+    surfaces[row] = scene_medium_pack(SceneMedium(fog.albedo.rgb, fog.g, fog.emission.rgb));
+}
+"#;
+
 const SAMPLER_EVAL: &str = r#"
 struct TestLightScene { lo: vec4<f32>, hi: vec4<f32>, albedo: vec4<f32>, emission: vec4<f32>, point: vec4<f32>, range: vec4<f32>, sun: vec4<f32> }
 
@@ -350,6 +407,8 @@ impl TestPass {
                 helio_frame_api::sampling::HASH_SNIPPET,
                 stream::SNIPPET,
                 stream::SURFACE_SNIPPET,
+                stream::MEDIUM_SNIPPET,
+                stream::MEDIUM_TRACK_SNIPPET,
                 helio_frame_api::gbuffer::SURFACE_SNIPPET,
                 light_samples::SNIPPET,
                 light_samples::RECORDS_SNIPPET,
@@ -433,15 +492,20 @@ impl RenderPass for TestPass {
 }
 
 fn tracer(scene: wgpu::Buffer) -> Tracer {
+    tracer_of("test", TRACER, scene)
+}
+
+/// The tracer whose shader is `source`, over `scene`.
+fn tracer_of(name: &'static str, source: &'static str, scene: wgpu::Buffer) -> Tracer {
     Tracer {
-        name: "test",
+        name,
         supported: Arc::new(|_| true),
         trace: Arc::new(move |build, s: &Stream, id: TracerId| {
             let occlusion = s.class == RayClass::Occlusion;
             let pass = TestPass::new(
                 build.env.device,
                 "TestTracer",
-                TRACER,
+                source,
                 "trace",
                 s,
                 &scene,
@@ -663,9 +727,33 @@ fn render_with(
     light_samples: bool,
     bsdf_samples: bool,
 ) -> (Vec<Vec3>, u32) {
+    render_in(
+        gpu,
+        scene,
+        &[],
+        camera,
+        depth,
+        frames,
+        light_samples,
+        bsdf_samples,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_in(
+    gpu: &'static Gpu,
+    scene: Scene,
+    media: &[Fog],
+    camera: GpuCameraUniforms,
+    depth: u32,
+    frames: u32,
+    light_samples: bool,
+    bsdf_samples: bool,
+) -> (Vec<Vec3>, u32) {
     let ([sums, _], summed) = render_held(
         gpu,
         scene,
+        media,
         camera,
         depth,
         &[(frames, false)],
@@ -707,9 +795,11 @@ impl RenderPass for Short {
 /// The reference's sums (rgb, and the paths summed), the image's and its
 /// indirect diffuse's, after `runs` of frames, each run's frames answered short
 /// or not, and the frames it counts.
+#[allow(clippy::too_many_arguments)]
 fn render_held(
     gpu: &'static Gpu,
     scene: Scene,
+    media: &[Fog],
     camera: GpuCameraUniforms,
     depth: u32,
     runs: &[(u32, bool)],
@@ -777,6 +867,17 @@ fn render_held(
         }));
         Ok(())
     });
+    // The media before the surfaces: the contract puts them after.
+    for fog in media {
+        let buffer = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("test medium"),
+                contents: bytemuck::bytes_of(fog),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        stream::offer_medium_tracer(&mut env, tracer_of("medium", MEDIUM_TRACER, buffer));
+    }
     stream::offer(&mut env, test_tracer);
     light_samples::offer(&mut env, sampler(scene_buffer));
     light_samples::offer_tree(&mut env, helio_pass_light_tree::tree());
@@ -863,7 +964,18 @@ fn a_held_image_is_summed_again_once_answered_in_full() {
         return;
     };
     let sums = |runs: &[(u32, bool)]| {
-        render_held(gpu, furnace(0.5, 1.0), room_camera(), 2, runs, true, true).0[0].clone()
+        render_held(
+            gpu,
+            furnace(0.5, 1.0),
+            &[],
+            room_camera(),
+            2,
+            runs,
+            true,
+            true,
+        )
+        .0[0]
+            .clone()
     };
     let held = sums(&[(4, true)]);
     assert!(held.iter().all(|s| s[3] == 0.0), "held frames were summed");
@@ -945,7 +1057,16 @@ fn a_sampled_light_the_first_bounce_meets_is_direct_light() {
     for (density, indirect) in [(0.0f32, a8 + a8 * a8), (0.5, a8 * a8)] {
         let mut scene = furnace(a, e);
         scene.emission[3] = density;
-        let (sums, _) = render_held(gpu, scene, room_camera(), 3, &[(8, false)], false, true);
+        let (sums, _) = render_held(
+            gpu,
+            scene,
+            &[],
+            room_camera(),
+            3,
+            &[(8, false)],
+            false,
+            true,
+        );
         let [image, diffuse] =
             sums.map(|sums| sums.iter().map(|s| s[0] / s[3]).sum::<f32>() / sums.len() as f32);
         println!("density {density}: image {image}, indirect diffuse {diffuse}");
@@ -1045,6 +1166,168 @@ fn direct_light_matches_the_analytic_irradiance() {
     // second order).
     assert!(mean_error < 0.01, "mean relative error {mean_error}");
     assert!(worst < 0.08, "worst relative error {worst}");
+}
+
+/// Each pixel's ray through its centre, from `clip_to_frame`.
+fn rays(clip_to_frame: Mat4) -> Vec<Vec3> {
+    let mut rays = Vec::new();
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let at = |v: u32| (v as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
+            let ndc = glam::Vec2::new(at(x), -at(y));
+            let near = clip_to_frame * ndc.extend(1.0).extend(1.0);
+            let mid = clip_to_frame * ndc.extend(0.5).extend(1.0);
+            rays.push((mid.truncate() / mid.w - near.truncate() / near.w).normalize());
+        }
+    }
+    rays
+}
+
+/// The distances a ray from `eye` along `dir` enters and leaves `fog`'s box
+/// at (equal: it misses it).
+fn crossing(fog: &Fog, eye: Vec3, dir: Vec3) -> (f32, f32) {
+    let a = (Vec3::from(fog.lo) - eye) / dir;
+    let b = (Vec3::from(fog.hi) - eye) / dir;
+    let from = a.min(b).max_element().max(0.0);
+    (from, a.max(b).min_element().max(from))
+}
+
+/// Two boxes of the same white-lit room, one overlapping the other's far
+/// half.
+fn two_fogs(albedo: f32) -> [Fog; 2] {
+    let fog = |lo: [f32; 3], hi: [f32; 3], extinction, g| Fog {
+        lo,
+        hi,
+        extinction,
+        g,
+        albedo: [albedo; 4],
+        emission: [0.0; 4],
+    };
+    [
+        fog([-0.6, -0.8, -2.0], [1.6, 1.4, -1.0], 0.9, 0.7),
+        fog([-0.2, -0.6, -2.6], [2.0, 1.6, -1.5], 1.3, -0.4),
+    ]
+}
+
+/// Black media before a glowing wall: each ray keeps `exp(-depth)` of it,
+/// over both media where they overlap, whichever traces first.
+#[test]
+fn media_dim_what_lies_behind_them_by_their_depth() {
+    let Some(gpu) = gpu() else { return };
+    let eye = Vec3::new(0.3, 0.2, -0.4);
+    let (camera, clip_to_frame) = camera(eye, Vec3::new(1.0, 0.5, -2.0), Vec3::Y);
+    let [a, b] = two_fogs(0.0);
+    let frames = 1024;
+    for media in [vec![a], vec![a, b], vec![b, a]] {
+        let (image, _) = render_in(
+            gpu,
+            furnace(0.0, 1.0),
+            &media,
+            camera,
+            1,
+            frames,
+            true,
+            true,
+        );
+        let (mut bias, mut most) = (0.0f32, 0.0f32);
+        for (got, dir) in image.iter().zip(rays(clip_to_frame)) {
+            let depth: f32 = media
+                .iter()
+                .map(|fog| {
+                    let (from, to) = crossing(fog, eye, dir);
+                    fog.extinction * (to - from)
+                })
+                .sum();
+            let error = got.x - (-depth).exp();
+            bias += error / image.len() as f32;
+            most = most.max(error.abs());
+        }
+        println!("{} media: bias {bias}, most {most}", media.len());
+        // A pixel is a coin thrown 1024 times: a deviation of at most 0.016,
+        // and of 0.0005 over the image's 1024 pixels. A pixel on a box's
+        // edge sees both sides of it.
+        assert!(bias.abs() < 0.002, "bias {bias}");
+        assert!(most < 0.12, "{most}");
+    }
+}
+
+/// White media in an even light look like that light, whatever their density
+/// and phase: nothing is lost or made in the scattering, the choice of the
+/// next ray or the shadow rays.
+#[test]
+fn white_media_in_an_even_light_are_not_seen() {
+    let Some(gpu) = gpu() else { return };
+    let render = |media: &[Fog]| {
+        let black_walls = furnace(0.0, 1.0);
+        let (image, _) = render_in(gpu, black_walls, media, room_camera(), 12, 256, true, true);
+        image.iter().map(|c| c.x).sum::<f32>() / image.len() as f32
+    };
+    // Half as dense as the other tests' media: one path in 4000 is still
+    // inside after its 12 depths, and what it would bring is not counted.
+    let thin = |albedo| {
+        two_fogs(albedo).map(|fog| Fog {
+            extinction: fog.extinction * 0.5,
+            ..fog
+        })
+    };
+    let white = render(&thin(1.0));
+    let grey = render(&thin(0.5));
+    println!("white {white}, grey {grey}");
+    assert!((white - 1.0).abs() < 1e-3, "{white}");
+    assert!(grey < 0.9, "{grey}");
+}
+
+/// A sun over a grey medium above black ground, light scattered once: the
+/// radiance of each pixel against its integral along the ray, whose shadow
+/// rays the medium dims too.
+#[test]
+fn light_scattered_once_matches_its_integral() {
+    let Some(gpu) = gpu() else { return };
+    let sun = Vec3::new(0.3, 1.0, 0.5).normalize();
+    let e_sun = 2.0f32;
+    let ground = Scene {
+        lo: [0.0; 4],
+        hi: [0.0; 4],
+        albedo: [0.0, 0.0, 0.0, 1.0],
+        emission: [0.0; 4],
+        point: [0.0; 4],
+        range: [1.0, 0.0, 0.0, 0.0],
+        sun: [sun.x, sun.y, sun.z, e_sun],
+    };
+    let fog = Fog {
+        lo: [-50.0, 0.5, -50.0],
+        hi: [50.0, 2.0, 50.0],
+        extinction: 0.8,
+        g: 0.6,
+        albedo: [0.75, 0.5, 0.25, 0.0],
+        emission: [0.0; 4],
+    };
+    let eye = Vec3::new(0.0, 3.0, 0.0);
+    let (camera, clip_to_frame) = camera(eye, Vec3::new(0.0, 0.0, -0.01), Vec3::NEG_Z);
+    let (image, _) = render_in(gpu, ground, &[fog], camera, 1, 512, true, true);
+    let (mut got, mut expected) = (Vec3::ZERO, Vec3::ZERO);
+    for (pixel, dir) in image.iter().zip(rays(clip_to_frame)) {
+        let (from, to) = crossing(&fog, eye, dir);
+        let cosine = dir.dot(sun);
+        let g = fog.g;
+        let phase = (1.0 - g * g)
+            / (4.0 * std::f32::consts::PI * (1.0 + g * g - 2.0 * g * cosine).powf(1.5));
+        const STEPS: u32 = 256;
+        let dt = (to - from) / STEPS as f32;
+        let mut seen = 0.0;
+        for i in 0..STEPS {
+            let t = from + (i as f32 + 0.5) * dt;
+            let to_top = (fog.hi[1] - (eye + dir * t).y) / sun.y;
+            seen += (-fog.extinction * (t - from + to_top)).exp() * dt;
+        }
+        let albedo = Vec3::new(fog.albedo[0], fog.albedo[1], fog.albedo[2]);
+        expected += albedo * (fog.extinction * phase * e_sun * seen);
+        got += *pixel;
+    }
+    let ratio = got / expected;
+    println!("scattered once: {ratio} of the integral");
+    // Half a million paths, of which about two thirds scatter.
+    assert!((ratio - 1.0).abs().max_element() < 0.01, "{ratio}");
 }
 
 /// Four times the paths, half the error.

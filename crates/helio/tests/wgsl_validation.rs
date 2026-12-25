@@ -55,6 +55,7 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::rays::RAY_TRANSMISSION_SNIPPET,
     helio_frame_api::rays::stream::SNIPPET,
     helio_frame_api::rays::stream::SURFACE_SNIPPET,
+    helio_frame_api::rays::stream::MEDIUM_SNIPPET,
     helio_frame_api::rays::light_samples::SNIPPET,
     helio_frame_api::rays::light_samples::RECORDS_SNIPPET,
     helio_frame_api::rays::light_samples::TREE_SNIPPET,
