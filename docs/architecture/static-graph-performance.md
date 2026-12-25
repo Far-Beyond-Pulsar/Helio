@@ -1,8 +1,8 @@
 # Static-graph performance
 
 Status: **plan**. Nothing in Helio is changed by it; one fork change is written on a local branch (section 6).
-Written 2026-12-24 by reading the `feat/typed-bindings` working tree while the pass conversion
-([typed-bindings.md](typed-bindings.md), section 12) was still in progress. Nothing was built, run or measured, so
+Written 2026-12-24 by reading the code while passes were being converted to typed ports
+([typed-bindings.md](typed-bindings.md), since built). Nothing was built, run or measured, so
 **every effect below is a guess** unless it quotes a measurement, and line positions are given by function name.
 
 Since passes are bound by handles once per built graph, what runs, what each port reads and which parameters can
