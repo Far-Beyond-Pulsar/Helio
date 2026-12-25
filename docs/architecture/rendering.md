@@ -12293,7 +12293,9 @@ answer now, for the opaque and the transparent surfaces and for the clear coat:
   A mirror's is `sky_radiance_eval` itself and the widest is `sky_table_eval`.
 - The sky it can see is the bounced light's to say, which knows it: the share of
   the open sky's ambient that arrives at the surface, never more than all
-  (`surface_sky_share`). It is asked first, and the deferred pass asks for the
+  (`surface_sky_share`). The surfaces around give only what the bounced light
+  holds past that, so the lobe finds as much light as arrives: with both whole
+  a room's lobes were up to twice as bright as the room. It is asked first, and the deferred pass asks for the
   environment only where its traced reflections leave some of it: a pixel whose
   lobe is as wide as the cosine's, or that a reflection covers, works out no sky.
 
