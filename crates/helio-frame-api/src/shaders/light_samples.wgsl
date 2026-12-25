@@ -218,6 +218,24 @@ fn light_sample_distance(s: LightSample) -> f32 {
     return s.distance;
 }
 
+// The occlusion ray toward a light's point that lies `distance` from the surface
+// point `x` along unit `dir` (a sample's or a draw's): off the surface by its
+// offset on the side of unit `side`, as wide as `width`, `far` long toward a light
+// without a place. It aims at the point itself from where it starts: kept
+// parallel to `dir` it would end the offset's length beside the point, which
+// for an emitting surface seen at a slant is behind that surface (over 1 / cos
+// of the offset along the ray), and every light would shadow itself where its
+// cosine is under a half. It stops two offsets short of the point, so that the
+// light's own surface is not in the way.
+fn light_occlusion_ray(x: vec3<f32>, side: vec3<f32>, width: f32, dir: vec3<f32>, distance: f32, far: f32, cone: u32) -> SceneRay {
+    let off = scene_surface_offset(x, width);
+    let origin = x + side * off;
+    if distance >= LIGHT_SAMPLE_FAR { return SceneRay(origin, far, dir, cone); }
+    let toward = dir * distance - side * off;
+    let reach = length(toward);
+    return SceneRay(origin, max(reach - 2.0 * off, 1e-4), toward / max(reach, 1e-30), cone);
+}
+
 // The incident radiance over the probability of the whole choice: what the
 // estimate above multiplies.
 fn light_sample_radiance(s: LightSample) -> vec3<f32> {
