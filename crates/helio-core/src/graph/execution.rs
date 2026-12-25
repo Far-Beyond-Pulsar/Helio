@@ -16,6 +16,8 @@ use super::resource_lifetime::ResourceLifetime;
 use super::scheduling::{compute_parallel_layers, CachedPass};
 use super::slots::{Demands, PassIo, PassRead, PortMap, Slot};
 use super::stepping;
+#[cfg(not(target_arch = "wasm32"))]
+use super::work_queue::WorkQueue;
 use super::{DebugPassInfo, DebugResourceInfo, FrameDebugData};
 use crate::context::DescriptorContext;
 
@@ -85,6 +87,28 @@ enum EncoderJob {
     Retire(Arc<wgpu::Device>),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl EncoderJob {
+    fn run(self) {
+        match self {
+            Self::Finish(job) => {
+                // A validation error panics through wgpu's default error
+                // handler; carry it back so it surfaces on the render thread
+                // as it did when finish ran there.
+                let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    profiling::profile_scope!("RenderGraph: encoder.finish (segment)");
+                    job.encoder.finish()
+                }));
+                let _ = job.reply.send((job.index, finished));
+            }
+            Self::Retire(device) => {
+                profiling::profile_scope!("RenderGraph: retire finished frames");
+                let _ = device.poll(wgpu::PollType::Poll);
+            }
+        }
+    }
+}
+
 /// Resident threads that finish command-encoder segments while the render
 /// thread keeps recording.
 ///
@@ -100,7 +124,7 @@ enum EncoderJob {
 /// The other end of a command buffer's life runs here too ([`Self::retire`]).
 #[cfg(not(target_arch = "wasm32"))]
 struct EncoderFinishPool {
-    jobs: Option<mpsc::Sender<EncoderJob>>,
+    jobs: Arc<WorkQueue<EncoderJob>>,
     workers: Vec<helio_tasks::Service>,
 }
 
@@ -112,11 +136,10 @@ impl EncoderFinishPool {
             .map(|n| n.get().saturating_sub(1))
             .unwrap_or(2)
             .clamp(1, workers.max(1));
-        let (jobs_tx, jobs_rx) = mpsc::channel::<EncoderJob>();
-        let jobs_rx = Arc::new(Mutex::new(jobs_rx));
+        let jobs = Arc::new(WorkQueue::<EncoderJob>::new());
         let workers = (0..count)
             .map(|i| {
-                let jobs_rx = Arc::clone(&jobs_rx);
+                let jobs = Arc::clone(&jobs);
                 helio_tasks::spawn_service(
                     helio_tasks::ServiceSpec::new(
                         format!("Helio encoder finish {i}"),
@@ -125,58 +148,63 @@ impl EncoderFinishPool {
                     .owner("helio")
                     .role(helio_tasks::Role::Compute)
                     .pool("helio-encoder-finish"),
-                    move |ctx| loop {
-                        // One worker waits on the queue and the others on its
-                        // lock: both are waiting for work, so both are idle.
-                        let job = ctx.wait(|| jobs_rx.lock().ok()?.recv().ok());
-                        let job = match job {
-                            None => break,
-                            Some(EncoderJob::Finish(job)) => job,
-                            Some(EncoderJob::Retire(device)) => {
-                                profiling::profile_scope!("RenderGraph: retire finished frames");
-                                let _ = device.poll(wgpu::PollType::Poll);
-                                continue;
-                            }
-                        };
-                        // A validation error panics through wgpu's default
-                        // error handler; carry it back so it surfaces on the
-                        // render thread as it did when finish ran there.
-                        let finished =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                profiling::profile_scope!("RenderGraph: encoder.finish (segment)");
-                                job.encoder.finish()
-                            }));
-                        let _ = job.reply.send((job.index, finished));
+                    move |ctx| {
+                        while let Some(job) = ctx.wait(|| jobs.take()) {
+                            job.run();
+                        }
                     },
                 )
                 .expect("failed to spawn helio encoder-finish thread")
             })
             .collect();
-        Self {
-            jobs: Some(jobs_tx),
-            workers,
-        }
+        Self { jobs, workers }
     }
 
-    /// Queue `encoder` for finishing; gives it back if the pool is gone.
+    /// Queue `encoder` for finishing.
     fn submit(
         &self,
         index: usize,
         encoder: wgpu::CommandEncoder,
         reply: &mpsc::Sender<FinishReply>,
-    ) -> std::result::Result<(), wgpu::CommandEncoder> {
-        let job = FinishJob {
+    ) {
+        self.jobs.push(EncoderJob::Finish(FinishJob {
             index,
             encoder,
             reply: reply.clone(),
-        };
-        let Some(jobs) = self.jobs.as_ref() else {
-            return Err(job.encoder);
-        };
-        jobs.send(EncoderJob::Finish(job)).map_err(|e| match e.0 {
-            EncoderJob::Finish(job) => job.encoder,
-            EncoderJob::Retire(_) => unreachable!("the job sent was a finish"),
-        })
+        }));
+    }
+
+    /// Hand `took` each of a frame's `count` finished segments. A segment that
+    /// still waits for a thread is finished here instead of waited for.
+    ///
+    /// # Panics
+    ///
+    /// With what finishing a segment panicked with, once all are in.
+    fn collect(
+        &self,
+        count: usize,
+        replies: &mpsc::Receiver<FinishReply>,
+        mut took: impl FnMut(usize, wgpu::CommandBuffer),
+    ) {
+        let mut first_panic = None;
+        for _ in 0..count {
+            while let Some(job) = self
+                .jobs
+                .try_take(|job| matches!(job, EncoderJob::Finish(_)))
+            {
+                job.run();
+            }
+            match replies.recv() {
+                Ok((index, Ok(buffer))) => took(index, buffer),
+                Ok((_, Err(payload))) => {
+                    first_panic.get_or_insert(payload);
+                }
+                Err(_) => panic!("helio encoder-finish thread exited mid-frame"),
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     /// Free what the GPU is done with, while the frame records: the command
@@ -186,16 +214,14 @@ impl EncoderFinishPool {
     /// its `Queue::submit`; it was a quarter of its time. Asked at the start
     /// of a frame, it is over by that frame's submit.
     fn retire(&self, device: Arc<wgpu::Device>) {
-        if let Some(jobs) = self.jobs.as_ref() {
-            let _ = jobs.send(EncoderJob::Retire(device));
-        }
+        self.jobs.push(EncoderJob::Retire(device));
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for EncoderFinishPool {
     fn drop(&mut self) {
-        self.jobs = None;
+        self.jobs.close();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -1847,24 +1873,19 @@ impl RenderGraph {
                             graphics,
                         });
                     } else {
-                        // The encoder comes back if no thread could take it.
                         #[cfg(not(target_arch = "wasm32"))]
-                        let unsent = match finish_pool.as_ref() {
-                            Some(pool) => pool.submit(index, done_graphics, &finish_reply_tx).err(),
+                        let done_graphics = match finish_pool.as_ref() {
+                            Some(pool) => {
+                                pool.submit(index, done_graphics, &finish_reply_tx);
+                                finishes_in_flight += 1;
+                                None
+                            }
                             None => Some(done_graphics),
                         };
                         #[cfg(target_arch = "wasm32")]
-                        let unsent = Some(done_graphics);
-                        match unsent {
-                            Some(done_graphics) => {
-                                graphics_segments[index] = Some(done_graphics.finish());
-                            }
-                            None => {
-                                #[cfg(not(target_arch = "wasm32"))]
-                                {
-                                    finishes_in_flight += 1;
-                                }
-                            }
+                        let done_graphics = Some(done_graphics);
+                        if let Some(done_graphics) = done_graphics {
+                            graphics_segments[index] = Some(done_graphics.finish());
                         }
                     }
                 }
@@ -2111,6 +2132,8 @@ impl RenderGraph {
                             finishes_in_flight: &mut finishes_in_flight,
                             #[cfg(not(target_arch = "wasm32"))]
                             finish_replies: &finish_reply_rx,
+                            #[cfg(not(target_arch = "wasm32"))]
+                            finish_pool: finish_pool.as_deref(),
                         },
                     };
                     let mut views = crate::ViewContext {
@@ -2436,17 +2459,15 @@ impl RenderGraph {
             // thread finishes the last graphics segment.
             #[cfg(not(target_arch = "wasm32"))]
             let compute_unsent = match finish_pool.as_ref() {
-                Some(pool) => pool
-                    .submit(COMPUTE_SEGMENT, compute_encoder, &finish_reply_tx)
-                    .err(),
+                Some(pool) => {
+                    pool.submit(COMPUTE_SEGMENT, compute_encoder, &finish_reply_tx);
+                    finishes_in_flight += 1;
+                    None
+                }
                 None => Some(compute_encoder),
             };
             #[cfg(target_arch = "wasm32")]
             let compute_unsent = Some(compute_encoder);
-            #[cfg(not(target_arch = "wasm32"))]
-            if compute_unsent.is_none() {
-                finishes_in_flight += 1;
-            }
             let mut compute_last = compute_unsent.map(|compute| compute.finish());
             let graphics_last = {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -2459,19 +2480,12 @@ impl RenderGraph {
                 // Drop this frame's own sender so a job lost with a dead
                 // worker ends the wait instead of blocking it forever.
                 drop(finish_reply_tx);
-                let mut first_panic = None;
-                for _ in 0..finishes_in_flight {
-                    match finish_reply_rx.recv() {
-                        Ok((COMPUTE_SEGMENT, Ok(buffer))) => compute_last = Some(buffer),
-                        Ok((index, Ok(buffer))) => graphics_segments[index] = Some(buffer),
-                        Ok((_, Err(payload))) => {
-                            first_panic.get_or_insert(payload);
-                        }
-                        Err(_) => panic!("helio encoder-finish thread exited mid-frame"),
-                    }
-                }
-                if let Some(payload) = first_panic {
-                    std::panic::resume_unwind(payload);
+                let took = |index, buffer| match index {
+                    COMPUTE_SEGMENT => compute_last = Some(buffer),
+                    index => graphics_segments[index] = Some(buffer),
+                };
+                if let Some(pool) = finish_pool.as_ref() {
+                    pool.collect(finishes_in_flight, &finish_reply_rx, took);
                 }
             }
             let mut command_buffers = compute_segments;
@@ -3122,28 +3136,20 @@ struct RecordedStreams<'g> {
     finishes_in_flight: &'g mut usize,
     #[cfg(not(target_arch = "wasm32"))]
     finish_replies: &'g mpsc::Receiver<FinishReply>,
+    #[cfg(not(target_arch = "wasm32"))]
+    finish_pool: Option<&'g EncoderFinishPool>,
 }
 
 impl RecordedStreams<'_> {
     fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, requester: &str) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut first_panic = None;
-            for _ in 0..*self.finishes_in_flight {
-                match self.finish_replies.recv() {
-                    Ok((index, Ok(buffer))) if index != COMPUTE_SEGMENT => {
-                        self.graphics_segments[index] = Some(buffer)
-                    }
-                    Ok((_, Ok(_))) => {}
-                    Ok((_, Err(payload))) => {
-                        first_panic.get_or_insert(payload);
-                    }
-                    Err(_) => panic!("helio encoder-finish thread exited mid-frame"),
-                }
-            }
-            *self.finishes_in_flight = 0;
-            if let Some(payload) = first_panic {
-                std::panic::resume_unwind(payload);
+            // Only the end of a frame hands the pool its compute encoder.
+            let finishes = std::mem::take(self.finishes_in_flight);
+            if let Some(pool) = self.finish_pool {
+                pool.collect(finishes, self.finish_replies, |index, buffer| {
+                    self.graphics_segments[index] = Some(buffer);
+                });
             }
         }
         let new_encoder = |label: &'static str| {

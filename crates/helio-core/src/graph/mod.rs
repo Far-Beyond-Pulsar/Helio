@@ -13,6 +13,8 @@ mod slots;
 mod stepping;
 mod swap;
 mod transient_pool;
+#[cfg(not(target_arch = "wasm32"))]
+mod work_queue;
 
 pub use crate::context::DescriptorContext;
 pub use attachments::{
