@@ -263,16 +263,20 @@ const LIGHT_RAY_SHORT: f32 = 5e-4;
 // for an emitting surface seen at a slant is behind that surface (over 1 / cos
 // of the offset along the ray), and every light would shadow itself where its
 // cosine is under a half. It stops short of the point, so that the light's own
-// surface is not in the way: by two offsets, and by what the rounding of a
+// surface is not in the way: by twice what positions there are known to (the
+// offset of a ray without width), and by what the rounding of a
 // row's direction (`scene_pack_unit`, 3e-5 of the distance at most) comes to
-// along the ray at a surface seen 3.5 degrees from its plane.
+// along the ray at a surface seen 3.5 degrees from its plane. How wide the ray
+// is has no say in it: that is the patch it leaves, and a light's shade or
+// fitting stands a few centimetres from it whoever asks.
 fn light_occlusion_ray(x: vec3<f32>, side: vec3<f32>, width: f32, dir: vec3<f32>, distance: f32, far: f32, cone: u32) -> SceneRay {
     let off = scene_surface_offset(x, width);
     let origin = x + side * off;
     if distance >= LIGHT_SAMPLE_FAR { return SceneRay(origin, far, dir, cone); }
     let toward = dir * distance - side * off;
     let reach = length(toward);
-    return SceneRay(origin, max(reach - 2.0 * off - LIGHT_RAY_SHORT * distance, 1e-4), toward / max(reach, 1e-30), cone);
+    let short_of = 2.0 * scene_surface_offset(x + dir * distance, 0.0) + LIGHT_RAY_SHORT * distance;
+    return SceneRay(origin, max(reach - short_of, 1e-4), toward / max(reach, 1e-30), cone);
 }
 
 // The incident radiance over the probability of the whole choice: what the

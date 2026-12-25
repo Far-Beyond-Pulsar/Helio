@@ -11171,7 +11171,9 @@ ceiling panels lost every panel further than 1.7 heights away.
 `light_occlusion_ray` (`light_samples.wgsl`) aims from where the ray starts at the
 light's point, and is the one place such a ray is made (the reference, the direct
 pass, GI's `gi_shadow_ray`); `tests/light_ray_gpu.rs` holds it to ending in front
-of the light's surface at any slant.
+of the light's surface at any slant. How far before the light it stops is the
+rounding of positions there, whatever its width: a bounced ray's hit is metres
+wide, and its shadow ray stopped up to 10 cm before a lamp, inside its shade.
 
 *Not built yet (the next agent's):* all of fault 2 above (the frame's
 composition and its test against the batch form for every shape and an

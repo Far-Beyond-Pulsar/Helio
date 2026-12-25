@@ -11,8 +11,8 @@ const PAIRS: u32 = 16384;
 /// What the kernel writes of a pair: the cosine at the light, how far the
 /// ray's end is in front of the light's surface, how far from its point, the
 /// ray's height over its own surface at the start and at the end, the offset
-/// it leaves by.
-const FIELDS: usize = 6;
+/// it leaves by, the offset of a ray without width at the light.
+const FIELDS: usize = 7;
 
 const KERNEL: &str = r#"//!use frame_hash
 //!use frame_ray_stream
@@ -42,20 +42,22 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if dot(side, dir) < 0.0 { side = -side; }
     var light = unit(r + 8u);
     if dot(light, dir) > 0.0 { light = -light; }
-    let width = 0.05 * h(r + 10u);
+    // From a pixel's width to a bounced ray's.
+    let width = 0.001 * pow(5000.0, h(r + 10u));
     // As a sample's row holds the direction.
     let ray = light_occlusion_ray(x, side, width, scene_unpack_unit(scene_pack_unit(dir)), distance, 1e6, 0u);
     // From the surface point: what is left of f32 at 20 m is not the question.
     let start = ray.origin - x;
     let end = start + ray.dir * ray.t_max;
     let short_of = end - dir * distance;
-    let at = i * 6u;
+    let at = i * 7u;
     out[at] = -dot(light, dir);
     out[at + 1u] = dot(short_of, light);
     out[at + 2u] = length(short_of);
     out[at + 3u] = dot(start, side);
     out[at + 4u] = dot(end, side) - min(dot(dir * distance, side), 0.0);
     out[at + 5u] = scene_surface_offset(x, width);
+    out[at + 6u] = scene_surface_offset(x + dir * distance, 0.0);
 }
 "#;
 
@@ -122,15 +124,15 @@ fn a_ray_toward_a_light_ends_in_front_of_the_light_s_surface() {
     };
     let mut slanted = 0;
     for (i, v) in values.as_chunks::<FIELDS>().0.iter().enumerate() {
-        let [cos_l, in_front, left, start, end, off] = *v;
+        let [cos_l, in_front, left, start, end, off, exact] = *v;
         // Flatter than this the rounded direction can still end behind it.
         if cos_l > 0.07 {
             assert!(in_front > 0.0, "pair {i}: {in_front} m, cosine {cos_l}");
             slanted += u32::from(cos_l < 0.5);
         }
-        // Nothing nearer than this to the light's point is passed unseen:
-        // `LIGHT_RAY_SHORT` and the rounding, at 30 m.
-        assert!(left < 2.0 * off + 0.016, "pair {i}: {left} m short");
+        // Nothing farther than this from the light's point is passed unseen,
+        // however wide the ray: `LIGHT_RAY_SHORT` and the rounding, at 30 m.
+        assert!(left < 2.0 * exact + 0.016, "pair {i}: {left} m short");
         // It never goes back through the surface it leaves.
         assert!((start - off).abs() < 1e-5, "pair {i}: starts at {start}");
         assert!(end > -1.1e-3, "pair {i}: ends at {end}");
