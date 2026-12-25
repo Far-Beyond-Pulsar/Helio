@@ -95,7 +95,10 @@ impl RenderPass for Consumer {
 fn graphics_compute_reads_current_frame_with_previous_frame_negative_control() {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
-        let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+        let Ok(adapter) = instance.request_adapter(&Default::default()).await else {
+            eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: graphics compute order");
+            return;
+        };
         eprintln!("GRAPHICS_COMPUTE_ADAPTER {:?}", adapter.get_info());
         let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
         let device = Arc::new(device);
@@ -120,8 +123,16 @@ fn graphics_compute_reads_current_frame_with_previous_frame_negative_control() {
             cache: None,
         });
         // Stepping through the passes one submission at a time (the GPU hang
-        // diagnostic) keeps the order, so both give the same values.
-        for (ordered, stepped) in [(false, false), (true, false), (false, true), (true, true)] {
+        // diagnostic) and splitting the frame's submission keep the order, so
+        // all give the same values.
+        for (ordered, stepped, split) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+            (true, false, true),
+        ] {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: wgpu::Extent3d {
@@ -168,6 +179,7 @@ fn graphics_compute_reads_current_frame_with_previous_frame_negative_control() {
             }));
             graph.lock(1, 1);
             graph.set_pass_stepping(stepped);
+            graph.set_split_submissions(split);
             let mut scene = support::SceneInputAdapter::new(device.clone(), queue.clone());
             for frame in 0..4 {
                 scene.frame_count = frame;
@@ -189,7 +201,7 @@ fn graphics_compute_reads_current_frame_with_previous_frame_negative_control() {
                 assert_eq!(
                     value,
                     (frame + u64::from(ordered)) as f32,
-                    "ordered={ordered}, stepped={stepped}, frame={frame}"
+                    "ordered={ordered}, stepped={stepped}, split={split}, frame={frame}"
                 );
             }
         }
