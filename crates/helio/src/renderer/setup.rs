@@ -10,6 +10,7 @@ use helio_core::{RenderGraph, RenderSize};
 
 use super::config::RendererConfig;
 use super::debug::DebugDrawState;
+use super::dynamic_resolution::DynamicResolution;
 use super::pipeline_status::PipelineStatus;
 use super::renderer_impl::{GraphRebuilder, Renderer};
 
@@ -136,6 +137,9 @@ impl Renderer {
             output_width: width,
             output_height: height,
             render_scale,
+            next_render_scale: render_scale,
+            dynamic_resolution: (config.tsr_quality == Some(helio_pass_tsr::TsrQuality::Dynamic))
+                .then(|| DynamicResolution::starting_at(render_scale)),
             // A config with temporal super resolution carries the preset's
             // scale, not the host's: the default until the host sets one.
             host_render_scale: if config.tsr_quality.is_some() {
