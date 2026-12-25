@@ -12,8 +12,15 @@ use std::sync::Arc;
 
 use bytemuck::Zeroable;
 use glam::{DMat4, DVec2, DVec3, DVec4, Mat4};
-use helio_core::{GpuCameraUniforms, RenderGraph, SceneBufferProjection, SceneInput};
+use helio_core::graph::ports::{Contract, Io, Port, PortDecl, Texture};
+use helio_core::{
+    GpuCameraUniforms, PassContext, PassIo, RenderGraph, RenderPass, SceneBufferProjection,
+    SceneInput,
+};
 use helio_feature_api::{BuildEnv, FrameDesc, NodeBuild};
+use helio_frame_api::gbuffer;
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 pub struct Gpu {
     pub device: Arc<wgpu::Device>,
@@ -235,6 +242,64 @@ struct Previous {
     view: View,
 }
 
+/// The views the producer publishes this frame, by column name.
+type Seeds = Arc<Mutex<HashMap<&'static str, wgpu::TextureView>>>;
+
+/// The test's producer: publishes the G-buffer it cast and whatever signal
+/// inputs the test wrote.
+struct Producer {
+    decls: Vec<PortDecl>,
+    ports: Vec<(&'static str, Port<Texture>)>,
+    seeds: Seeds,
+}
+
+impl Producer {
+    fn new(inputs: &[Contract<Texture>], seeds: Seeds) -> Self {
+        let mut io = Io::default();
+        let ports = [
+            gbuffer::ALBEDO,
+            gbuffer::NORMAL,
+            gbuffer::ORM,
+            gbuffer::EMISSIVE,
+            gbuffer::VELOCITY,
+            gbuffer::SSS,
+            gbuffer::EXTRA,
+        ]
+        .into_iter()
+        .chain(inputs.iter().copied())
+        .map(|c| (c.name, io.publish(c.name, c)))
+        .collect();
+        Self {
+            decls: io.into_ports(),
+            ports,
+            seeds,
+        }
+    }
+}
+
+impl RenderPass for Producer {
+    fn name(&self) -> &'static str {
+        "TestProducer"
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        let seeds = self.seeds.lock().unwrap();
+        for (name, port) in &self.ports {
+            if let Some(view) = seeds.get(name) {
+                ports.publish_view(*port, view);
+            }
+        }
+    }
+
+    fn execute(&mut self, _ctx: &mut PassContext) -> helio_core::Result<()> {
+        Ok(())
+    }
+}
+
 /// The fixture: a graph over the analytic G-buffer, one view.
 pub struct Fixture {
     pub gpu: &'static Gpu,
@@ -260,6 +325,7 @@ pub struct Fixture {
     /// Every surface's roughness.
     pub roughness: f32,
     stats: helio_core::FrameStats,
+    seeds: Seeds,
 }
 
 /// `Rgba32Float` and `Depth32Float` texel writes.
@@ -318,6 +384,7 @@ impl Fixture {
     pub fn new(
         gpu: &'static Gpu,
         size: [u32; 2],
+        inputs: Vec<Contract<Texture>>,
         env: impl FnOnce(&mut BuildEnv<'_>),
         build: impl FnOnce(&mut NodeBuild<'_, '_>) -> Result<(), String>,
     ) -> Self {
@@ -340,6 +407,8 @@ impl Fixture {
             xr: false,
         };
         let mut graph = RenderGraph::new(device, &gpu.queue);
+        let seeds = Seeds::default();
+        graph.add_pass(Box::new(Producer::new(&inputs, seeds.clone())));
         {
             let mut build_env = BuildEnv::new(
                 device,
@@ -456,6 +525,7 @@ impl Fixture {
             origin: DVec3::ZERO,
             roughness: 0.5,
             stats,
+            seeds,
         }
     }
 
@@ -586,7 +656,7 @@ impl Fixture {
     }
 
     /// Runs the graph over the frame drawn, with `seeds` the textures a
-    /// test's producer wrote (by resource name), and waits for it.
+    /// test's producer wrote (by column name), and waits for it.
     pub fn run(&mut self, seeds: &[(&'static str, &wgpu::TextureView)]) {
         self.submit(seeds);
         self.gpu
@@ -616,24 +686,21 @@ impl Fixture {
     }
 
     fn submit(&mut self, seeds: &[(&'static str, &wgpu::TextureView)]) {
-        let mut registry = helio_core::ResourceRegistry::empty();
-        registry.write_view_group(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
-            [
-                &self.views[0],
-                &self.views[1],
-                &self.views[2],
-                &self.views[3],
-            ],
-            "test",
-        );
-        registry.write(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::VELOCITY),
-            &self.views[4],
-            "test",
-        );
-        for (name, view) in seeds {
-            registry.write(helio_core::ResourceKey::new(name), *view, "test producer");
+        {
+            let mut seeded = self.seeds.lock().unwrap();
+            seeded.clear();
+            for (contract, view) in [
+                (gbuffer::ALBEDO, &self.views[0]),
+                (gbuffer::NORMAL, &self.views[1]),
+                (gbuffer::ORM, &self.views[2]),
+                (gbuffer::EMISSIVE, &self.views[3]),
+                (gbuffer::VELOCITY, &self.views[4]),
+            ] {
+                seeded.insert(contract.name, view.clone());
+            }
+            for (name, view) in seeds {
+                seeded.insert(name, (*view).clone());
+            }
         }
         let input = Input {
             gpu: self.gpu,
@@ -644,7 +711,7 @@ impl Fixture {
             buffers: SceneBufferProjection::empty(),
         };
         self.graph
-            .execute_with_registry(&input, &self.target_view, &self.depth_view, &mut registry)
+            .execute(&input, &self.target_view, &self.depth_view)
             .expect("the frame renders");
         self.frame += 1;
     }

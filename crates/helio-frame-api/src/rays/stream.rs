@@ -53,6 +53,7 @@
 //! A consumer whose rays leave one origin in runs says so
 //! ([`Stream::with_run`]), and a tracer pays its per-origin work once a run.
 
+use helio_core::graph::ports::{Access, Buffer, Contract, Io, Layout, Port};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -554,6 +555,20 @@ pub enum SurfaceDetail {
 /// A batch of rays a consumer writes each frame and the kinds' tracers
 /// answer (module docs). Its buffers are graph resources under these names;
 /// the consumer owns them ([`StreamBuffers`]).
+const fn rows(name: &'static str, id: &'static str, stride: u64) -> Contract<Buffer> {
+    Contract::buffer(name, Layout { id, stride })
+}
+
+/// A pass's ports of one [`Stream`].
+#[derive(Clone, Copy, Debug)]
+pub struct StreamPorts {
+    pub header: Port<Buffer>,
+    pub rays: Port<Buffer>,
+    pub hits: Port<Buffer>,
+    pub surfaces: Option<Port<Buffer>>,
+    pub origins: Option<Port<Buffer>>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Stream {
     pub name: &'static str,
@@ -605,6 +620,92 @@ impl Stream {
             hits: resource("hits"),
             surfaces: (class == RayClass::Nearest).then(|| resource("surfaces")),
             origins: None,
+        }
+    }
+
+    pub fn header_contract(&self) -> Contract<Buffer> {
+        rows(self.header, "helio.ray_header", StreamHeader::BYTES)
+    }
+
+    pub fn rays_contract(&self) -> Contract<Buffer> {
+        rows(self.rays, "helio.scene_ray", SceneRay::BYTES)
+    }
+
+    pub fn hits_contract(&self) -> Contract<Buffer> {
+        rows(self.hits, "helio.scene_hit", SceneHit::BYTES)
+    }
+
+    pub fn surfaces_contract(&self) -> Option<Contract<Buffer>> {
+        self.surfaces
+            .map(|name| rows(name, "helio.scene_surface", SceneSurface::BYTES))
+    }
+
+    pub fn origins_contract(&self) -> Option<Contract<Buffer>> {
+        self.origins
+            .map(|name| rows(name, "helio.ray_origin", ORIGIN_BYTES))
+    }
+
+    /// The ports of the pass that makes and publishes the buffers ([`StreamBuffers`]).
+    pub fn declare_owner(&self, io: &mut Io) -> StreamPorts {
+        StreamPorts {
+            header: {
+                let c = self.header_contract();
+                io.publish(c.name, c)
+            },
+            rays: {
+                let c = self.rays_contract();
+                io.publish(c.name, c)
+            },
+            hits: {
+                let c = self.hits_contract();
+                io.publish(c.name, c)
+            },
+            surfaces: self.surfaces_contract().map(|c| io.publish(c.name, c)),
+            origins: self.origins_contract().map(|c| io.publish(c.name, c)),
+        }
+    }
+
+    /// The ports of a pass that answers the rays: it reads them and writes the hits.
+    pub fn declare_tracer(&self, io: &mut Io) -> StreamPorts {
+        StreamPorts {
+            header: {
+                let c = self.header_contract();
+                io.read(c.name, c)
+            },
+            rays: {
+                let c = self.rays_contract();
+                io.read(c.name, c)
+            },
+            hits: {
+                let c = self.hits_contract();
+                io.modify(c.name, c, Access::StorageReadWrite)
+            },
+            surfaces: self
+                .surfaces_contract()
+                .map(|c| io.modify(c.name, c, Access::StorageReadWrite)),
+            origins: self
+                .origins_contract()
+                .map(|c| io.modify(c.name, c, Access::StorageReadWrite)),
+        }
+    }
+
+    /// The ports of a pass that reads the answers.
+    pub fn declare_reader(&self, io: &mut Io) -> StreamPorts {
+        StreamPorts {
+            header: {
+                let c = self.header_contract();
+                io.read(c.name, c)
+            },
+            rays: {
+                let c = self.rays_contract();
+                io.read(c.name, c)
+            },
+            hits: {
+                let c = self.hits_contract();
+                io.read(c.name, c)
+            },
+            surfaces: self.surfaces_contract().map(|c| io.read(c.name, c)),
+            origins: self.origins_contract().map(|c| io.read(c.name, c)),
         }
     }
 
@@ -715,27 +816,28 @@ pub struct StreamBuffers {
 
 impl StreamBuffers {
     /// Row buffers for this frame, up to `stream`'s capacity, under the
-    /// resource names the calling pass declares it writes
+    /// columns of the calling pass's `ports`
     /// ([`helio_core::PassContext::lease_buffer`]); `header` is the
     /// consumer's own ([`header_buffer`]).
     pub fn of_frame(
         ctx: &helio_core::PassContext<'_>,
         stream: &Stream,
+        ports: &StreamPorts,
         header: &wgpu::Buffer,
     ) -> Self {
         let rows = u64::from(stream.capacity.max(1));
-        let lease = |name, label, bytes| ctx.lease_buffer(name, label, rows * bytes);
+        let lease = |port, label, bytes| ctx.lease_buffer(port, label, rows * bytes);
         Self {
             rows,
             header: header.clone(),
-            rays: lease(stream.rays, "Ray stream rays", SceneRay::BYTES),
-            hits: lease(stream.hits, "Ray stream hits", SceneHit::BYTES),
-            surfaces: stream
+            rays: lease(ports.rays, "Ray stream rays", SceneRay::BYTES),
+            hits: lease(ports.hits, "Ray stream hits", SceneHit::BYTES),
+            surfaces: ports
                 .surfaces
-                .map(|name| lease(name, "Ray stream surfaces", SceneSurface::BYTES)),
-            origins: stream
+                .map(|port| lease(port, "Ray stream surfaces", SceneSurface::BYTES)),
+            origins: ports
                 .origins
-                .map(|name| lease(name, "Ray stream origins", ORIGIN_BYTES)),
+                .map(|port| lease(port, "Ray stream origins", ORIGIN_BYTES)),
         }
     }
 
@@ -783,21 +885,16 @@ impl StreamBuffers {
         }
     }
 
-    /// Publishes the buffers under `stream`'s resource names.
-    pub fn publish(
-        &self,
-        stream: &Stream,
-        frame: &mut helio_core::ResourceRegistry<'_>,
-        writer: &'static str,
-    ) {
-        frame.write_buffer_binding(stream.header, &self.header, writer);
-        frame.write_buffer_binding(stream.rays, &self.rays, writer);
-        frame.write_buffer_binding(stream.hits, &self.hits, writer);
-        if let (Some(name), Some(surfaces)) = (stream.surfaces, &self.surfaces) {
-            frame.write_buffer_binding(name, surfaces, writer);
+    /// Publishes the buffers on the ports that declared them.
+    pub fn publish(&self, ports: &StreamPorts, io: &mut helio_core::PassIo<'_>) {
+        io.publish_buffer(ports.header, &self.header);
+        io.publish_buffer(ports.rays, &self.rays);
+        io.publish_buffer(ports.hits, &self.hits);
+        if let (Some(port), Some(surfaces)) = (ports.surfaces, &self.surfaces) {
+            io.publish_buffer(port, surfaces);
         }
-        if let (Some(name), Some(origins)) = (stream.origins, &self.origins) {
-            frame.write_buffer_binding(name, origins, writer);
+        if let (Some(port), Some(origins)) = (ports.origins, &self.origins) {
+            io.publish_buffer(port, origins);
         }
     }
 }
@@ -1063,6 +1160,11 @@ pub fn tracer_names(env: &mut BuildEnv<'_>) -> Vec<&'static str> {
 /// Returns how many tracers answered (`Geometry` for `Nearest`,
 /// `Geometry | Occlusion` for `Occlusion`).
 pub fn trace(build: &mut NodeBuild<'_, '_>, stream: &Stream) -> Result<usize, String> {
+    build.hidden(|build| add_trace(build, stream))
+}
+
+/// [`trace`]'s passes: the requesting node's pins are not theirs.
+fn add_trace(build: &mut NodeBuild<'_, '_>, stream: &Stream) -> Result<usize, String> {
     let tracers: Vec<(TracerId, Tracer, TracerKind)> = supported_all(build.env)
         .into_iter()
         .filter(|(_, _, kind)| match kind {

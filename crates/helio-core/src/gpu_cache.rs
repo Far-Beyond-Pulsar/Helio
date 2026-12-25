@@ -74,6 +74,7 @@ enum Bound {
     Tlases(Vec<wgpu::Tlas>),
 }
 
+/// What a bind group binds, by the resources' identity, and its layout.
 #[derive(PartialEq, Eq, Hash)]
 pub(crate) struct GroupKey {
     layout: wgpu::BindGroupLayout,
@@ -197,7 +198,45 @@ pub fn release_replaced_buffer(buffer: &wgpu::Buffer) {
     }
 }
 
+impl Bound {
+    /// Whether this is `resource`, compared without a copy of it.
+    fn is(&self, resource: &wgpu::BindingResource<'_>) -> bool {
+        let same = |held: &Binding, b: &wgpu::BufferBinding<'_>| {
+            held.buffer == *b.buffer && held.offset == b.offset && held.size == b.size
+        };
+        match (self, resource) {
+            (Self::Buffer(held), wgpu::BindingResource::Buffer(b)) => same(held, b),
+            (Self::Buffers(held), wgpu::BindingResource::BufferArray(bs)) => {
+                held.len() == bs.len() && held.iter().zip(*bs).all(|(held, b)| same(held, b))
+            }
+            (Self::Sampler(held), wgpu::BindingResource::Sampler(s)) => held == *s,
+            (Self::Samplers(held), wgpu::BindingResource::SamplerArray(ss)) => {
+                held.iter().eq(ss.iter().copied())
+            }
+            (Self::View(held), wgpu::BindingResource::TextureView(v)) => held == *v,
+            (Self::Views(held), wgpu::BindingResource::TextureViewArray(vs)) => {
+                held.iter().eq(vs.iter().copied())
+            }
+            (Self::Tlas(held), wgpu::BindingResource::AccelerationStructure(t)) => held == *t,
+            (Self::Tlases(held), wgpu::BindingResource::AccelerationStructureArray(ts)) => {
+                held.iter().eq(ts.iter().copied())
+            }
+            _ => false,
+        }
+    }
+}
+
 impl GroupKey {
+    /// Whether a bind group of this key is what `desc` describes. Making
+    /// another key to compare would copy every resource array, and a TLAS's
+    /// list of instances.
+    pub(crate) fn describes(&self, desc: &wgpu::BindGroupDescriptor<'_>) -> bool {
+        self.layout == *desc.layout
+            && self.entries.len() == desc.entries.len()
+            && (self.entries.iter().zip(desc.entries))
+                .all(|((binding, bound), e)| *binding == e.binding && bound.is(&e.resource))
+    }
+
     fn binds(&self, buffer: &wgpu::Buffer) -> bool {
         self.entries.iter().any(|(_, bound)| match bound {
             Bound::Buffer(binding) => binding.buffer == *buffer,
@@ -265,7 +304,7 @@ fn get<K: Hash + Eq, V: Clone>(
 
 /// What `desc` binds, by identity; `None` over external textures, which are
 /// never kept.
-fn group_key(desc: &wgpu::BindGroupDescriptor<'_>) -> Option<GroupKey> {
+pub(crate) fn group_key(desc: &wgpu::BindGroupDescriptor<'_>) -> Option<GroupKey> {
     let binding = |b: &wgpu::BufferBinding<'_>| Binding {
         buffer: b.buffer.clone(),
         offset: b.offset,
@@ -336,13 +375,13 @@ impl BindGroupSlot {
         device: &wgpu::Device,
         desc: &wgpu::BindGroupDescriptor<'_>,
     ) -> wgpu::BindGroup {
+        let mut held = lock(&self.held);
+        if let Some((_, group)) = held.as_ref().filter(|(bound, _)| bound.describes(desc)) {
+            return group.clone();
+        }
         let Some(key) = group_key(desc) else {
             return device.create_bind_group(desc);
         };
-        let mut held = lock(&self.held);
-        if let Some((_, group)) = held.as_ref().filter(|(bound, _)| *bound == key) {
-            return group.clone();
-        }
         *held = None;
         let group = device.create_bind_group(desc);
         self.created
@@ -883,7 +922,12 @@ mod tests {
             }
             // Cache, resources and device dropped, in no particular order.
         }
-        assert_eq!(live.iter().filter(|device| device.strong_count() > 0).count(), 0);
+        assert_eq!(
+            live.iter()
+                .filter(|device| device.strong_count() > 0)
+                .count(),
+            0
+        );
     }
 
     fn target(device: &wgpu::Device, size: u32, usage: wgpu::TextureUsages) -> wgpu::Texture {

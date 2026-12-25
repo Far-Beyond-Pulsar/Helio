@@ -32,8 +32,17 @@ quark.workspace = true
 pulsar_scenedb = { workspace = true }
 
 [dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }
 # The swap tests' stand-in pipelines draw text with the overlay.
 helio-pass-debug-overlay = { workspace = true }
+# wgsl_validation walks every shader of the repository with the crates'
+# snippets and composed sources.
+helio-pass-hiz = { workspace = true }
+helio-scene-derivations = { workspace = true }
+helio-scene-join = { workspace = true }
+helio-pass-perf-overlay = { path = "../passes/3d/helio-pass-perf-overlay" }
+helio-pass-light-tree = { path = "../passes/3d/helio-pass-light-tree" }
+helio-pass-denoise = { path = "../passes/3d/helio-pass-denoise" }
 
 [features]
 default = ["profiling", "shader-hot-reload"]

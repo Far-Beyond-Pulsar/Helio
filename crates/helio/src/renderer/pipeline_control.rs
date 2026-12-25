@@ -121,6 +121,9 @@ pub(crate) struct PipelineBuild {
     /// Set when the build is dropped unfinished (replaced, superseded): the
     /// job stops at its next node and compiles nothing more.
     cancel: Arc<AtomicBool>,
+    /// The build's entry on the renderer's monitor, held until the build is
+    /// done with; a shader reload has none.
+    _ticket: Option<helio_core::shader::BuildTicket>,
     /// A copy of the pipeline being built, so a build whose configuration
     /// changed under it can start again ([`Renderer::supersede_build`]).
     again: Option<Box<dyn IntoGraph>>,
@@ -171,6 +174,19 @@ impl Renderer {
     /// the second.
     pub fn set_blocking_builds(&mut self, blocking: bool) {
         self.blocking_builds = blocking;
+    }
+
+    /// The progress of the pipeline being built, for a host that shows it
+    /// (and for the status screen, which reads the same one).
+    pub fn build_monitor(&self) -> &helio_core::shader::BuildMonitor {
+        &self.build_monitor
+    }
+
+    /// Publishes this renderer's builds to `monitor`: a host's handle that
+    /// outlives the renderer. Call before assigning a pipeline.
+    pub fn set_build_monitor(&mut self, monitor: helio_core::shader::BuildMonitor) {
+        self.build_monitor = monitor;
+        self.redraw_status_screen();
     }
 
     /// Reports that the pipeline `id` could not be made at all (the host found
@@ -293,12 +309,20 @@ impl Renderer {
         let cancel = Arc::new(AtomicBool::new(false));
         let again = pipeline.duplicate();
         let started = Instant::now();
+        let previous = if self.pipeline_status.is_ready() {
+            self.pipeline_id.clone()
+        } else {
+            None
+        };
+        let ticket = self.build_monitor.begin(&id, previous);
+        let counts = ticket.counts();
         let job = {
             let slot = Arc::clone(&slot);
             let cancel = Arc::clone(&cancel);
             move || {
                 let device = Arc::clone(&inputs.device);
                 helio_core::shader::set_build_cancel(Some(cancel));
+                helio_core::shader::set_build_counts(Some(counts));
                 // Its pipelines compile side by side when the build ends.
                 let built = guard_build(&device, || {
                     Some(built_in_batch(Default::default(), || {
@@ -306,6 +330,7 @@ impl Renderer {
                     }))
                 });
                 helio_core::shader::set_build_cancel(None);
+                helio_core::shader::set_build_counts(None);
                 slot.set(built.expect("a pipeline's build always ends in a result"));
             }
         };
@@ -329,6 +354,7 @@ impl Renderer {
             #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
             warming: None,
             cancel,
+            _ticket: Some(ticket),
             again,
             started,
             built_for,
@@ -374,12 +400,22 @@ impl Renderer {
         };
         #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
         let keep = ();
+        #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+        let shown = kind != BuildKind::ShaderReload;
+        #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
+        let shown = true;
+        let ticket = shown.then(|| {
+            let previous = self.pipeline_status.is_ready().then(|| id.clone());
+            self.build_monitor.begin(&id, previous)
+        });
+        let counts = ticket.as_ref().map(|ticket| ticket.counts());
         let job = {
             let slot = Arc::clone(&slot);
             let cancel = Arc::clone(&cancel);
             move || {
                 let device = Arc::clone(&inputs.device);
                 helio_core::shader::set_build_cancel(Some(cancel));
+                helio_core::shader::set_build_counts(counts);
                 let built = guard_build(&device, || {
                     Some(built_in_batch(keep, || {
                         rebuilder(
@@ -394,6 +430,7 @@ impl Renderer {
                     }))
                 });
                 helio_core::shader::set_build_cancel(None);
+                helio_core::shader::set_build_counts(None);
                 slot.set(built.expect("a rebuild always ends in a result"));
             }
         };
@@ -411,6 +448,7 @@ impl Renderer {
             #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
             warming: None,
             cancel,
+            _ticket: ticket,
             again: None,
             started,
             built_for,
@@ -678,6 +716,7 @@ impl Renderer {
             self.surface_format,
             RenderSize::new(internal, [self.output_width, self.output_height]),
             content,
+            matches!(status, PipelineStatus::Building { .. }).then(|| self.build_monitor.clone()),
         );
         // The old graph, the pipeline's persistent state and host passes with
         // it, is dropped here.

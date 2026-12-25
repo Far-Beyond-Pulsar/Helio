@@ -12,9 +12,10 @@
 //!
 //! ## Reactivity API
 //!
-//! [`TsrPass::reset_history`] discards the temporal history (call on camera cuts,
-//! level loads, teleports).  [`TsrPass::set_reactivity`] drops a fraction of the
-//! history's confidence every frame.
+//! A host holds the pass's [`TsrControl`] (`graph.offered(CONTROL)`):
+//! `reset_history` discards the temporal history (camera cuts, level loads,
+//! teleports), `set_reactivity` drops a fraction of the history's confidence
+//! every frame, `set_tuning` sets the history lengths, filter and sharpening.
 //!
 //! ## Producer masks
 //!
@@ -35,39 +36,19 @@
 //! 2. One compute dispatch over 8x8 tiles of output pixels (TSR resolve)
 //!    into one of two ping-pong histories.
 //! 3. One fullscreen draw (RCAS sharpening of that resolve) into
-//!    `output_texture`, published as `tsr_color`.
-//! 4. Optional fullscreen blit into `ctx.target`; intermediate mode leaves
-//!    `tsr_color` to a following post-process pass.
+//!    `output_texture`, published as the next link of the scene colour chain
+//!    (`tsr_color`).
 //!
 //! All are constant-time GPU operations regardless of scene complexity.
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::ResourceBuilder;
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
-
-// ── Passthrough blit shader ───────────────────────────────────────────────────
-
-/// Passthrough blit that copies `blit_tex` to the render target.
-/// No sharpening — all processing happens in the resolve and RCAS.
-const BLIT_WGSL: &str = "
-@group(0) @binding(0) var blit_tex:     texture_2d<f32>;
-@group(0) @binding(1) var blit_sampler: sampler;
-
-struct VertexOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0)       uv:  vec2<f32>,
-}
-
-@vertex fn vs_blit(@builtin(vertex_index) vi: u32) -> VertexOut {
-    let x = f32((vi << 1u) & 2u);
-    let y = f32(vi & 2u);
-    return VertexOut(vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0), vec2<f32>(x, y));
-}
-
-@fragment fn fs_blit(in: VertexOut) -> @location(0) vec4<f32> {
-    return textureSampleLevel(blit_tex, blit_sampler, in.uv, 0.0);
-}
-";
+use helio_core::graph::ports::{Buffer, Contract, Io, Port, PortDecl, Ports, Texture, Value};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
+use helio_frame_api::{color, gbuffer, history};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 mod camera_sampling_tests;
@@ -120,11 +101,108 @@ impl TsrQuality {
     }
 }
 
-// ── Inputs ────────────────────────────────────────────────────────────────────
+// ── Ports and control ────────────────────────────────────────────────────────
 
-/// The anti-aliased scene-linear colour TSR writes (the colour chain's next
-/// colour after it).
-pub const TSR_COLOR: &str = "tsr_color";
+/// What TSR reads and writes.
+#[derive(Clone, Copy)]
+pub struct TsrPorts {
+    /// The anti-alias input: the scene colour at the internal resolution.
+    color: Port<Texture>,
+    /// The next link of the chain, at the output resolution.
+    out: Port<Texture>,
+    depth: Port<Texture>,
+    velocity: Port<Texture>,
+    /// Written only in frames whose writers have content (water,
+    /// transparency a lighting model leaves to TSR).
+    reactive: Port<Texture>,
+    reprojection: Port<Buffer>,
+    control: Port<Value<TsrControl>>,
+}
+
+impl Ports for TsrPorts {
+    fn declare(io: &mut Io) -> Self {
+        let color = io.read(color::SCENE_COLOR.name, color::SCENE_COLOR);
+        io.any_extent();
+        let out = io.publish("tsr_color", color::SCENE_COLOR_OUTPUT);
+        io.bypass(color, out);
+        Self {
+            color,
+            out,
+            depth: io.read("depth", gbuffer::DEPTH),
+            velocity: io.optional(gbuffer::VELOCITY.name, gbuffer::VELOCITY),
+            reactive: io.optional(color::REACTIVE_MASK.name, color::REACTIVE_MASK),
+            reprojection: io.read(history::REPROJECTION.name, history::REPROJECTION),
+            control: io.offer("control", CONTROL),
+        }
+    }
+}
+
+/// What a host controls of a running TSR ([`CONTROL`]); the XR eyes of one
+/// pass share it.
+#[derive(Clone)]
+pub struct TsrControl(Arc<ControlState>);
+
+struct ControlState {
+    /// History frames still and moving, filter sigma, sharpening.
+    tuning: Mutex<[f32; 4]>,
+    /// Fraction of history confidence dropped per frame (f32 bits).
+    reactivity: AtomicU32,
+    /// Counts `reset_history` calls.
+    resets: AtomicU32,
+}
+
+impl Default for TsrControl {
+    fn default() -> Self {
+        Self(Arc::new(ControlState {
+            tuning: Mutex::new([64.0, 2.0, 0.4, 1.0]),
+            reactivity: AtomicU32::new(0f32.to_bits()),
+            resets: AtomicU32::new(0),
+        }))
+    }
+}
+
+impl TsrControl {
+    /// Discards all temporal history, on the next frame.
+    pub fn reset_history(&self) {
+        self.0.resets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The fraction of history confidence dropped every frame, `0` (full
+    /// history, the default) to `1` (the current frame alone).
+    pub fn set_reactivity(&self, factor: f32) {
+        self.0
+            .reactivity
+            .store(factor.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// History length in frames while still and at speed, the reconstruction
+    /// filter's sigma in output pixels, and the sharpening's share.
+    pub fn set_tuning(&self, history: f32, moving: f32, sigma: f32, sharpening: f32) {
+        let history = history.clamp(2.0, 256.0);
+        *self.0.tuning.lock().unwrap() = [
+            history,
+            moving.clamp(1.0, history),
+            sigma.clamp(0.2, 1.0),
+            sharpening.clamp(0.0, 1.0),
+        ];
+    }
+
+    fn tuning(&self) -> [f32; 4] {
+        *self.0.tuning.lock().unwrap()
+    }
+
+    fn reactivity(&self) -> f32 {
+        f32::from_bits(self.0.reactivity.load(Ordering::Relaxed))
+    }
+
+    fn resets(&self) -> u32 {
+        self.0.resets.load(Ordering::Relaxed)
+    }
+}
+
+/// The handle to the graph's [`TsrControl`].
+pub const CONTROL: Contract<Value<TsrControl>> =
+    Contract::<Value<TsrControl>>::value("tsr_control", "helio.tsr.control");
 
 // ── GPU uniform ───────────────────────────────────────────────────────────────
 
@@ -262,10 +340,8 @@ fn nearest_buffer(device: &wgpu::Device, texels: u64) -> wgpu::Buffer {
 
 /// Temporal Super-Resolution pass.
 ///
-/// Placed **in place of** `TaaPass` in the render graph when TSR is enabled.
-/// Reads `"pre_aa"` from [`ResourceRegistry`](helio_core::ResourceRegistry) and
-/// publishes the upsampled, temporally accumulated image as `tsr_color`.
-/// By default it also blits to `ctx.target`.
+/// Reads the scene colour and publishes the upsampled, temporally accumulated
+/// image as the chain's next link ([`TsrPorts`]).
 pub struct TsrPass {
     /// A private second instance used only by the right eye in sequential XR.
     /// It owns independent history textures and camera/jitter tracking; the
@@ -273,9 +349,8 @@ pub struct TsrPass {
     xr_right: Option<Box<TsrPass>>,
     active_xr_right: bool,
     xr_mode: bool,
-    color_input: &'static str,
-    color_alias: Option<&'static str>,
-    intermediate_output: bool,
+    decls: Vec<PortDecl>,
+    io: TsrPorts,
     timing_query: Option<wgpu::QuerySet>,
     // ── Resolve ───────────────────────────────────────────────────────────────
     pipeline: wgpu::ComputePipeline,
@@ -283,18 +358,14 @@ pub struct TsrPass {
     /// Per write index: the resolve writing `histories[i]` reads the other.
     bind_groups: [Option<wgpu::BindGroup>; 2],
     bind_group_key: Option<ResolveKey>,
-    _reactivity_fallback: wgpu::Texture,
-    reactivity_fallback_view: wgpu::TextureView,
-    /// [`Self::set_tuning`]: history frames still and moving, filter sigma,
-    /// sharpening.
-    tuning: [f32; 4],
+    control: TsrControl,
+    /// [`TsrControl`]'s reset count this instance has seen.
+    seen_resets: u32,
     /// Read the G-buffer's motion vectors (`helio_frame_api::gbuffer::VELOCITY`) (none when off: the camera's motion).
     motion_vectors: bool,
     /// The uniform's flags as `prepare` set them; `execute` adds bit 2 when
     /// this frame's graph published motion vectors.
     flags: u32,
-    _motion_fallback: wgpu::Texture,
-    motion_fallback_view: wgpu::TextureView,
     uniform_buf: wgpu::Buffer,
 
     // ── Reconstruction (last frame's nearest depth per input texel) ──────────
@@ -308,11 +379,6 @@ pub struct TsrPass {
     sharpen_pipeline: wgpu::RenderPipeline,
     sharpen_bgl: wgpu::BindGroupLayout,
     sharpen_bind_groups: [wgpu::BindGroup; 2],
-
-    // ── Blit pipeline (output_texture → ctx.target) ───────────────────────────
-    blit_pipeline: wgpu::RenderPipeline,
-    blit_bgl: wgpu::BindGroupLayout,
-    blit_bind_group: wgpu::BindGroup,
 
     // ── Temporal history (ping-pong) ──────────────────────────────────────────
     histories: [History; 2],
@@ -334,44 +400,15 @@ pub struct TsrPass {
     first_frame: bool,
     previous_jitter_uv: [f32; 2],
     previous_view_id: Option<u32>,
-    /// Fraction of history confidence dropped per frame (`0` = none, `1` = all).
-    reactivity: f32,
-
     quality: TsrQuality,
-    surface_format: wgpu::TextureFormat,
 }
 
 impl TsrPass {
-    /// Select the scene-linear image reconstructed by this pass.
-    pub fn with_color_input(mut self, key: &'static str) -> Self {
-        self.color_input = key;
-        if let Some(right) = &mut self.xr_right {
-            right.color_input = key;
-        }
-        self
-    }
-
-    /// The image the colour input may be a view of
-    /// (`helio_frame_api::color::alias`), read too so it stays alive.
-    pub fn with_color_alias(mut self, alias: Option<&'static str>) -> Self {
-        self.color_alias = alias;
-        self
-    }
-    /// Publish the HDR resolve for post-processing without a redundant surface blit.
-    pub fn with_intermediate_output(mut self) -> Self {
-        self.intermediate_output = true;
-        if let Some(right) = &mut self.xr_right {
-            right.intermediate_output = true;
-        }
-        self
-    }
-
     /// Create a new TSR pass.
     ///
     /// - `internal_*` — pre-AA (geometry) render resolution; the resolve reads
     ///   it from the bound textures, so it may change without a rebuild.
     /// - `output_*`   — display resolution; history/output textures live here.
-    /// - `format`     — swapchain / surface format for the final blit.
     /// - `quality`    — the preset this pass was configured for.
     pub fn new(
         device: &wgpu::Device,
@@ -379,18 +416,23 @@ impl TsrPass {
         _internal_height: u32,
         output_width: u32,
         output_height: u32,
-        format: wgpu::TextureFormat,
         quality: TsrQuality,
     ) -> Self {
-        Self::new_inner(device, output_width, output_height, format, quality)
+        Self::new_inner(
+            device,
+            output_width,
+            output_height,
+            quality,
+            TsrControl::default(),
+        )
     }
 
     fn new_inner(
         device: &wgpu::Device,
         output_width: u32,
         output_height: u32,
-        format: wgpu::TextureFormat,
         quality: TsrQuality,
+        control: TsrControl,
     ) -> Self {
         let tsr_shader = helio_core::shader::module_with(
             device,
@@ -398,7 +440,6 @@ impl TsrPass {
             helio_core::include_wgsl!("../shaders/tsr_main.wgsl"),
             &SNIPPETS,
         );
-        let blit_shader = helio_core::shader::module(device, "TSR Blit Shader", BLIT_WGSL);
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("TSR Uniform"),
@@ -432,41 +473,6 @@ impl TsrPass {
             wgpu::TextureUsages::RENDER_ATTACHMENT,
         );
         let output_view = output_texture.create_view(&Default::default());
-
-        // Zero-initialized fallback keeps graphs without transparency unchanged.
-        let reactivity_fallback = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("TSR zero reactivity"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let reactivity_fallback_view = reactivity_fallback.create_view(&Default::default());
-        // Zero: no texel has a motion vector (w = 0), all move with the camera.
-        let motion_fallback = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("TSR no motion vectors"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let motion_fallback_view = motion_fallback.create_view(&Default::default());
 
         // ── TSR BGL ───────────────────────────────────────────────────────────
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -515,17 +521,6 @@ impl TsrPass {
             .each_ref()
             .map(|history| make_sharpen_bg(device, &sharpen_bgl, history, &uniform_buf));
 
-        // ── Blit BGL ──────────────────────────────────────────────────────────
-        let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("TSR Blit BGL"),
-            entries: &[
-                tex_entry(0, wgpu::TextureSampleType::Float { filterable: true }),
-                sampler_entry(1, wgpu::SamplerBindingType::Filtering),
-            ],
-        });
-
-        let blit_bind_group = make_blit_bg(device, &blit_bgl, &output_view, &linear_sampler);
-
         // ── Pipelines ─────────────────────────────────────────────────────────
         let fullscreen = |label: &'static str,
                           layout: &wgpu::BindGroupLayout,
@@ -539,7 +534,7 @@ impl TsrPass {
                 immediate_size: 0,
             });
             helio_core::shader::create_render_pipeline(
-                &device,
+                device,
                 wgpu::RenderPipelineDescriptor {
                     label: Some(label),
                     layout: Some(&layout),
@@ -574,7 +569,7 @@ impl TsrPass {
             })
         };
         let pipeline = helio_core::shader::create_compute_pipeline(
-            &device,
+            device,
             wgpu::ComputePipelineDescriptor {
                 label: Some("TSR Resolve Pipeline"),
                 layout: Some(
@@ -596,7 +591,7 @@ impl TsrPass {
             },
         );
         let reconstruct_pipeline = helio_core::shader::create_compute_pipeline(
-            &device,
+            device,
             wgpu::ComputePipelineDescriptor {
                 label: Some("TSR Reconstruct Pipeline"),
                 layout: Some(
@@ -620,33 +615,20 @@ impl TsrPass {
             "fs_sharpen",
             &[target(OUTPUT_FORMAT)],
         );
-        let blit_pipeline = fullscreen(
-            "TSR Blit Pipeline",
-            &blit_bgl,
-            &blit_shader,
-            "vs_blit",
-            "fs_blit",
-            &[target(format)],
-        );
-
-        let pass = Self {
+        let (decls, io) = TsrPorts::declared(Vec::new());
+        Self {
             xr_right: None,
             active_xr_right: false,
             xr_mode: false,
-            color_input: helio_frame_api::color::SCENE_COLOR,
-            color_alias: None,
-            intermediate_output: false,
+            decls,
+            io,
             timing_query: None,
             pipeline,
             bgl,
             bind_groups: [None, None],
             bind_group_key: None,
-            _reactivity_fallback: reactivity_fallback,
-            reactivity_fallback_view,
             motion_vectors: false,
             flags: 0,
-            _motion_fallback: motion_fallback,
-            motion_fallback_view,
             uniform_buf,
             reconstruct_pipeline,
             reconstruct_bgl,
@@ -655,9 +637,6 @@ impl TsrPass {
             sharpen_pipeline,
             sharpen_bgl,
             sharpen_bind_groups,
-            blit_pipeline,
-            blit_bgl,
-            blit_bind_group,
             histories,
             write: 0,
             output_texture,
@@ -668,29 +647,22 @@ impl TsrPass {
             first_frame: true,
             previous_jitter_uv: [0.0; 2],
             previous_view_id: None,
-            reactivity: 0.0,
-            tuning: [64.0, 2.0, 0.4, 1.0],
+            seen_resets: control.resets(),
+            control,
             quality,
-            surface_format: format,
-        };
-        pass
+        }
     }
 
     // ── Public reactivity API ─────────────────────────────────────────────────
 
-    /// Discard all temporal history.
-    ///
-    /// Call this on camera cuts, level loads, teleports, or any sudden scene
-    /// change where stale history would cause visible ghosting.
-    pub fn reset_history(&mut self) {
-        self.first_frame = true;
-        if let Some(right) = &mut self.xr_right {
-            right.reset_history();
-        }
+    /// The pass's control ([`CONTROL`]), for a test or a host that holds the
+    /// pass itself.
+    pub fn control(&self) -> TsrControl {
+        self.control.clone()
     }
 
-    /// Optional GPU timestamps: before the resolve, after it, after the
-    /// sharpening draw and after the final blit.
+    /// Optional GPU timestamps: before the resolve, after it and after the
+    /// sharpening draw.
     pub fn enable_timing(&mut self, device: &wgpu::Device) -> bool {
         if !device.features().contains(
             wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
@@ -700,7 +672,7 @@ impl TsrPass {
         self.timing_query = Some(device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("TSR timings"),
             ty: wgpu::QueryType::Timestamp,
-            count: 4,
+            count: 3,
         }));
         if let Some(right) = &mut self.xr_right {
             right.enable_timing(device);
@@ -720,37 +692,6 @@ impl TsrPass {
             right.motion_vectors = true;
         }
         self
-    }
-
-    /// Set a per-frame reactivity bias.
-    ///
-    /// `factor` in `[0.0, 1.0]` is the fraction of the history's accumulated
-    /// confidence dropped every frame:
-    /// - `0.0` — full history (maximum stability). **Default.**
-    /// - `1.0` — current frame only (maximum reactivity, every frame is fresh).
-    ///
-    /// Expose this via post-process volumes so different regions of the level
-    /// can have different TSR responsiveness.
-    /// History length in frames while still and at speed, and the
-    /// reconstruction filter's sigma in output pixels.
-    pub fn set_tuning(&mut self, history: f32, moving: f32, sigma: f32, sharpening: f32) {
-        let history = history.clamp(2.0, 256.0);
-        self.tuning = [
-            history,
-            moving.clamp(1.0, history),
-            sigma.clamp(0.2, 1.0),
-            sharpening.clamp(0.0, 1.0),
-        ];
-        if let Some(right) = &mut self.xr_right {
-            right.set_tuning(history, moving, sigma, sharpening);
-        }
-    }
-
-    pub fn set_reactivity(&mut self, factor: f32) {
-        self.reactivity = factor.clamp(0.0, 1.0);
-        if let Some(right) = &mut self.xr_right {
-            right.set_reactivity(factor);
-        }
     }
 
     /// The quality preset this pass was constructed with.
@@ -841,28 +782,6 @@ fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         },
         count: None,
     }
-}
-
-fn make_blit_bg(
-    device: &wgpu::Device,
-    bgl: &wgpu::BindGroupLayout,
-    view: &wgpu::TextureView,
-    sampler: &wgpu::Sampler,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("TSR Blit BG"),
-        layout: bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-        ],
-    })
 }
 
 fn make_sharpen_bg(
@@ -1096,58 +1015,26 @@ impl RenderPass for TsrPass {
         "TSR"
     }
 
-    fn writes_target(&self) -> bool {
-        !self.intermediate_output
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        &["tsr_color"]
+    fn offer(&self, ports: &mut PassIo<'_>) {
+        ports.publish(self.io.control, self.control.clone());
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        // The pass owns this view for the graph lifetime; frame registries
-        // cannot outlive it. Resize replaces it before the next publication.
-        let view: &'a wgpu::TextureView = unsafe {
-            std::mem::transmute(if self.active_xr_right {
-                &self
-                    .xr_right
-                    .as_ref()
-                    .expect("right-eye TSR state")
-                    .output_view
-            } else {
-                &self.output_view
-            })
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        let tsr = if self.active_xr_right {
+            self.xr_right.as_deref().expect("right-eye TSR state")
+        } else {
+            self
         };
-        frame.write(helio_core::ResourceKey::new("tsr_color"), view, "TSR");
+        let (texture, view) = (&tsr.output_texture, &tsr.output_view);
+        ports.publish_texture(self.io.out, texture, view);
     }
 
     fn requires_camera_jitter(&self) -> bool {
         true
-    }
-
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(self.color_input);
-        // The input may be a view of an earlier image
-        // (`helio_frame_api::color::alias`); keep the pool from reusing it.
-        if let Some(alias) = self.color_alias {
-            builder.read(alias);
-        }
-        // The mask exists only in frames whose writers have content (water,
-        // transparency a lighting model leaves to TSR).
-        builder.read_optional(helio_frame_api::color::REACTIVE_MASK);
-        if self.motion_vectors {
-            builder.read(helio_frame_api::gbuffer::VELOCITY);
-        }
-        builder.read(helio_frame_api::history::REPROJECTION);
     }
 
     fn on_resize(&mut self, device: &wgpu::Device, size: helio_core::RenderSize) {
@@ -1177,13 +1064,6 @@ impl RenderPass for TsrPass {
             .histories
             .each_ref()
             .map(|history| make_sharpen_bg(device, &self.sharpen_bgl, history, &self.uniform_buf));
-        self.blit_bind_group = make_blit_bg(
-            device,
-            &self.blit_bgl,
-            &self.output_view,
-            &self.linear_sampler,
-        );
-
         // The resolve bind groups reference the replaced histories.
         self.bind_groups = [None, None];
         self.bind_group_key = None;
@@ -1200,14 +1080,10 @@ impl RenderPass for TsrPass {
                     ctx.device,
                     self.output_width,
                     self.output_height,
-                    self.surface_format,
                     self.quality,
+                    self.control.clone(),
                 );
-                right.color_input = self.color_input;
-                right.color_alias = self.color_alias;
-                right.intermediate_output = self.intermediate_output;
                 right.motion_vectors = self.motion_vectors;
-                right.reactivity = self.reactivity;
                 if self.timing_query.is_some() {
                     right.enable_timing(ctx.device);
                 }
@@ -1228,28 +1104,26 @@ impl RenderPass for TsrPass {
         let view_changed = self
             .previous_view_id
             .is_some_and(|previous| previous != view_id);
-        let reset = u32::from(self.first_frame || view_changed);
+        let resets = self.control.resets();
+        let reset_asked = std::mem::replace(&mut self.seen_resets, resets) != resets;
+        let reset = u32::from(self.first_frame || view_changed || reset_asked);
         // Coverage that must not accumulate, where a pass of this frame wrote
         // the reactive mask (passes run in order: its writers are done). A
         // frame without one skips the coverage path; history alpha holds the
         // coverage either way (zero without), so the mask coming and going
         // keeps the history.
-        let coverage = ctx
-            .registry
-            .texture_view(helio_core::ResourceKey::new(
-                helio_frame_api::color::REACTIVE_MASK,
-            ))
-            .is_some();
+        let coverage = ctx.written(self.io.reactive);
         self.first_frame = false;
+        let tuning = self.control.tuning();
         let u = TsrUniform {
             jitter_offset: jitter,
-            reactivity: self.reactivity,
+            reactivity: self.control.reactivity(),
             flags: reset | (u32::from(coverage) << 1),
             previous_jitter_uv: self.previous_jitter_uv,
-            history_frames: self.tuning[0],
-            moving_history_frames: self.tuning[1],
-            filter_sigma: self.tuning[2],
-            sharpening: self.tuning[3],
+            history_frames: tuning[0],
+            moving_history_frames: tuning[1],
+            filter_sigma: tuning[2],
+            sharpening: tuning[3],
             _pad: [0.0; 2],
         };
 
@@ -1268,42 +1142,14 @@ impl RenderPass for TsrPass {
             }
         }
         // ── 1. Lazy bind groups ────────────────────────────────────────────────
-        let pre_aa_view: &wgpu::TextureView = ctx
-            .registry
-            .read(helio_core::ResourceKey::new(self.color_input), "TSR")
-            .ok_or_else(|| {
-                helio_core::Error::InvalidPassConfig(
-                    "TsrPass requires frame.pre_aa (published by DeferredLightPass)".into(),
-                )
-            })?;
-
-        // An optional input: absent in frames whose writers have no content.
-        let reactive_view = ctx
-            .registry
-            .texture_view(helio_core::ResourceKey::new(
-                helio_frame_api::color::REACTIVE_MASK,
-            ))
-            .unwrap_or(&self.reactivity_fallback_view);
-        let motion = self
-            .motion_vectors
-            .then(|| {
-                ctx.registry.read_texture_view(
-                    helio_core::ResourceKey::new(helio_frame_api::gbuffer::VELOCITY),
-                    "TSR",
-                )
-            })
-            .flatten();
-        let motion_bound = motion.is_some();
-        let motion_view = motion.unwrap_or(&self.motion_fallback_view);
+        let pre_aa_view = ctx.view(self.io.color);
+        let depth = ctx.view(self.io.depth);
+        // An optional input: blank in frames whose writers have no content.
+        let reactive_view = ctx.view(self.io.reactive);
+        let motion_bound = self.motion_vectors && ctx.written(self.io.velocity);
+        let motion_view = ctx.view(self.io.velocity);
         // The frame's reprojection of this view (the spine's history).
-        let reprojection = ctx
-            .registry
-            .buffer_binding(helio_frame_api::history::REPROJECTION)
-            .ok_or_else(|| {
-                helio_core::Error::InvalidPassConfig(
-                    "TsrPass reads the frame's history reprojection; no pass published it".into(),
-                )
-            })?;
+        let reprojection = ctx.buffer(self.io.reprojection);
         // Queue writes land before this frame's commands run.
         ctx.write_buffer(
             &self.uniform_buf,
@@ -1318,7 +1164,7 @@ impl RenderPass for TsrPass {
         }
         let key = (
             pre_aa_view.clone(),
-            ctx.depth.clone(),
+            depth.clone(),
             reactive_view.clone(),
             motion_view.clone(),
             reprojection.clone(),
@@ -1330,22 +1176,22 @@ impl RenderPass for TsrPass {
                     &self.bgl,
                     &self.histories[read],
                     &self.histories[read ^ 1],
-                    pre_aa_view,
-                    ctx.depth,
-                    reactive_view,
-                    motion_view,
+                    &pre_aa_view,
+                    &depth,
+                    &reactive_view,
+                    &motion_view,
                     &self.nearest,
                     &self.linear_sampler,
                     ctx.camera,
                     &self.uniform_buf,
-                    reprojection,
+                    &reprojection,
                 ))
             });
             self.reconstruct_bind_group = Some(make_reconstruct_bg(
                 ctx.device,
                 &self.reconstruct_bgl,
-                ctx.depth,
-                motion_view,
+                &depth,
+                &motion_view,
                 &self.nearest,
                 &self.uniform_buf,
             ));
@@ -1406,23 +1252,6 @@ impl RenderPass for TsrPass {
         ctx.end_gpu_scope(&mut cmds, "TSR: sharpen");
         if let Some(query) = &self.timing_query {
             cmds.write_timestamp(query, 2);
-        }
-
-        // ── 5. Blit output_view → ctx.target ──────────────────────────────────
-        if !self.intermediate_output {
-            ctx.begin_gpu_scope(&mut cmds, "TSR: blit");
-            draw_fullscreen(
-                &mut cmds,
-                "TSR Blit",
-                &[ctx.target],
-                &self.blit_pipeline,
-                &self.blit_bind_group,
-            );
-            ctx.end_gpu_scope(&mut cmds, "TSR: blit");
-        }
-
-        if let Some(query) = &self.timing_query {
-            cmds.write_timestamp(query, 3);
         }
 
         Ok(())

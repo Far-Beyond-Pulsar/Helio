@@ -9,12 +9,34 @@
 //! as Bevy's `StandardMaterial::unlit` and another engine's unlit view mode show
 //! surfaces without any light. Covered pixels only; the background stays.
 
-use helio_core::graph::ResourceBuilder;
-use helio_core::{PassContext, RenderPass, ResourceKey, Result as HelioResult};
-use helio_frame_api::gbuffer;
+use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Texture};
+use helio_core::graph::DescriptorContext;
+use helio_core::{PassContext, PortReads, RenderPass, Result as HelioResult};
+use helio_frame_api::{color, gbuffer};
+
+/// What the unlit stand-in reads and draws over.
+pub struct UnlitPorts {
+    albedo: Port<Texture>,
+    emissive: Port<Texture>,
+    depth: Port<Texture>,
+    color: Port<Texture>,
+}
+
+impl Ports for UnlitPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            albedo: io.read(gbuffer::ALBEDO.name, gbuffer::ALBEDO),
+            emissive: io.read(gbuffer::EMISSIVE.name, gbuffer::EMISSIVE),
+            depth: io.read("depth", gbuffer::DEPTH),
+            color: io.draw("pre_aa", color::SCENE_COLOR),
+        }
+    }
+}
 
 /// Writes `albedo + emissive` of every covered G-buffer pixel over `pre_aa`.
 pub struct UnlitPass {
+    decls: Vec<PortDecl>,
+    io: UnlitPorts,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     bind_group: Option<(Vec<wgpu::TextureView>, wgpu::BindGroup)>,
@@ -79,7 +101,10 @@ impl UnlitPass {
                 cache: None,
             },
         );
+        let (decls, io) = UnlitPorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             pipeline,
             layout,
             bind_group: None,
@@ -92,33 +117,18 @@ impl RenderPass for UnlitPass {
         "Unlit"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            gbuffer::GROUP,
-            gbuffer::DEPTH,
-            helio_frame_api::color::SCENE_COLOR,
-        ]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(gbuffer::GROUP);
-        builder.read(helio_frame_api::color::SCENE_COLOR);
-    }
-
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        let target = resources.read(
-            ResourceKey::new(helio_frame_api::color::SCENE_COLOR),
-            "Unlit",
-        )?;
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
             .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
-                view: target,
+                view: ctx.ports.view(self.io.color),
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
@@ -138,32 +148,24 @@ impl RenderPass for UnlitPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let group = ctx
-            .registry
-            .read::<helio_core::ViewGroup<'_, 4>>(ResourceKey::new(gbuffer::GROUP), "Unlit")
-            .ok_or_else(|| {
-                helio_core::Error::InvalidPassConfig("Unlit needs the G-buffer".to_string())
-            })?;
-        let [albedo, _, _, emissive] = group.views;
-        let views = vec![albedo.clone(), emissive.clone(), ctx.depth.clone()];
+        let views = vec![
+            ctx.view(self.io.albedo),
+            ctx.view(self.io.emissive),
+            ctx.view(self.io.depth),
+        ];
         if self.bind_group.as_ref().map(|(keys, _)| keys) != Some(&views) {
+            let entries: Vec<_> = views
+                .iter()
+                .zip(0..)
+                .map(|(view, binding)| wgpu::BindGroupEntry {
+                    binding,
+                    resource: wgpu::BindingResource::TextureView(view),
+                })
+                .collect();
             let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Unlit"),
                 layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(albedo),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(emissive),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(ctx.depth),
-                    },
-                ],
+                entries: &entries,
             });
             self.bind_group = Some((views, bind_group));
         }

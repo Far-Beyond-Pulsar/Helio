@@ -28,7 +28,7 @@
 
 use std::sync::Arc;
 
-use helio_core::graph::{ResourceAccess, ResourceFormat};
+use helio_core::graph::ports::{ColumnType, Contract, Direction, Format, Texture, TextureType};
 use helio_core::RenderGraph;
 use helio_feature_api::{BuildEnv, ExtensionPoint, NodeDescriptor};
 
@@ -101,6 +101,16 @@ impl Slot {
         Slot::Output,
     ];
 
+    /// A stage over the finished scene (media, the resolved image, the final
+    /// image): a secondary view goes without it
+    /// (`NodeDescriptor::main_only`).
+    pub fn is_screen_stage(self) -> bool {
+        matches!(
+            self,
+            Slot::Media | Slot::Resolved | Slot::Canvas | Slot::Display | Slot::Output
+        )
+    }
+
     pub fn point(self) -> ExtensionPoint {
         ExtensionPoint(match self {
             Slot::Prepare => "slot.prepare",
@@ -152,45 +162,30 @@ pub enum PhaseViews {
     ShadowFaces,
 }
 
-/// The format an attachment of a phase has.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AttachmentFormat {
-    Fixed(ResourceFormat),
-    /// The scene-linear colour's format (`BuildEnv::scene_format`).
-    SceneColor,
-}
-
 /// One attachment of a phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attachment {
     pub name: &'static str,
-    pub format: AttachmentFormat,
+    pub ty: ColumnType,
 }
 
-const fn fixed(name: &'static str, format: ResourceFormat) -> Attachment {
+const fn attachment(contract: Contract<Texture>) -> Attachment {
     Attachment {
-        name,
-        format: AttachmentFormat::Fixed(format),
-    }
-}
-
-const fn scene(name: &'static str) -> Attachment {
-    Attachment {
-        name,
-        format: AttachmentFormat::SceneColor,
+        name: contract.name,
+        ty: contract.ty,
     }
 }
 
 const GBUFFER_ATTACHMENTS: [Attachment; 9] = [
-    fixed(gbuffer::ALBEDO, gbuffer::ALBEDO_FORMAT),
-    fixed(gbuffer::NORMAL, gbuffer::NORMAL_FORMAT),
-    fixed(gbuffer::ORM, gbuffer::ORM_FORMAT),
-    fixed(gbuffer::EMISSIVE, gbuffer::EMISSIVE_FORMAT),
-    fixed(gbuffer::SURFACE, gbuffer::SURFACE_FORMAT),
-    fixed(gbuffer::SSS, gbuffer::SSS_FORMAT),
-    fixed(gbuffer::EXTRA, gbuffer::EXTRA_FORMAT),
-    fixed(gbuffer::VELOCITY, gbuffer::VELOCITY_FORMAT),
-    fixed(gbuffer::DEPTH, ResourceFormat::Depth32Float),
+    attachment(gbuffer::ALBEDO),
+    attachment(gbuffer::NORMAL),
+    attachment(gbuffer::ORM),
+    attachment(gbuffer::EMISSIVE),
+    attachment(gbuffer::SURFACE),
+    attachment(gbuffer::SSS),
+    attachment(gbuffer::EXTRA),
+    attachment(gbuffer::VELOCITY),
+    attachment(gbuffer::DEPTH),
 ];
 
 impl Phase {
@@ -228,13 +223,13 @@ impl Phase {
     /// colour current where they run ([`crate::color`]); its format is
     /// checked, its name is the chain's.
     pub fn attachments(self) -> &'static [Attachment] {
-        const SHADOW: [Attachment; 1] = [fixed("shadow_atlas", ResourceFormat::Depth32Float)];
-        const DEPTH: [Attachment; 1] = [fixed(gbuffer::DEPTH, ResourceFormat::Depth32Float)];
-        const COLOUR: [Attachment; 1] = [scene(crate::color::SCENE_COLOR)];
-        const SELECTION: [Attachment; 1] = [fixed(
-            crate::selection::MASK_DEPTH,
-            ResourceFormat::Depth32Float,
-        )];
+        const SHADOW: [Attachment; 1] = [Attachment {
+            name: "shadow_atlas",
+            ty: ColumnType::Texture(TextureType::internal(wgpu::TextureFormat::Depth32Float)),
+        }];
+        const DEPTH: [Attachment; 1] = [attachment(gbuffer::DEPTH)];
+        const COLOUR: [Attachment; 1] = [attachment(crate::color::SCENE_COLOR)];
+        const SELECTION: [Attachment; 1] = [attachment(crate::selection::MASK_DEPTH)];
         match self {
             Phase::ShadowCasters => &SHADOW,
             Phase::DepthPrepass => &DEPTH,
@@ -282,6 +277,15 @@ impl Phase {
             Phase::Overlay => "phase.overlay.draw",
             Phase::SelectionMask => "phase.selection_mask.draw",
         })
+    }
+
+    /// A phase over the lit scene (overlays, transparency): a secondary view
+    /// stops before it, so a capture holds no reflection of what draws there.
+    pub fn is_screen_stage(self) -> bool {
+        matches!(
+            self,
+            Phase::Transparent | Phase::Overlay | Phase::SelectionMask
+        )
     }
 
     /// Whether only an editor runs the phase: its openers, drawers and the
@@ -334,7 +338,12 @@ pub trait FrameNode: Sized {
 
 impl FrameNode for NodeDescriptor {
     fn in_slot(self, slot: Slot, order: i32) -> Self {
-        self.at(slot.point(), order)
+        let node = self.at(slot.point(), order);
+        if slot.is_screen_stage() {
+            node.main_only()
+        } else {
+            node
+        }
     }
 
     fn drawer(self, phase: Phase, order: i32) -> Self {
@@ -350,10 +359,13 @@ impl FrameNode for NodeDescriptor {
     }
 }
 
-/// `node` as a member of `phase`: editor-only where the phase is.
+/// `node` as a member of `phase`: editor-only where the phase is, and left out
+/// of secondary views where the phase draws over the finished scene.
 fn of_phase(node: NodeDescriptor, phase: Phase) -> NodeDescriptor {
     if phase.editor_only() {
         node.editor_only()
+    } else if phase.is_screen_stage() {
+        node.main_only()
     } else {
         node
     }
@@ -371,35 +383,37 @@ fn check_attachments(
     graph: &RenderGraph,
     passes: std::ops::Range<usize>,
 ) -> Result<(), String> {
-    let scene = ResourceFormat::from(env.scene_format());
-    for index in passes {
-        let Some(pass) = graph.pass_declaration(index) else {
-            continue;
-        };
-        for decl in graph.pass_resources(index) {
-            if decl.access != ResourceAccess::Write {
-                continue;
-            }
-            let Some(format) = decl.format else { continue };
-            let Some(attachment) = phase.attachments().iter().find(|a| a.name == decl.name) else {
+    let scene = env.scene_format();
+    for (name, ports) in graph.nodes().drain(passes) {
+        for port in ports.iter().filter(|p| p.direction != Direction::Input) {
+            let Some(attachment) = phase.attachments().iter().find(|a| a.name == port.column)
+            else {
                 continue;
             };
-            let expected = match attachment.format {
-                AttachmentFormat::Fixed(format) => format,
-                AttachmentFormat::SceneColor => scene,
-            };
-            if format != expected {
+            if format(port.ty.ty, scene) != format(attachment.ty, scene) {
                 return Err(format!(
-                    "drawer pass `{}` of phase `{}` writes `{}` as {format:?}; the phase's \
-                     contract is {expected:?}",
-                    pass.pass,
+                    "drawer pass `{name}` of phase `{}` writes `{}` as {}; the phase's contract is {}",
                     phase.name(),
-                    decl.name
+                    port.column,
+                    port.ty.ty,
+                    attachment.ty
                 ));
             }
         }
     }
     Ok(())
+}
+
+/// The texture format `ty` has in a graph of scene colour format `scene`.
+fn format(ty: ColumnType, scene: wgpu::TextureFormat) -> Option<wgpu::TextureFormat> {
+    match ty {
+        ColumnType::Texture(t) => match t.format {
+            Format::Exact(format) => Some(format),
+            Format::SceneColor => Some(scene),
+            Format::Target => None,
+        },
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -420,13 +434,42 @@ mod tests {
     }
 
     #[test]
+    fn screen_stages_are_left_out_of_views() {
+        use helio_core::graph::ports::ViewPolicy;
+        let node = || NodeDescriptor::new("n", "N", "Test", "", |_| Ok(()));
+        for slot in Slot::ALL {
+            let want = if slot.is_screen_stage() {
+                ViewPolicy::MainOnly
+            } else {
+                ViewPolicy::PerView
+            };
+            assert_eq!(node().in_slot(slot, 0).view_policy(), want, "{slot:?}");
+        }
+        assert_eq!(
+            node().drawer(Phase::Overlay, 0).view_policy(),
+            ViewPolicy::MainOnly
+        );
+        assert_eq!(
+            node().opens(Phase::GBuffer, 0).view_policy(),
+            ViewPolicy::PerView
+        );
+        assert_eq!(
+            node()
+                .once_per_frame()
+                .in_slot(Slot::Display, 0)
+                .view_policy(),
+            ViewPolicy::Shared
+        );
+    }
+
+    #[test]
     fn the_gbuffer_contract_lists_the_layout() {
         let names: Vec<_> = Phase::GBuffer
             .attachments()
             .iter()
             .map(|a| a.name)
             .collect();
-        assert!(names.contains(&gbuffer::ALBEDO) && names.contains(&gbuffer::DEPTH));
+        assert!(names.contains(&gbuffer::ALBEDO.name) && names.contains(&gbuffer::DEPTH.name));
         assert_eq!(names.len(), 9);
     }
 }

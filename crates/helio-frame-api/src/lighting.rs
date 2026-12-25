@@ -1,6 +1,6 @@
 //! What a lighting model reads that is not the G-buffer: generic contracts,
-//! never named after the kind that publishes them, each with a stand-in for
-//! when nothing does.
+//! never named after the kind that publishes them, each read optionally so
+//! the graph binds a blank when nothing publishes it.
 //!
 //! | Contract | Form | Published today by | Stand-in |
 //! |---|---|---|---|
@@ -28,7 +28,18 @@
 //! spine's unlit stand-in ([`model::UNLIT`]) is the model used when the
 //! chosen id is not registered.
 
+use helio_core::graph::ports::{
+    Buffer, Contract, Extent, Layers, Layout, Texture, TextureType, Value,
+};
 use helio_feature_api::{BuildEnv, ExtensionPoint, FeatureRegistrar, NodeRegistry};
+
+const fn internal(name: &'static str, format: wgpu::TextureFormat) -> Contract<Texture> {
+    Contract::texture(name, TextureType::internal(format))
+}
+
+const fn words(name: &'static str, id: &'static str, stride: u64) -> Contract<Buffer> {
+    Contract::buffer(name, Layout { id, stride })
+}
 
 /// The ids of the lighting models Helio's own presets choose, and of the
 /// stand-in that replaces a chosen model nobody registered.
@@ -251,7 +262,8 @@ pub fn lighting_settings(env: &BuildEnv<'_>) -> LightingSettings {
 /// refines the buffer an earlier one published in place (a bake's lightmaps
 /// over the GI probes, on the surfaces it baked) and publishes its own only
 /// where none was.
-pub const INDIRECT_DIFFUSE: &str = "indirect_diffuse";
+pub const INDIRECT_DIFFUSE: Contract<Buffer> =
+    words("indirect_diffuse", "helio.indirect_diffuse", 8);
 
 /// Marker opting a shader into [`INDIRECT_DIFFUSE_SNIPPET`].
 pub const INDIRECT_DIFFUSE_MARKER: &str = "//!use frame_indirect_diffuse";
@@ -291,7 +303,7 @@ pub const INDIRECT_DIFFUSE_SNIPPET: helio_core::shader::ShaderSnippet =
 pub mod indirect_occlusion {
     use std::sync::Arc;
 
-    use helio_core::graph::ResourceFormat;
+    use helio_core::graph::ports::{Contract, Texture};
     use helio_feature_api::{BuildEnv, FeatureRegistrar};
 
     /// What a screen-space term adds for the occlusion nearer than
@@ -306,8 +318,8 @@ pub mod indirect_occlusion {
     /// term never holds a surface whose occlusion is its own
     /// (`gbuffer_own_occlusion`). Occlusion farther than its reach is
     /// [`FAR`]'s.
-    pub const TEXTURE: &str = "indirect_occlusion";
-    pub const FORMAT: ResourceFormat = ResourceFormat::Rgba8Unorm;
+    pub const TEXTURE: Contract<Texture> = super::internal("indirect_occlusion", FORMAT);
+    pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
     /// The occlusion farther than the screen-space term reaches, where no
     /// indirect diffuse resolves it (a forest's crowns over the ground under
@@ -327,8 +339,8 @@ pub mod indirect_occlusion {
     /// it again. A reader declares the read optional and binds a stand-in
     /// that reads as nothing occluded and nothing returned
     /// (`indirect_occlusion_far_load`). One publisher writes whole texels.
-    pub const FAR: &str = "indirect_occlusion_far";
-    pub const FAR_FORMAT: ResourceFormat = ResourceFormat::Rgba16Float;
+    pub const FAR: Contract<Texture> = super::internal("indirect_occlusion_far", FAR_FORMAT);
+    pub const FAR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
     /// Marker opting a shader into [`SNIPPET`].
     pub const MARKER: &str = "//!use frame_indirect_occlusion";
@@ -428,16 +440,32 @@ pub mod traced_specular {
 }
 
 /// Screen-space indirect specular layers, composited over the environment
-/// probes in index order: each is an `Rgba16Float` texture at whatever
+/// probes in wiring order: a list of `Rgba16Float` textures, each at whatever
 /// resolution its publisher traces (SSR: half the internal resolution), `rgb`
 /// the reflected radiance before Fresnel and `a` its coverage. A reader takes
 /// a layer at a lighting pixel with [`INDIRECT_SPECULAR_SNIPPET`]'s
 /// `indirect_specular_at` (never a `textureLoad` at the pixel, which reads a
 /// smaller layer at the wrong place) and composites it as
-/// `spec * (1 - a) + rgb * F`. A publisher takes the next free layer with
-/// [`claim_specular_layer`] when it builds, so publishers built later win
-/// where they cover.
-pub const INDIRECT_SPECULAR_LAYERS: [&str; 2] = ["indirect_specular_0", "indirect_specular_1"];
+/// `spec * (1 - a) + rgb * F`. A publisher takes a place with
+/// [`claim_specular_layer`] when it builds, adds its layer with `Io::entry`,
+/// a reader takes them with `Io::list`: publishers placed later win where
+/// they cover.
+pub const INDIRECT_SPECULAR_LAYERS: Contract<Texture> =
+    internal("indirect_specular", wgpu::TextureFormat::Rgba16Float);
+/// The most layers a reader composites.
+pub const MAX_SPECULAR_LAYERS: usize = 2;
+
+/// Indirect-specular layers claimed by the nodes built so far.
+struct ClaimedLayers(usize);
+
+/// Takes one of the [`MAX_SPECULAR_LAYERS`] for a publisher building now.
+/// `false`: none is left, and it should not trace what nothing would read.
+pub fn claim_specular_layer(env: &mut BuildEnv<'_>) -> bool {
+    let claimed = env.shared(|| ClaimedLayers(0));
+    let free = claimed.0 < MAX_SPECULAR_LAYERS;
+    claimed.0 += usize::from(free);
+    free
+}
 
 /// Marker opting a shader into [`INDIRECT_SPECULAR_SNIPPET`].
 pub const INDIRECT_SPECULAR_MARKER: &str = "//!use frame_indirect_specular";
@@ -446,41 +474,32 @@ pub const INDIRECT_SPECULAR_MARKER: &str = "//!use frame_indirect_specular";
 pub const INDIRECT_SPECULAR_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!(INDIRECT_SPECULAR_MARKER, "shaders/indirect_specular.wgsl");
 
-/// Indirect-specular layers claimed by the nodes built so far.
-struct ClaimedLayers(usize);
-
-/// The next free indirect-specular layer for a publisher building now, or
-/// `None` when every layer is taken.
-pub fn claim_specular_layer(env: &mut BuildEnv<'_>) -> Option<&'static str> {
-    let claimed = env.shared(|| ClaimedLayers(0));
-    let layer = INDIRECT_SPECULAR_LAYERS.get(claimed.0).copied()?;
-    claimed.0 += 1;
-    Some(layer)
-}
-
-/// The latest indirect-specular layer claimed so far (what a composite built
-/// after its publisher reads), if any.
-pub fn last_specular_layer(env: &mut BuildEnv<'_>) -> Option<&'static str> {
-    let claimed = env.shared(|| ClaimedLayers(0)).0;
-    claimed
-        .checked_sub(1)
-        .and_then(|index| INDIRECT_SPECULAR_LAYERS.get(index).copied())
-}
-
 /// The environment's parallax probes: SceneDB rows (`ReflectionCaptureRow`
 /// layout) each naming a layer of [`ENVIRONMENT_CUBES`]. The base the
 /// specular layers composite over.
-pub const ENVIRONMENT_PROBES: &str = "environment_probes";
+pub const ENVIRONMENT_PROBES: Contract<Buffer> =
+    words("environment_probes", "helio.environment_probe", 112);
 /// The probes' prefiltered cube array (graph resource) and its sampler.
-pub const ENVIRONMENT_CUBES: &str = "environment_cubes";
-pub const ENVIRONMENT_CUBES_SAMPLER: &str = "environment_cubes_sampler";
+pub const ENVIRONMENT_CUBES: Contract<Texture> = {
+    let mut ty = TextureType::internal(wgpu::TextureFormat::Rgba16Float);
+    ty.extent = Extent::Owned("environment_cubes");
+    ty.dim = wgpu::TextureViewDimension::CubeArray;
+    ty.layers = Layers::Setting("environment_cubes");
+    Contract::texture("environment_cubes", ty)
+};
+pub const ENVIRONMENT_CUBES_SAMPLER: Contract<Value<wgpu::Sampler>> =
+    Contract::<Value<wgpu::Sampler>>::value(
+        "environment_cubes_sampler",
+        "helio.environment_cubes_sampler",
+    );
 
 /// The sun's visibility at each pixel (full resolution, `Rgba16Float`: `rgb`
 /// the share of its light that arrives, `a` 1 where the frame has a sun, 0:
 /// no term): occluders' and media's together. The sun is the light the sky
 /// frame names ([`sky`]). Absent: the occluders' [`DIRECTIONAL_VISIBILITY`],
 /// else the sun is unoccluded.
-pub const SUN_VISIBILITY: &str = "sun_visibility";
+pub const SUN_VISIBILITY: Contract<Texture> =
+    internal("sun_visibility", wgpu::TextureFormat::Rgba16Float);
 /// The occluders' part of the budgeted infinite lights' visibility
 /// (`texture_2d_array<f32>`, `Rgba16Float`, internal/full resolution): layer
 /// `i` holds `rgb` = the share of the light that arrives, per channel (what
@@ -488,13 +507,24 @@ pub const SUN_VISIBILITY: &str = "sun_visibility";
 /// counts as unoccluded). Layers are ordered by irradiance bound descending
 /// (layer `0` is the brightest), and which light each is for is
 /// [`DIRECTIONAL_VISIBILITY_LIGHTS`]'s to say.
-pub const DIRECTIONAL_VISIBILITY: &str = "directional_visibility";
+pub const DIRECTIONAL_VISIBILITY: Contract<Texture> = {
+    let mut ty = TextureType::internal(wgpu::TextureFormat::Rgba16Float);
+    ty.dim = wgpu::TextureViewDimension::D2Array;
+    ty.layers = Layers::Setting("directional_visibility");
+    // A chain: each kind of occluder multiplies the term before it.
+    Contract::texture("directional_visibility", ty).chain()
+};
 /// Light IDs parallel to [`DIRECTIONAL_VISIBILITY`]'s layers: a storage
 /// buffer `[count, 0, 0, 0, id_0, id_1, ...]` (`u32` words; header word `0`
 /// is the active layer count, followed by 3 padding words, then one
 /// `LightSample::light` ID per active layer). Consumers match their light's
 /// ID (`id != 0 && light_id_local(id) == row`).
-pub const DIRECTIONAL_VISIBILITY_LIGHTS: &str = "directional_visibility_lights";
+pub const DIRECTIONAL_VISIBILITY_LIGHTS: Contract<Buffer> = words(
+    "directional_visibility_lights",
+    "helio.directional_visibility_lights",
+    4,
+)
+.chain();
 /// Maximum number of layers in [`DIRECTIONAL_VISIBILITY`] and IDs in
 /// [`DIRECTIONAL_VISIBILITY_LIGHTS`].
 pub const DIRECTIONAL_VISIBILITY_MAX_LIGHTS: usize = 32;
@@ -506,7 +536,7 @@ pub const DIRECTIONAL_VISIBILITY_LIGHTS_BYTES: u64 =
 /// Radiance media add at a surface (light focused through water: caustics),
 /// at each internal-resolution pixel: `Rgba16Float`, `rgb` added to the
 /// lighting's indirect term. Absent: nothing added.
-pub const TRANSMISSION: &str = "transmission";
+pub const TRANSMISSION: Contract<Texture> = internal("transmission", TRANSMISSION_FORMAT);
 pub const TRANSMISSION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// View remaps: per remap, the rigid matrix taking a point of the space a
@@ -519,14 +549,16 @@ pub const TRANSMISSION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16
 /// remaps (the portals' chains); absent, nothing is tagged and readers bind a
 /// stand-in. Bound as a uniform (fragment stages are at their storage-buffer
 /// limit), so its size is the 64 KiB uniform binding limit.
-pub const VIEW_REMAPS: &str = "view_remaps";
+pub const VIEW_REMAPS: Contract<Buffer> =
+    words("view_remaps", "helio.view_remaps", 64).with_blank_size(VIEW_REMAPS_BYTES);
 /// Remaps [`VIEW_REMAPS`] holds (a surface tag carries up to the prelude's
 /// `GBUFFER_MAX_REMAP`).
 pub const VIEW_REMAP_CHAINS: u64 = 1024;
 pub const VIEW_REMAPS_BYTES: u64 = VIEW_REMAP_CHAINS * 64;
 /// Content-space slot for each [`VIEW_REMAPS`] entry. Slots are packed four
 /// per uniform vector. Slot zero is the unpartitioned world.
-pub const VIEW_REMAP_SPACES: &str = "view_remap_spaces";
+pub const VIEW_REMAP_SPACES: Contract<Buffer> =
+    words("view_remap_spaces", "helio.view_remap_spaces", 4);
 pub const VIEW_REMAP_SPACES_BYTES: u64 = VIEW_REMAP_CHAINS * 4;
 
 /// The sky: what lights a surface from the air above it and what the air
@@ -538,12 +570,27 @@ pub const VIEW_REMAP_SPACES_BYTES: u64 = VIEW_REMAP_CHAINS * 4;
 /// sky plugin, which keeps what only it draws (clouds, stars, a panorama) in
 /// a block of its own; read by lighting, GI, fog, water, terrain.
 pub mod sky {
+    use helio_core::graph::ports::{Buffer, Contract, Extent, Layers, Texture, TextureType};
+
+    const fn volume(name: &'static str, width: u32, height: u32) -> Contract<Texture> {
+        let mut ty = TextureType::internal(wgpu::TextureFormat::Rgba16Float)
+            .extent(Extent::Absolute(width, height));
+        ty.dim = wgpu::TextureViewDimension::D3;
+        ty.layers = Layers::Setting(name);
+        Contract::texture(name, ty)
+    }
+
     /// Graph key of the per-frame sky buffer (`SkyFrame` in `frame_sky.wgsl`).
-    pub const SKY_FRAME: &str = "sky_frame";
+    pub const SKY_FRAME: Contract<Buffer> =
+        super::words("sky_frame", "helio.sky_frame", SKY_FRAME_BYTES);
     /// Graph key of the sky-view LUT: the sky's radiance seen from the eye,
     /// by direction (`sky_view_uv`: the full circle of azimuths about the
     /// first sun, rows concentrated at the horizon).
-    pub const SKY_VIEW: &str = "sky_view";
+    pub const SKY_VIEW: Contract<Texture> = Contract::texture(
+        "sky_view",
+        TextureType::internal(wgpu::TextureFormat::Rgba16Float)
+            .extent(Extent::Absolute(SKY_VIEW_SIZE[0], SKY_VIEW_SIZE[1])),
+    );
     /// The sky-view LUT's texels (`SKY_VIEW_SIZE` in `frame_sky.wgsl`).
     pub const SKY_VIEW_SIZE: [u32; 2] = [256, 108];
     /// Graph key of the aerial-perspective volume: the air between the eye
@@ -555,7 +602,13 @@ pub mod sky {
     /// applies it itself (`aerial_perspective_at` in `frame_sky.wgsl`, the
     /// range the sky frame's `sun_illuminance.w`), so it
     /// is as hazed as the ground behind it. Absent without a sky.
-    pub const SKY_AERIAL: &str = "sky_aerial";
+    pub const SKY_AERIAL: Contract<Texture> = {
+        let mut ty = TextureType::internal(wgpu::TextureFormat::Rgba16Float);
+        ty.dim = wgpu::TextureViewDimension::D3;
+        ty.layers = Layers::Setting("sky_aerial");
+        ty.extent = Extent::Owned("sky_aerial");
+        Contract::texture("sky_aerial", ty)
+    };
     /// Graph key of the aerial-perspective volume's transmittance per
     /// channel: the same `texture_3d` layout as [`SKY_AERIAL`], rgb the
     /// share of each channel of a surface's light that reaches the eye
@@ -563,7 +616,13 @@ pub mod sky {
     /// alpha is their mean, for consumers that can only scale by one number;
     /// far land seen through the air needs the three (the air takes blue
     /// first: at 30 km about 0.76, 0.62 and 0.36 against a mean of 0.58).
-    pub const SKY_AERIAL_TRANSMITTANCE: &str = "sky_aerial_transmittance";
+    pub const SKY_AERIAL_TRANSMITTANCE: Contract<Texture> = {
+        let mut ty = TextureType::internal(wgpu::TextureFormat::Rgba16Float);
+        ty.dim = wgpu::TextureViewDimension::D3;
+        ty.layers = Layers::Setting("sky_aerial");
+        ty.extent = Extent::Owned("sky_aerial_transmittance");
+        Contract::texture("sky_aerial_transmittance", ty)
+    };
     /// Bytes of `SkyFrame`. The buffer is usable as a uniform as well
     /// as storage: consumers already at the per-stage storage-buffer limit
     /// (the deferred lighting pass) bind it as a uniform.
@@ -576,7 +635,8 @@ pub mod sky {
     /// altitude and sun angle, as low-order harmonics of irradiance. Usable
     /// as a uniform. Irradiance only: a ray takes the sky along its
     /// direction from [`SKY_RADIANCE`].
-    pub const SKY_TABLE: &str = "sky_table";
+    pub const SKY_TABLE: Contract<Buffer> =
+        super::words("sky_table", "helio.sky_table", SKY_TABLE_BYTES);
     /// Entries of the sky tables: 16 altitudes by 40 sun cosines (six vec4s
     /// each in the irradiance table: 60 KiB, within a uniform binding).
     pub const SKY_TABLE_ENTRIES: u64 = 16 * 40;
@@ -617,7 +677,8 @@ pub mod sky {
     /// anywhere in the air, by altitude and sun angle, for a unit sun. What
     /// a ray that meets nothing takes; from the eye it is the sky the sky
     /// pass draws, to the table's resolution.
-    pub const SKY_RADIANCE: &str = "sky_radiance";
+    pub const SKY_RADIANCE: Contract<Texture> =
+        volume("sky_radiance", SKY_RADIANCE_SIZE[0], SKY_RADIANCE_SIZE[1]);
     /// The radiance table's texels: an azimuth by zenith map an entry of
     /// [`SKY_TABLE_ENTRIES`], the entries as slices.
     pub const SKY_RADIANCE_SIZE: [u32; 3] = [32, 64, SKY_TABLE_ENTRIES as u32];
@@ -641,11 +702,10 @@ pub mod sky {
     /// the bounced light says it reaches the surface (`surface_sky_share`). With
     /// [`SKY_SNIPPET`], [`SKY_TABLE_SNIPPET`], [`SKY_RADIANCE_SNIPPET`],
     /// [`SURFACE_AMBIENT_SNIPPET`] and their bindings.
-    pub const SURFACE_ENVIRONMENT_SNIPPET: helio_core::shader::ShaderSnippet =
-        helio_core::wgsl_snippet!(
-            SURFACE_ENVIRONMENT_MARKER,
-            "shaders/surface_environment.wgsl"
-        );
+    pub const SURFACE_ENVIRONMENT_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
+        SURFACE_ENVIRONMENT_MARKER,
+        "shaders/surface_environment.wgsl"
+    );
 
     /// The sampler `sky_radiance_eval` reads the table with: linear, clamped
     /// (an entry's map ends at the sun's azimuth and its opposite, the
@@ -660,29 +720,6 @@ pub mod sky {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         })
-    }
-
-    /// What a reader binds as [`SKY_RADIANCE`] while nothing publishes it:
-    /// one texel (the frame then has no atmosphere, and
-    /// `sky_radiance_eval` reads nothing).
-    pub fn sky_radiance_stand_in(device: &wgpu::Device) -> wgpu::TextureView {
-        device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("No sky radiance"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D3,
-                format: SKY_RADIANCE_FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-            .create_view(&Default::default())
     }
 }
 

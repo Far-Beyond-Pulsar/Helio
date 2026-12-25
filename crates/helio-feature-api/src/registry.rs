@@ -9,10 +9,9 @@ use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use helio_core::graph::ports::{Direction, Io, ParamDecl, ParamValue, PortDecl, Ports, ViewPolicy};
 use helio_core::RenderGraph;
 use serde_json::Value;
-
-use crate::pins::{PinDesc, PinType};
 
 /// A node instance's parameters, by key.
 pub type Params = BTreeMap<String, Value>;
@@ -72,13 +71,57 @@ impl ParamDesc {
     }
 }
 
-/// The pins a node instance has, which can depend on its parameters.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct NodePins {
-    #[serde(default)]
-    pub inputs: Vec<PinDesc>,
-    #[serde(default)]
-    pub outputs: Vec<PinDesc>,
+impl From<&ParamDecl> for ParamDesc {
+    /// A parameter a pass declared ([`Io::toggle`] and friends) as an editor
+    /// edits it.
+    fn from(decl: &ParamDecl) -> Self {
+        let (min, max) = decl.range.unwrap_or((f64::MIN, f64::MAX));
+        let (ty, default) = match &decl.default {
+            ParamValue::Bool(v) => (ParamType::Bool, Value::from(*v)),
+            ParamValue::Int(v) => (
+                ParamType::Int {
+                    min: min as i64,
+                    max: max as i64,
+                },
+                Value::from(*v),
+            ),
+            ParamValue::Float(v) => (ParamType::Float { min, max }, Value::from(*v)),
+            ParamValue::Text(v) if decl.choices.is_empty() => {
+                (ParamType::Text, Value::from(v.as_str()))
+            }
+            ParamValue::Text(v) => (
+                ParamType::Choice(decl.choices.iter().map(|c| c.to_string()).collect()),
+                Value::from(v.as_str()),
+            ),
+        };
+        Self::new(decl.key, decl.label, ty, default)
+    }
+}
+
+/// A node instance's parameters as a port declaration reads them.
+pub fn param_values(params: &Params) -> Vec<(String, ParamValue)> {
+    params
+        .iter()
+        .filter_map(|(key, value)| {
+            let value = match value {
+                Value::Bool(v) => ParamValue::Bool(*v),
+                Value::Number(n) => match n.as_i64() {
+                    Some(v) => ParamValue::Int(v),
+                    None => ParamValue::Float(n.as_f64()?),
+                },
+                Value::String(v) => ParamValue::Text(v.clone()),
+                _ => return None,
+            };
+            Some((key.clone(), value))
+        })
+        .collect()
+}
+
+/// Declares one pass's ports into `io`.
+type DeclareFn = Arc<dyn Fn(&mut Io) + Send + Sync>;
+
+fn declare<P: Ports>(io: &mut Io) {
+    P::declare(io);
 }
 
 /// The frame a graph is built for.
@@ -132,6 +175,9 @@ pub struct BuildEnv<'e> {
     pub owns_device: bool,
     settings: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
     shared: HashMap<TypeId, Box<dyn Any>>,
+    /// The passes build-time services added ([`NodeBuild::hidden`]), as
+    /// indices in the graph; not the pins of the node that asked.
+    hidden: Vec<std::ops::Range<usize>>,
 }
 
 impl<'e> BuildEnv<'e> {
@@ -155,6 +201,7 @@ impl<'e> BuildEnv<'e> {
             owns_device,
             settings: HashMap::new(),
             shared: HashMap::new(),
+            hidden: Vec::new(),
         }
     }
 
@@ -173,7 +220,8 @@ impl<'e> BuildEnv<'e> {
     /// ones with sizes on screen as this frame's resolution has them
     /// ([`crate::FeatureSettings::insert_scaled`]).
     pub fn with_feature_settings(mut self, settings: &crate::FeatureSettings) -> Self {
-        self.settings.extend(settings.at_scale(self.frame.render_scale()));
+        self.settings
+            .extend(settings.at_scale(self.frame.render_scale()));
         self
     }
 
@@ -243,13 +291,6 @@ impl<'e> BuildEnv<'e> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlannedNodes(pub Vec<String>);
 
-/// The build is the pin probe (`helio_graph_asset::probe`): every node is
-/// built once to read what its passes declare, so a node whose pass a
-/// renderer would leave out on this device or with these settings builds it
-/// anyway. Never supplied to a pipeline or a view.
-#[derive(Clone, Copy, Debug)]
-pub struct PinProbe;
-
 /// What a node's build function works with.
 pub struct NodeBuild<'a, 'e> {
     pub graph: &'a mut RenderGraph,
@@ -260,6 +301,17 @@ pub struct NodeBuild<'a, 'e> {
 }
 
 impl NodeBuild<'_, '_> {
+    /// Runs `add`, whose passes are a build-time service's (history, the
+    /// denoiser, a tracer): added on behalf of the node, they are not its
+    /// pins, and the columns between them and it are not the user's to wire
+    /// through it.
+    pub fn hidden<T>(&mut self, add: impl FnOnce(&mut Self) -> T) -> T {
+        let first = self.graph.pass_count();
+        let added = add(self);
+        self.env.hidden.push(first..self.graph.pass_count());
+        added
+    }
+
     pub fn text(&self, key: &str) -> String {
         self.params
             .get(key)
@@ -283,7 +335,6 @@ impl NodeBuild<'_, '_> {
     }
 }
 
-pub type PinsFn = Arc<dyn Fn(&Params) -> NodePins + Send + Sync>;
 pub type BuildFn = Arc<dyn Fn(&mut NodeBuild<'_, '_>) -> Result<(), String> + Send + Sync>;
 
 /// The scene-linear colour's format when a graph's builder sets none: half
@@ -322,8 +373,8 @@ pub fn pass_kind(name: &str) -> String {
     format!("helio.pass.{name}")
 }
 
-/// A pass node: kind `helio.pass.<name>`, one constructor, an `Enabled`
-/// toggle, pins generated from the passes it builds.
+/// A pass node: kind `helio.pass.<name>`, one constructor and an `Enabled`
+/// toggle. Its pins are the ports of its passes ([`NodeDescriptor::with_ports`]).
 pub fn pass_node(
     name: &str,
     title: &str,
@@ -333,7 +384,6 @@ pub fn pass_node(
 ) -> NodeDescriptor {
     NodeDescriptor::new(&pass_kind(name), title, category, description, build)
         .with_param(ParamDesc::boolean("enabled", "Enabled", true))
-        .with_generated_pins()
 }
 
 /// The error a node gives when a node it needs was not built before it.
@@ -365,17 +415,8 @@ pub struct NodeDescriptor {
     pub category: String,
     pub description: String,
     pub params: Vec<ParamDesc>,
-    /// Pins come from what the node's passes declare, found by a probe and kept in
-    /// the registry's pin table (see [`NodeRegistry::set_pins`]).
-    pub generated: bool,
     /// A performance marker follows this node (see [`NodeRegistry::set_marker`]).
     pub marker_after: bool,
-    /// A node that only supplies data: it has no flow pins, and is never part of
-    /// the execution chain.
-    pub data_only: bool,
-    /// Inputs the node can also take, beyond what its passes declare by default:
-    /// the pass author lists them where a parameter chooses between resources.
-    pub alternative_inputs: Vec<(String, PinType)>,
     /// Why the node builds nothing where a capability it needs is absent (a
     /// platform, say): validation reports it so the graph that claims the pass
     /// is detectably short of it. `None` when the node always builds.
@@ -383,17 +424,15 @@ pub struct NodeDescriptor {
     /// The extension point the node joins a preset graph at, and its order
     /// there (lower first). `None`: the preset places it by name.
     pub placement: Option<(ExtensionPoint, i32)>,
-    /// The node's work is the frame's, done once whatever views the frame
-    /// renders (an object kind's batches, the shadow views and their
-    /// casters, GI's probe update, the atmosphere's tables): the graphs of
-    /// secondary views leave it out and read what it published
-    /// (`helio_core::view`). Every other node runs per view.
-    pub once_per_frame: bool,
+    /// How the node takes part in a secondary view (a capture): what a view
+    /// graph is cut by ([`helio_core::graph::ports::view_bindings`]).
+    view: ViewPolicy,
     /// The node is the editor's: it draws what only an editor shows. A graph
     /// shipped in a game leaves it out
     /// (`helio_graph_asset::without_editor_only`), so a game need not have it.
     pub editor_only: bool,
-    pins: PinsFn,
+    /// The ports of its passes: its pins.
+    declares: Vec<DeclareFn>,
     build: BuildFn,
     checks: Vec<CheckFn>,
 }
@@ -412,23 +451,18 @@ impl NodeDescriptor {
             category: category.into(),
             description: description.into(),
             params: Vec::new(),
-            generated: false,
             marker_after: false,
-            data_only: false,
-            alternative_inputs: Vec::new(),
             unsupported: None,
             placement: None,
-            once_per_frame: false,
+            view: ViewPolicy::PerView,
             editor_only: false,
-            pins: Arc::new(|_| NodePins::default()),
+            declares: Vec::new(),
             build: Arc::new(build),
             checks: Vec::new(),
         }
     }
 
-    /// Joins preset graphs at `point`, `order` among the point's nodes. A
-    /// preset chains its nodes by flow pins, so a placed node needs them
-    /// (`with_generated_pins`).
+    /// Joins preset graphs at `point`, `order` among the point's nodes.
     pub fn at(mut self, point: ExtensionPoint, order: i32) -> Self {
         self.placement = Some((point, order));
         self
@@ -445,23 +479,24 @@ impl NodeDescriptor {
         self
     }
 
-    pub fn with_pins(mut self, inputs: Vec<PinDesc>, outputs: Vec<PinDesc>) -> Self {
-        self.pins = Arc::new(move |_| NodePins {
-            inputs: inputs.clone(),
-            outputs: outputs.clone(),
-        });
-        self
+    /// The node builds a pass of ports `P`: they are its pins, and the
+    /// parameters `P` declares are the node's. Once per pass of a node that
+    /// builds several.
+    pub fn with_ports<P: Ports + 'static>(self) -> Self {
+        self.with_declare(declare::<P>)
     }
 
-    /// The pins are generated from what the node's passes declare.
-    pub fn with_generated_pins(mut self) -> Self {
-        self.generated = true;
-        self
-    }
-
-    /// The node only supplies data (host inputs, SceneDB buffers): no flow pins.
-    pub fn with_data_only(mut self) -> Self {
-        self.data_only = true;
+    /// [`Self::with_ports`] for a pass whose ports the node's own code
+    /// declares (their contracts are picked when the node is registered).
+    pub fn with_declare(mut self, declare: impl Fn(&mut Io) + Send + Sync + 'static) -> Self {
+        let mut io = Io::default();
+        declare(&mut io);
+        for decl in io.params() {
+            if !self.params.iter().any(|p| p.key == decl.key) {
+                self.params.push(decl.into());
+            }
+        }
+        self.declares.push(Arc::new(declare));
         self
     }
 
@@ -471,17 +506,33 @@ impl NodeDescriptor {
         self
     }
 
-    /// Marks the node's work as the frame's, done once whatever views it
-    /// renders ([`Self::once_per_frame`]).
+    /// The node's work is the frame's, done once whatever views it renders
+    /// (an object kind's batches, shadow maps, simulation): a view does not
+    /// run it and reads what it produced ([`ViewPolicy::Shared`]).
     pub fn once_per_frame(mut self) -> Self {
-        self.once_per_frame = true;
+        self.view = ViewPolicy::Shared;
         self
     }
 
-    /// Marks the node as the editor's ([`Self::editor_only`]).
+    /// A screen, temporal, overlay or media stage: a view goes without it,
+    /// and consumers read what its outputs bypass to
+    /// ([`ViewPolicy::MainOnly`]). [`Self::once_per_frame`] wins over it.
+    pub fn main_only(mut self) -> Self {
+        if self.view == ViewPolicy::PerView {
+            self.view = ViewPolicy::MainOnly;
+        }
+        self
+    }
+
+    pub fn view_policy(&self) -> ViewPolicy {
+        self.view
+    }
+
+    /// Marks the node as the editor's ([`Self::editor_only`]); it is not part
+    /// of a secondary view.
     pub fn editor_only(mut self) -> Self {
         self.editor_only = true;
-        self
+        self.main_only()
     }
 
     /// Registers why this node builds nothing where the capability it needs
@@ -499,22 +550,6 @@ impl NodeDescriptor {
         self
     }
 
-    /// Resources this node can also read, as optional inputs of type `ty`.
-    pub fn with_alternative_inputs(mut self, names: &[&str], ty: PinType) -> Self {
-        self.alternative_inputs
-            .extend(names.iter().map(|name| (name.to_string(), ty)));
-        self
-    }
-
-    /// Pins computed from the instance's parameters.
-    pub fn with_dynamic_pins(
-        mut self,
-        pins: impl Fn(&Params) -> NodePins + Send + Sync + 'static,
-    ) -> Self {
-        self.pins = Arc::new(pins);
-        self
-    }
-
     /// `params` with every declared parameter present.
     pub fn effective_params(&self, params: &Params) -> Params {
         let mut out = params.clone();
@@ -525,17 +560,76 @@ impl NodeDescriptor {
         out
     }
 
-    pub fn pins(&self, params: &Params) -> NodePins {
-        (self.pins)(&self.effective_params(params))
+    /// The node's pins under `params`: the ports of its passes. Needs no
+    /// device.
+    pub fn ports(&self, params: &Params) -> Vec<PortDecl> {
+        let values = param_values(&self.effective_params(params));
+        let mut ports: Vec<PortDecl> = Vec::new();
+        for declare in &self.declares {
+            let mut io = Io::with_params(values.clone());
+            declare(&mut io);
+            for port in io.into_ports() {
+                if !ports.contains(&port) {
+                    ports.push(port);
+                }
+            }
+        }
+        ports
     }
 
-    /// Adds the node's passes to `build.graph`, then runs its checks on them.
+    /// Adds the node's passes to `build.graph`, then checks them: every port
+    /// of a pass the node adds itself is one of the node's pins (the passes of
+    /// a [`NodeBuild::hidden`] service aside), and then runs its checks.
     pub fn run(&self, build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         let first = build.graph.pass_count();
+        let mark = build.env.hidden.len();
         (self.build)(build)?;
+        let hidden = build.env.hidden.split_off(mark);
         let added = first..build.graph.pass_count();
+        self.check_pins(build, &hidden, added.clone())?;
         for check in &self.checks {
             check(build.env, build.graph, added.clone())?;
+        }
+        Ok(())
+    }
+
+    /// The graph file wires a node by its pins, so a pass port the node did
+    /// not declare could never be wired.
+    fn check_pins(
+        &self,
+        build: &NodeBuild<'_, '_>,
+        hidden: &[std::ops::Range<usize>],
+        added: std::ops::Range<usize>,
+    ) -> Result<(), String> {
+        if added.is_empty() {
+            return Ok(());
+        }
+        let pins = self.ports(build.params);
+        // A node's inputs and outputs are saved apart, so a label is unique
+        // on each side.
+        let input = |pin: &PortDecl| pin.direction == Direction::Input;
+        for (n, pin) in pins.iter().enumerate() {
+            if pins[..n]
+                .iter()
+                .any(|other| other.label == pin.label && input(other) == input(pin))
+            {
+                return Err(format!(
+                    "node `{}` declares two different ports called `{}`",
+                    self.kind, pin.label
+                ));
+            }
+        }
+        for (index, (name, ports)) in build.graph.nodes().into_iter().enumerate() {
+            if !added.contains(&index) || hidden.iter().any(|range| range.contains(&index)) {
+                continue;
+            }
+            if let Some(port) = ports.iter().find(|port| !pins.contains(port)) {
+                return Err(format!(
+                    "node `{}` adds pass `{name}` whose port `{}` it does not declare \
+                     (`NodeDescriptor::with_ports`)",
+                    self.kind, port.label
+                ));
+            }
         }
         Ok(())
     }
@@ -554,7 +648,6 @@ pub struct NodeRegistry {
     /// owns them is disabled). Validation names the reason instead of
     /// reporting an unknown kind.
     absent: BTreeMap<String, String>,
-    pin_table: PinTable,
     marker: Option<MarkerFn>,
     preparers: Vec<PrepareFn>,
     finishers: Vec<FinishFn>,
@@ -562,43 +655,6 @@ pub struct NodeRegistry {
     swap_policy: helio_core::SwapPolicy,
     untraced_geometry: Vec<&'static str>,
     provisions: HashMap<TypeId, Vec<Arc<dyn Any + Send + Sync>>>,
-}
-
-/// Pins of generated nodes by kind, shared by a registry and its clones so a
-/// probe result reaches every descriptor without re-registering them.
-pub type PinTable = Arc<std::sync::RwLock<HashMap<String, NodePins>>>;
-
-/// The pins of a generated node: its kind's entry in `table` (flow pins until
-/// a probe filled it, none for a data-only node), plus the alternative inputs
-/// it can take.
-fn generated_pins(table: &PinTable, descriptor: &NodeDescriptor) -> PinsFn {
-    let table = Arc::clone(table);
-    let kind = descriptor.kind.clone();
-    let alternatives = descriptor.alternative_inputs.clone();
-    let data_only = descriptor.data_only;
-    Arc::new(move |_| {
-        let mut pins = table
-            .read()
-            .ok()
-            .and_then(|table| table.get(&kind).cloned())
-            .unwrap_or_else(|| {
-                if data_only {
-                    NodePins::default()
-                } else {
-                    NodePins {
-                        inputs: vec![PinDesc::flow("in")],
-                        outputs: vec![PinDesc::flow("out")],
-                    }
-                }
-            });
-        for (name, ty) in &alternatives {
-            if !pins.inputs.iter().any(|pin| pin.resource == *name) {
-                pins.inputs
-                    .push(PinDesc::resource(*ty, name.clone()).optional());
-            }
-        }
-        pins
-    })
 }
 
 /// Adds a performance marker after a node that asked for one; the second
@@ -669,99 +725,10 @@ impl NodeRegistry {
         self.absent.get(kind).map(String::as_str)
     }
 
-    fn insert(&mut self, mut descriptor: NodeDescriptor) {
+    fn insert(&mut self, descriptor: NodeDescriptor) {
         self.absent.remove(&descriptor.kind);
-        if descriptor.generated {
-            descriptor.pins = generated_pins(&self.pin_table, &descriptor);
-        }
         self.nodes
             .insert(descriptor.kind.clone(), Arc::new(descriptor));
-    }
-
-    /// Whether a probe has given the generated node of `kind` its pins.
-    pub fn has_pins(&self, kind: &str) -> bool {
-        self.pin_table
-            .read()
-            .is_ok_and(|table| table.contains_key(kind))
-    }
-
-    /// This registry, except that a generated node whose kind no probe has
-    /// given pins takes them from `cached` (a graph asset's record of the pins
-    /// its nodes had when it was written), so a wired graph validates and
-    /// builds where nothing has probed, as in a game. Probed pins win, so a
-    /// wire the passes no longer declare is still reported. A plain clone when
-    /// `cached` adds nothing.
-    pub fn with_pin_fallback(&self, cached: &BTreeMap<String, NodePins>) -> Self {
-        let missing: Vec<(&String, &NodePins)> = cached
-            .iter()
-            .filter(|(kind, _)| {
-                self.nodes.get(*kind).is_some_and(|node| node.generated) && !self.has_pins(kind)
-            })
-            .collect();
-        if missing.is_empty() {
-            return self.clone();
-        }
-        let mut table = self
-            .pin_table
-            .read()
-            .map(|table| table.clone())
-            .unwrap_or_default();
-        for (kind, pins) in missing {
-            table.insert(kind.clone(), pins.clone());
-        }
-        let mut view = self.clone();
-        view.pin_table = Arc::new(std::sync::RwLock::new(table));
-        for node in view.nodes.values_mut() {
-            if node.generated {
-                let mut descriptor = NodeDescriptor::clone(node);
-                descriptor.pins = generated_pins(&view.pin_table, &descriptor);
-                *node = Arc::new(descriptor);
-            }
-        }
-        view
-    }
-
-    /// The probed pins of each generated kind of `kinds`: what a graph asset
-    /// records of its nodes (`GraphAsset::pins`). Kinds no probe has given
-    /// pins are left out.
-    pub fn probed_pins<'k>(
-        &self,
-        kinds: impl IntoIterator<Item = &'k str>,
-    ) -> BTreeMap<String, NodePins> {
-        let Ok(table) = self.pin_table.read() else {
-            return BTreeMap::new();
-        };
-        kinds
-            .into_iter()
-            .filter(|kind| self.nodes.get(*kind).is_some_and(|node| node.generated))
-            .filter_map(|kind| Some((kind.to_owned(), table.get(kind)?.clone())))
-            .collect()
-    }
-
-    /// Sets the pins of the generated node of `kind`.
-    pub fn set_pins(&self, kind: &str, pins: NodePins) {
-        if let Ok(mut table) = self.pin_table.write() {
-            table.insert(kind.to_string(), pins);
-        }
-    }
-
-    /// Every generated node's pins, in kind order.
-    pub fn generated_pins(&self) -> Vec<NodePins> {
-        self.pin_table.read().map_or_else(
-            |_| Vec::new(),
-            |table| {
-                let mut kinds: Vec<_> = table.iter().collect();
-                kinds.sort_by(|a, b| a.0.cmp(b.0));
-                kinds.into_iter().map(|(_, pins)| pins.clone()).collect()
-            },
-        )
-    }
-
-    /// Whether any generated pins have been set (a probe has run).
-    pub fn has_generated_pins(&self) -> bool {
-        self.pin_table
-            .read()
-            .map_or(false, |table| !table.is_empty())
     }
 
     /// Sets what adds a performance marker after nodes built `with_marker_after`.
@@ -874,5 +841,58 @@ impl NodeRegistry {
         let mut nodes: Vec<_> = self.nodes.values().cloned().collect();
         nodes.sort_by(|a, b| (&a.category, &a.title).cmp(&(&b.category, &b.title)));
         nodes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helio_core::graph::ports::{Access, Contract, Port, Texture, TextureType};
+
+    const COLOR: Contract<Texture> = Contract::texture(
+        "color",
+        TextureType::internal(wgpu::TextureFormat::Rgba8Unorm),
+    );
+
+    #[allow(dead_code)] // only declared, never built
+    struct Glow {
+        color: Port<Texture>,
+        history: Option<Port<Texture>>,
+    }
+
+    impl Ports for Glow {
+        fn declare(io: &mut Io) -> Self {
+            let temporal = io.toggle("temporal", "Temporal", false);
+            Self {
+                color: io.write("color", COLOR, Access::ColorAttachment),
+                history: temporal.then(|| io.previous("history", COLOR)),
+            }
+        }
+    }
+
+    #[test]
+    fn pins_and_parameters_come_from_the_declaration() {
+        let node = pass_node("glow", "Glow", "Test", "", |_| Ok(())).with_ports::<Glow>();
+        let keys: Vec<&str> = node.params.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, ["enabled", "temporal"]);
+        let labels =
+            |params: &Params| -> Vec<&str> { node.ports(params).iter().map(|p| p.label).collect() };
+        assert_eq!(labels(&Params::new()), ["color"]);
+        let on = Params::from([("temporal".to_string(), Value::from(true))]);
+        assert_eq!(labels(&on), ["color", "history"]);
+    }
+
+    #[test]
+    fn once_per_frame_wins_over_main_only() {
+        let node = || NodeDescriptor::new("n", "N", "Test", "", |_| Ok(()));
+        assert_eq!(node().view_policy(), ViewPolicy::PerView);
+        assert_eq!(node().main_only().view_policy(), ViewPolicy::MainOnly);
+        assert_eq!(node().editor_only().view_policy(), ViewPolicy::MainOnly);
+        for both in [
+            node().main_only().once_per_frame(),
+            node().once_per_frame().main_only(),
+        ] {
+            assert_eq!(both.view_policy(), ViewPolicy::Shared);
+        }
     }
 }

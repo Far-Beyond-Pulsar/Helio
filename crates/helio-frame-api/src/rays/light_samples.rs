@@ -84,6 +84,7 @@
 //! when a light appears where the tree has no place for it (refitted where
 //! lights moved, went out or came back, shifted on a frame-origin move).
 
+use helio_core::graph::ports::{Access, Buffer, Contract, Io, Layout, Opt, Port};
 use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
@@ -146,12 +147,20 @@ pub const BOTTOM_SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(BOTTOM_MARKER, "../shaders/light_bottom.wgsl");
 
 /// The tree's nodes ([`LightTreeNode`] rows), as its pass publishes them.
-pub const LIGHT_TREE_NODES: &str = "light_tree_nodes";
+pub const LIGHT_TREE_NODES: Contract<Buffer> = rows(
+    "light_tree_nodes",
+    "helio.light_tree_node",
+    LightTreeNode::BYTES,
+);
 /// Each record slot's leaf node (`u32`, `LIGHT_TREE_NONE`: not in the
 /// tree).
-pub const LIGHT_TREE_LEAVES: &str = "light_tree_leaves";
+pub const LIGHT_TREE_LEAVES: Contract<Buffer> = rows("light_tree_leaves", "helio.u32", 4);
 /// The tree's counts ([`LightTreeInfo`]).
-pub const LIGHT_TREE_INFO: &str = "light_tree_info";
+pub const LIGHT_TREE_INFO: Contract<Buffer> = rows(
+    "light_tree_info",
+    "helio.light_tree_info",
+    LightTreeInfo::BYTES,
+);
 
 /// Samplers a frame can hold: a light id names its sampler in four bits,
 /// from 1 (0 names no light).
@@ -375,6 +384,14 @@ pub struct BottomBuilds {
     pub builds: Vec<BottomBuild>,
 }
 
+/// A pass's ports of one [`LightBatch`].
+#[derive(Clone, Copy, Debug)]
+pub struct LightBatchPorts {
+    pub header: Port<Buffer>,
+    pub queries: Port<Buffer>,
+    pub samples: Port<Buffer>,
+}
+
 impl LightPdfQuery {
     pub const BYTES: u64 = std::mem::size_of::<Self>() as u64;
 }
@@ -397,6 +414,76 @@ pub struct LightBatch {
 }
 
 impl LightBatch {
+    pub fn header_contract(&self) -> Contract<Buffer> {
+        rows(
+            self.header,
+            "helio.ray_header",
+            super::stream::StreamHeader::BYTES,
+        )
+    }
+
+    pub fn queries_contract(&self) -> Contract<Buffer> {
+        rows(self.queries, "helio.light_query", LightQuery::BYTES)
+    }
+
+    pub fn samples_contract(&self) -> Contract<Buffer> {
+        rows(self.samples, "helio.light_sample", LightSample::BYTES)
+    }
+
+    /// The ports of the pass that makes and publishes the buffers.
+    pub fn declare_owner(&self, io: &mut Io) -> LightBatchPorts {
+        LightBatchPorts {
+            header: {
+                let c = self.header_contract();
+                io.publish(c.name, c)
+            },
+            queries: {
+                let c = self.queries_contract();
+                io.publish(c.name, c)
+            },
+            samples: {
+                let c = self.samples_contract();
+                io.publish(c.name, c)
+            },
+        }
+    }
+
+    /// The ports of a pass that reads them.
+    pub fn declare_reader(&self, io: &mut Io) -> LightBatchPorts {
+        LightBatchPorts {
+            header: {
+                let c = self.header_contract();
+                io.read(c.name, c)
+            },
+            queries: {
+                let c = self.queries_contract();
+                io.read(c.name, c)
+            },
+            samples: {
+                let c = self.samples_contract();
+                io.read(c.name, c)
+            },
+        }
+    }
+
+    /// The ports of a pass that answers the queries.
+    pub fn declare_answerer(&self, io: &mut Io) -> LightBatchPorts {
+        LightBatchPorts {
+            header: {
+                let c = self.header_contract();
+                io.read(c.name, c)
+            },
+            queries: {
+                let c = self.queries_contract();
+                io.read(c.name, c)
+            },
+            samples: {
+                let c = self.samples_contract();
+                io.modify(c.name, c, Access::StorageReadWrite)
+            },
+        }
+    }
+
     /// The batch `name` (unique in a graph: its resources are
     /// `<name>_light_header`, `<name>_light_queries`,
     /// `<name>_light_samples`).
@@ -432,15 +519,16 @@ impl LightBatchBuffers {
     pub fn of_frame(
         ctx: &helio_core::PassContext<'_>,
         batch: &LightBatch,
+        ports: &LightBatchPorts,
         header: &wgpu::Buffer,
     ) -> Self {
         let rows = u64::from(batch.capacity.max(1));
-        let lease = |name, label, bytes| ctx.lease_buffer(name, label, rows * bytes);
+        let lease = |port, label, bytes| ctx.lease_buffer(port, label, rows * bytes);
         Self {
             rows,
             header: header.clone(),
-            queries: lease(batch.queries, "Light queries", LightQuery::BYTES),
-            samples: lease(batch.samples, "Light samples", LightSample::BYTES),
+            queries: lease(ports.queries, "Light queries", LightQuery::BYTES),
+            samples: lease(ports.samples, "Light samples", LightSample::BYTES),
         }
     }
 
@@ -476,17 +564,21 @@ impl LightBatchBuffers {
         cmds.clear_buffer(&self.samples, 0, Some(self.rows * LightSample::BYTES));
     }
 
-    /// Publishes the buffers under `batch`'s resource names.
-    pub fn publish(
-        &self,
-        batch: &LightBatch,
-        frame: &mut helio_core::ResourceRegistry<'_>,
-        writer: &'static str,
-    ) {
-        frame.write_buffer_binding(batch.header, &self.header, writer);
-        frame.write_buffer_binding(batch.queries, &self.queries, writer);
-        frame.write_buffer_binding(batch.samples, &self.samples, writer);
+    /// Publishes the buffers on the ports that declared them.
+    pub fn publish(&self, ports: &LightBatchPorts, io: &mut helio_core::PassIo<'_>) {
+        io.publish_buffer(ports.header, &self.header);
+        io.publish_buffer(ports.queries, &self.queries);
+        io.publish_buffer(ports.samples, &self.samples);
     }
+}
+
+/// A pass's ports of one [`LightPdfBatch`].
+#[derive(Clone, Copy, Debug)]
+pub struct LightPdfBatchPorts {
+    pub header: Port<Buffer>,
+    pub queries: Port<Buffer>,
+    pub densities: Port<Buffer>,
+    pub radiances: Port<Buffer>,
 }
 
 /// A batch of density questions ([`LightPdfQuery`] rows) a consumer asks
@@ -513,6 +605,92 @@ pub struct LightPdfBatch {
 }
 
 impl LightPdfBatch {
+    pub fn header_contract(&self) -> Contract<Buffer> {
+        rows(
+            self.header,
+            "helio.ray_header",
+            super::stream::StreamHeader::BYTES,
+        )
+    }
+
+    pub fn queries_contract(&self) -> Contract<Buffer> {
+        rows(self.queries, "helio.light_pdf_query", LightPdfQuery::BYTES)
+    }
+
+    pub fn densities_contract(&self) -> Contract<Buffer> {
+        rows(self.densities, "helio.light_density", DENSITY_BYTES)
+    }
+
+    pub fn radiances_contract(&self) -> Contract<Buffer> {
+        rows(self.radiances, "helio.light_radiance", RADIANCE_BYTES)
+    }
+
+    /// The ports of the pass that makes and publishes the buffers.
+    pub fn declare_owner(&self, io: &mut Io) -> LightPdfBatchPorts {
+        LightPdfBatchPorts {
+            header: {
+                let c = self.header_contract();
+                io.publish(c.name, c)
+            },
+            queries: {
+                let c = self.queries_contract();
+                io.publish(c.name, c)
+            },
+            densities: {
+                let c = self.densities_contract();
+                io.publish(c.name, c)
+            },
+            radiances: {
+                let c = self.radiances_contract();
+                io.publish(c.name, c)
+            },
+        }
+    }
+
+    /// The ports of a pass that reads them.
+    pub fn declare_reader(&self, io: &mut Io) -> LightPdfBatchPorts {
+        LightPdfBatchPorts {
+            header: {
+                let c = self.header_contract();
+                io.read(c.name, c)
+            },
+            queries: {
+                let c = self.queries_contract();
+                io.read(c.name, c)
+            },
+            densities: {
+                let c = self.densities_contract();
+                io.read(c.name, c)
+            },
+            radiances: {
+                let c = self.radiances_contract();
+                io.read(c.name, c)
+            },
+        }
+    }
+
+    /// The ports of a pass that answers the queries.
+    pub fn declare_answerer(&self, io: &mut Io) -> LightPdfBatchPorts {
+        LightPdfBatchPorts {
+            header: {
+                let c = self.header_contract();
+                io.read(c.name, c)
+            },
+            queries: {
+                let c = self.queries_contract();
+                io.read(c.name, c)
+            },
+            densities: {
+                let c = self.densities_contract();
+                io.modify(c.name, c, Access::StorageReadWrite)
+            },
+            radiances: {
+                let c = self.radiances_contract();
+                io.modify(c.name, c, Access::StorageReadWrite)
+            },
+        }
+    }
+
     /// The batch `name` about `stream`'s hits (its resources
     /// `<name>_pdf_header`, `<name>_pdf_queries`, `<name>_pdf_densities`,
     /// `<name>_pdf_radiances`).
@@ -555,16 +733,17 @@ impl LightPdfBatchBuffers {
     pub fn of_frame(
         ctx: &helio_core::PassContext<'_>,
         batch: &LightPdfBatch,
+        ports: &LightPdfBatchPorts,
         header: &wgpu::Buffer,
     ) -> Self {
         let rows = u64::from(batch.capacity.max(1));
-        let lease = |name, label, bytes| ctx.lease_buffer(name, label, rows * bytes);
+        let lease = |port, label, bytes| ctx.lease_buffer(port, label, rows * bytes);
         Self {
             rows,
             header: header.clone(),
-            queries: lease(batch.queries, "Light density queries", LightPdfQuery::BYTES),
-            densities: lease(batch.densities, "Light densities", DENSITY_BYTES),
-            radiances: lease(batch.radiances, "Light density radiances", RADIANCE_BYTES),
+            queries: lease(ports.queries, "Light density queries", LightPdfQuery::BYTES),
+            densities: lease(ports.densities, "Light densities", DENSITY_BYTES),
+            radiances: lease(ports.radiances, "Light density radiances", RADIANCE_BYTES),
         }
     }
 
@@ -605,17 +784,12 @@ impl LightPdfBatchBuffers {
         cmds.clear_buffer(&self.radiances, 0, Some(self.rows * RADIANCE_BYTES));
     }
 
-    /// Publishes the buffers under `batch`'s resource names.
-    pub fn publish(
-        &self,
-        batch: &LightPdfBatch,
-        frame: &mut helio_core::ResourceRegistry<'_>,
-        writer: &'static str,
-    ) {
-        frame.write_buffer_binding(batch.header, &self.header, writer);
-        frame.write_buffer_binding(batch.queries, &self.queries, writer);
-        frame.write_buffer_binding(batch.densities, &self.densities, writer);
-        frame.write_buffer_binding(batch.radiances, &self.radiances, writer);
+    /// Publishes the buffers on the ports that declared them.
+    pub fn publish(&self, ports: &LightPdfBatchPorts, io: &mut helio_core::PassIo<'_>) {
+        io.publish_buffer(ports.header, &self.header);
+        io.publish_buffer(ports.queries, &self.queries);
+        io.publish_buffer(ports.densities, &self.densities);
+        io.publish_buffer(ports.radiances, &self.radiances);
     }
 }
 
@@ -654,6 +828,14 @@ pub struct LightRecords {
 }
 
 impl LightRecords {
+    pub fn records_contract(&self) -> Contract<Buffer> {
+        rows(self.records, "helio.light_record", LightRecord::BYTES)
+    }
+
+    pub fn changes_contract(&self) -> Contract<Buffer> {
+        rows(self.changes, "helio.u32", 4)
+    }
+
     /// The names sampler `id` publishes under.
     pub fn of(id: SamplerId) -> Self {
         Self {
@@ -663,6 +845,10 @@ impl LightRecords {
             bottoms: Arc::default(),
         }
     }
+}
+
+const fn rows(name: &'static str, id: &'static str, stride: u64) -> Contract<Buffer> {
+    Contract::buffer(name, Layout { id, stride })
 }
 
 /// Marker opting a consumer compute shader into the frame's composed light
@@ -702,22 +888,10 @@ pub struct SamplerBinding {
 /// declares graph dependencies, updates any frame state in `prepare`, and
 /// provides the sampler's bind group entries starting at `first_binding`.
 pub trait SamplerBinder: Send + Sync {
-    /// Required graph resources read by this sampler's evaluation code.
-    fn reads(&self) -> &[&'static str] {
-        &[]
-    }
-
-    /// Optional graph resources read by this sampler's evaluation code (written
-    /// by passes that may be dormant or absent; registered with
-    /// `ResourceBuilder::read_optional`).
-    fn optional_reads(&self) -> &[&'static str] {
-        &[]
-    }
-
-    /// Scene buffer keys read by this sampler's evaluation code.
-    fn scene_buffers(&self) -> &[&'static str] {
-        &[]
-    }
+    /// Declares what [`Self::bind`] reads (graph columns optional where the
+    /// pass that makes them may be dormant, and scene columns) into the
+    /// consuming pass's ports, keeping the handles.
+    fn declare(&mut self, _io: &mut Io) {}
 
     /// Updates any per-frame CPU-prepared uniform/state before `bind`.
     fn prepare(&mut self, _ctx: &helio_core::PrepareContext<'_>) {}
@@ -861,9 +1035,8 @@ pub struct LightEvaluation {
         wgpu::BindGroup,
     )>,
     counts: ShaderResourceCounts,
-    reads: &'static [&'static str],
-    optional_reads: &'static [&'static str],
-    scene_buffers: &'static [&'static str],
+    /// The tree's ports, once declared.
+    tree: Option<[Opt<Buffer>; 3]>,
 }
 
 #[repr(C)]
@@ -1254,28 +1427,14 @@ impl LightEvaluation {
         }
     }
 
-    /// Required graph resource names read by this evaluation group.
-    pub fn reads(&self) -> &'static [&'static str] {
-        self.reads
-    }
-
-    /// Optional graph resource names read by this evaluation group.
-    pub fn optional_reads(&self) -> &'static [&'static str] {
-        self.optional_reads
-    }
-
-    /// Scene buffer keys read by this evaluation group.
-    pub fn scene_buffers(&self) -> &'static [&'static str] {
-        self.scene_buffers
-    }
-
-    /// Declares required and optional graph reads on `builder`.
-    pub fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        for &name in self.reads {
-            builder.read(name);
-        }
-        for &name in self.optional_reads {
-            builder.read_optional(name);
+    /// Declares the tree and what every sampler's evaluation reads into the
+    /// consuming pass's ports. Once, before [`Self::bind_group`].
+    pub fn declare(&mut self, io: &mut Io) {
+        self.tree = Some(
+            [LIGHT_TREE_NODES, LIGHT_TREE_LEAVES, LIGHT_TREE_INFO].map(|c| io.maybe(c.name, c)),
+        );
+        for sampler in &mut self.samplers {
+            sampler.binder.declare(io);
         }
     }
 
@@ -1299,18 +1458,11 @@ impl LightEvaluation {
 
     /// Builds or fetches from cache the bind group for `@group(self.group)`.
     pub fn bind_group(&mut self, ctx: &helio_core::PassContext<'_>) -> wgpu::BindGroup {
-        let nodes = ctx
-            .registry
-            .buffer_binding(LIGHT_TREE_NODES)
-            .unwrap_or(&self.empty_nodes);
-        let leaves = ctx
-            .registry
-            .buffer_binding(LIGHT_TREE_LEAVES)
-            .unwrap_or(&self.empty_leaves);
-        let info = ctx
-            .registry
-            .buffer_binding(LIGHT_TREE_INFO)
-            .unwrap_or(&self.empty_info);
+        let read = ctx.ports.read();
+        let [nodes, leaves, info] = self.tree.expect("declared before it is bound");
+        let nodes = read.try_buffer(nodes).unwrap_or(&self.empty_nodes);
+        let leaves = read.try_buffer(leaves).unwrap_or(&self.empty_leaves);
+        let info = read.try_buffer(info).unwrap_or(&self.empty_info);
         if let Some((frame, ref ln, ref ll, ref li, ref bg)) = self.last_bg {
             if frame == ctx.frame_num && ln == nodes && ll == leaves && li == info {
                 return bg.clone();
@@ -1423,9 +1575,6 @@ pub fn evaluation(env: &mut BuildEnv<'_>, group: u32) -> Option<LightEvaluation>
 
     let mut next_binding = 4u32;
     let mut bound_samplers = Vec::with_capacity(samplers.len());
-    let mut reads = vec![LIGHT_TREE_NODES, LIGHT_TREE_LEAVES, LIGHT_TREE_INFO];
-    let mut optional_reads = Vec::new();
-    let mut scene_buffers = Vec::new();
 
     for (id, sampler) in &samplers {
         let first_binding = next_binding;
@@ -1453,21 +1602,6 @@ pub fn evaluation(env: &mut BuildEnv<'_>, group: u32) -> Option<LightEvaluation>
             next_binding += 1;
         }
         let binder = (sampler.evaluation.make_binder)(env, *id);
-        for &r in binder.reads() {
-            if !reads.contains(&r) {
-                reads.push(r);
-            }
-        }
-        for &r in binder.optional_reads() {
-            if !reads.contains(&r) && !optional_reads.contains(&r) {
-                optional_reads.push(r);
-            }
-        }
-        for &k in binder.scene_buffers() {
-            if !scene_buffers.contains(&k) {
-                scene_buffers.push(k);
-            }
-        }
         bound_samplers.push(BoundSampler {
             first_binding,
             bindings_len: sampler.evaluation.bindings.len() as u32,
@@ -1528,9 +1662,7 @@ pub fn evaluation(env: &mut BuildEnv<'_>, group: u32) -> Option<LightEvaluation>
         last_frame: None,
         last_bg: None,
         counts,
-        reads: crate::static_names(&reads),
-        optional_reads: crate::static_names(&optional_reads),
-        scene_buffers: crate::static_names(&scene_buffers),
+        tree: None,
     })
 }
 
@@ -1701,6 +1833,11 @@ pub fn sampler_names(env: &mut BuildEnv<'_>) -> Vec<&'static str> {
 /// When samplers answer but no light tree was offered (a host that builds
 /// no frame features), or a pass fails to build.
 pub fn tree(build: &mut NodeBuild<'_, '_>) -> Result<bool, String> {
+    build.hidden(|build| add_tree(build))
+}
+
+/// [`tree`]'s passes: the requesting node's pins are not theirs.
+fn add_tree(build: &mut NodeBuild<'_, '_>) -> Result<bool, String> {
     let samplers = supported(build.env);
     if samplers.is_empty() {
         return Ok(false);
@@ -1752,6 +1889,11 @@ pub fn tree(build: &mut NodeBuild<'_, '_>) -> Result<bool, String> {
 /// When samplers answer but no light tree was offered (a host that builds
 /// no frame features), or a pass fails to build.
 pub fn sample(build: &mut NodeBuild<'_, '_>, batch: &LightBatch) -> Result<usize, String> {
+    build.hidden(|build| add_sample(build, batch))
+}
+
+/// [`sample`]'s passes: the requesting node's pins are not theirs.
+fn add_sample(build: &mut NodeBuild<'_, '_>, batch: &LightBatch) -> Result<usize, String> {
     let samplers = supported(build.env);
     if samplers.is_empty() {
         return Ok(0);
@@ -1784,6 +1926,11 @@ pub fn sample(build: &mut NodeBuild<'_, '_>, batch: &LightBatch) -> Result<usize
 ///
 /// When a pass fails to build.
 pub fn pdf(build: &mut NodeBuild<'_, '_>, batch: &LightPdfBatch) -> Result<u32, String> {
+    build.hidden(|build| add_pdf(build, batch))
+}
+
+/// [`pdf`]'s passes: the requesting node's pins are not theirs.
+fn add_pdf(build: &mut NodeBuild<'_, '_>, batch: &LightPdfBatch) -> Result<u32, String> {
     let samplers = supported(build.env);
     if samplers.iter().any(|(_, sampler)| sampler.pdf.is_some()) {
         tree(build)

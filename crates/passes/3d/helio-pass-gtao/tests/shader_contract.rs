@@ -15,8 +15,15 @@ fn the_shader_validates_with_the_frames_contracts() {
     )
     .validate(&module)
     .expect("GTAO shader validation");
-    let entries: Vec<_> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
-    assert!(entries.contains(&"trace") && entries.contains(&"resolve"), "{entries:?}");
+    let entries: Vec<_> = module
+        .entry_points
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert!(
+        entries.contains(&"trace") && entries.contains(&"resolve"),
+        "{entries:?}"
+    );
     // The prelude's and the frame's functions, never a copy of them.
     let own = include_str!("../shaders/gtao.wgsl");
     assert!(helio_core::shader::uses_prelude(own));
@@ -66,7 +73,10 @@ fn the_frames_snippet_validates_alone_and_holds_the_papers_functions() {
         "indirect_occlusion_decode",
     ] {
         assert!(
-            module.functions.iter().any(|(_, f)| f.name.as_deref() == Some(function)),
+            module
+                .functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some(function)),
             "{function}"
         );
     }

@@ -7,7 +7,11 @@
 //! **Cost.** One dispatch over the internal pixels (a load and a write each),
 //! 8 bytes a pixel a view; only in a graph with a reader.
 
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Buffer, Io, Port, PortDecl, Ports, Texture};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
+use helio_frame_api::color;
 use helio_frame_api::history::{PREVIOUS_LIT, PREVIOUS_LIT_FORMAT, REPROJECTION};
 
 use super::Shared;
@@ -16,7 +20,7 @@ use super::Shared;
 pub(crate) struct Lit {
     size: [u32; 2],
     view: wgpu::TextureView,
-    texture: wgpu::Texture,
+    pub(crate) texture: wgpu::Texture,
     /// The view's `frames` when it was last written.
     written_at: Option<u32>,
 }
@@ -33,7 +37,7 @@ impl Lit {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: PREVIOUS_LIT_FORMAT.to_wgpu(),
+            format: PREVIOUS_LIT_FORMAT,
             // Copies: tests read it back.
             usage: wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::TEXTURE_BINDING
@@ -53,13 +57,34 @@ impl Lit {
 /// Publishes the lit colour the active view kept the frame before.
 pub struct HistoryLitPass {
     views: Shared,
+    decls: Vec<PortDecl>,
+    io: LitPorts,
     /// This frame has one to publish.
     valid: bool,
 }
 
+#[derive(Clone, Copy)]
+struct LitPorts {
+    /// Ordered after the reprojection, which counts the view's frame.
+    _reprojection: Port<Buffer>,
+    lit: Port<Texture>,
+}
+
+impl Ports for LitPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            _reprojection: io.read(REPROJECTION.name, REPROJECTION),
+            lit: io.publish(PREVIOUS_LIT.name, PREVIOUS_LIT),
+        }
+    }
+}
+
 impl HistoryLitPass {
     pub(crate) fn new(views: Shared) -> Self {
+        let (decls, io) = LitPorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             views,
             valid: false,
         }
@@ -71,12 +96,8 @@ impl RenderPass for HistoryLitPass {
         "HistoryLit"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[REPROJECTION]
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        &[PREVIOUS_LIT]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -104,13 +125,13 @@ impl RenderPass for HistoryLitPass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo<'_>) {
         if !self.valid {
             return;
         }
         let mut views = self.views.lock().unwrap();
         if let Some(lit) = views.active().and_then(|v| v.lit.as_ref()) {
-            frame.write_texture_binding(PREVIOUS_LIT, &lit.view, "HistoryLit");
+            ports.publish_view(self.io.lit, &lit.view);
         }
     }
 }
@@ -119,15 +140,29 @@ impl RenderPass for HistoryLitPass {
 /// frame.
 pub struct HistoryKeepLitPass {
     views: Shared,
-    /// Graph key of the lit scene colour where this pass runs.
-    color: &'static str,
+    decls: Vec<PortDecl>,
+    io: KeepPorts,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     cache: helio_core::gpu_cache::GpuCache,
 }
 
+#[derive(Clone, Copy)]
+struct KeepPorts {
+    /// The lit scene colour where this pass runs.
+    color: Port<Texture>,
+}
+
+impl Ports for KeepPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            color: io.read(color::SCENE_COLOR.name, color::SCENE_COLOR),
+        }
+    }
+}
+
 impl HistoryKeepLitPass {
-    pub(crate) fn new(device: &wgpu::Device, views: Shared, color: &'static str) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, views: Shared) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("History keep lit"),
             entries: &[
@@ -146,7 +181,7 @@ impl HistoryKeepLitPass {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::StorageTexture {
                         access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: PREVIOUS_LIT_FORMAT.to_wgpu(),
+                        format: PREVIOUS_LIT_FORMAT,
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
                     count: None,
@@ -176,23 +211,15 @@ impl HistoryKeepLitPass {
                 cache: None,
             },
         );
+        let (decls, io) = KeepPorts::declared(Vec::new());
         Self {
             views,
-            color,
+            decls,
+            io,
             pipeline,
             layout,
             cache: helio_core::gpu_cache::GpuCache::new(),
         }
-    }
-
-    /// The texture the active view's lit colour is kept in (for tests and
-    /// tools that read it back).
-    pub fn lit_texture(&self) -> Option<wgpu::Texture> {
-        let mut views = self.views.lock().unwrap();
-        views
-            .active()
-            .and_then(|v| v.lit.as_ref())
-            .map(|l| l.texture.clone())
     }
 }
 
@@ -201,8 +228,8 @@ impl RenderPass for HistoryKeepLitPass {
         "HistoryKeepLit"
     }
 
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.read(self.color);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
@@ -211,8 +238,8 @@ impl RenderPass for HistoryKeepLitPass {
             return Ok(());
         };
         let frames = view.frames;
-        let (Some(lit), Some(color)) = (view.lit.as_mut(), ctx.resource_pool.get_view(self.color))
-        else {
+        let color = ctx.view(self.io.color);
+        let Some(lit) = view.lit.as_mut() else {
             return Ok(());
         };
         self.cache.end_frame();
@@ -222,7 +249,7 @@ impl RenderPass for HistoryKeepLitPass {
                 label: Some("History keep lit"),
                 layout: &self.layout,
                 entries: &[
-                    super::texture_entry(0, color),
+                    super::texture_entry(0, &color),
                     super::texture_entry(1, &lit.view),
                 ],
             },

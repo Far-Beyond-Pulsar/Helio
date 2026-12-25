@@ -31,8 +31,17 @@
 
 use std::sync::Arc;
 
+use helio_core::graph::ports::{Contract, Extent, Layers, Texture, TextureType};
 use helio_core::shader::ShaderSnippet;
 use helio_feature_api::{BuildEnv, FeatureRegistrar, NodeBuild};
+
+/// A mask as the publisher makes it: [`FRAMES`] layers of [`SIZE`]^2 texels.
+const fn mask(name: &'static str, format: wgpu::TextureFormat) -> Contract<Texture> {
+    let mut ty = TextureType::internal(format).extent(Extent::Absolute(SIZE, SIZE));
+    ty.dim = wgpu::TextureViewDimension::D2Array;
+    ty.layers = Layers::Fixed(FRAMES);
+    Contract::texture(name, ty)
+}
 
 /// Marker opting a shader into [`HASH_SNIPPET`].
 pub const HASH_MARKER: &str = "//!use frame_hash";
@@ -49,9 +58,9 @@ pub const SNIPPET: ShaderSnippet = helio_core::wgsl_snippet!(MARKER, "shaders/fr
 
 /// Graph key of the scalar mask: a `texture_2d_array<u32>` of [`FRAMES`]
 /// layers of [`SIZE`]^2 texels, [`SCALAR_FORMAT`].
-pub const SCALAR: &str = "frame_sampling_scalar";
+pub const SCALAR: Contract<Texture> = mask("frame_sampling_scalar", SCALAR_FORMAT);
 /// Graph key of the vec2 mask: as [`SCALAR`], [`VECTOR_FORMAT`].
-pub const VECTOR: &str = "frame_sampling_vec2";
+pub const VECTOR: Contract<Texture> = mask("frame_sampling_vec2", VECTOR_FORMAT);
 pub const SCALAR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Uint;
 pub const VECTOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Uint;
 
@@ -181,6 +190,11 @@ pub fn offer(env: &mut BuildEnv<'_>, publish: PublishBuild) {
 /// When no publisher was offered (a host that builds no spine): the reader
 /// cannot build.
 pub fn request(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
+    build.hidden(|build| add_request(build))
+}
+
+/// [`request`]'s passes: the requesting node's pins are not theirs.
+fn add_request(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
     let state = build.env.shared(Publisher::default);
     let Some(publish) = state.publish.clone() else {
         return Err(
@@ -191,24 +205,6 @@ pub fn request(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         publish(build).map_err(|e| format!("the frame's sampling masks: {e}"))?;
     }
     Ok(())
-}
-
-/// What a reader of the masks binds at execution: both views, or an error
-/// naming the one missing (a graph whose builder offered no publisher never
-/// gets here: [`request`] fails first).
-///
-/// # Errors
-///
-/// When a mask is not in the frame's registry.
-pub fn bound<'a>(
-    frame: &helio_core::ResourceRegistry<'a>,
-) -> Result<(&'a wgpu::TextureView, &'a wgpu::TextureView), String> {
-    let get = |key| {
-        frame
-            .texture_binding(key)
-            .ok_or_else(|| format!("the frame's sampling mask `{key}` is not published"))
-    };
-    Ok((get(SCALAR)?, get(VECTOR)?))
 }
 
 #[cfg(test)]

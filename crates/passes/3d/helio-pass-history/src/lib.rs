@@ -28,9 +28,12 @@ pub mod lit;
 use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Contract, Io, Port, PortDecl, Ports, Texture, Value};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_feature_api::NodeBuild;
-use helio_frame_api::gbuffer::{EXTRA, SSS, VELOCITY};
+use helio_frame_api::gbuffer::{self, EXTRA, SSS, VELOCITY};
 use helio_frame_api::history::{
     self, rebase_previous_view, HistoryPublisher, HistoryReprojection, DEPTH, FACE, NORMAL, PIXELS,
     PREVIOUS_DEPTH, PREVIOUS_NORMAL, REPROJECTION,
@@ -93,9 +96,9 @@ impl Guides {
             })
         };
         let texture = |label: &str, format| make(label, format).create_view(&Default::default());
-        let pixels_texture = make("History pixels", history::PIXELS_FORMAT.to_wgpu());
-        let depth = history::PREVIOUS_DEPTH_FORMAT.to_wgpu();
-        let normal = history::PREVIOUS_NORMAL_FORMAT.to_wgpu();
+        let pixels_texture = make("History pixels", history::PIXELS_FORMAT);
+        let depth = history::PREVIOUS_DEPTH_FORMAT;
+        let normal = history::PREVIOUS_NORMAL_FORMAT;
         Self {
             size,
             depth: [
@@ -106,7 +109,7 @@ impl Guides {
                 texture("History normal A", normal),
                 texture("History normal B", normal),
             ],
-            face: texture("History face", history::FACE_FORMAT.to_wgpu()),
+            face: texture("History face", history::FACE_FORMAT),
             pixels: pixels_texture.create_view(&Default::default()),
             pixels_texture,
             latest: 0,
@@ -163,6 +166,53 @@ impl Views {
 
 type Shared = Arc<Mutex<Views>>;
 
+/// What a test or a tool reads back of the graph's history: the textures of
+/// the view the last frame rendered. The reprojection pass offers it under
+/// [`PROBE`].
+#[derive(Clone, Default)]
+pub struct HistoryProbe(Shared);
+
+impl HistoryProbe {
+    fn guide<T>(&self, get: impl Fn(&Guides) -> T) -> Option<T> {
+        let mut views = self.0.lock().unwrap();
+        views.active().and_then(|v| v.guides.as_ref()).map(get)
+    }
+
+    /// The [`PIXELS`] texture.
+    pub fn pixels_texture(&self) -> Option<wgpu::Texture> {
+        self.guide(|g| g.pixels_texture.clone())
+    }
+
+    /// The [`NORMAL`] texture.
+    pub fn normal_texture(&self) -> Option<wgpu::Texture> {
+        self.guide(|g| g.normal[g.latest].texture().clone())
+    }
+
+    /// The [`FACE`] texture.
+    pub fn face_texture(&self) -> Option<wgpu::Texture> {
+        self.guide(|g| g.face.texture().clone())
+    }
+
+    /// The texture the view's lit colour is kept in.
+    pub fn lit_texture(&self) -> Option<wgpu::Texture> {
+        let mut views = self.0.lock().unwrap();
+        views
+            .active()
+            .and_then(|v| v.lit.as_ref())
+            .map(|l| l.texture.clone())
+    }
+
+    /// The reprojection uniform.
+    pub fn reprojection_buffer(&self) -> Option<wgpu::Buffer> {
+        let mut views = self.0.lock().unwrap();
+        views.active().map(|v| v.reprojection.clone())
+    }
+}
+
+/// The handle to the graph's [`HistoryProbe`] (`graph.offered(PROBE)`).
+pub const PROBE: Contract<Value<HistoryProbe>> =
+    Contract::<Value<HistoryProbe>>::value("history_probe", "helio.history.probe");
+
 /// The views of the graph being built, shared by its two passes.
 #[derive(Default)]
 struct GraphViews(Option<Shared>);
@@ -183,7 +233,7 @@ pub fn publisher() -> HistoryPublisher {
             let views = shared(build);
             build
                 .graph
-                .add_pass(Box::new(HistoryReprojectionPass { views }));
+                .add_pass(Box::new(HistoryReprojectionPass::new(views)));
             Ok(())
         }),
         pixels: Arc::new(|build| {
@@ -201,8 +251,7 @@ pub fn publisher() -> HistoryPublisher {
         }),
         keep_lit: Arc::new(|build| {
             let views = shared(build);
-            let color = helio_frame_api::color::current(build.env);
-            let pass = lit::HistoryKeepLitPass::new(build.env.device, views, color);
+            let pass = lit::HistoryKeepLitPass::new(build.env.device, views);
             build.graph.add_pass(Box::new(pass));
             Ok(())
         }),
@@ -212,18 +261,39 @@ pub fn publisher() -> HistoryPublisher {
 /// The reprojection of the view a frame renders ([`REPROJECTION`]).
 pub struct HistoryReprojectionPass {
     views: Shared,
+    decls: Vec<PortDecl>,
+    io: ReprojectionPorts,
+}
+
+#[derive(Clone, Copy)]
+struct ReprojectionPorts {
+    reprojection: Port<helio_core::graph::ports::Buffer>,
+    probe: Port<Value<HistoryProbe>>,
+}
+
+impl Ports for ReprojectionPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            reprojection: io.publish(REPROJECTION.name, REPROJECTION),
+            probe: io.offer("history_probe", PROBE),
+        }
+    }
 }
 
 impl HistoryReprojectionPass {
+    fn new(views: Shared) -> Self {
+        let (decls, io) = ReprojectionPorts::declared(Vec::new());
+        Self { views, decls, io }
+    }
+
     /// A pass of its own graph (for a host or a test that builds no
     /// feature).
     pub fn standalone() -> Self {
-        Self {
-            views: Default::default(),
-        }
+        Self::new(Default::default())
     }
 
-    /// The reprojection uniform of the view the last frame rendered.
+    /// The reprojection uniform of the view the last frame prepared (a test
+    /// preparing the pass by hand).
     pub fn buffer(&self) -> Option<wgpu::Buffer> {
         let mut views = self.views.lock().unwrap();
         views.active().map(|v| v.reprojection.clone())
@@ -235,8 +305,12 @@ impl RenderPass for HistoryReprojectionPass {
         "HistoryReprojection"
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        &[REPROJECTION]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn offer(&self, ports: &mut PassIo<'_>) {
+        ports.publish(self.io.probe, HistoryProbe(self.views.clone()));
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -287,10 +361,10 @@ impl RenderPass for HistoryReprojectionPass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo<'_>) {
         let mut views = self.views.lock().unwrap();
         if let Some(view) = views.active() {
-            frame.write_buffer_binding(REPROJECTION, &view.reprojection, "HistoryReprojection");
+            ports.publish_buffer(self.io.reprojection, &view.reprojection);
         }
     }
 }
@@ -308,45 +382,53 @@ struct PixelsInfo {
 /// ([`PREVIOUS_DEPTH`], [`PREVIOUS_NORMAL`]).
 pub struct HistoryPixelsPass {
     views: Shared,
+    decls: Vec<PortDecl>,
+    io: PixelsPorts,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     info: wgpu::Buffer,
-    zero: wgpu::TextureView,
     cache: helio_core::gpu_cache::GpuCache,
     /// This frame's dispatch ran (a frame without a G-buffer publishes
     /// nothing).
     ran: bool,
 }
 
-impl HistoryPixelsPass {
-    /// The [`PIXELS`] texture of the view the last frame rendered (for tests
-    /// and tools that read it back).
-    pub fn pixels_texture(&self) -> Option<wgpu::Texture> {
-        let mut views = self.views.lock().unwrap();
-        views
-            .active()
-            .and_then(|v| v.guides.as_ref())
-            .map(|g| g.pixels_texture.clone())
-    }
+/// What the pixels pass reads (the reprojection, the G-buffer) and writes.
+#[derive(Clone, Copy)]
+struct PixelsPorts {
+    reprojection: Port<helio_core::graph::ports::Buffer>,
+    depth: Port<Texture>,
+    normal: Port<Texture>,
+    orm: Port<Texture>,
+    /// Absent: every pixel moves with the camera.
+    velocity: Port<Texture>,
+    sss: Port<Texture>,
+    extra: Port<Texture>,
+    pixels: Port<Texture>,
+    out_depth: Port<Texture>,
+    out_normal: Port<Texture>,
+    out_face: Port<Texture>,
+    previous_depth: Port<Texture>,
+    previous_normal: Port<Texture>,
+}
 
-    /// The [`NORMAL`] texture of the view the last frame rendered (as
-    /// [`Self::pixels_texture`]).
-    pub fn normal_texture(&self) -> Option<wgpu::Texture> {
-        let mut views = self.views.lock().unwrap();
-        views
-            .active()
-            .and_then(|v| v.guides.as_ref())
-            .map(|g| g.normal[g.latest].texture().clone())
-    }
-
-    /// The [`FACE`] texture of the view the last frame rendered (as
-    /// [`Self::pixels_texture`]).
-    pub fn face_texture(&self) -> Option<wgpu::Texture> {
-        let mut views = self.views.lock().unwrap();
-        views
-            .active()
-            .and_then(|v| v.guides.as_ref())
-            .map(|g| g.face.texture().clone())
+impl Ports for PixelsPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            reprojection: io.read(REPROJECTION.name, REPROJECTION),
+            depth: io.read("depth", gbuffer::DEPTH),
+            normal: io.read(gbuffer::NORMAL.name, gbuffer::NORMAL),
+            orm: io.read(gbuffer::ORM.name, gbuffer::ORM),
+            velocity: io.optional(VELOCITY.name, VELOCITY),
+            sss: io.optional(SSS.name, SSS),
+            extra: io.optional(EXTRA.name, EXTRA),
+            pixels: io.publish(PIXELS.name, PIXELS),
+            out_depth: io.publish(DEPTH.name, DEPTH),
+            out_normal: io.publish(NORMAL.name, NORMAL),
+            out_face: io.publish(FACE.name, FACE),
+            previous_depth: io.publish(PREVIOUS_DEPTH.name, PREVIOUS_DEPTH),
+            previous_normal: io.publish(PREVIOUS_NORMAL.name, PREVIOUS_NORMAL),
+        }
     }
 }
 
@@ -398,13 +480,13 @@ impl HistoryPixelsPass {
                 buffer(5, wgpu::BufferBindingType::Uniform),
                 texture(6, float),
                 texture(7, float),
-                storage(8, history::PREVIOUS_DEPTH_FORMAT.to_wgpu()),
-                storage(9, history::PREVIOUS_NORMAL_FORMAT.to_wgpu()),
-                storage(10, history::PIXELS_FORMAT.to_wgpu()),
+                storage(8, history::PREVIOUS_DEPTH_FORMAT),
+                storage(9, history::PREVIOUS_NORMAL_FORMAT),
+                storage(10, history::PIXELS_FORMAT),
                 buffer(11, wgpu::BufferBindingType::Uniform),
                 texture(12, float),
                 texture(13, float),
-                storage(14, history::FACE_FORMAT.to_wgpu()),
+                storage(14, history::FACE_FORMAT),
             ],
         });
         let module = helio_core::shader::module_with(
@@ -435,27 +517,11 @@ impl HistoryPixelsPass {
                 cache: None,
             },
         );
-        // No velocity: every pixel moves with the camera (w = 0). No surface
-        // extensions: no flag.
-        let zero = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("History absent target"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: helio_frame_api::gbuffer::VELOCITY_FORMAT.to_wgpu(),
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-            .create_view(&Default::default());
+        let (decls, io) = PixelsPorts::declared(Vec::new());
         Self {
             views,
+            decls,
+            io,
             pipeline,
             layout,
             info: device.create_buffer(&wgpu::BufferDescriptor {
@@ -464,7 +530,6 @@ impl HistoryPixelsPass {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            zero,
             cache: helio_core::gpu_cache::GpuCache::new(),
             ran: false,
         }
@@ -490,20 +555,8 @@ impl RenderPass for HistoryPixelsPass {
         "HistoryPixels"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        &[REPROJECTION]
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        &[PIXELS, DEPTH, NORMAL, FACE, PREVIOUS_DEPTH, PREVIOUS_NORMAL]
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        builder.read(helio_frame_api::gbuffer::GROUP);
-        builder.read(helio_frame_api::gbuffer::DEPTH);
-        for name in [VELOCITY, SSS, EXTRA] {
-            builder.read_optional(name);
-        }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::graph::RenderSize) {
@@ -533,16 +586,17 @@ impl RenderPass for HistoryPixelsPass {
             return Ok(());
         };
         let frames = view.frames;
-        let Some(gbuffer) = ctx.registry.view_group::<4>(helio_core::ResourceKey::new(
-            helio_frame_api::gbuffer::GROUP,
-        )) else {
-            return Ok(());
-        };
-        let [velocity, sss, extra] = [VELOCITY, SSS, EXTRA].map(|name| {
-            ctx.registry
-                .texture_view(helio_core::ResourceKey::new(name))
-                .cloned()
-        });
+        let reprojection = ctx.buffer(self.io.reprojection);
+        let moving = ctx.written(self.io.velocity);
+        let [depth, normal, orm, velocity, sss, extra] = [
+            self.io.depth,
+            self.io.normal,
+            self.io.orm,
+            self.io.velocity,
+            self.io.sss,
+            self.io.extra,
+        ]
+        .map(|h| ctx.view(h));
         let guides = view.guides.as_mut().expect("prepared");
         // The previous slot holds the view's last frame when it wrote it the
         // frame before this one (the reprojection counted this frame first).
@@ -554,7 +608,7 @@ impl RenderPass for HistoryPixelsPass {
             0,
             bytemuck::bytes_of(&PixelsInfo {
                 valid: u32::from(valid),
-                velocity: u32::from(velocity.is_some()),
+                velocity: u32::from(moving),
                 _pad: [0; 2],
             }),
         );
@@ -565,20 +619,20 @@ impl RenderPass for HistoryPixelsPass {
                 label: Some("History pixels"),
                 layout: &self.layout,
                 entries: &[
-                    texture_entry(0, ctx.depth),
-                    texture_entry(1, gbuffer.views[1]),
-                    texture_entry(2, gbuffer.views[2]),
-                    texture_entry(3, velocity.as_ref().unwrap_or(&self.zero)),
+                    texture_entry(0, &depth),
+                    texture_entry(1, &normal),
+                    texture_entry(2, &orm),
+                    texture_entry(3, &velocity),
                     buffer_entry(4, ctx.camera),
-                    buffer_entry(5, &view.reprojection),
+                    buffer_entry(5, &reprojection),
                     texture_entry(6, &guides.depth[previous]),
                     texture_entry(7, &guides.normal[previous]),
                     texture_entry(8, &guides.depth[next]),
                     texture_entry(9, &guides.normal[next]),
                     texture_entry(10, &guides.pixels),
                     buffer_entry(11, &self.info),
-                    texture_entry(12, sss.as_ref().unwrap_or(&self.zero)),
-                    texture_entry(13, extra.as_ref().unwrap_or(&self.zero)),
+                    texture_entry(12, &sss),
+                    texture_entry(13, &extra),
                     texture_entry(14, &guides.face),
                 ],
             },
@@ -602,7 +656,7 @@ impl RenderPass for HistoryPixelsPass {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, ports: &mut PassIo<'_>) {
         if !self.ran {
             return;
         }
@@ -612,12 +666,12 @@ impl RenderPass for HistoryPixelsPass {
         };
         // This frame wrote `latest`; the other slot is the previous frame's.
         let previous = guides.latest ^ 1;
-        frame.write_texture_binding(DEPTH, &guides.depth[guides.latest], "HistoryPixels");
-        frame.write_texture_binding(NORMAL, &guides.normal[guides.latest], "HistoryPixels");
-        frame.write_texture_binding(FACE, &guides.face, "HistoryPixels");
-        frame.write_texture_binding(PREVIOUS_DEPTH, &guides.depth[previous], "HistoryPixels");
-        frame.write_texture_binding(PREVIOUS_NORMAL, &guides.normal[previous], "HistoryPixels");
-        frame.write_texture_binding(PIXELS, &guides.pixels, "HistoryPixels");
+        ports.publish_view(self.io.out_depth, &guides.depth[guides.latest]);
+        ports.publish_view(self.io.out_normal, &guides.normal[guides.latest]);
+        ports.publish_view(self.io.out_face, &guides.face);
+        ports.publish_view(self.io.previous_depth, &guides.depth[previous]);
+        ports.publish_view(self.io.previous_normal, &guides.normal[previous]);
+        ports.publish_view(self.io.pixels, &guides.pixels);
     }
 }
 

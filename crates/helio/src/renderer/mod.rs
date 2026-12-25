@@ -23,7 +23,7 @@ pub use config::{
     required_experimental_features_with, required_wgpu_features, required_wgpu_features_with,
     required_wgpu_limits, usable_adapter_features, PerfOverlayMode, RenderMode, RendererConfig,
 };
-pub use debug::{
+pub use debug::{DebugOutputPorts, DebugScenePorts, 
     DebugBatch, DebugCameraUniform, DebugDrawPass, DebugDrawState, DebugVertex, WorldPoint,
     WorldVertex,
 };

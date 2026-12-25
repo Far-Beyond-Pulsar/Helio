@@ -25,7 +25,6 @@ fn run_depth_history_fixture(translated_origin: bool) {
             8,
             64,
             8,
-            wgpu::TextureFormat::Rgba8Unorm,
             TsrQuality::Native,
         );
         let extent = wgpu::Extent3d {
@@ -56,6 +55,24 @@ fn run_depth_history_fixture(translated_origin: bool) {
             texture_binding_view_dimension: None,
         });
         let coverage_view = coverage_texture.create_view(&Default::default());
+        // Zero: no texel has a motion vector (w = 0).
+        let motion_fallback_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("test no motion vectors"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&Default::default());
         let depth = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: extent,
@@ -133,7 +150,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
                 &current_view,
                 &depth_view,
                 &coverage_view,
-                &pass.motion_fallback_view,
+                &motion_fallback_view,
                 &pass.nearest,
                 &pass.linear_sampler,
                 &cameras,
@@ -393,17 +410,13 @@ fn run_depth_history_fixture(translated_origin: bool) {
                     previous.position_near[..3].copy_from_slice(&eye);
                 }
                 previous.jitter_frame = [0.0; 4];
-                pass.set_reactivity(reactivity);
-                let scene_buffers = helio_core::SceneBufferProjection::empty();
+                pass.control().set_reactivity(reactivity);
                 // A frame whose transparency wrote the reactive mask.
-                let mut registry = helio_core::ResourceRegistry::empty();
+                let mut ports = helio_core::StandalonePorts::new(pass.ports());
                 if flags & 2 != 0 {
-                    registry.write(
-                        helio_core::ResourceKey::new(helio_frame_api::color::REACTIVE_MASK),
-                        &coverage_view,
-                        "test",
-                    );
+                    ports = ports.with_view("transparency_reactivity", &coverage_view);
                 }
+                let history_ports = helio_core::StandalonePorts::new(reprojection_pass.ports());
                 ({
                     let prepare = PrepareContext {
                         device: &device,
@@ -411,8 +424,8 @@ fn run_depth_history_fixture(translated_origin: bool) {
                         camera: &cameras,
                         camera_data: &previous,
                         camera_generation: 0,
-                        scene_buffers: &scene_buffers,
-                        registry: &registry,
+                        scene_signature: 0,
+                        ports: history_ports.read(),
                         resize: false,
                         width: 64,
                         height: 8,
@@ -425,7 +438,10 @@ fn run_depth_history_fixture(translated_origin: bool) {
                         uploads: None,
                     };
                     reprojection_pass.prepare(&prepare).unwrap();
-                    pass.prepare(&prepare)
+                    pass.prepare(&PrepareContext {
+                        ports: ports.read(),
+                        ..prepare
+                    })
                 })
                 .unwrap();
                 let mut current = previous;
@@ -436,7 +452,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
                     current.jitter_frame[3] = f32::from_bits(1);
                 }
                 if flags & 1 != 0 {
-                    pass.reset_history();
+                    pass.control().reset_history();
                 }
                 let next_origin: glam::DVec3 = current_origin.into();
                 ({
@@ -446,8 +462,8 @@ fn run_depth_history_fixture(translated_origin: bool) {
                         camera: &cameras,
                         camera_data: &current,
                         camera_generation: 1,
-                        scene_buffers: &scene_buffers,
-                        registry: &registry,
+                        scene_signature: 0,
+                        ports: history_ports.read(),
                         resize: false,
                         width: 64,
                         height: 8,
@@ -460,7 +476,10 @@ fn run_depth_history_fixture(translated_origin: bool) {
                         uploads: None,
                     };
                     reprojection_pass.prepare(&prepare).unwrap();
-                    pass.prepare(&prepare)
+                    pass.prepare(&PrepareContext {
+                        ports: ports.read(),
+                        ..prepare
+                    })
                 })
                 .unwrap();
                 let successive = (13..=15).contains(&case);
@@ -471,7 +490,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
                     let final_origin: [f64; 3] =
                         std::array::from_fn(|axis| origin[axis] + 2.0 * world_delta[axis]);
                     if flags & 1 != 0 {
-                        pass.reset_history();
+                        pass.control().reset_history();
                     }
                     ({
                         let prepare = PrepareContext {
@@ -480,8 +499,8 @@ fn run_depth_history_fixture(translated_origin: bool) {
                             camera: &cameras,
                             camera_data: &current,
                             camera_generation: 2,
-                            scene_buffers: &scene_buffers,
-                            registry: &registry,
+                            scene_signature: 0,
+                            ports: history_ports.read(),
                             resize: false,
                             width: 64,
                             height: 8,
@@ -494,7 +513,10 @@ fn run_depth_history_fixture(translated_origin: bool) {
                             uploads: None,
                         };
                         reprojection_pass.prepare(&prepare).unwrap();
-                        pass.prepare(&prepare)
+                        pass.prepare(&PrepareContext {
+                        ports: ports.read(),
+                        ..prepare
+                    })
                     })
                     .unwrap();
                 }
@@ -521,8 +543,8 @@ fn run_depth_history_fixture(translated_origin: bool) {
                             camera: &cameras,
                             camera_data: &current,
                             camera_generation: 2,
-                            scene_buffers: &scene_buffers,
-                            registry: &registry,
+                            scene_signature: 0,
+                            ports: history_ports.read(),
                             resize: true,
                             width: 64,
                             height: 8,
@@ -535,7 +557,10 @@ fn run_depth_history_fixture(translated_origin: bool) {
                             uploads: None,
                         };
                         reprojection_pass.prepare(&prepare).unwrap();
-                        pass.prepare(&prepare)
+                        pass.prepare(&PrepareContext {
+                        ports: ports.read(),
+                        ..prepare
+                    })
                     })
                     .unwrap();
                 }

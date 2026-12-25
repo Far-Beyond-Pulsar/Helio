@@ -4,35 +4,44 @@
 use std::sync::{Arc, Mutex};
 
 use bytemuck::Zeroable;
-use helio_core::graph::ResourceBuilder;
+use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Texture};
 use helio_core::{
-    GpuCameraUniforms, PassContext, RenderGraph, RenderPass, ResourceKey, ResourceRegistry,
-    SceneBufferProjection, SceneInput,
+    GpuCameraUniforms, PassContext, PortReads, RenderGraph, RenderPass, SceneBufferProjection,
+    SceneInput,
 };
-use helio_frame_api::depth::HIZ;
+use helio_frame_api::{depth::HIZ, gbuffer::DEPTH};
 
 const SIZE: u32 = 16;
 
+#[derive(Clone, Copy)]
+struct ProbePorts {
+    pyramid: Port<Texture>,
+}
+
+impl Ports for ProbePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            pyramid: io.read("pyramid", HIZ),
+        }
+    }
+}
+
 /// Takes the pyramid's texture out of the graph.
-struct Probe(Arc<Mutex<Option<wgpu::Texture>>>);
+struct Probe {
+    decls: Vec<PortDecl>,
+    io: ProbePorts,
+    out: Arc<Mutex<Option<wgpu::Texture>>>,
+}
 
 impl RenderPass for Probe {
     fn name(&self) -> &'static str {
         "Probe"
     }
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(HIZ);
-    }
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _: &'a wgpu::TextureView,
-        _: &'a wgpu::TextureView,
-        _: &'a ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
-        *self.0.lock().unwrap() = ctx.resource_pool.get_texture(HIZ).cloned();
+        *self.out.lock().unwrap() = ctx.texture(self.io.pyramid);
         Ok(())
     }
 }
@@ -215,8 +224,14 @@ fn a_still_view_follows_a_depth_that_changes() {
     graph.add_pass(Box::new(helio_pass_hiz::HiZBuildPass::new(
         &device, &queue, SIZE, SIZE,
     )));
-    graph.add_pass(Box::new(Probe(pyramid.clone())));
+    let (decls, io) = ProbePorts::declared(Vec::new());
+    graph.add_pass(Box::new(Probe {
+        decls,
+        io,
+        out: pyramid.clone(),
+    }));
     graph.lock(SIZE, SIZE);
+    let host_depth = graph.host(DEPTH).expect("the pyramid reads the depth");
 
     let mut scene = Still {
         camera_buffer: device.create_buffer(&wgpu::BufferDescriptor {
@@ -240,14 +255,9 @@ fn a_still_view_follows_a_depth_that_changes() {
     {
         draw(&device, &queue, &depth_view, value);
         scene.frame = frame as u64;
-        let mut registry = ResourceRegistry::empty();
-        registry.write(
-            ResourceKey::<&wgpu::Texture>::new(helio_core::resource_keys::DEPTH_TEXTURE),
-            &depth,
-            "test",
-        );
+        graph.set_texture(host_depth, &depth, &depth_view);
         graph
-            .execute_with_registry(&scene, &color_view, &depth_view, &mut registry)
+            .execute(&scene, &color_view, &depth_view)
             .expect("frame");
         let texture = pyramid.lock().unwrap().clone().expect("the pyramid");
         for level in [0, 2] {

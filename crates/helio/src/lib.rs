@@ -22,7 +22,7 @@ pub use helio_core::wgpu_instance_descriptor;
 pub use helio_core::{
     CompletedGpuFrame, DebugViewDescriptor, DebugViewLegend, DebugViewLegendStop, Entity, Error,
     FrameStats, GpuCameraUniforms, GpuSpanTicks, GpuTimingAvailability, Movability, RenderGraph,
-    RenderPass, RenderPassTiming, RenderTimingSnapshot, Result, RoutingIssue, RoutingSeverity,
+    RenderPass, RenderPassTiming, RenderTimingSnapshot, Result, 
     StatSlot, StatsSnapshot,
 };
 pub use helio_frame_api::lighting::AmbientLight;
@@ -33,7 +33,7 @@ pub use quark_commands::{register_helio_commands, HelioAction, HelioCommandBridg
 pub use renderer::{
     ray_queries_usable, tsr_quality, recommended_instance_flags, required_experimental_features,
     required_experimental_features_with, required_wgpu_features, required_wgpu_features_with,
-    required_wgpu_limits, usable_adapter_features, CpuOptions, UpscaleOptions, DebugBatch, DebugCameraUniform, DebugDrawPass,
+    required_wgpu_limits, usable_adapter_features, CpuOptions, UpscaleOptions, DebugBatch, DebugCameraUniform, DebugDrawPass, DebugOutputPorts, DebugScenePorts,
     DebugDrawState, DebugVertex, GraphRebuilder, IntoGraph, NamedPipeline, PassBuildContext,
     PassGraphBuilderFn, PerfOverlayMode, PipelineFactory, PipelineFailure, PipelineInfo,
     PipelineStatus, RenderMode, RenderPipelineRegistry, Renderer, RendererBuilder, RendererConfig,

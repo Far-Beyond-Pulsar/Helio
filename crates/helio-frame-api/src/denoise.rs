@@ -123,7 +123,7 @@
 
 use std::sync::Arc;
 
-use helio_core::graph::ResourceFormat;
+use helio_core::graph::ports::{Contract, Extent, Texture, TextureType};
 use helio_core::shader::ShaderSnippet;
 use helio_feature_api::{BuildEnv, FeatureRegistrar, NodeBuild};
 
@@ -306,10 +306,10 @@ pub struct Signal {
     /// a lamp's range or cone, and light would move past it by the filter's
     /// footprint every frame.
     pub filtered_history: bool,
-    /// The producer's textures at the traced resolution ([`Self::traced_size`]).
-    pub inputs: [&'static str; 2],
-    /// The denoiser's textures at the internal resolution.
-    pub outputs: [&'static str; 2],
+    /// The columns' names: [`Signal::input`] and [`Signal::output`] are
+    /// their contracts.
+    inputs: [&'static str; 2],
+    outputs: [&'static str; 2],
 }
 
 impl Signal {
@@ -406,20 +406,31 @@ impl Signal {
     }
 
     /// The format of input `i` and output `i`.
-    pub fn format(&self, _i: usize) -> ResourceFormat {
+    pub fn format(&self, _i: usize) -> wgpu::TextureFormat {
         match self.kind {
             SignalKind::Irradiance | SignalKind::Radiance(_) | SignalKind::Visibility { .. } => {
-                ResourceFormat::Rgba16Float
+                wgpu::TextureFormat::Rgba16Float
             }
         }
+    }
+
+    /// What the kind traces into: one value a traced block.
+    pub fn input(&self, i: usize) -> Contract<Texture> {
+        let ty = TextureType::internal(self.format(i)).extent(Extent::Internal(self.block.side()));
+        Contract::texture(self.inputs[i], ty)
+    }
+
+    /// What a denoiser resolves: one value a pixel.
+    pub fn output(&self, i: usize) -> Contract<Texture> {
+        Contract::texture(self.outputs[i], TextureType::internal(self.format(i)))
     }
 }
 
 /// What a producer reads after [`filter`]: the textures and the block they
 /// are at (1 when denoised, the signal's own when passed through).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct Filtered {
-    pub textures: [&'static str; 2],
+    pub textures: [Contract<Texture>; 2],
     pub block: TraceBlock,
     /// The denoiser that filtered it, if any.
     pub denoiser: Option<&'static str>,
@@ -481,18 +492,23 @@ fn chosen(env: &mut BuildEnv<'_>, signal: &Signal) -> Option<Denoiser> {
 /// producer's passes that write its inputs; returns what to read. With no
 /// denoiser for it, adds nothing: the inputs pass through.
 pub fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal) -> Result<Filtered, String> {
+    build.hidden(|build| add_filter(build, signal))
+}
+
+/// [`filter`]'s passes: the requesting node's pins are not theirs.
+fn add_filter(build: &mut NodeBuild<'_, '_>, signal: &Signal) -> Result<Filtered, String> {
     match chosen(build.env, signal) {
         Some(denoiser) => {
             (denoiser.filter)(build, signal)
                 .map_err(|e| format!("{} denoising `{}`: {e}", denoiser.name, signal.name))?;
             Ok(Filtered {
-                textures: signal.outputs,
+                textures: [signal.output(0), signal.output(1)],
                 block: TraceBlock::One,
                 denoiser: Some(denoiser.name),
             })
         }
         None => Ok(Filtered {
-            textures: signal.inputs,
+            textures: [signal.input(0), signal.input(1)],
             block: signal.block,
             denoiser: None,
         }),
@@ -555,7 +571,7 @@ mod tests {
             s.outputs,
             ["direct_vis_0_denoised0", "direct_vis_0_denoised1"]
         );
-        assert_eq!(s.format(0), ResourceFormat::Rgba16Float);
+        assert_eq!(s.format(0), wgpu::TextureFormat::Rgba16Float);
         assert_eq!(
             Signal::irradiance("test", TraceBlock::One).angular_radius(),
             None
@@ -582,7 +598,7 @@ mod tests {
             lobe.outputs,
             ["direct_specular_denoised0", "direct_specular_denoised1"]
         );
-        assert_eq!(lobe.format(0), ResourceFormat::Rgba16Float);
+        assert_eq!(lobe.format(0), wgpu::TextureFormat::Rgba16Float);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Phase, Slot};
 
-use crate::{SelectionMaskClearPass, SelectionOutlinePass};
+use crate::{MaskClearPorts, OutlinePorts, SelectionMaskClearPass, SelectionOutlinePass};
 
 /// The editor's selection outline ([`crate`]).
 pub struct SelectionOutlineFeature;
@@ -29,6 +29,7 @@ impl Feature for SelectionOutlineFeature {
                     Ok(())
                 },
             )
+            .with_ports::<MaskClearPorts>()
             .opens(Phase::SelectionMask, 0),
         );
         registrar.node(
@@ -46,6 +47,7 @@ impl Feature for SelectionOutlineFeature {
             )
             // Under the sprites, the performance overlay and the debug lines
             // (the gizmo), which are drawn over it.
+            .with_ports::<OutlinePorts>()
             .editor_only()
             .in_slot(Slot::Display, 5),
         );

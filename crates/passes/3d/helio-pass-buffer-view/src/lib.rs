@@ -15,15 +15,40 @@
 pub mod feature;
 pub use feature::BufferViewFeature;
 
-use helio_core::graph::ResourceBuilder;
-use helio_core::{DebugViewDescriptor, PassContext, RenderPass, Result as HelioResult};
+use helio_core::graph::host;
+use helio_core::graph::ports::{Io, Opt, Port, PortDecl, Ports, Texture};
+use helio_core::{
+    DebugViewDescriptor, DescriptorContext, PassContext, PortReads, RenderPass,
+    Result as HelioResult,
+};
+use helio_frame_api::gbuffer;
 
 /// Debug mode showing the scene depth.
 pub const DEPTH_VIEW: u32 = 42;
 /// Debug mode showing the G-buffer normals.
 pub const NORMALS_VIEW: u32 = 43;
 
+/// What [`BufferViewPass`] shows and draws over.
+#[derive(Clone, Copy)]
+pub struct BufferViewPorts {
+    depth: Port<Texture>,
+    normal: Opt<Texture>,
+    target: Port<Texture>,
+}
+
+impl Ports for BufferViewPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            depth: io.host("depth", host::DEPTH),
+            normal: io.maybe("gbuffer_normal", gbuffer::NORMAL),
+            target: io.host_target("target", host::TARGET),
+        }
+    }
+}
+
 pub struct BufferViewPass {
+    decls: Vec<PortDecl>,
+    io: BufferViewPorts,
     mode: u32,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -122,7 +147,10 @@ impl BufferViewPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let (decls, io) = BufferViewPorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             mode: 0,
             pipeline,
             bind_group_layout,
@@ -147,20 +175,19 @@ impl RenderPass for BufferViewPass {
         self.active()
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read(helio_frame_api::gbuffer::GROUP);
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         if !self.active() {
             return None;
         }
+        let target = ctx.ports.view(self.io.target);
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
             .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
                 view: target,
@@ -185,17 +212,11 @@ impl RenderPass for BufferViewPass {
         if !self.active() {
             return Ok(());
         }
-        let Some(gbuffer) = ctx.registry.read::<helio_core::ViewGroup<'_, 4>>(
-            helio_core::ResourceKey::new(helio_frame_api::gbuffer::GROUP),
-            "BufferView",
-        ) else {
+        // No G-buffer in this graph: nothing to show.
+        let Some(normal) = ctx.try_view(self.io.normal) else {
             return Ok(());
         };
-        let key = (
-            ctx.depth.clone(),
-            gbuffer.views[1].clone(),
-            ctx.camera.clone(),
-        );
+        let key = (ctx.view(self.io.depth), normal, ctx.camera.clone());
         if self.bind_group_key.as_ref() != Some(&key) {
             self.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Buffer View BG"),

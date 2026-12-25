@@ -146,12 +146,15 @@
 
 pub mod radiance;
 
-pub use radiance::RadianceDenoisePass;
+pub use radiance::{radiance_probe, RadianceDenoisePass, RadianceProbe};
 
 use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Contract, Io, Opt, Port, PortDecl, Texture, Value};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_feature_api::{BuildEnv, Feature, FeatureRegistrar, NodeBuild};
 use helio_frame_api::denoise::{
     self, Denoiser, RadianceSample, RegisterDenoiser, Signal, SignalKind,
@@ -275,6 +278,29 @@ fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal, shortcuts: bool) -> Re
         ))),
     }
     Ok(())
+}
+
+/// What a test or a tool reads back of one signal's denoiser: the active
+/// view's textures, as its last filtered frame left them. The pass offers it
+/// under [`probe`].
+#[derive(Clone, Default)]
+pub struct DenoiseProbe(Arc<Mutex<Option<([wgpu::Texture; 3], [wgpu::Texture; 2])>>>);
+
+impl DenoiseProbe {
+    /// `[A, B, M]` (A and B are the outputs; M the history's length) and the
+    /// outputs `[out0, out1]`.
+    pub fn textures(&self) -> Option<([wgpu::Texture; 3], [wgpu::Texture; 2])> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// The handle to the irradiance or visibility signal `name`'s
+/// [`DenoiseProbe`] (`graph.offered(probe(name))`).
+pub fn probe(name: &str) -> Contract<Value<DenoiseProbe>> {
+    Contract::<Value<DenoiseProbe>>::value(
+        helio_frame_api::static_name(&format!("{name}_denoise_probe")),
+        "helio.denoise.probe",
+    )
 }
 
 /// The rounding every stored state goes through (`shaders/half_unbiased.wgsl`).
@@ -782,6 +808,9 @@ impl Kernels {
 /// dispatches of their own, each under a GPU scope (`Denoise: temporal`,
 /// `Denoise: tiles`, `Denoise: records`, `Denoise: spatial`, `Denoise: reconstruct`).
 pub struct DenoisePass {
+    decls: Vec<PortDecl>,
+    io: DenoisePorts,
+    probe: DenoiseProbe,
     signal: Signal,
     visibility: bool,
     settings: DenoiseSettings,
@@ -789,10 +818,40 @@ pub struct DenoisePass {
     views: Mutex<Vec<View>>,
     active: Option<usize>,
     cache: helio_core::gpu_cache::GpuCache,
-    /// This frame filtered the signal (its inputs were there).
-    ran: bool,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
+}
+
+/// What one signal's pass reads and writes: the signal's inputs, the
+/// frame's history, and its filtered outputs.
+#[derive(Clone, Copy)]
+struct DenoisePorts {
+    signal0: Opt<Texture>,
+    signal1: Opt<Texture>,
+    pixels: Opt<Texture>,
+    depth: Opt<Texture>,
+    normal: Opt<Texture>,
+    face: Opt<Texture>,
+    out0: Port<Texture>,
+    /// `None` for a visibility, which has one output.
+    out1: Option<Port<Texture>>,
+    probe: Port<Value<DenoiseProbe>>,
+}
+
+impl DenoisePorts {
+    fn declare(io: &mut Io, signal: &Signal, visibility: bool) -> Self {
+        let read = |io: &mut Io, c: Contract<Texture>| io.maybe(c.name, c);
+        let write = |io: &mut Io, c: Contract<Texture>| io.publish(c.name, c);
+        Self {
+            signal0: read(io, signal.input(0)),
+            signal1: read(io, signal.input(1)),
+            pixels: read(io, history::PIXELS),
+            depth: read(io, history::DEPTH),
+            normal: read(io, history::NORMAL),
+            face: read(io, history::FACE),
+            out0: write(io, signal.output(0)),
+            out1: (!visibility).then(|| write(io, signal.output(1))),
+            probe: io.offer("probe", probe(signal.name)),
+        }
+    }
 }
 
 impl DenoisePass {
@@ -806,23 +865,12 @@ impl DenoisePass {
         let visibility = matches!(signal.kind, SignalKind::Visibility { .. });
         // The records are the pixels, and the history is not what is skipped.
         let tiles = shortcuts && visibility && signal.block.side() == 1 && !signal.filtered_history;
-        let mut reads = if visibility {
-            vec![signal.inputs[0]]
-        } else {
-            signal.inputs.to_vec()
-        };
-        reads.extend([
-            history::PIXELS,
-            history::DEPTH,
-            history::NORMAL,
-            history::FACE,
-        ]);
-        let writes = if visibility {
-            &signal.outputs[..1]
-        } else {
-            &signal.outputs[..]
-        };
+        let mut declare = Io::default();
+        let io = DenoisePorts::declare(&mut declare, &signal, visibility);
         Self {
+            decls: declare.into_ports(),
+            io,
+            probe: DenoiseProbe::default(),
             signal,
             visibility,
             settings,
@@ -830,29 +878,7 @@ impl DenoisePass {
             views: Mutex::new(Vec::new()),
             active: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
-            ran: false,
-            reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(writes),
         }
-    }
-
-    /// The signal this pass filters.
-    pub fn signal(&self) -> &Signal {
-        &self.signal
-    }
-
-    /// The active view's `[A, B, M]` (A and B are the outputs; M the
-    /// history's length) and output `[out0, out1]`
-    /// textures (for tests and tools that read them back).
-    pub fn textures(&self) -> Option<([wgpu::Texture; 3], [wgpu::Texture; 2])> {
-        let views = self.views.lock().unwrap();
-        let targets = views.get(self.active?)?.targets.as_ref()?;
-        // Made in order: output A, B, two lengths, ...
-        let t = &targets.textures;
-        Some((
-            [t[0].clone(), t[1].clone(), t[2 + targets.latest].clone()],
-            [t[0].clone(), t[1].clone()],
-        ))
     }
 }
 
@@ -881,21 +907,16 @@ impl RenderPass for DenoisePass {
         "Denoise"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
-    }
-
-    fn declare_resources(&self, builder: &mut helio_core::graph::ResourceBuilder) {
-        if self.visibility {
-            builder.read_optional(self.signal.inputs[1]);
-        }
+    fn offer(&self, ports: &mut PassIo<'_>) {
+        ports.publish(self.io.probe, self.probe.clone());
     }
 
     fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::graph::RenderSize) {
+        *self.probe.0.lock().unwrap() = None;
         for view in self.views.get_mut().unwrap() {
             view.targets = None;
         }
@@ -946,31 +967,30 @@ impl RenderPass for DenoisePass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        self.ran = false;
-        let key = |name| helio_core::ResourceKey::new(name);
-        let view = |name| ctx.registry.texture_view(key(name));
         let (Some(signal0), Some(pixels), Some(depth), Some(normal), Some(face)) = (
-            view(self.signal.inputs[0]),
-            view(history::PIXELS),
-            view(history::DEPTH),
-            view(history::NORMAL),
-            view(history::FACE),
+            ctx.try_view(self.io.signal0),
+            ctx.try_view(self.io.pixels),
+            ctx.try_view(self.io.depth),
+            ctx.try_view(self.io.normal),
+            ctx.try_view(self.io.face),
         ) else {
             // The producer or the history wrote nothing this frame: the
             // signal's own history starts over with its next frame.
             return Ok(());
         };
-        let signal1_opt = view(self.signal.inputs[1]);
+        let signal1_opt = ctx.try_view(self.io.signal1);
         let signal1 = if self.visibility {
             &self.kernels.dummy_half_view
         } else {
-            let Some(s1) = signal1_opt else {
+            let Some(s1) = signal1_opt.as_ref() else {
                 return Ok(());
             };
             s1
         };
         let visibility_scale = if self.visibility {
-            signal1_opt.unwrap_or(&self.kernels.dummy_half_view)
+            signal1_opt
+                .as_ref()
+                .unwrap_or(&self.kernels.dummy_half_view)
         } else {
             &self.kernels.dummy_half_view
         };
@@ -999,12 +1019,12 @@ impl RenderPass for DenoisePass {
         let shared = group(
             &k.shared_layout,
             &[
-                texture_entry(0, depth),
-                texture_entry(1, normal),
-                texture_entry(2, pixels),
+                texture_entry(0, &depth),
+                texture_entry(1, &normal),
+                texture_entry(2, &pixels),
                 buffer_entry(3, &k.params),
                 texture_entry(4, visibility_scale),
-                texture_entry(5, face),
+                texture_entry(5, &face),
             ],
         );
         // What the next frame reads: the temporal result, or the outputs
@@ -1019,7 +1039,7 @@ impl RenderPass for DenoisePass {
         let temporal = group(
             &k.temporal_layout,
             &[
-                texture_entry(0, signal0),
+                texture_entry(0, &signal0),
                 texture_entry(1, signal1),
                 texture_entry(2, ha),
                 texture_entry(3, hb),
@@ -1173,30 +1193,20 @@ impl RenderPass for DenoisePass {
         );
         targets.written = Some(ctx.frame_num);
         targets.latest = latest ^ 1;
+        // Made in order: output A, B, two lengths, ...
+        let t = &targets.textures;
+        let textures = (
+            [t[0].clone(), t[1].clone(), t[2 + targets.latest].clone()],
+            [t[0].clone(), t[1].clone()],
+        );
+        let outputs = targets.outputs.clone();
         drop(views);
-        self.ran = true;
+        ctx.publish_view(self.io.out0, &outputs[0]);
+        if let Some(out1) = self.io.out1 {
+            ctx.publish_view(out1, &outputs[1]);
+        }
+        *self.probe.0.lock().unwrap() = Some(textures);
         Ok(())
-    }
-
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        if !self.ran {
-            return;
-        }
-        let views = self.views.lock().unwrap();
-        let Some(targets) = self
-            .active
-            .and_then(|i| views.get(i))
-            .and_then(|v| v.targets.as_ref())
-        else {
-            return;
-        };
-        let count = if self.visibility { 1 } else { 2 };
-        for (name, view) in self.signal.outputs[..count]
-            .iter()
-            .zip(&targets.outputs[..count])
-        {
-            frame.write_texture_binding(*name, view, "Denoise");
-        }
     }
 }
 

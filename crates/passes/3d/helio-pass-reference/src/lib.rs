@@ -62,26 +62,39 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
+use helio_core::graph::ports::{
+    Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Ports, Texture, Value,
+};
+use helio_core::render_environment::{RenderEnvironment, ENVIRONMENT};
 use helio_core::shader::DeferredCompute;
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_feature_api::{
     BuildEnv, Feature, FeatureRegistrar, NodeBuild, NodeDescriptor, ParamDesc,
 };
+use helio_frame_api::color::SCENE_COLOR;
 use helio_frame_api::lighting::sky::{
-    sky_radiance_sampler, sky_radiance_stand_in, SKY_FRAME, SKY_FRAME_BYTES, SKY_RADIANCE,
-    SKY_RADIANCE_SNIPPET, SKY_SNIPPET,
+    sky_radiance_sampler, SKY_FRAME, SKY_FRAME_BYTES, SKY_RADIANCE, SKY_RADIANCE_SNIPPET,
+    SKY_SNIPPET,
 };
 use helio_frame_api::rays::exact;
 use helio_frame_api::rays::light_samples::{
-    self, LightBatch, LightBatchBuffers, LightPdfBatch, LightPdfBatchBuffers, LightPdfQuery,
+    self, LightBatch, LightBatchBuffers, LightBatchPorts, LightPdfBatch, LightPdfBatchBuffers,
+    LightPdfBatchPorts, LightPdfQuery,
 };
-use helio_frame_api::rays::stream::{self, RayClass, Stream, StreamBuffers, SurfaceDetail};
+use helio_frame_api::rays::stream::{
+    self, RayClass, Stream, StreamBuffers, StreamPorts, SurfaceDetail,
+};
 use helio_frame_api::{FrameNode, Slot};
 use helio_settings::{number, Group, Resolved};
 
 mod stages;
-use stages::ReferenceSnapshot;
-pub use stages::{ReferenceAccumulate, ReferenceDisplay, ReferenceImage, ReferenceStage, Step};
+use stages::{DisplayPorts, ReferenceSnapshot};
+pub use stages::{
+    ReferenceAccumulate, ReferenceDisplay, ReferenceHandle, ReferenceImage, ReferenceStage, Step,
+    REFERENCE_HANDLE,
+};
 
 /// The debug view of the reference's image.
 pub const REFERENCE_VIEW: u32 = 62;
@@ -400,7 +413,7 @@ struct State {
     /// A host's request for a snapshot of the real-time scene colour.
     snapshot_requested: bool,
     snapshot_taken: bool,
-    /// A host measuring against it ([`ReferenceDisplay::keep_tracing`]):
+    /// A host measuring against it ([`ReferenceHandle::keep_tracing`]):
     /// traced and summed while no view shows it.
     measuring: bool,
 }
@@ -431,7 +444,6 @@ struct Kernels {
     /// A uniform a stage holding its depth and the samplers its rays meet.
     stages: Vec<wgpu::Buffer>,
     no_sky: wgpu::Buffer,
-    no_sky_radiance: wgpu::TextureView,
     sky_radiance_sampler: wgpu::Sampler,
     stats: wgpu::Buffer,
     stat: helio_core::StatSlot,
@@ -569,7 +581,6 @@ impl Kernels {
                 .map(|_| uniform_buffer("Reference stage", 16))
                 .collect(),
             no_sky: uniform_buffer("Reference no sky", SKY_FRAME_BYTES),
-            no_sky_radiance: sky_radiance_stand_in(device),
             sky_radiance_sampler: sky_radiance_sampler(device),
             stats: stats.buffer().clone(),
             stat: stats.slot("rays.reference"),
@@ -580,7 +591,7 @@ impl Kernels {
 
 impl Shared {
     /// Depth `d`'s bind group: its stream (`d % 2`) current, the other next.
-    fn group(&self, device: &wgpu::Device, b: &Buffers, d: u32, sky: Sky<'_>) -> wgpu::BindGroup {
+    fn group(&self, device: &wgpu::Device, b: &Buffers, d: u32, sky: &Sky) -> wgpu::BindGroup {
         let k = &self.kernels;
         let (cur, next) = ((d % 2) as usize, ((d + 1) % 2) as usize);
         let surfaces = b.rays[cur]
@@ -622,10 +633,10 @@ impl Shared {
                     entry(18, &b.pending),
                     entry(19, &b.image),
                     entry(20, &b.diffuse),
-                    entry(21, sky.frame),
+                    entry(21, &sky.frame),
                     wgpu::BindGroupEntry {
                         binding: 22,
-                        resource: wgpu::BindingResource::TextureView(sky.radiance),
+                        resource: wgpu::BindingResource::TextureView(&sky.radiance),
                     },
                     entry(23, &k.stats),
                     entry(24, &k.stages[d as usize]),
@@ -645,24 +656,55 @@ impl Shared {
         )
     }
 
-    fn sky<'a>(&'a self, registry: &helio_core::ResourceRegistry<'a>) -> Sky<'a> {
+    fn sky(&self, ctx: &PassContext, ports: SkyPorts) -> Sky {
         Sky {
-            frame: registry
-                .get::<&'a wgpu::Buffer>(helio_core::ResourceKey::new(SKY_FRAME))
-                .unwrap_or(&self.kernels.no_sky),
-            radiance: registry
-                .get::<&'a wgpu::TextureView>(helio_core::ResourceKey::new(SKY_RADIANCE))
-                .unwrap_or(&self.kernels.no_sky_radiance),
+            frame: ctx
+                .try_buffer(ports.frame)
+                .unwrap_or_else(|| self.kernels.no_sky.clone()),
+            radiance: ctx.view(ports.radiance),
         }
     }
 }
 
 /// The frame's sky a stage binds: the sky frame and the radiance table (or
 /// their stand-ins).
+struct Sky {
+    frame: wgpu::Buffer,
+    radiance: wgpu::TextureView,
+}
+
+/// The sky's frame and radiance table, where a kind publishes them.
 #[derive(Clone, Copy)]
-struct Sky<'a> {
-    frame: &'a wgpu::Buffer,
-    radiance: &'a wgpu::TextureView,
+struct SkyPorts {
+    frame: Opt<Buffer>,
+    radiance: Port<Texture>,
+}
+
+impl SkyPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            frame: io.maybe("sky_frame", SKY_FRAME),
+            radiance: io.optional("sky_radiance", SKY_RADIANCE),
+        }
+    }
+}
+
+/// What the reference's node reads of the frame (its pins; the passes' own
+/// ports are its streams and batches).
+pub struct ReferenceNodePorts {
+    _environment: Port<Value<RenderEnvironment>>,
+    _sky: SkyPorts,
+    _color: Opt<Texture>,
+}
+
+impl Ports for ReferenceNodePorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            _environment: io.host("render_environment", ENVIRONMENT),
+            _sky: SkyPorts::declare(io),
+            _color: io.maybe("pre_aa", SCENE_COLOR),
+        }
+    }
 }
 
 /// The reference as a feature: its node, its views, its settings.
@@ -685,7 +727,7 @@ impl Feature for ReferenceFeature {
                 build,
             )
             .with_param(ParamDesc::boolean("enabled", "Enabled", true))
-            .with_generated_pins()
+            .with_ports::<ReferenceNodePorts>()
             .once_per_frame()
             .in_slot(Slot::Lighting, 900),
         );
@@ -698,7 +740,7 @@ impl Feature for ReferenceFeature {
                  its debug views is shown. Builds nothing without the reference.",
                 build_display,
             )
-            .with_generated_pins()
+            .with_ports::<DisplayPorts>()
             .once_per_frame()
             // Before the camera's lens, which bends the image it replaces too.
             .in_slot(Slot::Resolved, -900),
@@ -760,7 +802,7 @@ fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
     // Every pass from here on, the tracers' and samplers' included, is
     // scheduled only while a view shows the reference (module docs).
     gated(build, &shared, |build| {
-        build_stages(build, &shared, &streams, &device)
+        build.hidden(|build| build_stages(build, &shared, &streams, &device))
     })?;
     build.env.shared(|| Built(shared));
     Ok(())
@@ -779,13 +821,10 @@ fn build_display(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         return Ok(());
     };
     let device = build.env.device.clone();
-    let color = helio_frame_api::color::current(build.env);
     gated(build, &shared, |build| {
-        build.graph.add_pass(Box::new(ReferenceDisplay::new(
-            &device,
-            shared.clone(),
-            color,
-        )));
+        build
+            .graph
+            .add_pass(Box::new(ReferenceDisplay::new(&device, shared.clone())));
         Ok(())
     })
 }
@@ -811,7 +850,9 @@ fn gated(
     built
 }
 
-/// The reference's passes, under its gate.
+/// The reference's passes, under its gate. Their stream and batch columns
+/// run between the stages only, so they are added as the node's own
+/// ([`NodeBuild::hidden`]); the node's pins are [`ReferenceNodePorts`].
 fn build_stages(
     build: &mut NodeBuild<'_, '_>,
     shared: &Arc<Shared>,
@@ -819,9 +860,9 @@ fn build_stages(
     device: &wgpu::Device,
 ) -> Result<(), String> {
     let settings = shared.settings;
-    build.graph.add_pass(Box::new(ReferenceBegin {
-        shared: shared.clone(),
-    }));
+    build
+        .graph
+        .add_pass(Box::new(ReferenceBegin::new(shared.clone())));
     // The samplers whose lights each stage's rays can meet (including depth 0,
     // so camera rays hitting a light take its sampler's linear `f32` radiance).
     let mut met = vec![0u32; settings.max_depth as usize + 1];
@@ -865,27 +906,79 @@ fn build_stages(
             bytemuck::cast_slice(&[d, met[d_usize], next, technique]),
         );
     }
-    build.graph.add_pass(Box::new(ReferenceAccumulate {
-        shared: shared.clone(),
-    }));
-    let color = helio_frame_api::color::current(build.env);
-    build.graph.add_pass(Box::new(ReferenceSnapshot::new(
-        device,
-        shared.clone(),
-        color,
-    )));
+    build
+        .graph
+        .add_pass(Box::new(ReferenceAccumulate::new(shared.clone())));
+    build
+        .graph
+        .add_pass(Box::new(ReferenceSnapshot::new(device, shared.clone())));
     Ok(())
 }
 
-/// Internal resource chaining the reference's passes in order.
-const PATHS: &str = "reference_paths";
-const IMAGE: &str = "reference_image";
-const SNAPSHOT: &str = "reference_snapshot";
+/// The path rows every stage modifies: what orders the reference's passes.
+const PATHS: Contract<Buffer> = Contract::buffer(
+    "reference_paths",
+    Layout {
+        id: "helio.reference.path",
+        stride: PATH_BYTES,
+    },
+);
+/// Each pixel's sum of paths.
+const IMAGE: Contract<Buffer> = Contract::buffer(
+    "reference_image",
+    Layout {
+        id: "helio.reference.pixel",
+        stride: 16,
+    },
+);
+/// The real-time scene colour at the image's pixels.
+const SNAPSHOT: Contract<Buffer> = Contract::buffer(
+    "reference_snapshot",
+    Layout {
+        id: "helio.reference.pixel",
+        stride: 16,
+    },
+);
 
 /// The frame's start: buffers while a view is shown, the sum restarted on
 /// change, the camera rays.
 pub struct ReferenceBegin {
+    decls: Vec<PortDecl>,
+    paths: Port<Buffer>,
+    environment: Port<Value<RenderEnvironment>>,
+    sky: SkyPorts,
+    /// Each depth's nearest and shadow streams and light batches, which this
+    /// pass owns and publishes.
+    nearest: Vec<StreamPorts>,
+    shadows: Vec<StreamPorts>,
+    lights: Vec<LightBatchPorts>,
+    pdfs: Vec<LightPdfBatchPorts>,
     shared: Arc<Shared>,
+}
+
+impl ReferenceBegin {
+    fn new(shared: Arc<Shared>) -> Self {
+        let mut io = Io::default();
+        let paths = io.publish("reference_paths", PATHS);
+        let environment = io.host("render_environment", ENVIRONMENT);
+        let sky = SkyPorts::declare(&mut io);
+        let s = &shared.streams;
+        let nearest = s.nearest.iter().map(|x| x.declare_owner(&mut io)).collect();
+        let shadows = s.shadows.iter().map(|x| x.declare_owner(&mut io)).collect();
+        let lights = s.batches.iter().map(|x| x.declare_owner(&mut io)).collect();
+        let pdfs = s.pdfs.iter().map(|x| x.declare_owner(&mut io)).collect();
+        Self {
+            decls: io.into_ports(),
+            paths,
+            environment,
+            sky,
+            nearest,
+            shadows,
+            lights,
+            pdfs,
+            shared,
+        }
+    }
 }
 
 /// The camera's clip-to-frame transform without its jitter.
@@ -904,35 +997,8 @@ impl RenderPass for ReferenceBegin {
         "ReferenceBegin"
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        let s = &self.shared.streams;
-        let mut names = vec![PATHS];
-        for d in 0..s.nearest.len() {
-            names.extend([s.nearest[d].header, s.nearest[d].rays, s.nearest[d].hits]);
-            names.extend(s.nearest[d].surfaces);
-            names.extend(s.nearest[d].origins);
-            names.extend([s.shadows[d].header, s.shadows[d].rays, s.shadows[d].hits]);
-            names.extend([
-                s.batches[d].header,
-                s.batches[d].queries,
-                s.batches[d].samples,
-            ]);
-            names.extend([
-                s.pdfs[d].header,
-                s.pdfs[d].queries,
-                s.pdfs[d].densities,
-                s.pdfs[d].radiances,
-            ]);
-        }
-        helio_frame_api::static_names(&names)
-    }
-
-    fn reads(&self) -> &'static [&'static str] {
-        &[
-            SKY_FRAME,
-            SKY_RADIANCE,
-            helio_core::resource_keys::RENDER_ENVIRONMENT,
-        ]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn inherit_persistent_state(&mut self, previous: &mut dyn RenderPass) -> bool {
@@ -1020,7 +1086,7 @@ impl RenderPass for ReferenceBegin {
             u64::from(size[1]),
             u64::from(camera.view_info[3]),
         ]);
-        key.push(ctx.scene_buffers.content_signature());
+        key.push(ctx.scene_signature);
         if state.key.as_ref() != Some(&key) {
             if let Some(old) = &state.key {
                 let scene = old.last() != key.last();
@@ -1054,12 +1120,8 @@ impl RenderPass for ReferenceBegin {
             1.0,
             1.0,
         )));
-        let environment = ctx
-            .registry
-            .get::<helio_core::RenderEnvironment>(helio_core::resource_keys::render_environment());
-        let sky = environment.map_or(Vec3::ZERO, |e| {
-            Vec3::from(e.ambient_color) * e.ambient_intensity
-        });
+        let environment = ctx.ports.value(self.environment);
+        let sky = Vec3::from(environment.ambient_color) * environment.ambient_intensity;
         let gpu = GpuFrame {
             clip_to_frame: clip.to_cols_array(),
             eye: [
@@ -1102,10 +1164,10 @@ impl RenderPass for ReferenceBegin {
         if state.paths == 0 {
             return Ok(());
         }
-        let sky = shared.sky(ctx.registry);
+        let sky = shared.sky(ctx, self.sky);
         let buffers = state.buffers.as_ref().unwrap();
         shared.cache.end_frame();
-        let group = shared.group(ctx.device, buffers, 0, sky);
+        let group = shared.group(ctx.device, buffers, 0, &sky);
         let mut cmds = ctx.graphics_cmds();
         if state.clear {
             cmds.clear_buffer(&buffers.image, 0, None);
@@ -1127,20 +1189,20 @@ impl RenderPass for ReferenceBegin {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
+    fn publish(&self, io: &mut PassIo<'_>) {
         let state = self.shared.state.lock().unwrap();
         let (Some(b), true) = (state.buffers.as_ref(), state.paths > 0) else {
             return;
         };
-        let s = &self.shared.streams;
-        for d in 0..s.nearest.len() {
+        io.publish_buffer(self.paths, &b.paths);
+        for d in 0..self.nearest.len() {
             // The stages run in order, each reading the stream its previous
             // stage wrote: two nearest streams, one batch and one shadow
             // stream serve every depth.
-            b.rays[d % 2].publish(&s.nearest[d], frame, "ReferenceBegin");
-            b.lights.publish(&s.batches[d], frame, "ReferenceBegin");
-            b.pdfs.publish(&s.pdfs[d], frame, "ReferenceBegin");
-            b.shadows.publish(&s.shadows[d], frame, "ReferenceBegin");
+            b.rays[d % 2].publish(&self.nearest[d], io);
+            b.lights.publish(&self.lights[d], io);
+            b.pdfs.publish(&self.pdfs[d], io);
+            b.shadows.publish(&self.shadows[d], io);
         }
     }
 }

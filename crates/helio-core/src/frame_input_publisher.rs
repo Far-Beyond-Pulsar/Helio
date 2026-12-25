@@ -1,8 +1,7 @@
 //! Frame inputs a feature supplies.
 //!
 //! A host input (`helio_frame_api::host_input`) is a resource the passes
-//! read that no pass writes: it is in the frame's registry before the first
-//! pass runs. Most come from the host (the render environment, the camera).
+//! read that no pass writes: it is in its column before the first pass runs. Most come from the host (the render environment, the camera).
 //! Some belong to a kind instead: the materials' texture table is built from
 //! the scene's texture store, and the host knows no material. Such a kind's
 //! node adds a [`FrameInputPublisher`] to the graph when it builds
@@ -18,7 +17,7 @@
 //! same step is a publisher the graph owns, so the renderer facade never
 //! learns what it publishes.
 
-use crate::{GpuCameraUniforms, ResourceRegistry, Result};
+use crate::{GpuCameraUniforms, Result};
 
 /// What a publisher may use to refresh itself, once a frame.
 pub struct FrameInputContext<'a> {
@@ -29,7 +28,7 @@ pub struct FrameInputContext<'a> {
     pub frame_num: u64,
 }
 
-/// Resources a feature puts in the frame's registry before any pass runs.
+/// Columns a feature fills before any pass runs.
 pub trait FrameInputPublisher: Send {
     /// A name for diagnostics.
     fn name(&self) -> &'static str;
@@ -38,6 +37,10 @@ pub trait FrameInputPublisher: Send {
     /// any publisher publishes). An error fails the frame, as a pass's does.
     fn update(&mut self, ctx: &FrameInputContext<'_>) -> Result<()>;
 
-    /// Write this frame's inputs, borrowed from `self`.
-    fn publish<'a>(&'a self, frame: &mut ResourceRegistry<'a>);
+    /// The columns this publisher fills: outputs declared with
+    /// [`Io::publish`](crate::graph::ports::Io::publish).
+    fn ports(&self) -> &[crate::graph::ports::PortDecl];
+
+    /// Puts this frame's values in those columns, before any pass prepares.
+    fn publish(&self, ports: &mut crate::PassIo<'_>);
 }

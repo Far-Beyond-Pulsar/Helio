@@ -162,12 +162,13 @@ fn an_invalid_pipeline_shows_its_reason_and_is_in_the_status() {
     let frame = gpu.frame(&mut renderer);
     assert!(frame.text_pixels() > 200, "{}", frame.text_pixels());
     assert!(is_void(frame.corner()), "{:?}", frame.corner());
-    // The dialog is red around the centre of the frame.
-    let centre = frame.at(frame.width / 2, frame.height / 2);
-    assert!(
-        centre[0] > 15 && centre[0] > 2 * centre[1].max(centre[2]),
-        "centre {centre:?}"
-    );
+    // A failure's card carries the red accent.
+    let red = frame
+        .pixels
+        .chunks_exact(4)
+        .filter(|p| p[0] > 180 && p[1] < 110 && p[2] < 110)
+        .count();
+    assert!(red > 100, "{red} red pixels");
 }
 
 #[test]
