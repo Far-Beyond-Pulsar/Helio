@@ -106,6 +106,9 @@ impl Renderer {
         // Passes carry persistent state (voxel residency, histories)
         // into the rebuilt graph; replace_graph restores GI and bakes.
         replacement.inherit_persistent_state(&mut self.graph);
+        // TSR may be what changed: without jitter it smooths nothing, and a graph
+        // without a temporal pass shakes with it.
+        self.enable_jitter = replacement.requires_camera_jitter();
         self.replace_graph(replacement);
         if let Some(hook) = &self.graph_rebuild_hook {
             hook(&mut self.graph, &self.device);
