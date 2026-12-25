@@ -725,8 +725,9 @@ GI and the sky are Pulsar plugins; the Helio repo has none of their crates
   (`helio_frame_api::lighting::sun_transmittance`): a world-space Beer shadow
   map along the sun round the camera plus its frame, the WGSL that reads it
   (`sun_transmittance_at(p)`) and a stand-in. It is published by producer name
-  the way batch 2's media are (`publish` / `current`): the sky's atmosphere
-  node publishes its `cloud_shadow_map` / `cloud_shadow_frame`, and fog's
+  the way batch 2's media are (`publish` / `current`; since "the shadows of
+  the media in the scene" below, one map with several writers): the sky's
+  atmosphere node publishes it, and fog's
   froxels and GI's probe update and mesh rays bind whatever was published, or
   the stand-in (fully lit) (since r1 GI's light pass, `GILight`, binds it). Why not `SUN_VISIBILITY` /
   `DIRECTIONAL_VISIBILITY`: those are per pixel of the G-buffer, while a
@@ -3734,12 +3735,14 @@ depth, was a special case of the clouds.
 - **What draws later sees every medium.** The pass writes the layers into the
   published grid (or makes one), which is enough for particles. A froxel spans
   many pixels, so smoke read from it is a blur inside the outline of a pane
-  behind it: the pass also keeps, per pixel, the sum up to the last layer and
-  where the layers stand (`MediaFront`, 12 bytes a pixel, written with the
-  composite and only while a layer is outside the scene colour). Glass reads it
-  through the snippet's `media_before`: exact behind all of a pixel's layers and
-  in front of all of them, the grid between two. A device without room for its
-  three textures keeps the grid.
+  behind it: the pass also keeps, per pixel, the sum up to the first layer and
+  up to the last, and where the two stand (`MediaFront`, 20 bytes a pixel,
+  written with the composite and only while a layer is outside the scene
+  colour). Glass reads it through the snippet's `media_before`: exact in front
+  of a pixel's layers, behind the first (smoke before a pane, clouds behind it)
+  and behind all of them; the grid only where more layers stand between the
+  first and the last. A device without room for its three textures keeps the
+  grid.
 - **A layer has one distance a pixel**, so a surface inside it is behind all of
   it or in front of all of it, where that distance falls. Beyond the grid's
   reach (the fog's distance, 4096 m without fog) the layers are not in the grid.
@@ -3820,3 +3823,37 @@ a hill was black under a blue sky.
   by what it absorbs, along four cones through its own density.
 - Ray fog takes none of it: it is seen only where the sun crosses it. Clouds
   light themselves from the sky's table.
+
+## As built: the shadows of the media in the scene
+
+The clouds took the sun from surfaces, glass, fog and GI, but not from smoke,
+and smoke took it from nothing but itself.
+
+- **Contract** (`helio_frame_api::lighting::sun_transmittance`). The clouds'
+  Beer shadow map is one part of the frame's map now, the media in the scene the
+  other, in one texture with one frame of axes, so a reader binds what it bound.
+  The high part keeps its writer, the sky. The low part (two cascades of 512
+  texels, 32 m and 256 m round the camera) is *drawn* by any number of casters: a
+  texel is where the media begin and end along the light and their whole optical
+  depth, blended by the largest and by the sum, so casters come in any order.
+- **A caster** says so before the graph is built (`casts`, naming its row
+  buffers), asks for the maps when its node builds (`request`) and draws what
+  covers its medium into both cascades (`Maps::draw_low`, `LOW_BLEND`,
+  `//!use sun_transmittance_writer`). Without a caster the texture has no low
+  part; in frames where no caster has a row it is off, and nothing is recorded.
+- **The lights place the low part** (`LowMediaPass`): it is a view from the sun,
+  as their shadow maps are. The sun is the sky's, or without a sky the brightest
+  directional light.
+- **Readers** call `sun_transmittance_towards(toward, p)`, which answers 1 for
+  any light the maps are not along. It replaces three copies of that test, and
+  gives it to the fog, whose second sun took the first one's clouds.
+- **Neural Fluids** casts and reads. Its solvers and density moved out of the
+  march into a pass at `Slot::Prepare`, once a frame however many views, since
+  the shadow is wanted before anything is lit. A volume takes the clouds at the
+  point it shades and the media in the scene where the light enters its box, so
+  it does not take its own shadow twice.
+- **What it is not**: two media on one line of light, with air between them, read
+  as one spread from the first to the last; behind both, the light is exact.
+  Lamps are dimmed by no medium but the one that tests them. Fog casts on itself
+  alone. Surfaces read the maps through `SUN_VISIBILITY`, which the sky writes,
+  so without an atmosphere no medium shades the ground.

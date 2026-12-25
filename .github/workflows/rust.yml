@@ -25,5 +25,9 @@ jobs:
     # Tests, benches and examples may.
     - name: No direct file access
       run: cargo clippy --workspace --lib --bins -- -A clippy::all -D clippy::disallowed_methods
+    # First, on its own: `cargo test` below stops at the first test that needs
+    # a graphics adapter, which the runner does not have.
+    - name: Validate the shaders
+      run: cargo test --verbose -p helio-core --test wgsl_validation
     - name: Run tests
       run: cargo test --verbose

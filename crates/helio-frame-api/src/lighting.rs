@@ -11,7 +11,7 @@
 //! | [`INDIRECT_SPECULAR_LAYERS`] | rgba16f textures, straight alpha, any resolution | SSR (half res), planar reflections | no layer |
 //! | [`ENVIRONMENT_PROBES`] + [`ENVIRONMENT_CUBES`] | probe rows + cube array | reflection captures, bake | sky cube only |
 //! | [`SUN_VISIBILITY`] / [`DIRECTIONAL_VISIBILITY`] | rgba16f (`SUN_VISIBILITY` 2D, [`DIRECTIONAL_VISIBILITY`] 2D array + [`DIRECTIONAL_VISIBILITY_LIGHTS`]), full res | clouds / direct infinite lights | fully visible |
-//! | [`sun_transmittance`] | world-space map along the sun + frame | clouds | fully lit |
+//! | [`sun_transmittance`] | world-space maps along the sun + frame | clouds, smoke | fully lit |
 //! | [`TRANSMISSION`] | rgba16f, internal res | water caustics | nothing added |
 //! | [`sky`] | sky frame (medium, suns), sky irradiance table, sky radiance table | the sky | no sky |
 //! | [`VIEW_REMAPS`] | `mat4` per remap chain + G-buffer tag | what draws through remaps (the portals' chains) | no remap |
@@ -666,88 +666,7 @@ pub mod sky {
     }
 }
 
-/// The sun's transmittance through the media above the scene at any point,
-/// for what lights points no pixel holds (probes' rays, a medium's froxels);
-/// surfaces read the per-pixel [`SUN_VISIBILITY`], which the publisher folds
-/// it into. A world-space Beer shadow map along the sun round the camera
-/// (`shaders/sun_transmittance.wgsl`): two cascades side by side,
-/// [`FORMAT`] texels, and a frame (`SunTransmittanceFrame` in WGSL,
-/// [`FRAME_BYTES`]).
-///
-/// A medium (clouds) publishes its map and frame by its own resource names
-/// with [`publish`] when its node builds, before the readers' (at
-/// [`crate::Slot::Prepare`]); a reader asks [`current`] when it builds,
-/// declares the read and binds them, or [`stand_in`] when nothing
-/// published: fully lit. Neither side knows the other.
-///
-/// [`FORMAT`]: sun_transmittance::FORMAT
-/// [`FRAME_BYTES`]: sun_transmittance::FRAME_BYTES
-/// [`publish`]: sun_transmittance::publish
-/// [`current`]: sun_transmittance::current
-/// [`stand_in`]: sun_transmittance::stand_in
-pub mod sun_transmittance {
-    use helio_feature_api::BuildEnv;
-
-    /// The resources a medium published: the map (a texture view) and its
-    /// frame (a uniform buffer).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SunTransmittance {
-        pub map: &'static str,
-        pub frame: &'static str,
-    }
-
-    pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-    pub const FRAME_BYTES: u64 = 96;
-
-    /// Marker opting a shader into [`SNIPPET`].
-    pub const MARKER: &str = "//!use sun_transmittance";
-    /// `SunTransmittanceFrame` and `sun_transmittance_at(p)`, for a shader
-    /// binding `sun_transmittance_map` and `sun_transmittance_frame`.
-    pub const SNIPPET: helio_core::shader::ShaderSnippet =
-        helio_core::wgsl_snippet!(MARKER, "shaders/sun_transmittance.wgsl");
-
-    struct Published(Option<SunTransmittance>);
-
-    /// Publishes the frame's sun transmittance for the nodes built after
-    /// this one.
-    pub fn publish(env: &mut BuildEnv<'_>, resources: SunTransmittance) {
-        env.shared(|| Published(None)).0 = Some(resources);
-    }
-
-    /// The sun transmittance nodes built so far published, if any.
-    pub fn current(env: &mut BuildEnv<'_>) -> Option<SunTransmittance> {
-        env.shared(|| Published(None)).0
-    }
-
-    /// What a reader binds while nothing publishes: a 1x1 map and a zeroed
-    /// frame (no medium: the sun reaches everywhere).
-    pub fn stand_in(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Buffer) {
-        let map = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("No sun transmittance"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-            .create_view(&Default::default());
-        let frame = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("No sun transmittance frame"),
-            size: FRAME_BYTES,
-            usage: wgpu::BufferUsages::UNIFORM,
-            mapped_at_creation: false,
-        });
-        (map, frame)
-    }
-}
+pub mod sun_transmittance;
 
 /// How the graph's lighting model takes the indirect-specular layers: a
 /// setting its preset supplies (absent: [`SpecularLayers::Read`]).
