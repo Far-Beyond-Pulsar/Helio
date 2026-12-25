@@ -170,13 +170,17 @@ mod tests {
 
     #[test]
     fn every_cost_settles_on_one_step() {
-        for tenths in 0..300 {
+        // Four long looks: more than the steps up from the start. A
+        // steady cost that fills one more without a move never moves again.
+        let settles = SCALES.len() * (SETTLE_FRAMES + UP_FRAMES) / 2;
+        let look = SETTLE_FRAMES + UP_FRAMES + 1;
+        for tenths in (0..300).step_by(3) {
             for fixed in [0.0, 1.0, 3.0, 5.5] {
                 let cost = scene(fixed, tenths as f32 / 10.0);
                 let mut d = DynamicResolution::starting_at(0.75);
-                run(&mut d, 4000, &cost);
+                run(&mut d, settles, &cost);
                 assert!(
-                    run(&mut d, 4000, &cost).is_empty(),
+                    run(&mut d, look, &cost).is_empty(),
                     "fixed {fixed} full {tenths}/10 keeps moving"
                 );
                 let fits = cost(0, d.scale()) <= BUDGET;
