@@ -145,6 +145,36 @@ fn light_bottom_choose(q: LightQuery, t: LightBottomTree, x: LightBottomTransfor
     return light_bottom_none();
 }
 
+// One record of tree `t` (transform `x`) for every receiver in the box `b`,
+// as `light_tree_choose_box` chooses the tree's own record: by the box's
+// importance, which no light that reaches a point of the box has none of.
+// `space_flags` and `draw` as there.
+fn light_bottom_choose_box(b: LightTreeBox, space_flags: u32, draw: ptr<function, LightBoxDraw>, t: LightBottomTree, x: LightBottomTransform) -> LightBottomChoice {
+    if t.root == LIGHT_TREE_NONE { return light_bottom_none(); }
+    var node = t.root;
+    var probability = 1.0;
+    for (var level = 0u; level < 128u; level++) {
+        let n = light_bottom_nodes[t.node_base + node];
+        if (n.second & LIGHT_TREE_LEAF) != 0u {
+            if !(n.power > 0.0) { return light_bottom_none(); }
+            return LightBottomChoice(true, n.second & ~LIGHT_TREE_LEAF, n.first, probability);
+        }
+        let left = light_tree_importance_box(b, space_flags, light_bottom_node(t, x, n.first));
+        let right = light_tree_importance_box(b, space_flags, light_bottom_node(t, x, n.second));
+        let sum = left + right;
+        if !(sum > 0.0) { return light_bottom_none(); }
+        if light_box_draw_first(draw, left / sum) {
+            node = n.first;
+            probability *= left / sum;
+        } else {
+            if !(right > 0.0) { return light_bottom_none(); }
+            node = n.second;
+            probability *= right / sum;
+        }
+    }
+    return light_bottom_none();
+}
+
 // The probability `light_bottom_choose(q, t, x)` gives the tree's record
 // `record` (0 for a record that brings the point nothing).
 fn light_bottom_probability(q: LightQuery, t: LightBottomTree, x: LightBottomTransform, record: u32) -> f32 {

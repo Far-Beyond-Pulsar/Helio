@@ -8,12 +8,12 @@ const SUN_HIGH_SIDE: f32 = 256.0;
 const SUN_LOW_SIDE: f32 = 512.0;
 const SUN_LOW_ROW: f32 = 256.0;
 
-// The texel corner nearest `eye` on a lattice of `texel` km along the maps'
-// axes, relative to `eye`: texels stay on the world while the camera moves.
-fn sun_maps_lattice(eye: vec3<f32>, right: vec3<f32>, up: vec3<f32>, texel: f32) -> vec3<f32> {
-    let px = dot(eye, right);
-    let py = dot(eye, up);
-    return right * (round(px / texel) * texel - px) + up * (round(py / texel) * texel - py);
+// The texel corner nearest `at` on a lattice of `texel` km along the maps'
+// axes, relative to `eye`, in the plane through it across the light: texels
+// stay on the world while the camera moves.
+fn sun_maps_lattice(eye: vec3<f32>, at: vec3<f32>, right: vec3<f32>, up: vec3<f32>, texel: f32) -> vec3<f32> {
+    return right * (round(dot(at, right) / texel) * texel - dot(eye, right))
+        + up * (round(dot(at, up) / texel) * texel - dot(eye, up));
 }
 
 // A part's maps round `eye` (km) for the light from `toward` (unit, to the
@@ -28,8 +28,8 @@ fn sun_maps_placed(eye: vec3<f32>, toward: vec3<f32>, near: f32, far: f32, side:
         vec4<f32>(right, 1.0),
         vec4<f32>(up, row),
         vec4<f32>(forward, side),
-        vec4<f32>(sun_maps_lattice(eye, right, up, 2.0 * near / side), near),
-        vec4<f32>(sun_maps_lattice(eye, right, up, 2.0 * far / side), far),
+        vec4<f32>(sun_maps_lattice(eye, eye, right, up, 2.0 * near / side), near),
+        vec4<f32>(sun_maps_lattice(eye, eye, right, up, 2.0 * far / side), far),
     );
 }
 

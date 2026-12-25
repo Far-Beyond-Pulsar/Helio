@@ -62,6 +62,7 @@ fn tsr_quality(name: &str) -> TsrQuality {
         "performance" => TsrQuality::Performance,
         "quality" => TsrQuality::Quality,
         "native" => TsrQuality::Native,
+        "dynamic" => TsrQuality::Dynamic,
         _ => TsrQuality::Balanced,
     }
 }
@@ -189,7 +190,7 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
         .with_param(ParamDesc::choice(
             "quality",
             "Quality",
-            &["performance", "balanced", "quality", "native"],
+            &["performance", "balanced", "quality", "native", "dynamic"],
             "balanced",
         ))
         .with_ports::<TsrPorts>()
