@@ -83,6 +83,26 @@ impl RenderSize {
             output: output.map(|v| v.max(1)),
         }
     }
+
+    /// The share of the display's resolution the scene renders at.
+    pub fn scale(&self) -> f32 {
+        self.internal[1] as f32 / self.output[1] as f32
+    }
+}
+
+/// A size on screen in the display's pixels, as a person gives it: the same on
+/// the display at whatever resolution frames render. A pass converts it with
+/// the frame's scale (`PrepareContext::render_scale`) where it uses it, so a
+/// new scale needs no new graph; the type keeps it from being read as render
+/// pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+pub struct DisplayPixels(pub f32);
+
+impl DisplayPixels {
+    /// This size in the pixels of a frame rendered at `render_scale`.
+    pub fn at(self, render_scale: f32) -> f32 {
+        self.0 * render_scale
+    }
 }
 
 /// Whether a SceneDB buffer holds live rows, answered without waiting.

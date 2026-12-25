@@ -1739,6 +1739,7 @@ impl RenderGraph {
                 resize: resized_this_frame,
                 width: self.internal_w,
                 height: self.internal_h,
+                display: [self.output_w, self.output_h],
                 delta_time: self.delta_time,
                 time: self.frame_time,
                 time_delta: self.frame_time_delta,
@@ -1778,6 +1779,7 @@ impl RenderGraph {
                         resize: resized_this_frame,
                         width: self.internal_w,
                         height: self.internal_h,
+                        display: [self.output_w, self.output_h],
                         delta_time: self.delta_time,
                         time: self.frame_time,
                         time_delta: self.frame_time_delta,
@@ -1866,6 +1868,7 @@ impl RenderGraph {
                             frame_num: scene.frame_count(),
                             width: self.internal_w,
                             height: self.internal_h,
+                            display: [self.output_w, self.output_h],
                             device: scene.device(),
                             ports: PassIo {
                                 slots: &mut self.slots,
@@ -2060,6 +2063,7 @@ impl RenderGraph {
                             frame_num: scene.frame_count(),
                             width: self.internal_w,
                             height: self.internal_h,
+                            display: [self.output_w, self.output_h],
                             device: scene.device(),
                             ports: PassIo {
                                 slots: &mut self.slots,
@@ -2138,6 +2142,7 @@ impl RenderGraph {
                                 frame_num: scene.frame_count(),
                                 width: self.internal_w,
                                 height: self.internal_h,
+                                display: [self.output_w, self.output_h],
                                 device: scene.device(),
                                 ports: PassIo {
                                     slots: &mut self.slots,
@@ -2198,6 +2203,7 @@ impl RenderGraph {
                         frame_num: scene.frame_count(),
                         width: self.internal_w,
                         height: self.internal_h,
+                        display: [self.output_w, self.output_h],
                         device: scene.device(),
                         ports: PassIo {
                             slots: &mut self.slots,

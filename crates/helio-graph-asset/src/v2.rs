@@ -232,7 +232,7 @@ pub fn from_records(
 /// make, by record id.
 ///
 /// A node that chooses between passes has every choice's pins (the project's
-/// anti-aliasing: TSR's output-sized image and FXAA's internal-sized one, both
+/// anti-aliasing: an upscaler's output-sized image and FXAA's internal-sized one, both
 /// the chain's next link), so a file holds a column for each and wires what
 /// follows to one of them. A pass that draws over the column is not its maker:
 /// it needs the image that is there.

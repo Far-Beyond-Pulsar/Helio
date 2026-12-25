@@ -135,7 +135,7 @@ pub use frame_input_publisher::{FrameInputContext, FrameInputPublisher};
 pub use frame_inputs::{CoordinateSpaceAllocator, RenderFrameInputs};
 pub use frame_storage::RenderFrameStorage;
 pub use graph::{
-    host, DebugPassInfo, DebugResourceInfo, Demands, EncoderFinisher, FinishSegment,
+    host, DebugPassInfo, DebugResourceInfo, Demands, DisplayPixels, EncoderFinisher, FinishSegment,
     FinishedCommands, FrameDebugData, GraphTimelineData, GraphTimelinePass, HostColumn, MemberGate,
     PassIdentity, PassIo, PassRead, PassState, PipelineFormatCache, PipelineFormatKey, PortReads,
     RenderGraph, RenderSize, RunState, SceneContent, SharedGate, StandalonePorts, SwapPlan,

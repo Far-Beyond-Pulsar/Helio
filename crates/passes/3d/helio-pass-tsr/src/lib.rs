@@ -5,14 +5,14 @@
 //! resolution, it produces a stable, sharp image at display resolution.
 //! `shaders/tsr_main.wgsl` documents the algorithm.
 //!
-//! ## Quality presets
-//!
-//! [`TsrQuality`] selects the recommended `render_scale`.  Select a preset via
-//! [`RendererConfig::with_tsr_quality`] when building the render graph.
+//! It is Helio's own upscaler ([`upscaler`]), registered through the contract
+//! any other joins by (`helio_frame_api::upscale`). It resolves whatever input
+//! resolution it is given: fewer samples per output pixel make it integrate
+//! proportionally more frames.
 //!
 //! ## Reactivity API
 //!
-//! A host holds the pass's [`TsrControl`] (`graph.offered(CONTROL)`):
+//! A host holds the pass's [`UpscaleControl`] (`graph.offered(CONTROL)`):
 //! `reset_history` discards the temporal history (camera cuts, level loads,
 //! teleports), `set_reactivity` drops a fraction of the history's confidence
 //! every frame, `set_tuning` sets the history lengths, filter and sharpening.
@@ -37,18 +37,21 @@
 //!    into one of two ping-pong histories.
 //! 3. One fullscreen draw (RCAS sharpening of that resolve) into
 //!    `output_texture`, published as the next link of the scene colour chain
-//!    (`tsr_color`).
+//!    (`upscaled_color`).
 //!
 //! All are constant-time GPU operations regardless of scene complexity.
 
 use bytemuck::{Pod, Zeroable};
-use helio_core::graph::ports::{Buffer, Contract, Io, Port, PortDecl, Ports, Texture, Value};
+use helio_core::graph::ports::{PortDecl, Ports};
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
-use helio_frame_api::{color, gbuffer, history};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use helio_frame_api::history::{self, Need};
+use helio_frame_api::upscale::{CameraSampling, UpscaleControl, UpscalePorts, Upscaler};
+use std::sync::Arc;
+
+pub use helio_frame_api::upscale::CONTROL;
+pub use helio_settings::upscale::TsrQuality;
 
 #[cfg(test)]
 mod camera_sampling_tests;
@@ -57,158 +60,24 @@ mod depth_history_tests;
 #[cfg(test)]
 mod temporal_quality_tests;
 
-// ── Quality presets ───────────────────────────────────────────────────────────
-
-/// Temporal Super-Resolution quality presets: the internal / display
-/// resolution ratio. The resolve is the same for all of them; fewer input
-/// samples per output pixel make it integrate proportionally more frames.
-///
-/// Set `RendererConfig::render_scale` to `preset.render_scale()` for the
-/// recommended operating point.
-///
-/// ## Example
-/// ```rust,ignore
-/// let quality = TsrQuality::Quality;
-/// let config  = RendererConfig::new(1920, 1080, surface_format)
-///     .with_render_scale(quality.render_scale())
-///     .with_tsr_quality(quality);
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TsrQuality {
-    /// 0.50× internal resolution: maximum performance uplift.
-    Performance,
-
-    /// 0.67× internal resolution: suitable for mid-range GPUs.
-    Balanced,
-
-    /// 0.75× internal resolution, matching Karis-style TSR "Quality". **Default.**
-    #[default]
-    Quality,
-
-    /// 1.0× internal resolution: no upscaling, TSR still runs for temporal AA.
-    Native,
-
-    /// 0.50× to 1.0×: the renderer moves the resolution to keep the GPU
-    /// within the host's frame budget (`helio::Renderer::set_frame_budget`).
-    Dynamic,
-}
-
-impl TsrQuality {
-    /// Recommended `render_scale` (internal / display) for this preset; for
-    /// [`Self::Dynamic`], the one it starts at.
-    pub fn render_scale(self) -> f32 {
-        match self {
-            Self::Performance => helio_settings::upscale::PERFORMANCE,
-            Self::Balanced => helio_settings::upscale::BALANCED,
-            Self::Quality => helio_settings::upscale::QUALITY,
-            Self::Native => helio_settings::upscale::NATIVE,
-            Self::Dynamic => helio_settings::upscale::DYNAMIC_START,
-        }
+/// Helio's own upscaler: the one every graph can run.
+pub fn upscaler() -> Upscaler {
+    Upscaler {
+        id: "helio.tsr",
+        supports: Arc::new(|_| true),
+        build: Arc::new(|build| {
+            // Its own history is at the output resolution; it reprojects
+            // through the frame's.
+            if !history::request(build, Need::Reprojection)? {
+                return Err("it needs the frame's history, which the spine publishes".into());
+            }
+            let frame = build.env.frame;
+            let pass = TsrPass::new(build.env.device, frame.width, frame.height);
+            build.graph.add_pass(Box::new(pass.with_motion_vectors()));
+            Ok(())
+        }),
     }
 }
-
-// ── Ports and control ────────────────────────────────────────────────────────
-
-/// What TSR reads and writes.
-#[derive(Clone, Copy)]
-pub struct TsrPorts {
-    /// The anti-alias input: the scene colour at the internal resolution.
-    color: Port<Texture>,
-    /// The next link of the chain, at the output resolution.
-    out: Port<Texture>,
-    depth: Port<Texture>,
-    velocity: Port<Texture>,
-    /// Written only in frames whose writers have content (water,
-    /// transparency a lighting model leaves to TSR).
-    reactive: Port<Texture>,
-    reprojection: Port<Buffer>,
-    control: Port<Value<TsrControl>>,
-}
-
-impl Ports for TsrPorts {
-    fn declare(io: &mut Io) -> Self {
-        let color = io.read(color::SCENE_COLOR.name, color::SCENE_COLOR);
-        io.any_extent();
-        let out = io.publish("tsr_color", color::SCENE_COLOR_OUTPUT);
-        io.bypass(color, out);
-        Self {
-            color,
-            out,
-            depth: io.read("depth", gbuffer::DEPTH),
-            velocity: io.optional(gbuffer::VELOCITY.name, gbuffer::VELOCITY),
-            reactive: io.optional(color::REACTIVE_MASK.name, color::REACTIVE_MASK),
-            reprojection: io.read(history::REPROJECTION.name, history::REPROJECTION),
-            control: io.offer("control", CONTROL),
-        }
-    }
-}
-
-/// What a host controls of a running TSR ([`CONTROL`]); the XR eyes of one
-/// pass share it.
-#[derive(Clone)]
-pub struct TsrControl(Arc<ControlState>);
-
-struct ControlState {
-    /// History frames still and moving, filter sigma, sharpening.
-    tuning: Mutex<[f32; 4]>,
-    /// Fraction of history confidence dropped per frame (f32 bits).
-    reactivity: AtomicU32,
-    /// Counts `reset_history` calls.
-    resets: AtomicU32,
-}
-
-impl Default for TsrControl {
-    fn default() -> Self {
-        Self(Arc::new(ControlState {
-            tuning: Mutex::new([64.0, 2.0, 0.4, 1.0]),
-            reactivity: AtomicU32::new(0f32.to_bits()),
-            resets: AtomicU32::new(0),
-        }))
-    }
-}
-
-impl TsrControl {
-    /// Discards all temporal history, on the next frame.
-    pub fn reset_history(&self) {
-        self.0.resets.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The fraction of history confidence dropped every frame, `0` (full
-    /// history, the default) to `1` (the current frame alone).
-    pub fn set_reactivity(&self, factor: f32) {
-        self.0
-            .reactivity
-            .store(factor.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-    }
-
-    /// History length in frames while still and at speed, the reconstruction
-    /// filter's sigma in output pixels, and the sharpening's share.
-    pub fn set_tuning(&self, history: f32, moving: f32, sigma: f32, sharpening: f32) {
-        let history = history.clamp(2.0, 256.0);
-        *self.0.tuning.lock().unwrap() = [
-            history,
-            moving.clamp(1.0, history),
-            sigma.clamp(0.2, 1.0),
-            sharpening.clamp(0.0, 1.0),
-        ];
-    }
-
-    fn tuning(&self) -> [f32; 4] {
-        *self.0.tuning.lock().unwrap()
-    }
-
-    fn reactivity(&self) -> f32 {
-        f32::from_bits(self.0.reactivity.load(Ordering::Relaxed))
-    }
-
-    fn resets(&self) -> u32 {
-        self.0.resets.load(Ordering::Relaxed)
-    }
-}
-
-/// The handle to the graph's [`TsrControl`].
-pub const CONTROL: Contract<Value<TsrControl>> =
-    Contract::<Value<TsrControl>>::value("tsr_control", "helio.tsr.control");
 
 // ── GPU uniform ───────────────────────────────────────────────────────────────
 
@@ -236,7 +105,7 @@ pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 1] = [helio_frame_api::h
 /// Every history target: written as storage by the resolve, so a core
 /// storage format (`Rg16Float` is not one).
 const HISTORY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// `tsr_color`: the sharpened resolve, scene-linear HDR.
+/// `upscaled_color`: the sharpened resolve, scene-linear HDR.
 const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// One frame's resolve, read back by the next: accumulated linear HDR colour
@@ -347,7 +216,7 @@ fn nearest_buffer(device: &wgpu::Device, texels: u64) -> wgpu::Buffer {
 /// Temporal Super-Resolution pass.
 ///
 /// Reads the scene colour and publishes the upsampled, temporally accumulated
-/// image as the chain's next link ([`TsrPorts`]).
+/// image as the chain's next link ([`UpscalePorts`]).
 pub struct TsrPass {
     /// A private second instance used only by the right eye in sequential XR.
     /// It owns independent history textures and camera/jitter tracking; the
@@ -356,7 +225,7 @@ pub struct TsrPass {
     active_xr_right: bool,
     xr_mode: bool,
     decls: Vec<PortDecl>,
-    io: TsrPorts,
+    io: UpscalePorts,
     timing_query: Option<wgpu::QuerySet>,
     // ── Resolve ───────────────────────────────────────────────────────────────
     pipeline: wgpu::ComputePipeline,
@@ -364,8 +233,8 @@ pub struct TsrPass {
     /// Per write index: the resolve writing `histories[i]` reads the other.
     bind_groups: [Option<wgpu::BindGroup>; 2],
     bind_group_key: Option<ResolveKey>,
-    control: TsrControl,
-    /// [`TsrControl`]'s reset count this instance has seen.
+    control: UpscaleControl,
+    /// [`UpscaleControl`]'s reset count this instance has seen.
     seen_resets: u32,
     /// Read the G-buffer's motion vectors (`helio_frame_api::gbuffer::VELOCITY`) (none when off: the camera's motion).
     motion_vectors: bool,
@@ -390,7 +259,7 @@ pub struct TsrPass {
     histories: [History; 2],
     /// The history this frame's resolve writes; it reads the other one.
     write: usize,
-    /// This frame's sharpened resolve at display resolution (`tsr_color`).
+    /// This frame's sharpened resolve at display resolution (`upscaled_color`).
     pub output_texture: wgpu::Texture,
     pub output_view: wgpu::TextureView,
 
@@ -406,30 +275,19 @@ pub struct TsrPass {
     first_frame: bool,
     previous_jitter_uv: [f32; 2],
     previous_view_id: Option<u32>,
-    quality: TsrQuality,
 }
 
 impl TsrPass {
     /// Create a new TSR pass.
     ///
-    /// - `internal_*` — pre-AA (geometry) render resolution; the resolve reads
-    ///   it from the bound textures, so it may change without a rebuild.
-    /// - `output_*`   — display resolution; history/output textures live here.
-    /// - `quality`    — the preset this pass was configured for.
-    pub fn new(
-        device: &wgpu::Device,
-        _internal_width: u32,
-        _internal_height: u32,
-        output_width: u32,
-        output_height: u32,
-        quality: TsrQuality,
-    ) -> Self {
+    /// `output_*` is the display resolution, which history and output have;
+    /// the resolve reads the render resolution from the bound textures.
+    pub fn new(device: &wgpu::Device, output_width: u32, output_height: u32) -> Self {
         Self::new_inner(
             device,
             output_width,
             output_height,
-            quality,
-            TsrControl::default(),
+            UpscaleControl::new(CameraSampling::default()),
         )
     }
 
@@ -437,8 +295,7 @@ impl TsrPass {
         device: &wgpu::Device,
         output_width: u32,
         output_height: u32,
-        quality: TsrQuality,
-        control: TsrControl,
+        control: UpscaleControl,
     ) -> Self {
         let tsr_shader = helio_core::shader::module_with(
             device,
@@ -621,7 +478,7 @@ impl TsrPass {
             "fs_sharpen",
             &[target(OUTPUT_FORMAT)],
         );
-        let (decls, io) = TsrPorts::declared(Vec::new());
+        let (decls, io) = UpscalePorts::declared(Vec::new());
         Self {
             xr_right: None,
             active_xr_right: false,
@@ -655,7 +512,6 @@ impl TsrPass {
             previous_view_id: None,
             seen_resets: control.resets(),
             control,
-            quality,
         }
     }
 
@@ -663,7 +519,7 @@ impl TsrPass {
 
     /// The pass's control ([`CONTROL`]), for a test or a host that holds the
     /// pass itself.
-    pub fn control(&self) -> TsrControl {
+    pub fn control(&self) -> UpscaleControl {
         self.control.clone()
     }
 
@@ -698,11 +554,6 @@ impl TsrPass {
             right.motion_vectors = true;
         }
         self
-    }
-
-    /// The quality preset this pass was constructed with.
-    pub fn quality(&self) -> TsrQuality {
-        self.quality
     }
 }
 
@@ -1115,7 +966,6 @@ impl RenderPass for TsrPass {
                     ctx.device,
                     self.output_width,
                     self.output_height,
-                    self.quality,
                     self.control.clone(),
                 );
                 right.motion_vectors = self.motion_vectors;
@@ -1275,7 +1125,7 @@ impl RenderPass for TsrPass {
             cmds.write_timestamp(query, 1);
         }
 
-        // ── 4. Sharpen → output_view (tsr_color) ──────────────────────────────
+        // ── 4. Sharpen → output_view (upscaled_color) ──────────────────────────────
         ctx.begin_gpu_scope(&mut cmds, "TSR: sharpen");
         draw_fullscreen(
             &mut cmds,

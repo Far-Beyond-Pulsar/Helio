@@ -1,6 +1,7 @@
 //! The render scale has one owner, the renderer: the host's scale applies
 //! while temporal super resolution is off, the preset's while it is on, and a
-//! host that sets both every frame rebuilds nothing.
+//! host that sets both every frame rebuilds nothing. Another scale resizes the
+//! graph that draws; only turning the upscaler on or off builds another.
 //!
 //! Needs a GPU device; without one the tests skip.
 
@@ -13,7 +14,9 @@ use common::{gpu_serial, Gpu};
 use helio::{
     GraphRebuilder, NamedPipeline, PassBuildContext, Renderer, RendererConfig, TsrQuality,
 };
-use helio_core::{PassContext, PrepareContext, RenderGraph, RenderPass};
+use helio_core::graph::ports::{Io, Port, PortDecl, Value};
+use helio_core::{PassContext, PassIo, PrepareContext, RenderGraph, RenderPass};
+use helio_frame_api::upscale::{self, CameraSampling, UpscaleControl};
 
 /// A graph with no passes, which a rebuild makes again: only the rebuilds
 /// matter here.
@@ -44,18 +47,16 @@ fn frame(gpu: &Gpu, renderer: &mut Renderer, tsr: Option<TsrQuality>, scale: f32
 }
 
 #[test]
-fn a_host_setting_both_every_frame_rebuilds_only_on_a_change() {
+fn a_host_setting_both_every_frame_rebuilds_only_for_the_upscaler() {
     let _serial = gpu_serial();
     let Some(gpu) = common::gpu() else {
         eprintln!("skipping: no GPU adapter available");
         return;
     };
     let mut renderer = gpu.renderer([64, 64], Some(empty_pipeline()));
+    frame(&gpu, &mut renderer, None, 1.0);
+    let revision = renderer.graph_revision();
     for scale in [1.0, 0.5] {
-        for _ in 0..2 {
-            frame(&gpu, &mut renderer, None, scale);
-        }
-        let revision = renderer.graph_revision();
         for _ in 0..5 {
             frame(&gpu, &mut renderer, None, scale);
             assert_eq!(renderer.render_scale(), scale);
@@ -63,18 +64,16 @@ fn a_host_setting_both_every_frame_rebuilds_only_on_a_change() {
         assert_eq!(
             renderer.graph_revision(),
             revision,
-            "TSR off at scale {scale} rebuilt the graph every frame"
+            "TSR off at scale {scale} rebuilt the graph"
         );
     }
 
-    // On: the preset's scale, whatever the host's. One rebuild.
-    let revision = renderer.graph_revision();
-    for _ in 0..5 {
-        frame(&gpu, &mut renderer, Some(TsrQuality::Performance), 1.0);
-        assert_eq!(
-            renderer.render_scale(),
-            TsrQuality::Performance.render_scale()
-        );
+    // On: the preset's scale, whatever the host's. One rebuild for them all.
+    for preset in [TsrQuality::Performance, TsrQuality::Native] {
+        for _ in 0..5 {
+            frame(&gpu, &mut renderer, Some(preset), 1.0);
+            assert_eq!(renderer.render_scale(), preset.render_scale());
+        }
     }
     assert_eq!(renderer.graph_revision(), revision + 1);
 
@@ -87,15 +86,28 @@ fn a_host_setting_both_every_frame_rebuilds_only_on_a_change() {
 }
 
 /// A pass that asks for a jittered camera or not, and keeps the jitter the
-/// frame it draws in was given.
+/// frame it draws in was given. With a control it is an upscaler's.
 struct JitterProbe {
     asks: bool,
+    control: Option<UpscaleControl>,
+    ports: Vec<PortDecl>,
+    io: Option<Port<Value<UpscaleControl>>>,
     given: Arc<Mutex<[f32; 2]>>,
 }
 
 impl RenderPass for JitterProbe {
     fn name(&self) -> &'static str {
         "JitterProbe"
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
+    }
+
+    fn offer(&self, ports: &mut PassIo<'_>) {
+        if let (Some(io), Some(control)) = (self.io, &self.control) {
+            ports.publish(io, control.clone());
+        }
     }
 
     fn requires_camera_jitter(&self) -> bool {
@@ -119,16 +131,22 @@ fn probe_graph(
     queue: &Arc<wgpu::Queue>,
     config: &RendererConfig,
     given: &Arc<Mutex<[f32; 2]>>,
+    sampling: Option<CameraSampling>,
 ) -> RenderGraph {
     let mut graph = RenderGraph::new_with_external_device(device, queue);
+    let mut declared = Io::default();
+    let io = sampling.map(|_| declared.offer("control", upscale::CONTROL));
     graph.add_pass(Box::new(JitterProbe {
         asks: config.tsr_quality.is_some(),
+        control: sampling.map(UpscaleControl::new),
+        ports: declared.into_ports(),
+        io,
         given: given.clone(),
     }));
     graph.lock_sized(config.render_size());
     let given = given.clone();
     let rebuilder: GraphRebuilder = Arc::new(move |device, queue, config, _, _, _, _| {
-        Ok(probe_graph(device, queue, &config, &given))
+        Ok(probe_graph(device, queue, &config, &given, sampling))
     });
     graph.set_graph_data(rebuilder);
     graph
@@ -147,7 +165,7 @@ fn the_camera_jitters_exactly_while_tsr_is_on() {
     let given = Arc::new(Mutex::new([0.0; 2]));
     let probe = given.clone();
     let pipeline = NamedPipeline::new("probe", move |ctx: PassBuildContext<'_>| {
-        probe_graph(ctx.device, ctx.queue, &ctx.config, &probe)
+        probe_graph(ctx.device, ctx.queue, &ctx.config, &probe, None)
     });
     let mut renderer = gpu.renderer([64, 64], Some(pipeline));
     for (step, tsr) in [None, Some(TsrQuality::Native), None]
@@ -166,10 +184,88 @@ fn the_camera_jitters_exactly_while_tsr_is_on() {
     }
 }
 
-/// A build off the frame thread takes frames: until its graph draws, the old
-/// one does at its own scale.
+/// The projection's jitter is the running upscaler's, at the scale it runs at.
 #[test]
-fn a_new_scale_shows_with_the_graph_built_for_it() {
+fn the_camera_follows_the_upscaler_that_runs() {
+    let _serial = gpu_serial();
+    let Some(gpu) = common::gpu() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let given = Arc::new(Mutex::new([0.0; 2]));
+    let probe = given.clone();
+    let sampling = CameraSampling {
+        jitter: |_, scale| [scale * 0.5, -0.25],
+        texture_bias: -1.0,
+    };
+    let pipeline = NamedPipeline::new("probe", move |ctx: PassBuildContext<'_>| {
+        probe_graph(ctx.device, ctx.queue, &ctx.config, &probe, Some(sampling))
+    });
+    let mut renderer = gpu.renderer([64, 64], Some(pipeline));
+    for _ in 0..5 {
+        frame(&gpu, &mut renderer, Some(TsrQuality::Performance), 1.0);
+    }
+    // 0.25 and -0.25 of a pixel of 32, as the projection's offset.
+    assert_eq!(*given.lock().unwrap(), [0.5 / 32.0, -0.5 / 32.0]);
+}
+
+/// The size and the render scale a frame was given.
+type FrameScale = ([u32; 2], f32);
+
+/// Keeps what each frame it draws in was given.
+struct ScaleProbe(Arc<Mutex<Vec<FrameScale>>>);
+
+impl RenderPass for ScaleProbe {
+    fn name(&self) -> &'static str {
+        "ScaleProbe"
+    }
+
+    fn prepare(&mut self, ctx: &PrepareContext) -> helio_core::Result<()> {
+        let given = ([ctx.width, ctx.height], ctx.render_scale());
+        self.0.lock().unwrap().push(given);
+        Ok(())
+    }
+
+    fn execute(&mut self, _ctx: &mut PassContext) -> helio_core::Result<()> {
+        Ok(())
+    }
+}
+
+/// A pass converts its sizes on screen with the scale of the frame it draws,
+/// so another preset or host scale shows in the next one, in the same graph.
+#[test]
+fn a_new_scale_is_the_next_frames_in_the_same_graph() {
+    let _serial = gpu_serial();
+    let Some(gpu) = common::gpu() else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let probe = given.clone();
+    let pipeline = NamedPipeline::new("probe", move |ctx: PassBuildContext<'_>| {
+        let mut graph = RenderGraph::new_with_external_device(ctx.device, ctx.queue);
+        graph.add_pass(Box::new(ScaleProbe(probe.clone())));
+        graph.lock_sized(ctx.config.render_size());
+        graph
+    });
+    let mut renderer = gpu.renderer([64, 64], Some(pipeline));
+    renderer.set_blocking_builds(false);
+    frame(&gpu, &mut renderer, None, 1.0);
+    let revision = renderer.graph_revision();
+    given.lock().unwrap().clear();
+    let scales = [0.5, 0.75, 1.0, 0.25];
+    for scale in scales {
+        frame(&gpu, &mut renderer, None, scale);
+    }
+    let expected = scales.map(|scale| ([(64.0 * scale) as u32; 2], scale));
+    assert_eq!(*given.lock().unwrap(), expected);
+    assert_eq!(renderer.graph_revision(), revision);
+}
+
+/// Turning the upscaler on builds another graph, which takes frames off the
+/// frame thread: until it draws, the old one does at its own scale.
+#[test]
+fn the_upscalers_scale_shows_with_the_graph_built_for_it() {
     let _serial = gpu_serial();
     let Some(gpu) = common::gpu() else {
         eprintln!("skipping: no GPU adapter available");
@@ -188,7 +284,7 @@ fn a_new_scale_shows_with_the_graph_built_for_it() {
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    panic!("the graph for the new scale never drew");
+    panic!("the graph with the upscaler never drew");
 }
 
 /// `TsrQuality::Dynamic` ends at its lowest scale under a budget nothing
