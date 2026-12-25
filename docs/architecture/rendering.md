@@ -2923,6 +2923,14 @@ one signal's); ours is under **Verified**.
   prints are the ones before, but for a visibility traced at every pixel,
   whose reconstruction asks its own record alone whether it is even (a
   penumbra's variance 0.76 for 0.77, 3.66 for 3.69, 18.25 for 18.39).
+- **Tried and taken out, 2026-12-25: fewer passes over the pixels.** The last
+  spatial iteration wrote a signal's output, the output stage accumulated its
+  pixel's temporal result itself, and a radiance's temporal stage wrote the
+  output with the spatial one run over its tiles alone: half the bytes written
+  (84 to 48 a pixel, 48 to 28 for a radiance), the same picture. On the RTX
+  Spark N1X, cathedral, two runs each: irradiances 3.13 to 3.08 ms at 1680x945
+  and 1.36 to 1.39 at 1120x630, radiances 1.96 to 2.05 and 0.76 to 0.83. The
+  joined stages lose what their bytes save: the passes stay small ones.
 - **What a signal says is a constant of its pipelines** (`signal_constants`):
   the block's side, whether it carries a confidence or a change, and whether a
   radiance sample estimates the whole lobe were read from the frame's uniforms,
