@@ -123,7 +123,9 @@ fn save(frame: &Frame, name: &str) {
 /// lighter than the field.
 fn is_card(p: [u8; 4]) -> bool {
     let surface = theme::PANEL[0] * 255.0;
-    p[..3].iter().all(|&c| (f32::from(c) - surface).abs() <= 4.0)
+    p[..3]
+        .iter()
+        .all(|&c| (f32::from(c) - surface).abs() <= 4.0)
 }
 
 /// Red for what failed: the accent line and the alert icon.
