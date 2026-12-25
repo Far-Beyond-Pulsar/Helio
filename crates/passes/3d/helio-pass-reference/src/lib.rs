@@ -102,7 +102,9 @@ pub const REFERENCE_VIEW: u32 = 62;
 /// camera's hit by a first bounce off a diffuse lobe, each first bounce
 /// weighted by the diffuse lobe's share of the BSDF in its direction (what a
 /// real-time indirect diffuse, the deferred lighting's own debug view 23,
-/// holds: irradiance times the diffuse lobe's reflectance).
+/// holds: irradiance times the diffuse lobe's reflectance). A light the
+/// frame's samplers draw that the first bounce meets is the camera's hit's
+/// direct light, and not in it.
 pub const REFERENCE_DIFFUSE_VIEW: u32 = 63;
 
 /// The most stages a graph unrolls.

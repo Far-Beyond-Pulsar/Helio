@@ -42,7 +42,8 @@ struct ReferenceFrame {
 
 // A path (48 bytes): what reaches the eye from here on is multiplied by
 // `throughput`; `radiance` what reached it so far; `diffuse` the part that
-// came by a first bounce off a diffuse lobe: each later contribution times
+// came by a first bounce off a diffuse lobe, less the light of a sampler's
+// lights that bounce met (direct light): each later contribution times
 // the diffuse lobe's share of the BSDF in the first bounce's direction
 // (`REFERENCE_DIFFUSE_FIRST` set, the share in `flags`' upper bits, 10 bits
 // a channel: `first_share`), so its mean is the first bounce's diffuse
@@ -180,10 +181,11 @@ fn first_share(flags: u32) -> vec3<f32> {
     return vec3<f32>(f32((flags >> 1u) & 1023u), f32((flags >> 11u) & 1023u), f32((flags >> 21u) & 1023u)) / 1023.0;
 }
 
-// `c` reaching the eye along path `path` at depth `depth`.
-fn add(path: ptr<function, Path>, c: vec3<f32>, depth: u32) {
+// `c` reaching the eye along path `path`; `indirect`: not light a sampler's
+// light gives the camera's hit itself.
+fn add(path: ptr<function, Path>, c: vec3<f32>, indirect: bool) {
     (*path).radiance += c;
-    if depth >= 1u && ((*path).flags & REFERENCE_DIFFUSE_FIRST) != 0u {
+    if indirect && ((*path).flags & REFERENCE_DIFFUSE_FIRST) != 0u {
         (*path).diffuse += c * first_share((*path).flags);
     }
 }
@@ -277,7 +279,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
         // Everything the ray brings back came through the glass it passed.
         path.throughput *= scene_way_through(hit, cur_surfaces[r]);
         if hit.t <= 0.0 {
-            add(&path, path.throughput * sky_radiance_at(ray.origin, ray.dir), depth);
+            add(&path, path.throughput * sky_radiance_at(ray.origin, ray.dir), depth >= 1u);
         } else if !scene_hit_inside(hit) {
             // (The inside of something solid gives no light.)
             let row = cur_surfaces[r];
@@ -305,7 +307,9 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
                     w = light_mis_power(path.pdf, densities[r]);
                 }
             }
-            add(&path, path.throughput * emissive * w, depth);
+            // What a first bounce meets of a light the samplers draw is the
+            // camera's hit's direct light, the BSDF's share of it.
+            add(&path, path.throughput * emissive * w, depth > 1u || (depth == 1u && densities[r] <= 0.0));
             let footprint = scene_ray_footprint(cone_ray(path.cone), hit.t);
             // One light sample at the hit (every kind's samplers'), lit from
             // both sides where light passes through it.
@@ -496,7 +500,7 @@ fn reference_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = pending[n];
     let p = c.w;
     var path = paths[p];
-    add(&path, bitcast<vec3<f32>>(c.xyz) * scene_occlusion_through(shadow_hits[n]), stage.x);
+    add(&path, bitcast<vec3<f32>>(c.xyz) * scene_occlusion_through(shadow_hits[n]), stage.x >= 1u);
     paths[p] = path;
 }
 

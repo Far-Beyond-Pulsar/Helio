@@ -1707,7 +1707,9 @@ tracer over the streams and light batches, knowing no kind:
   (`stream::trace`) and its batches' sampler passes
   (`light_samples::sample`) under one gate, open while debug view 62
   (`REFERENCE_VIEW`, the image) or 63 (`REFERENCE_DIFFUSE_VIEW`, the light
-  that reached the camera's hit by a first bounce off a diffuse lobe) is
+  that reached the camera's hit by a first bounce off a diffuse lobe, less
+  what that bounce met of a sampler's lights: direct light, the BSDF's share
+  of it) is
   shown; its buffers are freed when it leaves. The light grid, shared by
   every batch, is a member while any of its batches can be. indoor_cathedral_gi
   with the reference off: 35 passes scheduled and 55 dormant, against 80

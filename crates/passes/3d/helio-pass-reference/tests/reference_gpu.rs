@@ -27,7 +27,9 @@ use helio_core::{
 };
 use helio_feature_api::{BuildEnv, FeatureSet, FrameDesc, NodeBuild, NodeRegistry};
 use helio_frame_api::lighting::LightingSettings;
-use helio_frame_api::rays::light_samples::{self, LightRecords, LightSampler, RecordsFrame};
+use helio_frame_api::rays::light_samples::{
+    self, LightPdfBatch, LightRecords, LightSampler, RecordsFrame,
+};
 use helio_frame_api::rays::stream::{self, RayClass, Stream, Tracer, TracerId};
 use helio_pass_reference::{ReferenceFeature, ReferenceSettings, REFERENCE_HANDLE, REFERENCE_VIEW};
 
@@ -455,6 +457,7 @@ fn tracer(scene: wgpu::Buffer) -> Tracer {
 
 fn sampler(scene: wgpu::Buffer) -> LightSampler {
     let records_scene = scene.clone();
+    let walls = scene.clone();
     LightSampler {
         name: "test",
         supported: Arc::new(|_| true),
@@ -495,9 +498,93 @@ fn sampler(scene: wgpu::Buffer) -> LightSampler {
             }),
         },
         resolve: None,
-        pdf: None,
+        pdf: Some(Arc::new(move |build, batch: &LightPdfBatch, _| {
+            let pass = TestDensity::new(build.env.device, batch, &walls);
+            build.graph.add_pass(Box::new(pass));
+            Ok(true)
+        })),
         met_by_surface_rays: false,
         content: Arc::new(|_| true),
+    }
+}
+
+/// Answers every density question with the scene's `emission.w`: the walls'
+/// glow is a sampler's light where that is above 0.
+struct TestDensity {
+    pipeline: wgpu::ComputePipeline,
+    decls: Vec<PortDecl>,
+    densities: Port<Buffer>,
+    scene: wgpu::Buffer,
+}
+
+impl TestDensity {
+    fn new(device: &wgpu::Device, batch: &LightPdfBatch, scene: &wgpu::Buffer) -> Self {
+        let module = helio_core::shader::module_with(
+            device,
+            "TestDensity",
+            r#"
+struct Scene { lo: vec4<f32>, hi: vec4<f32>, albedo: vec4<f32>, emission: vec4<f32>, point: vec4<f32>, range: vec4<f32>, sun: vec4<f32> }
+@group(0) @binding(0) var<storage, read_write> densities: array<f32>;
+@group(0) @binding(1) var<uniform> scene: Scene;
+
+@compute @workgroup_size(64)
+fn answer(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x < arrayLength(&densities) { densities[id.x] = scene.emission.w; }
+}
+"#,
+            &[],
+        );
+        let mut io = Io::default();
+        let densities = batch.densities_contract();
+        let densities = io.modify(densities.name, densities, Access::StorageReadWrite);
+        Self {
+            pipeline: device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("TestDensity"),
+                layout: None,
+                module: &module,
+                entry_point: Some("answer"),
+                compilation_options: Default::default(),
+                cache: None,
+            }),
+            decls: io.into_ports(),
+            densities,
+            scene: scene.clone(),
+        }
+    }
+}
+
+impl RenderPass for TestDensity {
+    fn name(&self) -> &'static str {
+        "TestDensity"
+    }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+    fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
+        let densities = ctx.buffer(self.densities);
+        let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("TestDensity"),
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: densities.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.scene.as_entire_binding(),
+                },
+            ],
+        });
+        let mut cmds = ctx.graphics_cmds();
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("TestDensity"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, Some(&group), &[]);
+        pass.set_pipeline(&self.pipeline);
+        pass.dispatch_workgroups((SIZE * SIZE).div_ceil(64), 1, 1);
+        Ok(())
     }
 }
 
@@ -576,7 +663,7 @@ fn render_with(
     light_samples: bool,
     bsdf_samples: bool,
 ) -> (Vec<Vec3>, u32) {
-    let (sums, summed) = render_held(
+    let ([sums, _], summed) = render_held(
         gpu,
         scene,
         camera,
@@ -617,8 +704,9 @@ impl RenderPass for Short {
     }
 }
 
-/// The reference's sums (rgb, and the paths summed) after `runs` of frames,
-/// each run's frames answered short or not, and the frames it counts.
+/// The reference's sums (rgb, and the paths summed), the image's and its
+/// indirect diffuse's, after `runs` of frames, each run's frames answered short
+/// or not, and the frames it counts.
 fn render_held(
     gpu: &'static Gpu,
     scene: Scene,
@@ -627,7 +715,7 @@ fn render_held(
     runs: &[(u32, bool)],
     light_samples: bool,
     bsdf_samples: bool,
-) -> (Vec<[f32; 4]>, u32) {
+) -> ([Vec<[f32; 4]>; 2], u32) {
     use wgpu::util::DeviceExt;
     let scene_buffer = gpu
         .device
@@ -758,8 +846,11 @@ fn render_held(
         .offered(REFERENCE_HANDLE)
         .and_then(|reference| reference.image())
         .expect("the reference holds its image while its view is shown");
-    let mut sums = read(gpu, &image.image);
-    sums.truncate((SIZE * SIZE) as usize);
+    let sums = [&image.image, &image.diffuse].map(|sums| {
+        let mut sums = read(gpu, sums);
+        sums.truncate((SIZE * SIZE) as usize);
+        sums
+    });
     (sums, image.frames)
 }
 
@@ -772,7 +863,7 @@ fn a_held_image_is_summed_again_once_answered_in_full() {
         return;
     };
     let sums = |runs: &[(u32, bool)]| {
-        render_held(gpu, furnace(0.5, 1.0), room_camera(), 2, runs, true, true).0
+        render_held(gpu, furnace(0.5, 1.0), room_camera(), 2, runs, true, true).0[0].clone()
     };
     let held = sums(&[(4, true)]);
     assert!(held.iter().all(|s| s[3] == 0.0), "held frames were summed");
@@ -838,7 +929,34 @@ fn the_furnace_converges_to_its_analytic_radiance_at_every_depth() {
     }
 }
 
-/// Ground of albedo rho under a point light and a sun, direct light only.
+/// In the furnace, a wall's glow a first bounce meets is the camera's hit's
+/// direct light where the walls are a light the samplers draw (the BSDF
+/// samples' share of it), and so not in the indirect diffuse; it is there
+/// where nothing draws them. By BSDF samples alone each bounce brings
+/// `a^k e` exactly, and the image is the same either way.
+#[test]
+fn a_sampled_light_the_first_bounce_meets_is_direct_light() {
+    let Some(gpu) = gpu() else {
+        skipped("a_sampled_light_the_first_bounce_meets_is_direct_light");
+        return;
+    };
+    let (a, e) = (0.5f32, 1.0f32);
+    let a8 = (a * 255.0).round() / 255.0;
+    for (density, indirect) in [(0.0f32, a8 + a8 * a8), (0.5, a8 * a8)] {
+        let mut scene = furnace(a, e);
+        scene.emission[3] = density;
+        let (sums, _) = render_held(gpu, scene, room_camera(), 3, &[(8, false)], false, true);
+        let [image, diffuse] =
+            sums.map(|sums| sums.iter().map(|s| s[0] / s[3]).sum::<f32>() / sums.len() as f32);
+        println!("density {density}: image {image}, indirect diffuse {diffuse}");
+        assert!((image - e * (1.0 + a8 + a8 * a8)).abs() < 2e-3, "{image}");
+        assert!(
+            (diffuse - e * indirect).abs() < 2e-3,
+            "{diffuse} against {indirect}"
+        );
+    }
+}
+
 /// In the furnace with glass on every ray's way, which lets `T` through per
 /// channel: a path's k-th hit is seen through k + 1 panes, so its emission
 /// arrives as `T^(k + 1) a^k e`. Exact at depths without roulette, as the
@@ -873,6 +991,7 @@ fn every_segment_is_tinted_by_the_glass_on_its_way() {
     }
 }
 
+/// Ground of albedo rho under a point light and a sun, direct light only.
 #[test]
 fn direct_light_matches_the_analytic_irradiance() {
     let Some(gpu) = gpu() else { return };
