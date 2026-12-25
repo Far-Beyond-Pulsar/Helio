@@ -12518,6 +12518,12 @@ render pixels are read by their old size.
   the scale predicted to fit; up one step after 256 frames, when the next
   step is predicted to fit in 90 % of the budget. The prediction takes all
   time to be per pixel, which errs toward staying.
+- **Under the ladder: "Ultra Performance", 33 %** (`TsrQuality::UltraPerformance`),
+  a choice of its own that nothing picks by itself. A still picture keeps its
+  contrast (0.88 of a brick wall's, as at 50 %), a moving one 0.74 to 0.82 of it.
+  What a move uncovers is up to 0.45 of its contrast off (0.33 at 50 %), and
+  after a lamp dims up to 1.3 % of the pixels are too bright for a moment
+  (0.35 % at 50 %): each pixel has a sample of its own every ninth frame.
 - **No frame mixes two scales.** The graph that draws keeps its scale while
   the next is built off the frame thread; targets, graph and camera change
   together (`take_render_scale`).

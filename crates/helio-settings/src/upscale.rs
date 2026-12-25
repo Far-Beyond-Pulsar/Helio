@@ -3,6 +3,8 @@
 
 use crate::Resolved;
 
+/// `tsr_quality` = `ultra_performance`: a ninth of the pixels.
+pub const ULTRA_PERFORMANCE: f32 = 1.0 / 3.0;
 /// `tsr_quality` = `performance`.
 pub const PERFORMANCE: f32 = 0.50;
 /// `tsr_quality` = `balanced`.
@@ -22,6 +24,7 @@ pub const DYNAMIC_START: f32 = AUTOMATIC;
 /// under `dynamic`, what it starts at.
 pub fn render_scale(rendering: &Resolved) -> f32 {
     match rendering.text("tsr_quality") {
+        "ultra_performance" => ULTRA_PERFORMANCE,
         "performance" => PERFORMANCE,
         "balanced" => BALANCED,
         "quality" => QUALITY,

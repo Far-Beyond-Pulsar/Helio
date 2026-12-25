@@ -133,7 +133,7 @@ fn antialiasing_node() -> NodeDescriptor {
                 .env
                 .setting::<RendererConfig>()
                 .and_then(|config| config.tsr_quality)
-                .map(crate::presets::tsr_quality_name);
+                .map(helio::TsrQuality::name);
             let (node, params) = match quality {
                 Some(quality) => {
                     let mut params = Params::default();

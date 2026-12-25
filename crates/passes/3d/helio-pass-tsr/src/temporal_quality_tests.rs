@@ -1457,7 +1457,13 @@ fn light_switch_without_motion_does_not_ghost() {
 /// what was left of the old light: 5% to 14% of the pixels were dots.
 #[test]
 fn light_that_fell_leaves_no_dots() {
-    for quality in [TsrQuality::Quality, TsrQuality::Performance] {
+    // (At a ninth of the pixels a wire gets a sample of its own every ninth
+    // frame: more of the old light is left as many frames after the fall.)
+    for (quality, most) in [
+        (TsrQuality::Quality, 0.005),
+        (TsrQuality::Performance, 0.005),
+        (TsrQuality::UltraPerformance, 0.015),
+    ] {
         for (factor, before, fall) in [(8.0, 8, 0), (3.0, 8, 16), (8.0, 8, 32), (8.0, 64, 32)] {
             let Some((bright, dark)) = dots_left(quality, factor, before, fall) else {
                 return;
@@ -1468,7 +1474,7 @@ fn light_that_fell_leaves_no_dots() {
                 100.0 * bright,
                 100.0 * dark
             );
-            assert!(bright < 0.005, "{quality:?}: {:.2} % dots", 100.0 * bright);
+            assert!(bright < most, "{quality:?}: {:.2} % dots", 100.0 * bright);
         }
     }
 }
@@ -1613,10 +1619,11 @@ fn passing_a_pillar(quality: TsrQuality, speed: f32) -> Option<(f32, f32)> {
 /// is one jittered sample; holding history must not leave the pillar on it.
 #[test]
 fn a_moving_view_keeps_its_bricks_and_draws_what_it_uncovers() {
-    for quality in [
-        TsrQuality::Native,
-        TsrQuality::Quality,
-        TsrQuality::Performance,
+    for (quality, most) in [
+        (TsrQuality::Native, 0.36),
+        (TsrQuality::Quality, 0.36),
+        (TsrQuality::Performance, 0.36),
+        (TsrQuality::UltraPerformance, 0.5),
     ] {
         for speed in [0.0, 0.7, 1.3, 2.7] {
             let Some((contrast, error)) = passing_a_pillar(quality, speed) else {
@@ -1627,7 +1634,7 @@ fn a_moving_view_keeps_its_bricks_and_draws_what_it_uncovers() {
                 contrast > 0.7,
                 "{quality:?} at {speed} px a frame: the bricks keep {contrast} of their contrast"
             );
-            assert!(error < 0.36, "{quality:?} at {speed} px a frame: uncovered pixels are {error} of the pillar's contrast off");
+            assert!(error < most, "{quality:?} at {speed} px a frame: uncovered pixels are {error} of the pillar's contrast off");
         }
     }
 }

@@ -75,7 +75,11 @@ mod temporal_quality_tests;
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TsrQuality {
-    /// 0.50× internal resolution: maximum performance uplift.
+    /// 0.33× internal resolution: a large display, or a frame rate the GPU
+    /// does not reach otherwise. What a move uncovers takes longest to sharpen.
+    UltraPerformance,
+
+    /// 0.50× internal resolution.
     Performance,
 
     /// 0.67× internal resolution: suitable for mid-range GPUs.
@@ -94,10 +98,39 @@ pub enum TsrQuality {
 }
 
 impl TsrQuality {
+    /// Every preset, the fewest pixels first.
+    pub const ALL: [Self; 6] = [
+        Self::UltraPerformance,
+        Self::Performance,
+        Self::Balanced,
+        Self::Quality,
+        Self::Native,
+        Self::Dynamic,
+    ];
+
+    /// Its value of the `tsr_quality` setting and of the graph node's
+    /// `quality`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::UltraPerformance => "ultra_performance",
+            Self::Performance => "performance",
+            Self::Balanced => "balanced",
+            Self::Quality => "quality",
+            Self::Native => "native",
+            Self::Dynamic => "dynamic",
+        }
+    }
+
+    /// The preset [`Self::name`] calls `name`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|quality| quality.name() == name)
+    }
+
     /// Recommended `render_scale` (internal / display) for this preset; for
     /// [`Self::Dynamic`], the one it starts at.
     pub fn render_scale(self) -> f32 {
         match self {
+            Self::UltraPerformance => helio_settings::upscale::ULTRA_PERFORMANCE,
             Self::Performance => helio_settings::upscale::PERFORMANCE,
             Self::Balanced => helio_settings::upscale::BALANCED,
             Self::Quality => helio_settings::upscale::QUALITY,

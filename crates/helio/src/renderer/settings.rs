@@ -15,11 +15,7 @@ use super::{PerfOverlayMode, RenderMode, RendererConfig};
 pub fn tsr_quality(settings: &Resolved) -> Option<TsrQuality> {
     match settings.text("tsr_quality") {
         "off" => None,
-        "performance" => Some(TsrQuality::Performance),
-        "quality" => Some(TsrQuality::Quality),
-        "native" => Some(TsrQuality::Native),
-        "dynamic" => Some(TsrQuality::Dynamic),
-        _ => Some(TsrQuality::Balanced),
+        name => Some(TsrQuality::from_name(name).unwrap_or(TsrQuality::Balanced)),
     }
 }
 
@@ -109,6 +105,7 @@ mod tests {
             "auto",
             "dynamic",
             "off",
+            "ultra_performance",
             "performance",
             "balanced",
             "quality",

@@ -330,18 +330,6 @@ pub fn forward(ctx: PassBuildContext<'_>) -> RenderGraph {
     Preset::Forward.build(ctx)
 }
 
-/// The TSR node's `quality` parameter for `quality`.
-pub(crate) fn tsr_quality_name(quality: helio::TsrQuality) -> &'static str {
-    use helio::TsrQuality;
-    match quality {
-        TsrQuality::Performance => "performance",
-        TsrQuality::Balanced => "balanced",
-        TsrQuality::Quality => "quality",
-        TsrQuality::Native => "native",
-        TsrQuality::Dynamic => "dynamic",
-    }
-}
-
 /// On Frame Start, `chain` on one execution chain and the Output.
 fn chain_asset(name: &str, chain: Vec<NodeInstance>) -> GraphAsset {
     let mut asset = GraphAsset {

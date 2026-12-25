@@ -57,16 +57,6 @@ fn settings(env: &BuildEnv<'_>) -> SpineSettings {
     env.setting::<SpineSettings>().cloned().unwrap_or_default()
 }
 
-fn tsr_quality(name: &str) -> TsrQuality {
-    match name {
-        "performance" => TsrQuality::Performance,
-        "quality" => TsrQuality::Quality,
-        "native" => TsrQuality::Native,
-        "dynamic" => TsrQuality::Dynamic,
-        _ => TsrQuality::Balanced,
-    }
-}
-
 /// The spine's nodes.
 pub struct SpineFeature;
 
@@ -173,7 +163,8 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
                 }
                 let (iw, ih) = build.env.internal_size();
                 let frame = build.env.frame;
-                let quality = tsr_quality(&build.text("quality"));
+                let quality =
+                    TsrQuality::from_name(&build.text("quality")).unwrap_or(TsrQuality::Balanced);
                 let tsr = TsrPass::new(
                     build.env.device,
                     iw,
@@ -190,7 +181,7 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
         .with_param(ParamDesc::choice(
             "quality",
             "Quality",
-            &["performance", "balanced", "quality", "native", "dynamic"],
+            &TsrQuality::ALL.map(TsrQuality::name),
             "balanced",
         ))
         .with_ports::<TsrPorts>()
