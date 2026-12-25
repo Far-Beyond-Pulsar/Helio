@@ -9,7 +9,10 @@
 //! its chunks, and each writes the hits of its own geometry into the
 //! stream's [`SceneHit`] rows, keeping the nearer. For a nearest-hit stream
 //! the tracer that owns a hit then writes its [`SceneSurface`]: what the
-//! consumer lights.
+//! consumer lights. A nearest-hit ray passes thin sheets that let light
+//! through (glass); once every hit is known, each tracer says what its own
+//! sheets before it let through ([`Tracer::way`]), and the consumer tints
+//! what the ray found by it ([`way_through`]).
 //!
 //! A kind registers its tracer once ([`RegisterRayTracer::ray_tracer`]). A
 //! consumer's node builds its generator pass, then calls [`trace`], which
@@ -39,7 +42,7 @@
 //!   consumer can hold a ray budget per frame (Call of Duty's variable-rate
 //!   ray tracing) and the frame can report rays per signal.
 //!
-//! What it costs: a ray is 32 bytes, a hit 16, a surface 32, written and
+//! What it costs: a ray is 32 bytes, a hit 16, a surface 36, written and
 //! read once each, and a stream's hit arrives in the same frame only after
 //! the tracers' passes ran. A consumer that needs one visibility test per
 //! pixel against triangles alone can still query the TLAS inline
@@ -317,7 +320,7 @@ impl SceneHit {
 
     /// What an occlusion stream's row lets through, per channel.
     pub fn through(&self) -> [f32; 3] {
-        [0, 10, 20].map(|shift| 1.0 - ((self.b >> shift) & 1023) as f32 / 1023.0)
+        stopped_through(self.b)
     }
 
     /// `scene_occlusion_distance`: nearest positive blocker distance on an
@@ -365,7 +368,10 @@ impl SceneHit {
     /// standing for steps) has that geometry's self-shadowing in its normal,
     /// so the tracer answers the ray for everything but that geometry,
     /// judged at the footprint the ray carries (the one the surface was
-    /// shaded at). A ray naming no surface is answered against everything.
+    /// shaded at). A tracer that traces a simplified copy of what is drawn
+    /// passes the copy of the drawn surface this word's ray leaves, as far as
+    /// the copy may be off. A ray naming no surface is answered against
+    /// everything.
     pub const ORIGIN_SURFACE: u32 = 1;
 
     /// `SCENE_OCCLUSION_FAR` ([`Self::b`]'s bit 30 of an occlusion row): a
@@ -388,7 +394,7 @@ pub fn surface_offset(p: [f32; 3], width: f32) -> f32 {
 
 /// `SceneSurface` (see the WGSL): a `SurfaceData` (the frame's surface at a
 /// lit point, `crate::gbuffer::SURFACE_SNIPPET`) and the face's normal, in
-/// 32 bytes.
+/// 32 bytes, and what the way to it stopped ([`way_through`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct SceneSurface {
@@ -400,6 +406,7 @@ pub struct SceneSurface {
     pub specular: u32,
     pub subsurface: u32,
     pub anisotropy: u32,
+    pub way: u32,
 }
 
 /// `SurfaceData::flags` (`SURFACE_FLAG_*` in WGSL).
@@ -454,6 +461,19 @@ impl SceneSurface {
             [0.0; 3]
         }
     }
+}
+
+/// `scene_stopped_through`: what gets past what `word` says is stopped, 10
+/// bits a channel.
+fn stopped_through(word: u32) -> [f32; 3] {
+    [0, 10, 20].map(|shift| 1.0 - ((word >> shift) & 1023) as f32 / 1023.0)
+}
+
+/// `scene_way_through`: what the way along a nearest-hit ray lets through, per
+/// channel, of the light that comes back along it (`surface`: the ray's row,
+/// read only at a hit).
+pub fn way_through(hit: &SceneHit, surface: &SceneSurface) -> [f32; 3] {
+    stopped_through(if hit.t > 0.0 { surface.way } else { hit.b })
 }
 
 /// `scene_pack_unit`: a unit vector in 32 bits.
@@ -526,10 +546,9 @@ pub enum RayClass {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SurfaceDetail {
     /// What a diffuse consumer lights (probes, a radiance cache, diffuse
-    /// bounces): base colour, emission, the shading normal and the share let
-    /// through from behind, at the ray's footprint (`scene_ray_footprint`:
-    /// textures at the mip the cone covers); roughness and metalness as the
-    /// material's constants.
+    /// bounces): base colour, roughness, metalness, emission, the shading
+    /// normal and the share let through from behind, at the ray's footprint
+    /// (`scene_ray_footprint`: textures at the mip the cone covers).
     Diffuse,
     /// The material in full, as the G-buffer's drawers evaluate it (its
     /// template or graph, normal maps, every `SurfaceData` field), at the
@@ -975,6 +994,19 @@ pub struct Tracer {
     /// surface pass): a tracer that takes the row later writes its own, so
     /// every row holds the surface of the tracer it names either way.
     pub surface: TracerBuild,
+    /// Adds the passes that say what this kind's thin sheets let through of
+    /// the light coming back along each nearest-hit ray, once every hit has
+    /// its surface: the sheets nearer than the row's hit, whichever tracer
+    /// found it, into its surface's `way`; along the whole ray where the row
+    /// has none, into `SceneHit::b` (`scene_stopped`, which multiplies in
+    /// what other kinds stopped). A kind whose geometry stops every ray it
+    /// meets adds none ([`no_way`]).
+    pub way: TracerBuild,
+}
+
+/// The [`Tracer::way`] of a kind without sheets.
+pub fn no_way() -> TracerBuild {
+    Arc::new(|_, _, _| Ok(()))
 }
 
 /// What kind of stream a registered tracer answers.
@@ -1128,7 +1160,8 @@ pub fn tracer_names(env: &mut BuildEnv<'_>) -> Vec<&'static str> {
 /// pass and before whatever reads the hits: each tracer's trace passes in
 /// registration order (the lights' surfaces' only for a stream that meets
 /// lights; occlusion-only tracers only for [`RayClass::Occlusion`]), then
-/// (for [`RayClass::Nearest`]) each one's surface passes.
+/// (for [`RayClass::Nearest`]) each one's surface passes, then each one's
+/// way passes.
 /// Returns how many tracers answered (`Geometry` for `Nearest`,
 /// `Geometry | Occlusion` for `Occlusion`).
 pub fn trace(build: &mut NodeBuild<'_, '_>, stream: &Stream) -> Result<usize, String> {
@@ -1155,6 +1188,10 @@ fn add_trace(build: &mut NodeBuild<'_, '_>, stream: &Stream) -> Result<usize, St
                 format!("{}'s surfaces of `{}`: {error}", tracer.name, stream.name)
             })?;
         }
+        for (id, tracer, _) in &tracers {
+            (tracer.way)(build, stream, *id)
+                .map_err(|error| format!("{}'s way of `{}`: {error}", tracer.name, stream.name))?;
+        }
     }
     Ok(tracers
         .iter()
@@ -1171,7 +1208,7 @@ mod tests {
         assert_eq!(StreamHeader::BYTES, 16);
         assert_eq!(SceneRay::BYTES, 32);
         assert_eq!(SceneHit::BYTES, 16);
-        assert_eq!(SceneSurface::BYTES, 32);
+        assert_eq!(SceneSurface::BYTES, 36);
     }
 
     #[test]
@@ -1297,6 +1334,29 @@ mod tests {
             c: 0,
         };
         assert_eq!(blocked.through(), [0.0; 3]);
+    }
+
+    /// The way's answer is the surface's where the ray hit something and the
+    /// hit row's where it did not (a surface row is stale there).
+    #[test]
+    fn the_way_is_read_where_its_ray_ended() {
+        let surface = SceneSurface {
+            way: 1023,
+            ..Default::default()
+        };
+        let hit = SceneHit {
+            t: 2.0,
+            b: 1023 << 10,
+            ..Default::default()
+        };
+        assert_eq!(way_through(&hit, &surface), [0.0, 1.0, 1.0]);
+        assert_eq!(
+            way_through(&SceneHit { t: 0.0, ..hit }, &surface),
+            [1.0, 0.0, 1.0]
+        );
+        let clear = SceneSurface::default();
+        assert_eq!(way_through(&hit, &clear), [1.0; 3]);
+        assert_eq!(way_through(&SceneHit::default(), &surface), [1.0; 3]);
     }
 
     #[test]
@@ -1439,6 +1499,7 @@ mod tests {
                     supported: Arc::new(|_| true),
                     trace: noop.clone(),
                     surface: noop,
+                    way: no_way(),
                 },
             );
             assert_eq!(traced(env), 0);
