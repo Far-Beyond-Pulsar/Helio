@@ -2,7 +2,7 @@
 //! (`docs/architecture/typed-bindings.md`, section 9): a column table and, per
 //! node, the column each port is bound to.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use helio_core::graph::ports::{Binding, Bindings, ColumnType, Direction, Node, Source};
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,10 @@ pub struct ColumnRecord {
 #[serde(untagged)]
 pub enum BindingRecord {
     Current(String),
-    Previous { column: String, previous: bool },
+    Previous {
+        column: String,
+        previous: bool,
+    },
     /// The entries of a list input.
     List(Vec<String>),
 }
@@ -93,7 +96,9 @@ pub fn to_records(
 ///
 /// A column takes the type its producer declares today: the declared type of
 /// that name whose signature the file recorded, or the only declared type of
-/// that name.
+/// that name. A port bound to a column whose maker did not run (a node that
+/// built one of its passes, not the other) takes the made column of its name if
+/// it can: see [`made_instead`].
 pub fn from_records(
     table: &mut Bindings,
     nodes: &[Node<'_>],
@@ -118,13 +123,25 @@ pub fn from_records(
             })
         })
         .collect();
-    let mut ids = BTreeMap::new();
-    for record in columns {
-        let external = table
+    // A column the host or the scene supplies needs no maker.
+    let supplied = |table: &Bindings, record: &ColumnRecord| {
+        table
             .columns
             .iter()
-            .position(|c| c.name == record.name && c.ty.to_string() == record.ty);
-        if let Some(column) = external {
+            .position(|c| c.name == record.name && c.ty.to_string() == record.ty)
+    };
+    let mut instead = made_instead(nodes, columns, bindings);
+    for record in columns {
+        if supplied(table, record).is_some() {
+            instead.remove(record.id.as_str());
+        }
+    }
+    let mut ids = BTreeMap::new();
+    for record in columns {
+        if instead.contains_key(record.id.as_str()) {
+            continue;
+        }
+        if let Some(column) = supplied(table, record) {
             ids.insert(record.id.as_str(), column);
             continue;
         }
@@ -150,6 +167,7 @@ pub fn from_records(
             )),
         }
     }
+    let types: Vec<ColumnType> = table.columns.iter().map(|c| c.ty).collect();
     for (n, node) in nodes.iter().enumerate() {
         let Some(saved) = bindings.get(node.id) else {
             continue;
@@ -164,6 +182,10 @@ pub fn from_records(
                 continue;
             };
             let mut find = |column: &String| {
+                if let Some(made) = instead.get(column.as_str()) {
+                    let made = ids.get(made).copied();
+                    return made.filter(|&c| port.ty.accepts(&types[c]).is_ok());
+                }
                 let found = ids.get(column.as_str()).copied();
                 if found.is_none() {
                     problems.push(format!(
@@ -206,11 +228,51 @@ pub fn from_records(
     problems
 }
 
+/// For each column no pass here makes, the column of its name that one does
+/// make, by record id.
+///
+/// A node that chooses between passes has every choice's pins (the project's
+/// anti-aliasing: TSR's output-sized image and FXAA's internal-sized one, both
+/// the chain's next link), so a file holds a column for each and wires what
+/// follows to one of them. A pass that draws over the column is not its maker:
+/// it needs the image that is there.
+fn made_instead<'a>(
+    nodes: &[Node<'_>],
+    columns: &'a [ColumnRecord],
+    bindings: &'a BTreeMap<String, NodeBindings>,
+) -> BTreeMap<&'a str, &'a str> {
+    let made: BTreeSet<&str> = nodes
+        .iter()
+        .filter_map(|node| Some((node, bindings.get(node.id)?)))
+        .flat_map(|(node, saved)| {
+            node.ports
+                .iter()
+                .filter(|port| port.direction == Direction::Output)
+                .filter_map(|port| match saved.outputs.get(port.label)? {
+                    BindingRecord::Current(column) | BindingRecord::Previous { column, .. } => {
+                        Some(column.as_str())
+                    }
+                    BindingRecord::List(_) => None,
+                })
+        })
+        .collect();
+    columns
+        .iter()
+        .filter(|c| !made.contains(c.id.as_str()))
+        .filter_map(|c| {
+            let other = columns
+                .iter()
+                .find(|o| o.name == c.name && made.contains(o.id.as_str()))?;
+            Some((c.id.as_str(), other.id.as_str()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use helio_core::graph::ports::{
-        bind_defaults, Access, Contract, Io, Layout, Texture, TextureType,
+        bind_defaults, Access, Contract, Extent, Io, Layout, PortDecl, Texture, TextureType,
     };
 
     #[test]
@@ -255,5 +317,86 @@ mod tests {
         let mut loaded = Bindings::new(&nodes);
         assert!(from_records(&mut loaded, &nodes, &columns, &bindings).is_empty());
         assert_eq!(loaded, table);
+    }
+
+    /// A node with two passes' pins, of which the project's setting builds
+    /// one, then a pass that draws over the image, then a reader. The file
+    /// wires both to the second pin; whichever pass runs, they follow it.
+    #[test]
+    fn a_file_follows_whichever_of_a_nodes_passes_was_built() {
+        const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+        let small: Contract<Texture> =
+            Contract::texture("image", TextureType::internal(FORMAT)).chain();
+        let large: Contract<Texture> = Contract::texture(
+            "image",
+            TextureType::internal(FORMAT).extent(Extent::Output(1)),
+        )
+        .chain();
+        let ports = |declare: &dyn Fn(&mut Io)| {
+            let mut io = Io::default();
+            declare(&mut io);
+            io.into_ports()
+        };
+        let source = ports(&|io| {
+            io.write("image", small, Access::ColorAttachment);
+        });
+        let resolve = |io: &mut Io, label, out| {
+            io.read("image", small);
+            io.any_extent();
+            io.publish(label, out);
+        };
+        let first = ports(&|io| resolve(io, "large", large));
+        let second = ports(&|io| resolve(io, "small", small));
+        let either: Vec<PortDecl> = first.iter().chain(&second[1..]).cloned().collect();
+        let overlay = ports(&|io| {
+            io.draw("image", small);
+            io.any_extent();
+        });
+        let reader = ports(&|io| {
+            io.read("image", small);
+            io.any_extent();
+            // Cannot take the large image, and must not keep the others from it.
+            io.maybe("small_only", small);
+        });
+        fn graph<'a>(
+            source: &'a [PortDecl],
+            choice: &'a [PortDecl],
+            overlay: &'a [PortDecl],
+            reader: &'a [PortDecl],
+        ) -> [Node<'a>; 4] {
+            [
+                ("source", source),
+                ("choice", choice),
+                ("overlay", overlay),
+                ("reader", reader),
+            ]
+            .map(|(id, ports)| Node { id, ports })
+        }
+
+        let authored = graph(&source, &either, &overlay, &reader);
+        let mut table = Bindings::new(&authored);
+        bind_defaults(&mut table, &authored);
+        assert_eq!(
+            table.ports[3][0], table.ports[1][2],
+            "the reader is wired to the second pin"
+        );
+        let (columns, bindings) = to_records(&table, &authored);
+
+        for (what, built) in [("first", &first), ("second", &second)] {
+            let nodes = graph(&source, built, &overlay, &reader);
+            let mut loaded = Bindings::new(&nodes);
+            from_records(&mut loaded, &nodes, &columns, &bindings);
+            bind_defaults(&mut loaded, &nodes);
+            let made = loaded.ports[1][1];
+            assert!(made.is_some());
+            assert_eq!(loaded.ports[2][0], made, "{what} pass: the overlay");
+            assert_eq!(loaded.ports[3][0], made, "{what} pass: the reader");
+            let small_image = if what == "first" {
+                loaded.ports[0][0]
+            } else {
+                made
+            };
+            assert_eq!(loaded.ports[3][1], small_image, "{what} pass: small only");
+        }
     }
 }

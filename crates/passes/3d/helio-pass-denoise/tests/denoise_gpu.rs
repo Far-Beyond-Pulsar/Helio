@@ -246,7 +246,10 @@ fn fixture_set(gpu: &'static support::Gpu, signal: Signal, settings: DenoiseSett
         move |build| {
             let filtered = denoise::filter(build, &signal)?;
             assert_eq!(filtered.denoiser, Some("helio"));
-            assert_eq!(filtered.textures.map(|c| c.name), [0, 1].map(|i| signal.output(i).name));
+            assert_eq!(
+                filtered.textures.map(|c| c.name),
+                [0, 1].map(|i| signal.output(i).name)
+            );
             Ok(())
         },
     )
@@ -1270,7 +1273,7 @@ fn the_stages_cost_at_1080p() {
         let mut f = Fixture::new(
             gpu,
             size,
-        vec![signal.input(0), signal.input(1)],
+            vec![signal.input(0), signal.input(1)],
             |env| {
                 history::offer(env, helio_pass_history::publisher());
                 denoise::offer(env, helio_pass_denoise::denoiser());
@@ -1346,7 +1349,10 @@ fn the_stages_cost_at_1080p() {
         let views = textures
             .each_ref()
             .map(|t| t.create_view(&Default::default()));
-        let seeds = [(signal.input(0).name, &views[0]), (signal.input(1).name, &views[1])];
+        let seeds = [
+            (signal.input(0).name, &views[0]),
+            (signal.input(1).name, &views[1]),
+        ];
         let done = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut samples: std::collections::BTreeMap<&'static str, Vec<f64>> = Default::default();
         for i in 0..300 {
@@ -1415,7 +1421,10 @@ fn vis_fixture_of(
         move |build| {
             let filtered = denoise::filter(build, &signal)?;
             assert_eq!(filtered.denoiser, Some("helio"));
-            assert_eq!(filtered.textures.map(|c| c.name), [0, 1].map(|i| signal.output(i).name));
+            assert_eq!(
+                filtered.textures.map(|c| c.name),
+                [0, 1].map(|i| signal.output(i).name)
+            );
             Ok(())
         },
     )
@@ -1648,7 +1657,10 @@ fn a_young_shadow_is_filled_in_over_its_own_penumbra() {
             }
             support::write_half(gpu, &tex0, &data);
             if live_scale.is_some() {
-                f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
+                f.run(&[
+                    (signal.input(0).name, &view0),
+                    (signal.input(1).name, &view1),
+                ]);
             } else {
                 f.run(&[(signal.input(0).name, &view0)]);
             }
@@ -2003,7 +2015,10 @@ fn radiance_lobe_form_filters_neighbours_and_honors_confidence() {
         move |build| {
             let filtered = denoise::filter(build, &signal)?;
             assert_eq!(filtered.denoiser, Some("helio"));
-            assert_eq!(filtered.textures.map(|c| c.name), [0, 1].map(|i| signal.output(i).name));
+            assert_eq!(
+                filtered.textures.map(|c| c.name),
+                [0, 1].map(|i| signal.output(i).name)
+            );
             Ok(())
         },
     );
@@ -2025,7 +2040,10 @@ fn radiance_lobe_form_filters_neighbours_and_honors_confidence() {
     for _ in 0..12 {
         f.draw(&scene, &view, DVec3::ZERO);
         write_frame(0.2, 1.0, [dir.x as f32, dir.y as f32, dir.z as f32]);
-        f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
+        f.run(&[
+            (signal.input(0).name, &view0),
+            (signal.input(1).name, &view1),
+        ]);
     }
     let out_settled = {
         let rad_pass = radiance(&f);
@@ -2048,7 +2066,10 @@ fn radiance_lobe_form_filters_neighbours_and_honors_confidence() {
     // Next frame: jump to 1.0 with confidence = 0.0 -> history resets immediately.
     f.draw(&scene, &view, DVec3::ZERO);
     write_frame(1.0, 0.0, [dir.x as f32, dir.y as f32, dir.z as f32]);
-    f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
+    f.run(&[
+        (signal.input(0).name, &view0),
+        (signal.input(1).name, &view1),
+    ]);
     let out_reset = {
         let rad_pass = radiance(&f);
         support::read(gpu, &rad_pass.textures().unwrap()[0])
@@ -2140,7 +2161,10 @@ fn a_reflection_past_the_roughness_limit_is_not_filtered() {
         support::write_half(gpu, &tex1, &vec![[0.0, 0.0, 1.0, 1.0]; texels]);
         for _ in 0..4 {
             f.draw(&scene, &view, DVec3::ZERO);
-            f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
+            f.run(&[
+                (signal.input(0).name, &view0),
+                (signal.input(1).name, &view1),
+            ]);
         }
         let pass = radiance(&f);
         support::read(gpu, &pass.textures().unwrap()[0])
@@ -2177,7 +2201,10 @@ fn a_lobe_estimate_keeps_its_edge() {
             let s1 = vec![[0.0, 0.0, 1.0, 1.0]; s0.len()];
             support::write_half(gpu, &tex0, &s0);
             support::write_half(gpu, &tex1, &s1);
-            f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
+            f.run(&[
+                (signal.input(0).name, &view0),
+                (signal.input(1).name, &view1),
+            ]);
         }
         let pass = radiance(&f);
         let out = support::read(gpu, &pass.textures().unwrap()[0]);
@@ -2226,7 +2253,10 @@ fn a_still_view_s_jitter_does_not_blur_its_history() {
             })
             .collect();
         support::write_half(gpu, &tex0, &s0);
-        f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
+        f.run(&[
+            (signal.input(0).name, &view0),
+            (signal.input(1).name, &view1),
+        ]);
     }
     let pass = radiance(&f);
     let out = support::read(gpu, &pass.textures().unwrap()[0]);
@@ -2272,7 +2302,10 @@ fn a_mirror_keeps_an_edge_within_its_pixels() {
             }
             support::write_half(gpu, &tex0, &s0);
             support::write_half(gpu, &tex1, &s1);
-            f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
+            f.run(&[
+                (signal.input(0).name, &view0),
+                (signal.input(1).name, &view1),
+            ]);
         }
         let pass = radiance(&f);
         let out = support::read(gpu, &pass.textures().unwrap()[0]);
@@ -2334,7 +2367,10 @@ fn a_settled_reflection_is_as_wide_as_its_lobe() {
         support::write_half(gpu, &tex1, &vec![[0.0, 0.0, 1.0, 1.0]; s0.len()]);
         for _ in 0..8 * MAX_HISTORY as usize {
             f.draw(&scene, &view, DVec3::ZERO);
-            f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
+            f.run(&[
+                (signal.input(0).name, &view0),
+                (signal.input(1).name, &view1),
+            ]);
         }
         let pass = radiance(&f);
         let out = support::read(gpu, &pass.textures().unwrap()[0]);
@@ -2372,7 +2408,10 @@ fn an_unlit_frame_keeps_the_hit_distance() {
             let texels = (size[0] * size[1]) as usize;
             support::write_half(gpu, &tex0, &vec![sample.0; texels]);
             support::write_half(gpu, &tex1, &vec![sample.1; texels]);
-            f.run(&[(signal.input(0).name, &view0), (signal.input(1).name, &view1)]);
+            f.run(&[
+                (signal.input(0).name, &view0),
+                (signal.input(1).name, &view1),
+            ]);
             let pass = radiance(&f);
             let distances = support::read(gpu, &pass.textures().unwrap()[1]);
             let seen = distances.iter().zip(hits(&f)).filter(|(_, hit)| *hit);
