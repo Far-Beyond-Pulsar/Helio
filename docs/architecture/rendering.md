@@ -12465,8 +12465,11 @@ leave one part of a room see much the same places. A hash of 2048 world cells
 learned from the cell's own rays; a ray goes to one of them or by the cosine,
 and counts by the density of the mixture. So the mean is the integral's
 whatever the cells hold. Cells share what they find through a coarser one.
-What a ray brings over 8 times its cell's mean before its place is known, the
-lamps' rays' too, is spread over the cell's rays: no light lost, none a dot.
+What a ray brings over 8 times what a texel of its cell gets in the mean,
+before its place is known, the lamps' rays' too, is spread over the cell's
+rays: no light lost, none a dot. (By the mean of the texels' own rays alone,
+which near a lamp bring a small part, the lamps' light was cut and spread
+instead: a floor in a screen's shade got 1.22 of the integral, now 0.99.)
 
 **Rays into their own surface.** The hemisphere about a normal map's normal
 dips below the drawn face. Such a ray met the floor from inside and brought
@@ -12493,3 +12496,31 @@ tracer's bounced light) counted a glowing mesh its first bounce met, which the
 direct pass samples and view 23 leaves out: a room lit by glowing meshes read
 as if GI lost most of its light. It is left out of the diffuse image where the
 direct light holds it.
+
+## As built: Bounced light settles with the budget
+
+The light a cell's rays find on other cells (its bounced part) waits for those
+cells, and theirs for others. At one update in 21 frames and 16 updates a
+history, a closed room of albedo 1/2 took 1,059 frames to come within 1% of
+its light, whatever was left of the budget. No cell can tell: a few percent
+left to come are less than its own noise.
+
+All of them can. An update's fast mean and slow mean are of the same samples,
+so where light holds still their differences average to zero over the cells
+(`gi_cache.wgsl`, `bounced_drift`; the bias of dividing by the slow mean is
+taken out). While the average is over 0.5%, or over what so few cells' noise
+allows, the cells in use are refreshed within half the budget instead of once
+in 21 frames. The verdict is one word of the cache's plan, on the GPU.
+
+| | before | now |
+|---|---:|---:|
+| closed room, albedo 1/2, within 1% | 1,059 frames | 219 |
+
+A settled scene costs what it did; one that settles, up to the budget it had
+for new cells. (lavapipe; not timed on a GPU yet.)
+
+**A bumpy floor does not reflect itself.** A normal map can mirror the view
+into the drawn face. The reflection ray met the floor it had left and showed
+its light along every bump (0.19 of what the floor sends out, in the test).
+It goes on as the face mirrors it, as Cycles bends such a normal
+(`ensure_valid_specular_reflection`), and leaves along the face's normal.
