@@ -12322,3 +12322,95 @@ through Sponza at Performance keeps 0.61 of the settled picture's fine detail
 trails about as it did (`moving_edges_leave_no_trails`,
 `emissive_object_over_foliage_leaves_no_trail`: 0.9 pixels a frame at most in the
 second, from 0.4). Outlines are clipped as before.
+
+## 12. r9: one contract for upscalers
+
+### The problem
+
+TSR is the only temporal upscaler, and its name is in many places:
+`RendererConfig::tsr_quality`, `Renderer::set_tsr_quality`, the
+anti-aliasing node (`helio-presets`, which picks TSR or FXAA by hand), the
+camera's jitter (`r1_r2_jitter`, chosen in `render.rs`), the settings
+(`tsr_quality` and the four `tsr_*` tuning values) and the hosts that map one
+to the other. A second upscaler would add its own `match` to each of them.
+DLSS and FSR do the same job with the same inputs, so they need no place of
+their own in the frame.
+
+### What the others ask for
+
+| | TSR | DLSS (`dlss_wgpu` 7.0) | FSR 3.1 and later |
+|---|---|---|---|
+| Colour, depth, motion | internal, linear | the same | the same |
+| Motion vectors | unjittered, UV | unjittered, any scale | unjittered, any scale |
+| Pixels to trust less | `REACTIVE_MASK` | bias mask | reactive mask |
+| Exposure | none | 1x1 texture, or its own | 1x1 texture, or its own |
+| Jitter | R1/R2, endless | Halton, `8 * ratio^2` long, 32 at least | Halton, `ceil(8 * ratio^2)` long |
+| Texture bias | `log2(scale)` | `log2(scale) - 1` | `log2(scale) - 1` |
+| A part of the input | no | yes, the size a frame | yes, the size a frame |
+| Commands | the graph's | its own command buffer, right after the graph's | a raw command list |
+| Device | nothing | instance and device extensions, Vulkan only | nothing, or a backend's |
+
+### The design
+
+`helio_frame_api::upscale`, the shape of `denoise`:
+
+- **`Upscaler`**: an id (`helio.tsr`), the name the settings show, `supports`
+  (the device and the view), `jitter(frame, scale)`, `texture_bias(scale)`,
+  the range of scales it takes, and `build`, which adds its passes. A feature
+  registers one with `registrar.upscaler(..)`.
+- **`UpscalePorts`**: the inputs and the output above, which are `TsrPorts`
+  without TSR's own control. The anti-aliasing node shows them, whatever runs.
+- **The choice** is the setting `upscaler` (`auto`, or an id) beside
+  `upscale_quality`, which is `tsr_quality` under the name that fits all of
+  them; `settings/upgrade.rs` moves saved values. `auto` takes the first
+  registered upscaler that supports the device, and TSR supports every one.
+  An id that is missing or not supported falls back to `auto` with one
+  warning.
+- **The renderer** keeps the chosen upscaler's jitter and texture bias, and
+  names none. The anti-aliasing node adds what was chosen, or its fallback.
+- **TSR's tuning** stays TSR's: the four values are its feature's settings.
+
+A vendor's upscaler is a plugin outside Helio, because its files have their
+own licence and an engine without them must build and run the same. It needs
+two things from the core that nothing else does:
+
+- **Commands of its own.** A pass declares that it records into a raw
+  encoder. The graph ends the open segment there and submits the pass's
+  command buffer between that one and the next, in graph order.
+- **Extensions at device creation.** `helio_core` has one place that creates
+  the instance and the device for every host, and a list of callbacks that
+  add extensions there. A plugin adds its callback before the device exists,
+  and one that is refused leaves the upscaler unsupported.
+
+NVIDIA's ray reconstruction is not an `Upscaler`: it takes the noisy light
+and replaces the denoiser as well. It gets its own contract when it is built.
+
+### What scales with what
+
+A frame runs one upscaler, whose cost is by output pixels. Registered ones
+that were not chosen cost nothing: they add no pass and no texture.
+
+### Changing the scale
+
+Section 11's dynamic resolution builds a graph a step. Before anything is
+drawn into a part of larger textures (207 uses of `textureDimensions` in 79
+shaders, and 62 shaders that sample by UV), a step is measured: the CPU time
+of the build, the frame it is installed in, and what the histories that start
+again cost the picture. Three ways are open, from the smallest change:
+
+1. Steps stay graph builds, and the histories in render pixels are carried
+   over by resampling.
+2. Textures of each step placed on the same memory: every shader still sees a
+   texture of its own size, and a step makes no memory. wgpu does not expose
+   placed resources, so it is a patch to our fork.
+3. One set of textures at the largest scale and the live size in the view's
+   uniforms, which every screen-space shader then reads.
+
+### Steps
+
+1. The contract with TSR as its first user, the settings and the hosts.
+   Done when the regression pictures are identical and nothing outside TSR's
+   crate and its registration names TSR.
+2. A step of the scale, measured, and the way above it calls for.
+3. Raw commands and device extensions, then DLSS on Vulkan.
+4. FSR.
