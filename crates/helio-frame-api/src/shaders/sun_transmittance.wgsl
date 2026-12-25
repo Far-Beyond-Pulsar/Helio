@@ -9,15 +9,21 @@
 //
 // A high texel: where the medium begins along the light, its mean
 // extinction, its whole optical depth, and an optical depth taken whatever
-// the depth (a thin layer above everything). A low texel, drawn by its
-// casters: minus where the media begin, where they end, nothing, and their
-// whole optical depth, spread evenly in between.
+// the depth (a thin layer above everything). Its depths along the light count
+// from where it enters `shell`, the sphere that holds the media: across a wide
+// texel a planet's curve moves the media by more than they are thick, and seen
+// from space they are too far for the texels' 16 bits. A low texel, drawn by
+// its casters: minus where the media begin, where they end, nothing, and their
+// whole optical depth, spread evenly in between; its depths count from its
+// cascade's plane.
 
 // One part's maps.
 struct SunMaps {
-    // Their axes: right (w: 1 when the part is on, 0: no medium), up (w: the
-    // part's first row in the texture) and the light's direction (from the
-    // sun; w: each cascade's side in texels).
+    // Their axes: right (w: 0 when the part is off, no medium; else how fast
+    // the near cascade takes over from the far one, from its edge inwards, 1
+    // as `SUN_EDGE_FADE` says), up (w: the part's first row in the texture)
+    // and the light's direction (from the sun; w: each cascade's side in
+    // texels).
     right: vec4<f32>,
     up: vec4<f32>,
     forward: vec4<f32>,
@@ -30,6 +36,23 @@ struct SunMaps {
 struct SunTransmittanceFrame {
     high: SunMaps,
     low: SunMaps,
+    // The high media's sphere: centre relative to the camera, w its radius (km).
+    shell: vec4<f32>,
+}
+
+// A cascade is whole this share of its width inside its edge: one in 16.
+const SUN_EDGE_FADE: f32 = 16.0;
+
+// How far (km) the light has come inside `shell` at `d`; not positive where it
+// has yet to enter, or never does.
+fn sun_transmittance_depth(light: vec3<f32>, d: vec3<f32>) -> f32 {
+    let shell = sun_transmittance_frame.shell;
+    let rel = d - shell.xyz;
+    let along = dot(rel, light);
+    let off = rel - light * along;
+    let half2 = shell.w * shell.w - dot(off, off);
+    if half2 <= 0.0 { return 0.0; }
+    return along + sqrt(half2);
 }
 
 // The share a texel lets through to depth `z` along the light (km).
@@ -50,7 +73,8 @@ fn sun_transmittance_cascade(maps: SunMaps, d: vec3<f32>, cascade: vec4<f32>, fi
     let uv = vec2<f32>(dot(rel, maps.right.xyz), -dot(rel, maps.up.xyz)) / cascade.w * 0.5 + 0.5;
     let edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
     if edge <= 0.0 { return vec2<f32>(1.0, edge); }
-    let z = dot(rel, maps.forward.xyz);
+    var z = dot(rel, maps.forward.xyz);
+    if !low { z = sun_transmittance_depth(maps.forward.xyz, d); }
     let at = uv * side - 0.5;
     let f = at - floor(at);
     let last = vec2<i32>(i32(side) - 1);
@@ -68,14 +92,14 @@ fn sun_transmittance_cascade(maps: SunMaps, d: vec3<f32>, cascade: vec4<f32>, fi
 // or outside its maps (the far one fades out at its edge, the near one into
 // the far).
 fn sun_transmittance_part(maps: SunMaps, p: vec3<f32>, low: bool) -> f32 {
-    if maps.right.w < 0.5 { return 1.0; }
+    if maps.right.w <= 0.0 { return 1.0; }
     let d = p * 0.001;
     let first = vec2<i32>(0, i32(maps.up.w));
     let near = sun_transmittance_cascade(maps, d, maps.near, first, low);
-    let inside = clamp(near.y * 16.0, 0.0, 1.0);
+    let inside = clamp(near.y * SUN_EDGE_FADE * maps.right.w, 0.0, 1.0);
     if inside >= 1.0 { return near.x; }
     let far = sun_transmittance_cascade(maps, d, maps.far, first + vec2<i32>(i32(maps.forward.w), 0), low);
-    return mix(mix(1.0, far.x, clamp(far.y * 16.0, 0.0, 1.0)), near.x, inside);
+    return mix(mix(1.0, far.x, clamp(far.y * SUN_EDGE_FADE, 0.0, 1.0)), near.x, inside);
 }
 
 // The share of the sun the media above the scene let through to

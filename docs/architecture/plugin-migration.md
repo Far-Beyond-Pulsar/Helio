@@ -3757,6 +3757,43 @@ depth, was a special case of the clouds.
   kind `helio.pass.fog_composite`. A saved custom graph that names that kind
   reports an unknown node: remove it, the media slot fills itself.
 
+## As built: planets' seas
+
+- **A sea is one kind of water with one of three bases** (the water plugin's
+  `places`, `water_place.wgsl`): flat, round about its owner's centre, or a
+  level lake on a planet's side. A volume's row says which; every pass that asks
+  where the surface is (surface, caustics, underwater fog and shafts, spray,
+  transmission) asks the snippet, so none knows of planets. The waves are one
+  tangent patch that turns with the camera, faded before it wraps.
+- **The media end at the sea** as at flat water: it publishes where it is with
+  `media::publish_surface`, round or flat.
+  A planar mirror and the ripples of what moves through the water are flat
+  water's only.
+- **Where a liquid is, for the game**, is Pulsar's `pulsar_liquids`: one question
+  (how deep, which way is up, how it flows, how dense), answered by any plugin
+  that has liquid, asked by physics, characters and scripts. Helio has no part
+  in it.
+
+## As built: voxel bodies
+
+- **A free voxel body is a drawer in the G-buffer phase**, as Teardown's: a box
+  per chunk of 64 cells a side at the level the body's size on screen asks for,
+  and a fragment that walks the chunk's tree with the terrain's own tracer and
+  look. Thousands of rocks are a few indirect draws, and the terrain, meshes and
+  screen passes meet them through the depth and the G-buffer; none names them.
+- **Shapes are shared.** A field of 500 rocks holds its few dozen shapes once;
+  a rock gets a copy of its own when it is dug.
+- **Rays meet the bodies as one tracer** of the ray streams (`voxel_bodies`): a
+  tree over their boxes, then the same walk. A probe's or a diffuse bounce's hit
+  is shaded without textures, so that program is compiled from the text without
+  the scene's texture table: a program laid out without the table's groups that
+  names one never compiles, and its stream finds no surface.
+- **Where bodies are** is the voxel component's payload (`VOXEL_BODIES`): the
+  asteroid field and falling pieces fill it alike. Physics asks Pulsar's
+  `pulsar_solids::loose` for the same bodies. Helio has no part in either.
+- **Not built**: a body notes no texture demand, and shows whole blocks where the
+  terrain draws shaped ones.
+
 ## As built: the light the air holds
 
 Fog and smoke were lit by the lights they test one by one. The sky's own light,

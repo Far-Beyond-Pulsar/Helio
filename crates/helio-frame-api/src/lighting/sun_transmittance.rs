@@ -49,8 +49,9 @@ pub const FRAME: Contract<Buffer> = super::words(
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Bytes of one part's axes (`SunMaps`).
 pub const MAPS_BYTES: u64 = 80;
-/// Bytes of `SunTransmittanceFrame`: the high part's axes, then the low's.
-pub const FRAME_BYTES: u64 = 2 * MAPS_BYTES;
+/// Bytes of `SunTransmittanceFrame`: the high part's axes, the low's, and the
+/// sphere that holds the high part's media.
+pub const FRAME_BYTES: u64 = 2 * MAPS_BYTES + 16;
 
 /// A cascade's side in texels, high and low.
 pub const HIGH_SIDE: u32 = 256;
