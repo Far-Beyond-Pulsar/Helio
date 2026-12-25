@@ -20,13 +20,15 @@
 //    pixel's history, read where the reflected image was: the virtual point
 //    behind the surface (the hit distance along the view ray, a planar
 //    reflector's mirror image) for smooth surfaces, the surface's own motion
-//    for rough ones. Where that history moved on screen it is held to the
-//    spread of this frame's samples (tightly where the lobe is narrow,
-//    loosely where it is wide) and a smooth surface's is kept short, so a
-//    reflection does not trail. Where it stands still neither happens: a
-//    frame's few samples of a small bright source mostly miss it and now and
-//    then hit, so a history held to them follows them (it flickered by 16% of
-//    the image a frame in a lamp-lit room, and came out darker).
+//    for rough ones. It is kept for the frames in which the reflected image,
+//    which moves otherwise than the surface, stays within the lobe: a view
+//    that stands or turns moves neither. A narrow lobe has no such frames to
+//    speak of, but its image is where the virtual point says on a flat
+//    reflector, and elsewhere on a curved one: where it moves, its history is
+//    held to the spread of this frame's samples and kept short, so a
+//    reflection does not trail. A wide lobe's is never held so: a frame's few
+//    samples of a small bright source mostly miss it and now and then hit, so
+//    a history held to them loses its light and shows the next hit as a dot.
 // 2. `spatial`, twice (a pixel): an a-trous 3x3 whose steps follow the lobe's
 //    width on screen at the hit's distance (none for a mirror; none for a
 //    lobe estimate, which already is the light over the pixel's whole lobe:
@@ -37,8 +39,8 @@
 //    output and the next frame's history.
 //
 // No weight depends on the radiance a sample carries, but that one sample past
-// every scale of what a settled history holds is held to `DENOISE_OUTLIER`
-// times it before it is kept (`denoise_outlier_share`).
+// every scale of what the histories around it hold is held to
+// `DENOISE_OUTLIER` times it before it is kept (`denoise_outlier_share`).
 //
 // State: A Rgba16Float (radiance, history length; below 0: none), stored
 // without a rounding bias (`half_unbiased`), B R32Float (hit distance:
@@ -106,11 +108,6 @@ const RATIO_LIMIT: f32 = 4.0;
 // A smooth surface's history while its reflection moves on screen: what it
 // reflects changes with every step of the eye, so it is kept short.
 const SMOOTH_MOVING_HISTORY: f32 = 8.0;
-// How far (pixels) history comes from before it counts as moving: under
-// MOVING_FROM it stands still (a silhouette's camera jitter, a drift below a
-// pixel), from MOVING_FULL on it moves.
-const MOVING_FROM: f32 = 1.0;
-const MOVING_FULL: f32 = 3.0;
 // The spatial stage's widest step, in pixels.
 const MAX_STEP: f32 = 8.0;
 
@@ -204,8 +201,6 @@ struct Previous {
     value: vec4<f32>,
     hit: f32,
     weight: f32,
-    // How far on screen (pixels) it came from.
-    travelled: f32,
 }
 
 // The history at previous-raster position `at` (pixels), from the bilinear
@@ -214,7 +209,7 @@ struct Previous {
 fn history_at(at: vec2<f32>, g: Guide) -> Previous {
     let base = vec2<i32>(floor(at - 0.5));
     let f = at - 0.5 - floor(at - 0.5);
-    var out = Previous(vec4<f32>(0.0), 0.0, 0.0, 0.0);
+    var out = Previous(vec4<f32>(0.0), 0.0, 0.0);
     for (var k = 0u; k < 4u; k++) {
         let o = vec2<i32>(i32(k & 1u), i32(k >> 1u));
         let q = base + o;
@@ -238,9 +233,8 @@ fn history_at(at: vec2<f32>, g: Guide) -> Previous {
 }
 
 // The history the surface's own motion finds: the frame's validated taps.
-fn surface_history(p: vec2<i32>) -> Previous {
-    let was = history_pixel(textureLoad(history_pixels, p, 0), vec2<u32>(p));
-    var out = Previous(vec4<f32>(0.0), 0.0, 0.0, length(was.previous - (vec2<f32>(p) + 0.5)));
+fn surface_history(was: HistoryPixel) -> Previous {
+    var out = Previous(vec4<f32>(0.0), 0.0, 0.0);
     if (was.flags & HISTORY_PIXEL_HAS_PREVIOUS) == 0u { return out; }
     let taps = history_taps(was);
     for (var k = 0u; k < 4u; k++) {
@@ -258,6 +252,21 @@ fn surface_history(p: vec2<i32>) -> Previous {
         out.hit /= out.weight;
     }
     return out;
+}
+
+// The width in pixels of `g`'s lobe on screen: its spread over the distance
+// `hit` to what it sees, seen at the reflected image's.
+fn lobe_pixels(g: Guide, hit: f32) -> f32 {
+    return hit * g.roughness * g.roughness / (params.pixel_scale * (g.depth + hit) + 1e-6);
+}
+
+// Where the image of what `g`, at raster position `uv`, reflects `hit` metres
+// away was on the previous raster (xy; z not above 0: behind the eye), the camera's
+// jitter in it: the point as far again along the view ray.
+fn image_was(g: Guide, uv: vec2<f32>, hit: f32) -> vec4<f32> {
+    let vd = -g.x.z * (1.0 + hit / max(length(g.x), 1e-4));
+    let z = params.proj_zw;
+    return history_reproject(reprojection, uv, (z.z - vd * z.x) / (z.w - vd * z.y));
 }
 
 // The mean luminance the histories of the 5x5 blocks around pixel `p` hold (a
@@ -446,36 +455,40 @@ fn temporal_pixel(p: vec2<i32>) {
     let current = sum / max(weights, 1e-6);
     let current_hit = select(MISS, hit / max(hit_weights, 1e-6), hit_weights > 1e-6);
 
-    var previous = Previous(vec4<f32>(0.0), 0.0, 0.0, 0.0);
+    var previous = Previous(vec4<f32>(0.0), 0.0, 0.0);
+    // How far the reflected image moves on the surface in a frame, in widths of
+    // the lobe on screen (a pixel at least).
+    var apart = 0.0;
+    // How far the history is held to this frame's samples, not to the frames
+    // the image stays within the lobe: by a narrow lobe's image alone.
+    let narrow = 1.0 - smoothstep(0.05, 0.35, g.roughness);
+    var by_samples = 0.0;
     if params.primed != 0u {
-        let surface = surface_history(p);
-        var image = Previous(vec4<f32>(0.0), 0.0, 0.0, 0.0);
+        let was = history_pixel(textureLoad(history_pixels, p, 0), vec2<u32>(p));
+        let surface = surface_history(was);
+        var image = Previous(vec4<f32>(0.0), 0.0, 0.0);
         let smooth_share = 1.0 - smoothstep(0.2, 0.5, g.roughness);
         let reflected_at = select(surface.hit, current_hit, fresh);
-        // Never feed MISS / DIRECT_NO_HIT (65504.0) into virtual-point
-        // reprojection; fall back to surface-motion reprojection on unlit or
-        // shadowed pixels.
+        // MISS / DIRECT_NO_HIT (65504.0) is no distance to find an image at:
+        // unlit and shadowed pixels go by the surface's motion.
         let has_finite_hit = reflected_at > 0.0 && reflected_at < 0.99 * MISS;
-        if smooth_share > 0.0 && has_finite_hit && reprojection.info.x != 0u {
-            // The reflected image: the hit's distance further along the
-            // view ray.
-            let virtual_point = g.x * (1.0 + reflected_at / max(length(g.x), 1e-4));
-            let z = params.proj_zw;
-            let vd = -virtual_point.z;
-            let depth = (z.z - vd * z.x) / (z.w - vd * z.y);
+        if reprojection.info.x != 0u {
             let uv = (vec2<f32>(p) + 0.5) / vec2<f32>(params.size);
-            let was = history_reproject(reprojection, uv, depth);
-            if was.z > 0.0 {
-                // Without the jitter's step, as the surface's own
-                // (`helio_frame_api::history::PIXELS`); with it where the
-                // texels there held something else.
-                let own = history_unjittered(reprojection, was.xy);
-                image = history_at(own * vec2<f32>(params.size), g);
+            let distance = select(MISS, reflected_at, has_finite_hit);
+            let seen_at = image_was(g, uv, distance);
+            // Without the jitter's step, as the surface's own
+            // (`helio_frame_api::history::PIXELS`); with it where the
+            // texels there held something else.
+            let own = history_unjittered(reprojection, seen_at.xy) * vec2<f32>(params.size);
+            if seen_at.z > 0.0 {
+                apart = length(own - was.previous) / max(lobe_pixels(g, distance), 1.0);
+            }
+            if smooth_share > 0.0 && has_finite_hit && seen_at.z > 0.0 {
+                image = history_at(own, g);
                 if image.weight < 0.5 {
-                    let seen = history_at(was.xy * vec2<f32>(params.size), g);
+                    let seen = history_at(seen_at.xy * vec2<f32>(params.size), g);
                     if seen.weight > image.weight { image = seen; }
                 }
-                image.travelled = length((own - uv) * vec2<f32>(params.size));
             }
         }
         let image_share = smooth_share * saturate(image.weight * 4.0);
@@ -485,7 +498,7 @@ fn temporal_pixel(p: vec2<i32>) {
             previous.value = (image.value * image_share + surface.value * surface_share) / shares;
             previous.hit = (image.hit * image_share + surface.hit * surface_share) / shares;
             previous.weight = saturate(shares);
-            previous.travelled = (image.travelled * image_share + surface.travelled * surface_share) / shares;
+            by_samples = narrow * image_share / shares;
         }
     }
 
@@ -495,11 +508,14 @@ fn temporal_pixel(p: vec2<i32>) {
     if fresh && weights > 0.0 {
         length_before = denoise_history_kept(length_before, confidence / weights);
     }
-    let moving = smoothstep(MOVING_FROM, MOVING_FULL, previous.travelled);
-    if DENOISE_LOBE && had && fresh && moving > 0.0 {
+    // The frames the image stays within the lobe.
+    length_before = min(length_before, mix(1.0 / max(apart, 1e-6), params.max_history, by_samples));
+    // 0 where that is a history's length, 1 from half of one on.
+    let strayed = by_samples * saturate(params.max_history * apart - 1.0);
+    if DENOISE_LOBE && had && fresh && strayed > 0.0 {
         spread = estimates_spread(g, face, block);
     }
-    if had && fresh && moving > 0.0 && spread.count >= 3u {
+    if had && fresh && strayed > 0.0 && spread.count >= 3u {
         // Held to this frame's spread.
         let mean = spread.mean / spread.weight;
         let variance = max(spread.square / spread.weight - mean * mean, vec3<f32>(0.0));
@@ -507,22 +523,17 @@ fn temporal_pixel(p: vec2<i32>) {
         let reach = gamma * sqrt(variance) + 0.02 * mean;
         let held = clamp(radiance, mean - reach, mean + reach);
         // A history that had to move keeps less of its length.
-        let pulled = moving * length(held - radiance) / (length(radiance) + length(mean) + 1e-4);
-        radiance = mix(radiance, held, moving);
+        let pulled = strayed * length(held - radiance) / (length(radiance) + length(mean) + 1e-4);
+        radiance = mix(radiance, held, strayed);
         length_before *= 1.0 - saturate(pulled);
     }
-    let smooth_longest = mix(params.max_history, min(SMOOTH_MOVING_HISTORY, params.max_history), moving);
-    let longest = mix(smooth_longest, params.max_history, smoothstep(0.05, 0.35, g.roughness));
-    // One sample past every scale of what a settled history holds.
+    let longest = mix(params.max_history, min(SMOOTH_MOVING_HISTORY, params.max_history), strayed);
+    // One sample past every scale of what the histories here hold.
     var taken = current;
-    if fresh && length_before >= DENOISE_SETTLED_SAMPLES {
+    if fresh && had {
         let y = denoise_ycocg(current).x;
         let own = denoise_ycocg(radiance).x;
-        var share = denoise_outlier_share(y, own);
-        if share < 1.0 {
-            share = denoise_outlier_share(y, max(own, held_around(p)));
-        }
-        taken *= share;
+        if y > DENOISE_OUTLIER * own { taken *= denoise_outlier_share(y, max(own, held_around(p))); }
     }
     var accumulated = min(length_before, longest);
     var hit_kept = previous.hit;
@@ -559,8 +570,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     // at the reflected image's. A lobe estimate holds the whole lobe's light
     // already.
     let hit = select(0.0, own_hit, own_hit > 0.0 && own_hit < 0.99 * MISS);
-    let alpha = g.roughness * g.roughness;
-    let lobe = select(hit * alpha / (params.pixel_scale * (g.depth + hit) + 1e-6), 0.0, DENOISE_LOBE);
+    let lobe = select(lobe_pixels(g, hit), 0.0, DENOISE_LOBE);
     // Its result is the next frame's history, blurred again: over a history of
     // n frames n such blurs add up (their squares), so each is the nth part
     // of the lobe's. A lobe within its own pixel needs none.

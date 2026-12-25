@@ -75,7 +75,7 @@
 //!    its normal.
 //!
 //! **Outliers.** One sample past `DENOISE_OUTLIER` (64) times what the
-//! pixel's settled history holds is held to that, once, before it is kept or
+//! histories of its pixel and those around it hold is held to that, once, before it is kept or
 //! spread. Light that comes in one sample in 64 or more is untouched; the
 //! rule is a ratio, so it is the same at any exposure. (Neighbours that
 //! differed by as much used to skip one another in the filters: a bright

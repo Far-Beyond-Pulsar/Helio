@@ -2395,6 +2395,78 @@ fn edge_width(out: &[[f32; 4]]) -> f64 {
     (second / total - (first / total).powi(2)).max(0.0).sqrt()
 }
 
+/// A walk along a rough wall that reflects a small bright source: one sample
+/// in 64 finds it and carries the light of all. At the slow pace the
+/// reflected image stays within the lobe for a history's length, at the fast
+/// one for a quarter of it: the light keeps its mean at both, and no pixel
+/// shows one sample as a dot. (A history held to a frame's nine samples, which
+/// mostly all miss, lost most of the light and showed the next hit in full.)
+#[test]
+fn a_rough_reflection_keeps_rare_light_through_a_walk() {
+    let Some(gpu) = support::gpu() else { return };
+    let scene = wall_scene();
+    const ONE_IN: f64 = 64.0;
+    for block in [TraceBlock::One, TraceBlock::Four] {
+        for step in [0.0, 0.015, 0.06] {
+            let signal = Signal::radiance("test_walk_reflection", block);
+            let mut f = fixture(gpu, signal);
+            f.roughness = 0.4;
+            let traced = signal.traced_size(SIZE);
+            let (tex0, view0) = make_half_tex(gpu, traced, signal.input(0).name);
+            let (tex1, view1) = make_half_tex(gpu, traced, signal.input(1).name);
+            let (mut sum, mut count, mut brightest) = (0.0, 0.0, 0.0f64);
+            let settled = 2 * MAX_HISTORY as u32;
+            for n in 0..2 * settled {
+                let mut view = front_view();
+                // A pixel of a 1080p view.
+                view.fov = 0.001 * f64::from(SIZE[1]);
+                view.eye.x = step * f64::from(n) - 4.0;
+                f.draw(&scene, &view, DVec3::ZERO);
+                let (mut s0, mut s1) = (Vec::new(), Vec::new());
+                for i in 0..traced[0] * traced[1] {
+                    let b = [i % traced[0], i / traced[0]];
+                    let t = denoise::traced_pixel(b, f.frame as u32, block.side(), SIZE);
+                    let dir = support::ray(&view, SIZE, t);
+                    let found = random(n, i) * ONE_IN < 1.0;
+                    let y = if found { ONE_IN as f32 } else { 0.0 };
+                    s0.push([y, y, y, 4.0]);
+                    s1.push([dir.x as f32, dir.y as f32, -dir.z as f32, 1.0]);
+                }
+                support::write_half(gpu, &tex0, &s0);
+                support::write_half(gpu, &tex1, &s1);
+                f.run(&[
+                    (signal.input(0).name, &view0),
+                    (signal.input(1).name, &view1),
+                ]);
+                if n < settled {
+                    continue;
+                }
+                let pass = radiance(&f);
+                let out = support::read(gpu, &pass.textures().unwrap()[0]);
+                // Away from the edges the walk uncovers.
+                for (i, texel) in out.iter().enumerate() {
+                    let x = i as u32 % SIZE[0];
+                    if (SIZE[0] / 4..3 * SIZE[0] / 4).contains(&x) {
+                        sum += f64::from(texel[0]);
+                        count += 1.0;
+                        brightest = brightest.max(f64::from(texel[0]));
+                    }
+                }
+            }
+            let mean = sum / count;
+            println!("{block:?}, {step} m a frame: mean {mean:.3}, brightest {brightest:.2}");
+            assert!(
+                (mean - 1.0).abs() < 0.05,
+                "{block:?}, {step} m a frame: {mean} of the light"
+            );
+            assert!(
+                brightest < 3.5,
+                "{block:?}, {step} m a frame: a dot of {brightest} times the light"
+            );
+        }
+    }
+}
+
 /// The same edge in a traced reflection: a settled one is blurred to the
 /// width its lobe has on screen, once. Each frame's two B-splines (steps of a
 /// quarter and half the lobe's radius r over the root of the history's n

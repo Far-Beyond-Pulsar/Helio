@@ -42,7 +42,7 @@
 //    (`denoise_irradiance_samples`), what a reader leans its own prior on
 //    where that is short of DENOISE_SETTLED_SAMPLES.
 //
-// One sample past every scale of the light its settled history holds is held
+// One sample past every scale of the light the histories here hold is held
 // to `DENOISE_OUTLIER` times it, in `temporal`, before it is spread or kept:
 // the only place the light a sample carries decides anything. Else the mean
 // is kept: no weight that decides how much a sample counts depends
@@ -811,11 +811,11 @@ fn temporal_pixel(id: vec2<u32>) {
         if DENOISE_VISIBILITY && !agrees {
             length = min(length, resampled_kept(g, moved_by, history.a.w));
         }
-        if !DENOISE_VISIBILITY && length >= DENOISE_SETTLED_SAMPLES {
+        if !DENOISE_VISIBILITY && length > 0.0 {
             let y = luma_at(fresh.a.x, fresh.b, g.n);
             let own = luma_at(history.a.x, history.b, g.n);
-            var share = denoise_outlier_share(y, own);
-            if share < 1.0 {
+            var share = 1.0;
+            if y > DENOISE_OUTLIER * own {
                 share = denoise_outlier_share(y, max(own, held_around(id, g.n)));
             }
             fresh = State(vec4<f32>(fresh.a.xyz * share, fresh.a.w), fresh.b * share);

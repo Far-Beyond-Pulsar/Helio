@@ -5950,6 +5950,57 @@ editor; a real-frames check of r4/r5 clients (none exists yet).
   built: the gate passes without it, and it changes what a hit means for
   every reader of a stream.
 
+#### A rough reflection through a walk
+
+**The fault.** Small white dots on Bistro's painted walls right after the
+camera stopped (`interior_walk`, `HELIO_WALK_SCENE` Bistro, inside the bar):
+walls of roughness 0.3 to 0.5 that reflect a bright window few of their rays
+find. A radiance history that had moved three pixels on the screen was held to
+the spread of the frame's nine samples around it, less the rougher the surface
+but still by a quarter at 0.4. Nine samples that all miss the window have no
+spread, so within a few frames of a walk the history was black and short, and
+the next ray that found the window was shown nearly in full.
+
+**What moves.** That a surface moves on the screen says nothing of what it
+reflects: a view that turns moves all of it and changes none of its light.
+What a step of the eye changes is where on the surface the reflected image
+lies: the image, `hit` metres behind, moves by its own depth's parallax and the
+surface by its own. The lobe's light is the same light for as long as that
+difference is less than the lobe's width on the screen.
+
+**The design** (`radiance.wgsl`, `temporal_pixel`). A frame's difference over
+the lobe's width is `apart`. A history found by the surface's motion keeps at
+most `1 / apart` frames, and is not held to the samples. A narrow lobe's image,
+followed to its virtual point, is held to them as before where `apart` over a
+history's length is more than a lobe: its place is a flat reflector's, wrong on
+a curved one, and nine samples of a narrow lobe do show what it sees. The two
+thresholds in pixels are gone.
+
+The outlier rule (`denoise_outlier_share`) no longer waits for a settled
+history either: a young one, and those around it, tell as well what scale of
+light there is.
+
+**As others do it.** ReBLUR (`REBLUR_TemporalAccumulation.cs.hlsl`, NRD's
+master) scales the frames its surface-motion history may keep by the eye's
+parallax angle against the lobe's half angle over the history's length,
+relaxed where the reflection is near the surface (`surfaceHistoryConfidence`):
+the same bound, in angles. It tells a wrong virtual-motion history by the hit
+distance kept there, the normals along the way and the reflector's curvature;
+we have the samples' spread in their place, for narrow lobes only.
+
+**Measured** (`a_rough_reflection_keeps_rare_light_through_a_walk`: roughness
+0.4, one sample in 64 finds the light, a 1080p pixel; the share of the light
+kept, and the brightest pixel in the mean's units):
+
+| eye, a frame | block | before | | after | |
+|---|---|---|---|---|---|
+| stands | 1 | 0.99 | 1.23 | 0.99 | 1.23 |
+| 1.5 cm | 1 | 0.51 | 2.46 | 1.00 | 1.31 |
+| 6 cm | 1 | 0.51 | 2.51 | 1.00 | 1.94 |
+| stands | 4 | 1.01 | 1.29 | 1.01 | 1.29 |
+| 1.5 cm | 4 | 0.51 | 4.02 | 1.02 | 1.74 |
+| 6 cm | 4 | 0.51 | 4.08 | 1.01 | 2.71 |
+
 #### A surface thinner than a pixel
 
 **The fault.** The gold lines and dots along the joints of the cathedral's
@@ -6303,9 +6354,11 @@ radiance cache.
   image's previous position for smooth surfaces, the surface's for rough
   ones; two a-trous steps that give a settled reflection its lobe's width on
   screen at the hit's distance once, each frame its share over the history's
-  length (under a pixel: lighter taps); `max_history` frames. Only where history moved on screen (more
-  than a pixel, full from three) is it held to the samples' spread (tighter
-  the narrower the lobe) and a smooth surface's kept to 8 frames. The clamp
+  length (under a pixel: lighter taps); `max_history` frames, of them those in
+  which the reflected image stays within the lobe ("A rough reflection through
+  a walk"). Only a narrow lobe's image, where it moves on its surface, is held
+  to the samples' spread (tighter the narrower the lobe) and kept to 8 frames.
+  The clamp
   is the one step that depends on radiance. Applied to still pixels too, as
   first built, a lamp-lit room's reflections moved by 16.4% of their mean a
   frame at roughness 0.1 and came out about 6% darker, a frame's few samples
