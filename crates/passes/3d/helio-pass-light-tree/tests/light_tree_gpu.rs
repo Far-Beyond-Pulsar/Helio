@@ -333,8 +333,6 @@ impl RenderPass for Queries {
         );
         ctx.queue
             .write_buffer(&self.buffers.queries, 0, bytemuck::cast_slice(&self.rows));
-        let mut cmds = ctx.graphics_cmds();
-        self.buffers.clear(&mut cmds);
         Ok(())
     }
     fn publish(&self, io: &mut PassIo<'_>) {

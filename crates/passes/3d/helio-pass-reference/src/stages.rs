@@ -142,7 +142,6 @@ impl RenderPass for ReferenceStage {
             Step::Shade => {
                 cmds.clear_buffer(&b.rays[1 - cur].header, 0, None);
                 cmds.clear_buffer(&b.lights.header, 0, None);
-                b.lights.clear(&mut cmds);
             }
             Step::Shadow => cmds.clear_buffer(&b.shadows.header, 0, None),
             Step::Resolve => {}
