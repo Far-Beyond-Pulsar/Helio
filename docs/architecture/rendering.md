@@ -28,7 +28,7 @@ Measured on Helio `main` c5c35846 and Pulsar-Native `main` 61f26b106.
 |---|---|
 | Baseline hybrid: raster G-buffer, ray queries, visibility rays, temporal denoise | There, with ray queries off by default in the editor |
 | Shipping: ReSTIR direct and indirect, AS compaction and refit, material LOD by ray class, radiance cache, shared denoiser | Missing |
-| RTX: shader execution reordering, opacity micromaps, ray reconstruction | Not reachable through wgpu |
+| RTX: shader execution reordering, opacity micromaps, ray reconstruction | Opacity micromaps on Vulkan (r8, through our wgpu fork); the others not reachable through wgpu |
 | Clustered geometry, partitioned TLAS | Not reachable; NVIDIA-only on Vulkan, cross-vendor only in the DX12 preview |
 
 The gaps were structural:
@@ -392,6 +392,9 @@ instance lists. Helio pins the wgpu fork branch `helio/as-refit`: refit
   next TLAS build rewrites only the slots whose handle changed, and the
   built structure stays alive while earlier TLAS builds hold it. A change
   of static geometry is a new structure (a compacted one cannot be built).
+- **Cut-out geometry** (`BlasManager::build_with_opacity`): a static,
+  non-opaque segment may carry `OpacityMicromaps`, so the hardware tests its
+  alpha (r8, "As built: cut-outs in opacity micromaps").
 - **Deforming geometry** (`Movability::Dynamic`): `PREFER_FAST_BUILD |
   ALLOW_UPDATE`, `PreferUpdate`. `BlasGeometry::positions_revision`
   (positions written in place) refits; `topology_revision`, counts, index
@@ -11666,6 +11669,68 @@ the light itself, which no guide (depth, normal, hit distance) shows.
   after a cut 1k 1.127 to 0.131. Direct light at street level flickers 17%
   more in motion (0.0138 to 0.0161): the lobe blur also hid grain. Highlights
   on a smooth floor break up in motion before and after. 9.4 MB more memory.
+
+## As built: Cut-outs in opacity micromaps
+
+The first half of r8. A leaf card is mostly holes, and every hole a ray meets
+returns to the shader for one texture read. An opacity micromap divides a
+triangle into small parts and says of each whether it is solid, a hole, or
+holds an edge; only the edges still return.
+
+```text
+materials    cut_out_opacity     an alpha image and the triangles' coordinates in, each part's state out
+meshes       cut_out_micromaps   what a mesh's micromaps are made of, made on a loader thread, kept as derived data
+             ray_scene           the BLAS built first without them, then again with them
+helio-core   build_with_opacity  static, non-opaque segments; the device's feature
+wgpu fork    create_blas_with_opacity
+```
+
+- **Never wrong about a part it decides.** A part is solid or a hole only if
+  every texel of the finest mip a test could read in it agrees, with a margin
+  for block compression; every other part stays unknown and the shader tests
+  it as before. A wide ray's test reads a coarser mip and lets it through at
+  random by the average alpha there (`ray_cut_out.wgsl`); a decided part answers
+  with the leaf itself, whatever the ray's width.
+- **Far trees cast a little more shadow with them, and that is the right
+  amount.** A coarse mip averages a leaf with the hole around it, and a card cut
+  close to its leaf has no triangle where the rest of that average fell, so the
+  average is thinner than the leaf. Of what a camera sees among 4,096 trees the
+  sun reaches 47.5% by the averages, 41.7% when every ray reads the finest mip,
+  and 41.9% with micromaps (island_tree_02; tree_small_02: 55.3, 47.0 and
+  47.2%). A card loose around its leaves loses nothing that way, and is a trace
+  lighter with them (large twig cards: 12.4, 12.7 and 12.4%).
+- **One owner of the test.** `helio_mats::CutOutTest` is the CPU form of
+  `vg_alpha.wgsl`'s: the same row, coordinates and cutoff.
+- **Nothing waits.** The mesh is traced without micromaps until they are made
+  and its base colour's full image is there. A changed material or texture makes
+  them again; a repeated mesh shares one BLAS and one set of micromaps
+  whatever its number of instances.
+- **What does not have them**: textures held as tiles, deforming and skinned
+  meshes, and the standalone hosts' projection. Rays test every part there.
+- `ray_tracing.cut_out_micromaps` turns them off;
+  `meshes.ray_micromaps` counts the BLASes that hold them.
+
+A micromap covers a triangle with at most 4^level parts. How fine to go is the
+trade: more parts decide more of a leaf, and cost memory and build time once a
+mesh. The meshes use parts of one texel and at most six levels. GPU time of
+4,096 plants on a laptop RTX GPU (Vulkan), against the shader alone, for rays
+from the camera, to the sun and of a diffuse bounce:
+
+| Plant | Decided | Camera | Sun | Bounce | Memory | Made in |
+|---|---|---|---|---|---|---|
+| island_tree_02 | 92% | -21% | -37% | -42% | 2.8 MB | 33 ms |
+| tree_small_02 | 87% | -27% | -43% | -28% | 7.4 MB | 65 ms |
+| shrub_01 | 81% | -16% | -12% | -24% | 0.6 MB | 17 ms |
+| large twig cards | 83% | -43% | -54% | -49% | under 0.1 MB | 3 ms |
+
+Cards taken as solid, the most that could be saved, give -28, -46 and -49% on
+island_tree_02. `cut_out_cost.rs` in Plugin_Meshes' feature/rays measures it.
+
+In the engine's frame of a grove of 25 crowns (1600 x 900,
+`a_grove_with_and_without_micromaps` in Pulsar-Native) the sun's rays go from
+0.37 to 0.28 ms and every other ray pass gains 5 to 17%; with crowns six times
+as dense, from 0.73 to 0.48 ms, while the GI rays, which mostly end on the
+first leaf, lose 2 to 9%. The pictures differ by 0.26 of 255 on average.
 
 ## As built: What the review of r1 to r6 found, first part
 
