@@ -2,6 +2,7 @@ mod builder;
 mod config;
 mod coordinate_spaces;
 mod debug;
+mod dynamic_resolution;
 mod fullscreen;
 mod input;
 mod pipeline;

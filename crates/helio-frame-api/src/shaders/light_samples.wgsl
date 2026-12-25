@@ -218,6 +218,29 @@ fn light_sample_distance(s: LightSample) -> f32 {
     return s.distance;
 }
 
+// 3e-5 / sin(3.5 degrees).
+const LIGHT_RAY_SHORT: f32 = 5e-4;
+
+// The occlusion ray toward a light's point that lies `distance` from the surface
+// point `x` along unit `dir` (a sample's or a draw's): off the surface by its
+// offset on the side of unit `side`, as wide as `width`, `far` long toward a light
+// without a place. It aims at the point itself from where it starts: kept
+// parallel to `dir` it would end the offset's length beside the point, which
+// for an emitting surface seen at a slant is behind that surface (over 1 / cos
+// of the offset along the ray), and every light would shadow itself where its
+// cosine is under a half. It stops short of the point, so that the light's own
+// surface is not in the way: by two offsets, and by what the rounding of a
+// row's direction (`scene_pack_unit`, 3e-5 of the distance at most) comes to
+// along the ray at a surface seen 3.5 degrees from its plane.
+fn light_occlusion_ray(x: vec3<f32>, side: vec3<f32>, width: f32, dir: vec3<f32>, distance: f32, far: f32, cone: u32) -> SceneRay {
+    let off = scene_surface_offset(x, width);
+    let origin = x + side * off;
+    if distance >= LIGHT_SAMPLE_FAR { return SceneRay(origin, far, dir, cone); }
+    let toward = dir * distance - side * off;
+    let reach = length(toward);
+    return SceneRay(origin, max(reach - 2.0 * off - LIGHT_RAY_SHORT * distance, 1e-4), toward / max(reach, 1e-30), cone);
+}
+
 // The incident radiance over the probability of the whole choice: what the
 // estimate above multiplies.
 fn light_sample_radiance(s: LightSample) -> vec3<f32> {
@@ -253,6 +276,14 @@ struct LightDraw {
 
 fn light_draw_none() -> LightDraw {
     return LightDraw(vec3<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, 0u, false);
+}
+
+// The part of a light its sampler chose for many receivers at once
+// (`light_evaluate_part`; a mesh's triangle) and the probability of the
+// choice (0: none of it reaches them). A light of one part is part 0.
+struct LightPart {
+    part: u32,
+    probability: f32,
 }
 
 // A density question (`LightPdfQuery`): the point a ray left (frame space,

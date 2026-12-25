@@ -303,6 +303,12 @@ pub fn probe(name: &str) -> Contract<Value<DenoiseProbe>> {
     )
 }
 
+/// The GPU scope of signal `signal`'s stage `stage`: a frame denoises several
+/// signals, whose costs differ.
+fn stage_scope(signal: &str, stage: &str) -> &'static str {
+    helio_frame_api::static_name(&format!("Denoise {signal}: {stage}"))
+}
+
 /// The rounding every stored state goes through (`shaders/half_unbiased.wgsl`).
 pub const HALF_SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!("//!use denoise_half", "../shaders/half_unbiased.wgsl");
@@ -805,8 +811,8 @@ impl Kernels {
 }
 
 /// The denoiser's passes for one signal (module docs): one pass, its stages
-/// dispatches of their own, each under a GPU scope (`Denoise: temporal`,
-/// `Denoise: tiles`, `Denoise: records`, `Denoise: spatial`, `Denoise: reconstruct`).
+/// dispatches of their own, each under a GPU scope (`Denoise <signal>: temporal`,
+/// `...: tiles`, `...: records`, `...: spatial`, `...: reconstruct`).
 pub struct DenoisePass {
     decls: Vec<PortDecl>,
     io: DenoisePorts,
@@ -1128,10 +1134,11 @@ impl RenderPass for DenoisePass {
         let mut cmds = ctx.graphics_cmds();
         let stage = |cmds: &mut helio_core::CommandRecorder<'_>,
                      ctx: &mut PassContext,
-                     scope: &'static str,
+                     name: &str,
                      pipeline: &wgpu::ComputePipeline,
                      group: &wgpu::BindGroup,
                      groups: [u32; 2]| {
+            let scope = stage_scope(self.signal.name, name);
             ctx.begin_gpu_scope(cmds, scope);
             {
                 let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1148,7 +1155,7 @@ impl RenderPass for DenoisePass {
         stage(
             &mut cmds,
             ctx,
-            "Denoise: temporal",
+            "temporal",
             &k.temporal,
             &temporal,
             pixel_groups,
@@ -1157,7 +1164,7 @@ impl RenderPass for DenoisePass {
             stage(
                 &mut cmds,
                 ctx,
-                "Denoise: tiles",
+                "tiles",
                 pipeline,
                 group,
                 pixel_groups.map(|g| g.div_ceil(8)),
@@ -1167,26 +1174,19 @@ impl RenderPass for DenoisePass {
             stage(
                 &mut cmds,
                 ctx,
-                "Denoise: records",
+                "records",
                 &k.records,
                 records,
                 traced_groups,
             );
         }
         for group in &spatial[..passes] {
-            stage(
-                &mut cmds,
-                ctx,
-                "Denoise: spatial",
-                &k.spatial,
-                group,
-                traced_groups,
-            );
+            stage(&mut cmds, ctx, "spatial", &k.spatial, group, traced_groups);
         }
         stage(
             &mut cmds,
             ctx,
-            "Denoise: reconstruct",
+            "reconstruct",
             &k.reconstruct,
             &reconstruct,
             pixel_groups,

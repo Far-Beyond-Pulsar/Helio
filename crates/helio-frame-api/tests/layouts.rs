@@ -238,7 +238,8 @@ fn the_light_sample_rows_have_their_contract_sizes() {
              let i = ray_stream_row(id);
              if i >= header.count { return; }
              let c = light_tree_choose(queries[i]);
-             let b = light_tree_choose_box(queries[i].position - vec3<f32>(1.0), queries[i].position + vec3<f32>(1.0), queries[i].space, queries[i].pick);
+             var draw = light_box_draw(0.5, queries[i].pick);
+             let b = light_tree_choose_box(light_tree_box(queries[i].position - vec3<f32>(1.0), queries[i].position + vec3<f32>(1.0)), queries[i].space, &draw);
              samples[i] = LightSample(vec3<f32>(b.probability), 0.0, 0u, c.probability, c.record, c.light);
          }
          @compute @workgroup_size(RAY_STREAM_GROUP)
@@ -608,6 +609,7 @@ fn main() {
     ];
     let eval0 = SamplerEvaluation {
         prefix: "s0",
+        parts: false,
         source: S0_SRC,
         snippets: &[S0_HELPER],
         bindings: S0_BINDINGS,
@@ -615,6 +617,7 @@ fn main() {
     };
     let eval1 = SamplerEvaluation {
         prefix: "s1",
+        parts: false,
         source: S1_SRC,
         snippets: &[],
         bindings: S1_BINDINGS,
@@ -639,6 +642,7 @@ fn main() {
     // `(group, id, name, prefix)` never collide.
     let eval_alt_source = SamplerEvaluation {
         prefix: "s0",
+        parts: false,
         source: "//!use test_s0_helper\nfn s0_draw(q: LightQuery, light: u32) -> LightDraw { var d = light_draw_none(); d.radiance = vec3<f32>(s0_helper(light), test_s0_buf[0].x * 2.0, 1.0); return d; }\nfn s0_at(q: LightQuery, light: u32, point: u32) -> LightDraw { return light_draw_none(); }\nfn s0_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.0; }\n",
         snippets: &[S0_HELPER],
         bindings: S0_BINDINGS,
@@ -651,6 +655,7 @@ fn main() {
     }];
     let eval_alt_bindings = SamplerEvaluation {
         prefix: "s0",
+        parts: false,
         source: "//!use test_s0_helper\nfn s0_draw(q: LightQuery, light: u32) -> LightDraw { var d = light_draw_none(); d.radiance = vec3<f32>(s0_helper(light), test_s0_buf_alt[0].x, 0.0); return d; }\nfn s0_at(q: LightQuery, light: u32, point: u32) -> LightDraw { return light_draw_none(); }\nfn s0_density(q: LightQuery, light: u32, point: u32) -> f32 { return 0.0; }\n",
         snippets: &[S0_HELPER],
         bindings: S0_ALT_BINDINGS,

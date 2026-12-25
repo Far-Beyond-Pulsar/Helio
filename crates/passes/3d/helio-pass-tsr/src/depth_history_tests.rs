@@ -521,6 +521,8 @@ fn run_depth_history_fixture(translated_origin: bool) {
                     .unwrap();
                 }
                 if case == 19 {
+                    // Away and back: another output size starts a new history.
+                    pass.on_resize(&device, helio_core::RenderSize::uniform(64, 16));
                     pass.on_resize(&device, helio_core::RenderSize::uniform(64, 8));
                     probe_bind = create_probe_bind(&pass);
                     // Seed the replacement texture with otherwise valid history.

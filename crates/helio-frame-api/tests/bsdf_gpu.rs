@@ -27,11 +27,11 @@
 //!   `bsdf_diffuse_reflectance` (what a lighting model multiplies an
 //!   irradiance by) against the integral over the hemisphere above of
 //!   `bsdf_eval` less its specular lobe (the same surface with no albedo).
-//! - **Reciprocity** (`the_diffuse_lobe_is_reciprocal`): for pairs of
-//!   directions above the surface (n.w from 0.02), the diffuse lobe's
-//!   `f(wo, wi) = f(wi, wo)` to f32 rounding, and the whole BSDF's
-//!   difference is the specular lobe's compensation's alone: `f(wo, wi) -
-//!   f(wi, wo) = f_s(wo, wi) (1 - c(n.wi) / c(n.wo))`.
+//! - **The diffuse lobe is Lambert's** (`the_diffuse_lobe_is_even_and_only_the_view_scales_it`):
+//!   for pairs of directions above the surface (n.w from 0.02), `f(wo, wi)`
+//!   less the specular lobe is `bsdf_diffuse_reflectance_dir(wo) / pi`
+//!   whatever `wi`, and the specular lobe's `f_s(wo, wi) - f_s(wi, wo)` is its
+//!   compensation's alone: `f_s(wo, wi) (1 - c(n.wi) / c(n.wo))`.
 //! - **The specular lobe is GGX** (`the_specular_lobe_is_ggx`): for a white
 //!   metal at roughness 0.05, 0.1, 0.3, 0.6 and 1.0 and four views, the mean
 //!   of `bsdf_sample`'s weights (each `eval / pdf`, checked per sample) over
@@ -434,7 +434,7 @@ fn the_bsdf_conserves_energy_and_its_sampler_matches_it() {
     }
 }
 
-const RECIPROCITY_KERNEL: &str = r#"//!use frame_hash
+const DIFFUSE_LOBE_KERNEL: &str = r#"//!use frame_hash
 //!use frame_surface
 //!use frame_bsdf
 @group(0) @binding(0) var<storage, read_write> out: array<f32>;
@@ -476,33 +476,31 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let s = surface(config);
         var specular_only = s;
         specular_only.albedo = vec4<f32>(0.0, 0.0, 0.0, s.albedo.a);
-        // The largest relative asymmetry of the diffuse lobe, and of the
-        // whole BSDF against the compensation's.
+        // The largest relative error of the diffuse lobe, and of the
+        // specular lobe's asymmetry against the compensation's.
         var worst = vec2<f32>(0.0);
         for (var k = 0u; k < 64u; k++) {
             let r = ((id.x * 64u + k) * 8u + config) * 4u;
             let wo = above(r * 2u);
             let wi = above(r * 2u + 2u);
             let f_oi = bsdf_eval(s, wo, wi) / wi.z;
-            let f_io = bsdf_eval(s, wi, wo) / wo.z;
             let s_oi = bsdf_eval(specular_only, wo, wi) / wi.z;
             let s_io = bsdf_eval(specular_only, wi, wo) / wo.z;
-            let d_oi = f_oi - s_oi;
-            let d_io = f_io - s_io;
             // The diffuse lobe is the evaluation less the specular lobe's
             // (bit for bit the same in both): that subtraction rounds by
             // the whole evaluation's last bits (four of them taken off).
-            let rounding = 2.4e-7 * max(abs(f_oi), abs(f_io));
-            let scale = max(max(d_oi.r, max(d_oi.g, d_oi.b)), 1e-6);
-            let d = max(abs(d_oi - d_io) - rounding, vec3<f32>(0.0)) / scale;
+            let rounding = 2.4e-7 * abs(f_oi);
+            let lambert = bsdf_diffuse_reflectance_dir(s, wo) / BSDF_PI;
+            let d = max(abs(f_oi - s_oi - lambert) - rounding, vec3<f32>(0.0))
+                / max(max(lambert.r, max(lambert.g, lambert.b)), 1e-6);
             worst.x = max(worst.x, max(d.r, max(d.g, d.b)));
-            // `f(wo, wi) - f(wi, wo) = f_s(wo, wi) (1 - c(wi) / c(wo))`.
+            // `f_s(wo, wi) - f_s(wi, wo) = f_s(wo, wi) (1 - c(wi) / c(wo))`.
             let alpha = bsdf_alphas(s);
             let frame = bsdf_frame(s);
             let c_o = bsdf_compensation(bsdf_albedo_dir(bsdf_local_view(frame, wo), alpha), s.specular_f0);
             let c_i = bsdf_compensation(bsdf_albedo_dir(bsdf_local_view(frame, wi), alpha), s.specular_f0);
             let expected = s_oi * (1.0 - c_i / c_o);
-            let whole = abs((f_oi - f_io) - expected) / max(max(f_oi.r, max(f_oi.g, f_oi.b)), 1e-6);
+            let whole = abs((s_oi - s_io) - expected) / max(max(s_oi.r, max(s_oi.g, s_oi.b)), 1e-6);
             worst.y = max(worst.y, max(whole.r, max(whole.g, whole.b)));
         }
         out[(id.x * 5u + config) * 2u] = worst.x;
@@ -512,7 +510,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 #[test]
-fn the_diffuse_lobe_is_reciprocal() {
+fn the_diffuse_lobe_is_even_and_only_the_view_scales_it() {
     let Some((device, queue)) = device() else {
         eprintln!("no GPU: skipped");
         return;
@@ -520,7 +518,7 @@ fn the_diffuse_lobe_is_reciprocal() {
     let values = dispatch(
         &device,
         &queue,
-        RECIPROCITY_KERNEL,
+        DIFFUSE_LOBE_KERNEL,
         u64::from(THREADS * 5 * 2),
     );
     for config in 0..5usize {
@@ -531,22 +529,19 @@ fn the_diffuse_lobe_is_reciprocal() {
             }
         }
         println!(
-            "config {config}: diffuse f(wo, wi) against f(wi, wo) within {:.2e}, the whole BSDF's difference the compensation's within {:.2e}",
+            "config {config}: the diffuse lobe is Lambert's within {:.2e}, the specular lobe's asymmetry the compensation's within {:.2e}",
             worst[0], worst[1]
         );
-        // f32 rounding: the fit is within 2.5e-5 of its f64 value in f32
-        // (`helio-bsdf-fit`), and the two directions' albedos are fitted at
-        // two call sites the compiler may round differently, so `1 - E_c`
-        // differs by up to 5e-5 over at least 0.22 (roughness 0.05 at n.wo
-        // 0.02; these surfaces' least is 0.48).
+        // f32 rounding: one fitted albedo at two call sites the compiler may
+        // round differently, over the least `1 - E_c` of these surfaces.
         assert!(
             worst[0] <= 2.5e-4,
-            "config {config}: the diffuse lobe is not reciprocal: {}",
+            "config {config}: the diffuse lobe is not Lambert's: {}",
             worst[0]
         );
         assert!(
             worst[1] <= 1e-4,
-            "config {config}: the BSDF's asymmetry is not the compensation's: {}",
+            "config {config}: the specular lobe's asymmetry is not the compensation's: {}",
             worst[1]
         );
     }
