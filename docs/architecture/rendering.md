@@ -115,7 +115,7 @@ A **ray stream** is a frame contract (`helio_frame_api::rays::stream`):
 - Each kind registers one `Tracer`. For a stream, the tracer's pass reads
   the rays and writes, into each ray's `SceneHit` (16 bytes), the nearer of
   what is there and its own hit. For a nearest-hit stream the tracer that
-  owns a hit then writes its `SceneSurface` (20 bytes): normals, base
+  owns a hit then writes its `SceneSurface` (36 bytes): normals, base
   colour, metalness, roughness, transmission, emission. For an occlusion
   stream the row accumulates what gets through.
 - `stream::trace(build, &stream)` adds every tracer's passes at that point
@@ -142,7 +142,7 @@ and then sees no other kind.
 
 - **Rows.** `StreamHeader` (16 bytes: indirect dispatch groups of
   `GROUP` = 64 rays, and the count), `SceneRay` (32), `SceneHit` (16),
-  `SceneSurface` (20; 32 since r2, the frame's `SurfaceData`, section 4).
+  `SceneSurface` (20; 32 since r2, the frame's `SurfaceData`, section 4; 36 with the way's glass).
   Layout tests cover Rust against WGSL.
 - **A ray's cone** (`SceneRay::cone`, `scene_ray_cone`): the spread a metre
   (half float; 11 bits since r2), the caster mask (`MASK_STATIC`,
@@ -166,7 +166,8 @@ and then sees no other kind.
   shading and face normals (octahedral), base colour, metalness, roughness,
   transmission, emission (RGB9E5).
 - **Registration.** A kind's feature calls
-  `RegisterRayTracer::ray_tracer(Tracer { name, supported, trace, surface })`.
+  `RegisterRayTracer::ray_tracer(Tracer { name, supported, trace, surface,
+  way })`.
   `supported(env)` says whether it traces on this device and graph (the
   meshes' tracer needs ray queries; the terrain's needs none), so
   `stream::traced(env)` is how many kinds a consumer's rays would see, and a
@@ -676,10 +677,9 @@ rows a pass bins by tracer and material, which is the wavefront answer.
 
 #### A stream states the surface detail it needs
 
-`Stream::detail` (`SurfaceDetail`): **`Diffuse`** (base colour, emission,
-the shading normal, the share let through from behind, at the ray's
-footprint; roughness and metalness as the material's constants; what a
-probe, a radiance cache's update or a diffuse bounce lights) and **`Full`**
+`Stream::detail` (`SurfaceDetail`): **`Diffuse`** (base colour, roughness,
+metalness, emission, the shading normal, the share let through from behind,
+at the ray's footprint; what a probe, a radiance cache's update or a diffuse bounce lights) and **`Full`**
 (the material evaluated as the G-buffer's drawers evaluate it: its template
 or graph, normal maps, every `SurfaceData` field, at the ray's footprint;
 reflections, a specular bounce, the reference). A tracer answers at least
@@ -716,7 +716,7 @@ table (a plain-coloured voxel) writes one: the frame owns it.
 - **The G-buffer's encoding**: `gbuffer_surface_texels` (encode; drawers call
   `gbuffer_output(surface, tag, motion)` or `gbuffer_depth_output`) and
   `gbuffer_surface_at` (decode; the deferred lighting's `fs_main`).
-- **The ray's encoding**: `SceneSurface`, 32 bytes, `scene_surface_pack`
+- **The ray's encoding**: `SceneSurface`, 36 bytes, `scene_surface_pack`
   (a tracer) and `scene_surface_unpack` (a consumer), every G-buffer field
   plus the face's normal a hit needs to leave its surface.
 
@@ -845,7 +845,7 @@ reference on fixed poses.
 
 #### What scales with what
 
-- Rays: 32 bytes a ray, 16 a hit, 32 a surface (80 a nearest ray, written
+- Rays: 32 bytes a ray, 16 a hit, 36 a surface (84 a nearest ray, written
   and read once each); cost follows the rays a consumer asks for, never the
   scene.
 - Surfaces: the surface pass runs over the stream's rows once a tracer,
@@ -871,7 +871,7 @@ WGSL, and a GPU round trip of both surface encodings, `tests/surface_gpu.rs`):
 |---|---|---|
 | `SceneRay` | 32 | `origin: vec3<f32>`, `t_max: f32`, `dir: vec3<f32>`, `cone: u32`: bits 0..11 the spread (a half float's top 11 bits), 11..15 the caster mask (`RAY_MASK_STATIC` 1, `RAY_MASK_MOVABLE` 2, `RAY_MASK_SURFACES` both, `RAY_MASK_VOLUMES` 4, `RAY_MASK_ALL` 0xf), 15..24 the space (`SCENE_SPACE_ANY` 0, or slot + 1), 24..32 the width (0 none, else `2^((bits - 160) / 8)` m) |
 | `SceneHit` | 16 | unchanged |
-| `SceneSurface` | 32 | `normal` (shading, `scene_pack_unit`), `face` (same), `base_color` (RGBA8: albedo, metallic), `params` (RGBA8: roughness, ao, subsurface radius as r / (1 + r), flags), `emissive` (RGB9E5), `specular` (F0 10:10:10 unorm), `subsurface` (RGB9E5: subsurface colour, or the share let through from behind with `SURFACE_FLAG_TWO_SIDED`), `anisotropy` (aniso x 8 bits, y 8, rotation 16 as a fraction of a turn); unpacks with alpha 1 |
+| `SceneSurface` | 36 | `normal` (shading, `scene_pack_unit`), `face` (same), `base_color` (RGBA8: albedo, metallic), `params` (RGBA8: roughness, ao, subsurface radius as r / (1 + r), flags), `emissive` (RGB9E5), `specular` (F0 10:10:10 unorm), `subsurface` (RGB9E5: subsurface colour, or the share let through from behind with `SURFACE_FLAG_TWO_SIDED`), `anisotropy` (aniso x 8 bits, y 8, rotation 16 as a fraction of a turn), `way` (what the glass before the hit stopped of the light coming back, 10 bits a channel; section 4, "Glass on a ray's way"); unpacks with alpha 1 |
 | `LightQuery` | 32 | `position: vec3<f32>`, `width: f32` (footprint), `normal: u32` (packed), `random: u32` (two 16-bit uniforms: where on a light), `pick: u32` (uniform: the choices), `space: u32` (bits 0..16 the ray encoding, bit 31 `LIGHT_QUERY_ANY_SIDE`) |
 | `LightSample` | 32 | `radiance: vec3<f32>` (incident radiance over its probability within its sampler), `distance: f32` (`LIGHT_SAMPLE_FAR` for a directional light), `dir: u32` (packed, toward the light), `pdf: f32` (solid angle within its sampler, 0 delta), `weight: f32` (sum of offers' weights, 0 no sample), `light: u32` (sampler id 28..32, the sampler's light id below) |
 
@@ -883,7 +883,7 @@ lists the snippet):
 | `//!use frame_surface` | `gbuffer::SURFACE_SNIPPET` | `SurfaceData`, `SURFACE_FLAG_*` (1 subsurface, 2 anisotropic, 4 low specular, 8 two-sided), `surface_data`, `surface_with_transmission`, `surface_transmission`, `GBufferSurfaceTexels`, `gbuffer_surface_texels`, `gbuffer_surface_at` |
 | `//!use gbuffer_output` | `gbuffer::OUTPUT_SNIPPET` | adds `gbuffer_output(surface, tag, motion)` and `gbuffer_depth_output(.., depth)` (with `frame_surface`) |
 | `//!use frame_ray_stream` | `rays::stream::SNIPPET` | the rays, hits, packings; `scene_ray_cone(width, spread, mask)` (every space), `scene_cone_in_space(cone, space)`, `scene_ray_space(ray)`, `SCENE_SPACE_ANY`, `scene_space_of_slot`, `scene_ray_sees_space(ray, slot)`; needs nothing else |
-| `//!use frame_ray_surface` | `rays::stream::SURFACE_SNIPPET` | `SceneSurface`, `scene_surface_pack(surface, face)`, `scene_surface_unpack(row)`, `scene_surface_face(row)` (with `frame_ray_stream` and `frame_surface`) |
+| `//!use frame_ray_surface` | `rays::stream::SURFACE_SNIPPET` | `SceneSurface`, `scene_surface_pack(surface, face)`, `scene_surface_unpack(row)`, `scene_surface_face(row)`, `scene_way_through(hit, surface)` (with `frame_ray_stream` and `frame_surface`) |
 | `//!use frame_light_samples` | `rays::light_samples::SNIPPET` | the rows, `light_query_point`, `light_query_uniform(q, k)`, `light_query_position_uniforms`, `light_query_space`, `light_query_sees_space`, `light_query_faces`, `light_sample_of`, `light_sample_offer(row, offer, q, sampler)`, `light_sample_found`, `light_sample_dir`, `light_sample_distance`, `light_sample_radiance`, `light_sample_pdf` (with `frame_ray_stream`) |
 
 **Rust**: `SceneRay::new(origin, t_max, dir, cone)`, `SceneRay::cone(width,
@@ -1099,9 +1099,9 @@ its pixel reads the level the raster read there.
 
 **Detail.** `default_pbr_surface` reads the pipeline constant
 `MATERIAL_SURFACE_DIFFUSE` (false for every drawer): set, it returns base
-colour and emission at the footprint, the vertex normal, and the material's
-constant roughness and metalness, with no normal, ORM, occlusion or specular
-texture read and no specular anti-aliasing. One module a program, two
+colour, roughness, metalness and emission at the footprint and the vertex
+normal, with no normal, occlusion or specular texture read and no specular
+anti-aliasing. One module a program, two
 pipelines (one a `SurfaceDetail`); the compiler drops what the diffuse one
 does not read. A program still runs at `Diffuse`, so a graph's base colour
 is the graph's in GI.
@@ -1903,7 +1903,7 @@ Every comparison here is to be rerun at integration with
   compiled: 64 s and 38 s on this machine with a cold driver cache (about
   3,800 frames of voxel_craft), during which GI holds its probes and the
   reference sums nothing. A host keeps its pipeline cache
-  (`PULSAR_PIPELINE_CACHE`); compiling the ray kernels a stream's detail
+  (`PULSAR_PIPELINE_CACHE`, one file per graphics API); compiling the ray kernels a stream's detail
   needs first (the trace and the `Diffuse` surfaces before `Full`'s) would
   let GI start sooner. The terrain's owners'.
 - `HELIO_STILL=2` (rows written once) culls the cathedral's objects: Hi-Z
@@ -1933,6 +1933,52 @@ into rows with no authored intent). A sampler says it in
 one (the direct and infinite-direct passes; the sun rays read
 `light_traces_shadows` themselves). Open: the GI paths that shade the
 `LightSample` batch still trace toward a light whose shadows are off.
+
+#### Glass on a ray's way
+
+A nearest-hit ray passes thin sheets (coloured glass) and, until this, said
+nothing about them: the sun through a red pane lit the floor red (its shadow
+ray is tinted), while the sky, a lit wall or a lamp met by a bounced ray, a
+probe's or a reflection's through the same pane came back white. The path
+tracer had the same fault, so no comparison against it showed it.
+
+**One question, asked last.** `Tracer::way` is a tracer's third step, after
+every tracer's hits and surfaces: what its sheets between a ray's origin and
+its hit let through, whichever kind the hit is, or along the whole ray where
+it hit nothing. It cannot be answered while tracing: candidates come in any
+order, and another kind's nearer hit ends the way sooner. A kind whose
+geometry stops every ray it meets adds nothing (`stream::no_way`).
+
+**Where it is held.** 10 bits a channel of what was stopped, the occlusion
+row's encoding (`scene_stopped`): in the surface row's `way` at a hit (4 bytes
+a nearest ray, the row 36), in the hit row's `b` at a miss, where it is free.
+A cleared or freshly packed row stopped nothing. `scene_way_through(hit,
+surface)` reads either; a consumer multiplies what its ray found by it, and
+binds nothing new.
+
+**Consumers.** The path tracer's throughput, a reflection path's, a probe's
+and a cache ray's light (emission taken from the light samplers included).
+The pixels' gather keeps its samples' light as it is before the glass, since a
+reservoir's sample is handed to receivers that see it through other glass or
+none: the ray that finds each receiver's visibility of a reused sample already
+brings that receiver's tint, and a sample found through glass (a bit of the
+reservoir) sends the same ray for its own receiver.
+
+**Cost.** The meshes' trace lists the rays that passed a sheet before their
+hit; the way pass is a dispatch over that list alone, one more query a listed
+ray (opaque triangles culled). A frame without glass pays an empty indirect
+dispatch and the 4 bytes a ray.
+
+Coarse canopy volumes are sheets too, and a nearest-hit ray still passes them
+untinted: they have no light of their own to return in place of what they
+stop, so tinting would only darken a forest. What GI should take from a far
+canopy is open.
+
+How others do it: a path tracer closes on each pane, multiplies its
+throughput and sends the ray on (Cycles' transparent bounces): exact, one more
+trace a pane and a round of the whole pipeline for each. An any-hit shader
+that multiplies as it goes is cheaper and wrong, since it also meets the panes
+past the final hit. The way is exact at one more query however many panes.
 
 #### An object that is mirrored while placed
 
@@ -2583,6 +2629,8 @@ crate the spine registers through `RegisterHistory`).
   denoiser's signals, any temporal pass) takes the view's one copy; next
   frame the slots swap and they are the previous guides. The denoiser's own
   packed guide copy (16 bytes a pixel a signal) went with this.
+- **`FACE`** (`R32Uint`, octahedral): this frame's drawn face, the normal of
+  the surface the depth buffer holds ("A normal map is not another surface").
 - **`PREVIOUS_DEPTH`** (`R32Float` view depth, 0 sky) and
   **`PREVIOUS_NORMAL`** (`Rgba16Float`: shading normal, roughness): last
   frame's guides, ping-ponged by the pixels pass, valid only when the view's
@@ -2714,9 +2762,9 @@ near occluders keep contact detail and open ground filters wide; times a
 normal stop (a sample's irradiance holds the hemisphere about its traced
 normal; a normal tilted by t sees a share (1 - cos t)/2 of its
 cosine-weighted hemisphere never sampled; weight 0 at 1/8, t = 41 degrees)
-and a plane stop (two points of a surface whose normals differ by those 41
-degrees leave each other's tangent plane by tan(20.7) = 0.378 of their
-separation; a step by a whole one), and an occluder stop: no pixel on the
+and a plane stop about the drawn face (two points of a surface whose normals
+differ by those 41 degrees leave each other's tangent plane by tan(20.7) = 0.378
+of their separation; a step by a whole one), and an occluder stop: no pixel on the
 screen's segment between the two may hold a point standing out of both
 receivers' tangent planes, toward their side, by more than the plane stop
 accepts of a neighbour (0.378 of its distance and a pixel's footprint).
@@ -2851,6 +2899,36 @@ one signal's); ours is under **Verified**.
   tests, with the history now publishing this frame's guides) passes.
 - **TSR**: its suite (14 tests, the reprojection and origin cases driven
   through the history's pass) passes; its image on real frames: below.
+- **What a workgroup shares** (after the table below): every stage read its
+  neighbours' texels, positions and normals for each pixel or record on its
+  own. An 8x8 workgroup can load its window once into workgroup memory
+  instead. Tried on every stage and timed (`the_stages_cost_at_1080p`, which
+  now covers visibilities and radiances; NVIDIA RTX Spark N1X, Vulkan, old
+  and new interleaved, two runs each, medians in ms), it wins in some stages
+  and loses in others, so only the first share:
+
+  | stage | each reads its own | shared | |
+  |---|---|---|---|
+  | irradiance 1/16, temporal and reconstruct | 1.15 / 1.23 | 1.06 / 1.07 | shares |
+  | irradiance 1/4, temporal and reconstruct | 0.92 / 0.86 | 0.83 / 0.82 | shares |
+  | radiance 1/4, temporal | 1.10 / 0.93 | 0.83 / 0.74 | shares |
+  | radiance lobe, every pixel, temporal | 1.00 / 1.02 | 0.91 / 0.92 | shares |
+  | irradiance, every pixel, spatial | 1.12 / 1.22 | 1.43 / 1.47 | its own |
+  | visibility, every pixel, all | 2.96 / 2.96 | 3.70 / 3.87 | its own |
+  | radiance, every pixel, spatial | 0.64 / 0.72 | 1.19 / 1.20 | its own |
+
+  The spatial stages read whole records of the same few texels, which the
+  texture cache holds: copying them to workgroup memory with their guides,
+  and the barriers, cost more than reading them again. The numbers the suite
+  prints are the ones before, but for a visibility traced at every pixel,
+  whose reconstruction asks its own record alone whether it is even (a
+  penumbra's variance 0.76 for 0.77, 3.66 for 3.69, 18.25 for 18.39).
+- **What a signal says is a constant of its pipelines** (`signal_constants`):
+  the block's side, whether it carries a confidence or a change, and whether a
+  radiance sample estimates the whole lobe were read from the frame's uniforms,
+  so every pipeline held the loops and branches of every signal. A record is
+  loaded only where its tent reaches the pixel and it holds a sample, its guides
+  after that, and the wider ring of records is a branch of its own.
 - **Cost** at 1920x1080 internal, pipelined (two frames in flight), the
   graph's GPU timings, medians of 200 frames after 100, a signal whose noise
   is redrawn every frame (four half-float draws uploaded in turn); the first
@@ -3673,9 +3751,8 @@ one copy for the probes', the cache's and the pixels' rays.
 1, 2, 4 for `pixels_1`, `pixels_4`, `pixels_16`):
 
 1. `GIGather`. *Near field* (a pixel): the frame points of a workgroup's
-   8x8 pixels and 4 around them read once into workgroup memory; the
-   pixel's geometric normal from its neighbours (the nearer one-sided
-   difference an axis); along 4 screen directions and both their sides,
+   8x8 pixels and 4 around them read once into workgroup memory; about the
+   pixel's drawn face (`history_face`), along 4 screen directions and both their sides,
    every pixel out to `side`, the highest occluder within the block's
    footprint (`side` pixels' width at the pixel's depth) and no farther
    closes the elevations below it, `sin^2` of its elevation of that
@@ -3736,8 +3813,10 @@ one copy for the probes', the cache's and the pixels' rays.
      capped at `M_CAP` (8); balance-heuristic weights over both receivers'
      target functions (luminance times the geometry term). The previous
      sample was traced from this surface point: no visibility ray, its
-     validity over time the re-trace's (as ReSTIR GI). Only these
-     reservoirs carry over.
+     validity over time the re-trace's (as ReSTIR GI). A result that brings
+     over 20 times its 8x8 group's mean is limited to that and left one
+     sample's worth (`reservoir_boil_limit`). Only these reservoirs carry
+     over.
    - *spatial*: combined with up to 4 neighbours' (a disc of
      `SPATIAL_RADIUS` = 3 texels turned each frame; the same stops, and no
      surface the depth buffer shows nearer the eye than the straight line
@@ -3849,7 +3928,10 @@ not reliably fail with the rejection off: the sway carries few blocks' history
 across the wall within the far side's band, so one run of two stayed under the
 bound; a sharper case (an occluder that moves across a lit receiver) is open. A temporal sample
 needs no visibility ray once the reprojection rejects a different surface
-point (ReSTIR GI's rule); a spatial one does. Everything after the
+point (ReSTIR GI's rule); a spatial one does. A texel that keeps its own sample
+has that ray to spare: it asks a neighbour whether it sees the sample, and
+takes back the share that neighbour kept where it does not ("What a moving
+camera showed"). Everything after the
 denoiser moves more and is the denoiser's (below).
 
 **Against the others** (section 5, "How others do it"):
@@ -4156,7 +4238,9 @@ world's size: an Earth costs what a room does.
   so the pixels' rays leave from behind or inside the proxy's face. The
   gather reads and marks only where its rule allows (a cell no wider than
   the ray is long); what remains is the cache's thin-wall item and the
-  proxy's offset from its surface.
+  proxy's offset from its surface. (The offset is closed since: a pixel's
+  ray passes its own surface's proxy, "What a moving camera showed"; the
+  thin wall is not.)
 - **The visibility rays on terrain** cost as much as a second set of
   pixels' rays (their sky samples walk the shell's height): the terrain
   walk's footprint, above.
@@ -6213,8 +6297,8 @@ reflections on):
 
 **Open.** Secondary and forward views and HLFS have no traced reflections; the
 screen-space trace still reads `pre_aa` unlit (above); a mirror hit's own direct light sample; a
-blue-noise sampling texture; reflections of glass (rays pass through thin
-sheets without their tint); GPU cost not measured on a reference scene.
+blue-noise sampling texture; reflections of glass itself (rays pass
+through thin sheets, tinted, and never meet them); GPU cost not measured on a reference scene.
 
 ## 7. r5: a regression suite
 
@@ -10363,18 +10447,18 @@ Helio and the lights and meshes plugins on `render/r6-s6`, as decided above
   `light_query_at_point`); the row stays 32 bytes. A sampler answers a draw
   with `light_sample_of(light, chosen, radiance, dir, distance, density,
   point)` (the word is the sampler's, no longer the query's numbers) and an
-  "at" query with `light_sample_at(q, chosen, radiance, dir, distance,
-  density)`: `radiance` in the light's measure, `pdf` the draw's solid-angle
-  density times the tree's probability. A light that sends this receiver
+  "at" query with `light_sample_at(q, radiance, dir, distance)`: `radiance` in
+  the light's measure. Its `pdf` was the draw's density times the tree's
+  probability until it was found that nothing reads it, while every reuse
+  stage of the direct pass walked up a lamp's whole tree of triangles for it
+  (RADV's compiler, for one, keeps the unread loop); it is 0 now, and
+  `light_evaluate_density` answers who wants it. A light that sends this receiver
   nothing answers a cleared row, which a consumer reads as target 0.
 - **The choice** (`light_tree_choose.wgsl`): an "at" row draws nothing; it
-  gets the named light and `light_tree_probability` of its record at the
-  query's point. The record slot is taken from the id and checked against
+  gets the named light. The record slot is taken from the id and checked against
   its leaf's light id (`light_tree_nodes[leaf].first`): a sampler absent from
   this frame (whose base is 0), an id past its sampler's slots, or a light
-  whose slot went null keeps a cleared row. The probability may be 0 (a
-  light that cannot reach the point): the sampler still answers, with
-  density 0, since its radiance there is 0 too.
+  whose slot went null keeps a cleared row.
 - **The lights** (`light_shapes.wgsl`): two 16-bit numbers in [0, 1) a word,
   read at the middle of their step as `light_query_position_uniforms`
   reads a query's: a rect's place along its two edges, a disk's (radius
@@ -10412,8 +10496,7 @@ Helio and the lights and meshes plugins on `render/r6-s6`, as decided above
   smaller than itself, so the step on the emitter stays a lattice far finer
   than the shape. Not grown to more bits (the reservoir's 4-byte point).
   The draw encodes its point and shades the decoded one (the resolve ray
-  goes to it); an "at" row takes its triangle from the word, the bottom
-  tree's probability by `light_bottom_probability`, and its answer is the
+  goes to it); an "at" row takes its triangle from the word, and its answer is the
   emission there times `cos_l / d^2` (`Drawn` gained the measure and the
   word: 24 bytes a row).
 - **Consumers**: GI and the reference read no `point`; their images do not
@@ -10466,9 +10549,8 @@ kernel's bindings with its layout; the graph's pipeline build did).
 `point` of its kept sample; reusing it at a receiver is one "at" row of a
 light batch (`light_query_at`) through `light_samples::sample`, which the
 tree's choice and every sampler already answer; the answer's radiance in the
-light's measure makes the target there, its `pdf` the MIS density. An "at"
-row costs one record walk (`light_tree_probability`) and one evaluation, no
-descent; a spherical rect pays its spherical construction twice in a draw
+light's measure makes the target there. An "at" row costs one evaluation, no
+walk of a tree; a spherical rect pays its spherical construction twice in a draw
 (once to draw, once in `light_shape_at`), not measured. The two meshes
 tests of the ray-tracing projection (brief: written again on the
 `mesh_rays_gpu` fixture) are not written yet. Pulsar's layer gate's kind
@@ -10597,8 +10679,7 @@ batch costs the tree's choice pass and every sampler's evaluation: each
 round is a chain of passes, which the stage profile must show.
 
 **Measures.** A draw's answer `r = L / (p_w P)`; an "at" answer `a = L cos_l
-/ d^2` (area), `L` (a disc), `I / d^2` (a delta); its `pdf` keeps the draw's
-solid-angle density. The kept candidate's `W` in the light's measure is
+/ d^2` (area), `L` (a disc), `I / d^2` (a delta). The kept candidate's `W` in the light's measure is
 `w_sum / (C p(y))` with `p(y) = lum(f_r cos a)` from batch B; the estimate
 `f_r cos a W` equals `f_r cos r w_sum / (C lum(f_r cos r))`, so batch B's row
 changes no estimate, only what is kept. M: one a frame for the canonical
@@ -11661,8 +11742,8 @@ before the diffuse colour, front only. It is `bsdf_body_light` now, times
 light as one reflectance times one light (`bsdf_gpu.rs`: equal to
 `bsdf_eval_prepared` less its specular lobe).
 
-**Shadow rays leave the face, not the shading normal.** `direct_face_normal`
-is the sun rays' rule, shared by the local lights' visibility rows. The first
+**Shadow rays leave the face, not the shading normal.** The frame's
+`history_face` is the sun rays' and the local lights' visibility rows'. The first
 stage keeps the face's normal for the neighbours' rows.
 
 **The boiling filter limits what is stored.** It ran after the spatial stage
@@ -12027,6 +12108,34 @@ one ray for 2x2 pixels 3.74 to 1.13. Flicker as before (0.05). Tests:
 `a_settled_shadow_is_as_wide_as_it_is_drawn` (the old filter lit columns 7
 pixels outside a shadow by 0.95), `a_young_shadow_is_filled_in_over_its_own_penumbra`.
 
+**A reservoir that boils is limited in both reuses.** The gather kept a ray
+that had found a lamp's bright spot on a wall for as long as reuse hands a
+sample on, and gave it to its neighbours: pale blotches on the cathedral's floor
+and walls, each lasting tens of frames. The denoiser's limit
+(`denoise_outlier_share`) judges one sample against its history, not a run of
+the same one. The direct pass's limit is the frame's now
+(`reservoir_boil_limit`, `frame_reservoir`), and the gather's temporal stage
+takes it too. In `indoor_cathedral_gi` (320x180, 12 frames 16 apart from frame
+480, 24-pixel boxes against the path tracer's sums) the bounced light moves by
+4.6% over time instead of 8.6%, a frame is 14.5% off instead of 16.4%, and the
+whole reads 0.99 of the reference (0.97 before): the limit costs no light there.
+
+**A normal map is not another surface.** The plane stop went by the shading
+normal, so a bump of 10 degrees kept half a neighbour's weight on flat ground and
+one of 20 none: every normal-mapped surface took less of each frame's samples, and
+its history grew slower. It goes by the drawn face now, and the normal stop by the
+shading normal, as before. The face is a guide of the frame's history (`FACE`,
+4 bytes a pixel): the pixels pass, which has a tile's depths in workgroup memory
+already, takes the nearer one-sided difference an axis, in view space (its
+precision does not fall with the distance from the frame's origin), and the
+shading normal where that is over 60 degrees off (a blade's or an edge's
+neighbours are other surfaces). The direct pass's `direct_face_normal` and the
+gather's `geometric_normal` worked the same thing out again a pixel each; both are
+gone. Error of a noisy signal on a wall with bumps up to 20 degrees over the same
+wall bare: 1.09 to 1.13 times, from 1.16 to 1.21
+(`a_normal_mapped_wall_is_denoised_as_one_plane`; what is left is the normal
+stop's); `the_face_guide_is_the_surface_s_own_normal`.
+
 **TSR follows light that drifts.** With the camera still and the lamps moving,
 a lamp's light stayed on the walls it had left, in patches. TSR's fine change
 detector took a fast running mean of the distance between input and history
@@ -12050,3 +12159,166 @@ moving from 0.079 to 0.069.
 `a_still_view_s_jitter_does_not_blur_its_history`: an edge on a wall under the
 engine's jitter, 2.41 pixels wide with the history read at the jittered
 position (the sum above says 2.40), within its own pixel now.
+
+## As built: What a moving camera showed
+
+Walking through a colonnade (`interior_walk`: the cathedral, or a model of your
+own) and comparing each moving frame with the settled picture of the same place
+found what standing pictures had not.
+
+**A rough surface reflects a blurred sky, and only the sky it can see.** Where no
+capture covers a surface, its environment was `sky_radiance_eval(R)`: the sky in
+the one direction a mirror would show, for every roughness, with no regard for a
+roof. Indoors every bump of a normal map turned from sky blue to ground brown as
+the view moved. `//!use surface_environment` holds the one
+answer now, for the opaque and the transparent surfaces and for the clear coat:
+
+- `specular_lobe_bands(roughness)` is what the lobe keeps of each band of
+  spherical harmonics (a spherical Gaussian of the GGX lobe's sharpness), and
+  `sky_lobe_eval` the sky through it: the sky table's bands 0 to 2 at the lobe's
+  shares, plus what the radiance table holds beyond them at the share of band 3.
+  A mirror's is `sky_radiance_eval` itself and the widest is `sky_table_eval`.
+- The sky it can see is the bounced light's to say, which knows it: the share of
+  the open sky's ambient that arrives at the surface, never more than all
+  (`surface_sky_share`). It is asked first, and the deferred pass asks for the
+  environment only where its traced reflections leave some of it: a pixel whose
+  lobe is as wide as the cosine's, or that a reflection covers, works out no sky.
+
+`a_rough_surface_reflects_the_sky_as_wide_as_its_lobe` compares it with the sky
+gathered through the lobe: 0.4% to 4% of the sky's mean off under a sun at 60
+degrees, where the unfiltered sky was up to 21% off.
+
+**A bounce of light knows what is metal.** `SurfaceDetail::Diffuse` took a
+material's constant metalness. A glTF material with a packed roughness and
+metalness map leaves both factors at 1, so all of Sponza sent light back as
+rough bare metal: against the path tracer (views 23 and 63, frame 160 of the
+walk) its indirect light was 0.38 of what it should be, and is 0.82 with the map
+read (`diffuse_streams_skip_what_a_diffuse_consumer_does_not_read`). The false
+sky above had hidden it.
+
+**A moving shadow is as sharp as a still one.** The denoiser reads a visibility's
+history between texels wherever the surface moves on the screen, and 32 frames of
+such reads are a blur of several pixels. A visibility's history is as long as
+that blur stays within its own penumbra (`resampled_kept`:
+`a_moving_view_keeps_a_shadow_as_sharp_as_its_penumbra`). Nothing blurs where the
+samples and the history agree, and there it keeps its length.
+
+**A filter over values alike is its value.** Most of a frame's visibility is lit
+or shadowed through and through, so each stage of the denoiser first asks whether
+its inputs differ by a quarter of an 8-bit display's step, and takes no geometry weight where
+they do not.
+
+**A ray passes the stand-in of the surface it leaves.** Rays trace a simplified copy
+of a mesh drawn as virtual geometry (its fallback, or a proxy: up to 1% of the mesh's
+radius off, for Sponza's one mesh up to 14 cm). Where the copy's face lies in front of
+the drawn one, a pixel's ray started behind it and met its back at once: up to eight in
+ten of the rays of a vault's arch, and the light they would have brought was lost, for
+the bounced light, the shadows and the reflections alike. A traced instance's row says
+how far its triangles may lie from the mesh (`RayInstance::copy_error`, the largest
+error of the clusters the copy was cut from, 0 for an exact one), and a ray passes a hit
+it meets from behind whose triangle's plane is within that distance of its origin, nearer
+than 32 of them (`mesh_ray_own_copy`). From behind alone: a ray from the foot of a wall is
+that near the floor's plane too, and one that passed the floor brought the light under the
+building in. A cut-out or a sheet of
+glass is thin and left from either side, so its copy is passed both ways; an opaque
+two-sided sheet (a curtain's back) keeps its copy in the way there. What is drawn is a
+cut too, off the mesh by up to `RAY_DRAWN_ERROR` pixels, so a pixel's ray is allowed that
+many of its footprints more. A ray stopped at its own surface's copy starts again just past it, three times at most
+(`a_ray_does_not_meet_the_copy_of_the_surface_it_leaves`,
+`a_pixel_s_ray_does_not_meet_the_mesh_its_cut_was_drawn_from`). Unreal's answer to the
+same offset between Nanite and its fallback is a fixed distance (Lumen skips back faces
+within 5 cm); here it is the mesh's own.
+
+**A rough reflection starts from the light at the surface.** It was the probes' light
+about its lobe's direction. At the foot of a wall most of the probes around a point are
+under the floor. A few centimetres past it hide nothing from them (their distance moments
+are not that sharp), and where they are hidden their light stood in all the same; under
+Sponza's floor they see the daylight outside. The reflection layer was at its picture's
+limit in a ragged band along every wall and pillar, camera still or moving, where the
+path tracer, reflections included, has none. The light at the surface is known: a pixel's
+is the frame's `INDIRECT_DIFFUSE` (`//!use frame_indirect_diffuse` reads it), a hit's the
+radiance cache's. A lobe that wide gathers nearly the same, so it starts from that, and
+the probes say only how the light changes from the normal to the lobe's direction
+(`gi_irradiance_turned`, one read of each probe for both). Where they hold more light
+than the surface has, the change is scaled down with it, so probes a hundred times too
+bright change nothing much (`reflect_probes`; test: `reflect_probes_gpu`). Their light
+itself remains only for a hit the cache does not know yet.
+
+**Neighbours that cannot see a sample leave its share.** The gather's spatial step
+weighs a texel's own sample against what each neighbour could have found
+(pairwise MIS), and took a neighbour at its word by its geometry alone: past an arch's
+edge half of them do not see the light the texel found, their own samples are thrown
+away by the visibility ray, and the share they kept was lost. A texel that keeps its own
+sample has that ray to spare: it goes from one of those neighbours, drawn by the share
+it kept, to the sample, and where it is stopped the sample takes back what the
+neighbours kept. The mean is what a visibility ray in every weight would give, at no
+ray more (`reuse_keeps_the_light_only_some_neighbours_see`: 1.00 of one plain ray a
+pixel, 0.97 before).
+
+With both, Sponza's arches from the nave under a low sun (view 23 against the path
+tracer's 63, 240 frames each) hold 0.98 of its bounced light, from 0.57; the vault
+beside the camera 0.82, from 0.10. Deep shade beside a bright arch is still up to half
+again too bright: the denoiser's filter carries the arch's light a few blocks in.
+
+**The prior is as occluded as what it stands in for.** A pixel whose history is
+short leans on the probes' irradiance, which has met none of the occluders finer
+than a probe's cell: gaps and creases glowed while the view moved. It is
+multiplied by the near field's own visibility there, as the gathered light is.
+
+**Automatic upscaling is one scale.** `render.tsr_quality = auto` is Balanced
+(67%) for every scene and every size. The editor used to turn TSR on by itself
+for voxel worlds alone, and drew every other level at 75% with no temporal
+resolve. At 75% with one, the resolve and what runs at the display's size after
+it came on top of the same pixels; at 67% there are a fifth fewer of them.
+
+**TSR follows light that falls over many frames.** The detector of a shading
+change learnt its noise from the very difference it tests, a fast mean less a slow
+one, so light that fell steadily (a view's first second, before its bounced light
+has arrived; a lamp that dims) taught it that such differences are noise. What was
+left of the old light then stayed under the locks of thin features: cream dots
+along Sponza's silhouettes. It learns from each frame's distance to the mean before
+it now, as the fine detector does. In `light_that_fell_leaves_no_dots`, 64 frames
+after the light has fallen to an eighth over 32 frames, 0.0% to 0.2% of the pixels
+are over a quarter too bright, from 5% to 14%; light that drifts across foliage is
+shown 4 to 6 frames late, from 8 to 14; a still view is as calm as it was.
+
+**TSR relights history instead of dropping it.** After a turn of the camera Sponza's
+vaults showed patches with hard edges for seconds, gone with TSR off. Bounced light
+settles over tens of frames; where it had moved past what noise explains the history
+was dropped at once, and the pixel beside it, a little under, kept the old light.
+Where history shows this surface alone it is scaled now by what the running
+difference exceeds its noise by, and its weight falls with the square of that excess,
+as it does outside the variance box. FSR 2's decisive change grows there too, from
+nothing at its threshold to a full drop half as much past it. So pixels on two sides
+of a threshold end alike. At an outline and behind an object history is dropped as
+before. In `settling_light_leaves_no_contours` (a plain wall whose light flattens
+while a slow ripple of 10%, 30% and 50% drifts over it) the worst thousandth of the
+pixels differ from their neighbours by 2.5% to 3.5%, 7% to 8% and 14% to 15%, from 4%
+to 5%, 11% to 14% and 20% to 23%. Over 120 frames of Sponza after a turn, the rules
+run on the recorded input leave a quarter smaller steps and a fifth less flicker. The
+drift, dot, flicker, trail and uncovering tests measure as they did.
+
+**TSR keeps in motion what this frame's samples missed.** Below the output's
+resolution a frame takes one sample of several pixels, and the nine nearest often
+hold no joint of a brick wall. At rest the pixel's learnt variation widens the box
+history is clipped to; from a pixel of motion a frame it does not (it would trail),
+so every such frame clipped the joints away. History is kept whole now at any speed
+where the input agrees with it: the pixel and all that history blends there lie on
+one surface by the stored depths, and the means over the same 3x3 differ by no more
+than they have been seen to.
+
+**A moving history is short, and read sharply.** History read between texels is
+blurred, and again every frame it is held. The cap on it fell with speed, to four
+native frames at a pixel a frame: at Performance, where a frame gives a pixel a
+quarter of a sample, that is sixteen reads, and a slow pan held over a hundred. It
+falls now with how far between texels the read is as well, to two native frames,
+and the read is Keys' cubic at a = -3/4 instead of Catmull-Rom.
+
+In `a_moving_view_keeps_its_bricks_and_draws_what_it_uncovers` (0.7 to 2.7 pixels a
+frame) a brick wall keeps 0.79 to 0.83 of its contrast at Performance, from 0.43 to
+0.53, and 0.84 to 0.89 at Quality, from 0.76 to 0.80; at rest it keeps 0.88. A walk
+through Sponza at Performance keeps 0.61 of the settled picture's fine detail
+(deviation of the log luminance from its 3x3 mean), from 0.43. What trailed before
+trails about as it did (`moving_edges_leave_no_trails`,
+`emissive_object_over_foliage_leaves_no_trail`: 0.9 pixels a frame at most in the
+second, from 0.4). Outlines are clipped as before.

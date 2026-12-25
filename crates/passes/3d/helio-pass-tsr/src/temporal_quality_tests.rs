@@ -20,14 +20,15 @@ use std::sync::Arc;
 const SCENE_WGSL: &str = r#"
 struct Scene {
     inv_view_proj: mat4x4<f32>,
-    // brightness, bar left edge (world x), scene id (0 detail, 1 bar, 2 foliage), supersampling
+    // brightness, bar left edge (world x), scene id (0 detail, 1 bar, 2 foliage, 3 bricks, 4 plaster), supersampling
     params: vec4<f32>,
     // target size in pixels, world units per output pixel, bar width in output pixels
     frame_size: vec4<f32>,
     // frame index, background depth (near edge), foreground depth, background depth (far edge)
     extra: vec4<f32>,
     prev_view_proj: mat4x4<f32>,
-    // the bar's world x shift since last frame; 1 to write its motion vectors
+    // the bar's world x shift since last frame; 1 to write its motion vectors;
+    // the plaster's light: its slope along x and its slow ripple, both in log
     motion: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> s: Scene;
@@ -92,8 +93,35 @@ fn on_bar(p: vec2<f32>) -> bool {
     return s.frame_size.w > 0.0 && p.x >= s.params.y && p.x < s.params.y + s.frame_size.w * s.frame_size.z;
 }
 
+// The brick wall: bricks 12 x 6 output pixels, mortar 1.5, half a brick off
+// from row to row, and the pillar in front of it: the bar, 8 degrees off
+// upright so that its sides cross the pixel rows at every phase.
+fn on_pillar(p: vec2<f32>) -> bool {
+    let x = p.x - s.params.y - 0.14 * p.y;
+    return s.frame_size.w > 0.0 && x >= 0.0 && x < s.frame_size.w * s.frame_size.z;
+}
+
+fn wall(p: vec2<f32>) -> vec3<f32> {
+    if on_pillar(p) { return vec3<f32>(0.9); }
+    let q = p / s.frame_size.z;
+    let row = floor(q.y / 6.0);
+    let brick = vec2<f32>(q.x - 6.0 * (row - 2.0 * floor(row / 2.0)), q.y);
+    let at = brick - vec2<f32>(12.0, 6.0) * floor(brick / vec2<f32>(12.0, 6.0));
+    return vec3<f32>(select(0.2, 0.5, any(at < vec2<f32>(1.5))));
+}
+
+// Bounced light as a denoiser hands it over: smooth across the wall, and
+// what is left of its noise drifts over it slowly.
+fn wall_light(p: vec2<f32>) -> f32 {
+    let t = s.extra.x;
+    let ripple = sin(9.0 * p.x + 2.0 * p.y + 0.11 * t) * sin(7.0 * p.y - 4.0 * p.x - 0.07 * t);
+    return exp(s.motion.z * p.x + s.motion.w * ripple);
+}
+
 fn scene(p: vec2<f32>) -> vec3<f32> {
     let px = s.frame_size.z;
+    if s.params.z > 3.5 { return vec3<f32>(0.5 * s.params.x * wall_light(p)); }
+    if s.params.z > 2.5 { return wall(p) * s.params.x; }
     var c = vec3<f32>(0.05);
     if s.params.z > 1.5 {
         if on_bar(p) { return vec3<f32>(EMISSIVE_BAR); }
@@ -166,7 +194,10 @@ struct Out {
     let ground = select(s.extra.y, mix(s.extra.w, s.extra.y, frag.y / s.frame_size.y), s.params.z > 1.5);
     out.depth = select(ground, s.extra.z, s.params.z > 1.5 && foreground(centre));
     out.motion = vec4<f32>(0.0);
-    if s.params.z > 1.5 && on_bar(centre) {
+    if s.params.z > 2.5 {
+        // The wall 3 m away, the pillar 2 m.
+        out.depth = select(s.extra.y, s.extra.z, on_pillar(centre));
+    } else if s.params.z > 1.5 && on_bar(centre) {
         // Depth is linear in view z (orthographic): the plane 3 m away is at
         // extra.y, the leaf blocks 2 m away at extra.z, the bar 1 m away.
         out.depth = 2.0 * s.extra.z - s.extra.y;
@@ -181,7 +212,9 @@ struct Out {
     }
     if n <= 1 {
         // One sample at the jittered pixel centre, as rasterization takes it.
-        if s.params.z > 1.5 && on_bar(centre) {
+        if s.params.z > 2.5 {
+            out.colour = vec4<f32>(scene(centre), 1.0);
+        } else if s.params.z > 1.5 && on_bar(centre) {
             out.colour = vec4<f32>(vec3<f32>(EMISSIVE_BAR), 1.0);
         } else if s.params.z > 1.5 {
             out.colour = vec4<f32>(stochastic_foliage(frag.xy), 1.0);
@@ -227,8 +260,13 @@ struct Content {
     /// blocks in front of it, and stochastic per-frame-sampled lighting
     /// (with a bar: an emissive block in front of the leaf blocks).
     foliage: bool,
+    /// The brick wall instead, the bar a pillar in front of it.
+    wall: bool,
     /// The bar writes motion vectors (`helio_frame_api::gbuffer::VELOCITY`) for its own motion.
     motion_vectors: bool,
+    /// A plain plaster wall instead, whose light rises along world x by the
+    /// first of these and ripples by the second (both in log).
+    plaster: Option<[f32; 2]>,
 }
 
 impl Content {
@@ -238,7 +276,9 @@ impl Content {
         bar_width: 0.0,
         pan: 0.0,
         foliage: false,
+        wall: false,
         motion_vectors: false,
+        plaster: None,
     };
     const FOLIAGE: Self = Self {
         foliage: true,
@@ -671,7 +711,12 @@ impl Fixture {
         size: [u32; 2],
         samples: f32,
     ) {
-        let scene = if content.foliage {
+        let [slope, ripple] = content.plaster.unwrap_or_default();
+        let scene = if content.plaster.is_some() {
+            4.0
+        } else if content.wall {
+            3.0
+        } else if content.foliage {
             2.0
         } else if content.bar.is_some() {
             1.0
@@ -702,8 +747,8 @@ impl Fixture {
             motion: [
                 bar_shift,
                 if content.motion_vectors { 1.0 } else { 0.0 },
-                0.0,
-                0.0,
+                slope,
+                ripple,
             ],
         };
         self.queue()
@@ -1011,6 +1056,77 @@ fn light_switch_frames(
     Some((settled, stale))
 }
 
+/// The shares of the detail scene's pixels that show over a quarter more, and
+/// less, light than the same pass does that had this light all along, 64 frames
+/// after a still view's light fell from `factor` times as much: it had been so
+/// for `before` frames and fell over the next `fall`. A pixel that kept the old
+/// light is a bright dot, which a mean over the image (`light_switch_frames`)
+/// does not see.
+fn dots_left(quality: TsrQuality, factor: f32, before: u32, fall: u32) -> Option<(f32, f32)> {
+    let mut always = Fixture::new(quality, [128, 128])?;
+    let mut fixture = Fixture::new(quality, [128, 128])?;
+    let (mut reference, mut output) = (Vec::new(), Vec::new());
+    for frame in 0..before + fall + 64 {
+        let fallen = (frame + 1).saturating_sub(before).min(fall) as f32 / fall.max(1) as f32;
+        let left = if frame < before { 1.0 } else { 1.0 - fallen };
+        reference = always.frame(Content::DETAIL);
+        output = fixture.frame(Content {
+            brightness: if frame >= before + fall {
+                1.0
+            } else {
+                factor.powf(left)
+            },
+            ..Content::DETAIL
+        });
+    }
+    let share = |off: fn(f32, f32) -> bool| {
+        let dots = output.iter().zip(&reference).filter(|(o, r)| off(**o, **r));
+        dots.count() as f32 / output.len() as f32
+    };
+    Some((
+        share(|o, r| o > 1.25 * r + 1e-4),
+        share(|o, r| o < r / 1.25 - 1e-4),
+    ))
+}
+
+/// The steps left in the light a still view shows of a wall whose bounced
+/// light loses its slope, at once or over `fade` frames: how much more it
+/// differs from the settled light between neighbouring pixels than it should
+/// (a smooth light has none), the worst thousandth of the pixels, over the
+/// frames from `AFTER` on.
+fn light_contours(quality: TsrQuality, fade: f32, ripple: f32) -> Option<f32> {
+    const WIDTH: usize = 128;
+    const BEFORE: u32 = 32;
+    const AFTER: u32 = 8;
+    let lit = |slope, ripple| Content {
+        brightness: 0.1,
+        plaster: Some([slope, ripple]),
+        ..Content::DETAIL
+    };
+    let mut settled = Fixture::new(quality, [WIDTH as u32; 2])?;
+    let mut fixture = Fixture::new(quality, [WIDTH as u32; 2])?;
+    let mut steps = Vec::new();
+    for frame in 0..BEFORE + 96 {
+        let truth = settled.frame(lit(0.0, 0.0));
+        let since = frame.saturating_sub(BEFORE - 1);
+        let slope = (-(since as f32) / fade.max(1e-3)).exp();
+        let output = fixture.frame(lit(slope, ripple));
+        if since < AFTER || since % 8 != 0 {
+            continue;
+        }
+        let off: Vec<f32> = output
+            .iter()
+            .zip(&truth)
+            .map(|(o, t)| (o / t).ln())
+            .collect();
+        for row in off.chunks_exact(WIDTH) {
+            steps.extend(row.windows(2).map(|pair| (pair[1] - pair[0]).abs()));
+        }
+    }
+    steps.sort_by(f32::total_cmp);
+    Some(steps[steps.len() - steps.len() / 1000])
+}
+
 /// How many frames late a still view shows light that changes by the factor
 /// `step` every frame, once it has settled into the change: the median over
 /// the pixels of the time at which the light was what is shown.
@@ -1280,6 +1396,28 @@ fn light_switch_without_motion_does_not_ghost() {
     }
 }
 
+/// The first frames of a view, before its bounced light has arrived, and any
+/// lamp that dims: the old light is gone from every pixel, thin features and
+/// silhouettes too. A gradual fall was learnt as noise, and a wire's lock kept
+/// what was left of the old light: 5% to 14% of the pixels were dots.
+#[test]
+fn light_that_fell_leaves_no_dots() {
+    for quality in [TsrQuality::Quality, TsrQuality::Performance] {
+        for (factor, before, fall) in [(8.0, 8, 0), (3.0, 8, 16), (8.0, 8, 32), (8.0, 64, 32)] {
+            let Some((bright, dark)) = dots_left(quality, factor, before, fall) else {
+                return;
+            };
+            eprintln!(
+                "TSR {quality:?}: light x{factor} of {before} frames that fell over {fall}: {:.2} % \
+                 of the pixels too bright, {:.2} % too dark",
+                100.0 * bright,
+                100.0 * dark
+            );
+            assert!(bright < 0.005, "{quality:?}: {:.2} % dots", 100.0 * bright);
+        }
+    }
+}
+
 /// Light that grows or fades a little every frame over surfaces whose
 /// samples are noisy: each step is far under the noise, so only the mean of
 /// many frames tells. A lamp driving past a still view does this; history
@@ -1306,6 +1444,115 @@ fn light_that_drifts_is_followed() {
                     "{quality:?} {name}: light x{step:.3} a frame is shown {behind:.1} frames late"
                 );
             }
+        }
+    }
+}
+
+/// Light that settles over a wall, with what is left of its noise drifting
+/// over it, leaves no edges. History was dropped where the light had moved
+/// past what noise explains and kept beside it, so the wall showed new light
+/// and old in patches: steps of 4 %, 11 % and 20 % where the ripple's own
+/// slope is 1 %, 4 % and 7 %.
+#[test]
+fn settling_light_leaves_no_contours() {
+    for quality in [TsrQuality::Native, TsrQuality::Quality] {
+        for (fade, ripple, most) in [
+            (30.0, 0.0, 0.03),
+            (10.0, 0.1, 0.04),
+            (30.0, 0.3, 0.09),
+            (0.0, 0.5, 0.17),
+        ] {
+            let Some(step) = light_contours(quality, fade, ripple) else {
+                return;
+            };
+            eprintln!(
+                "TSR {quality:?}: light that settles over {fade} frames, ripple {ripple}: steps of {:.1} %",
+                100.0 * step
+            );
+            assert!(step < most, "{quality:?}: steps of {:.1} %", 100.0 * step);
+        }
+    }
+}
+
+/// What a camera sees that passes a pillar in front of a brick wall, at
+/// `speed` output pixels a frame on the wall: the pillar, nearer, crosses the
+/// screen at twice that (the orthographic fixture has no parallax of its own,
+/// so the pillar moves in the world by the pan; its history is where the
+/// camera's motion says, and the wall it uncovers has none). Returns, over 16
+/// frames once under way: the contrast of the bricks shown, away from the
+/// pillar, as a share of the truth's (the output's deviation projected on the
+/// truth's), and the mean |L - truth| of what the pillar uncovered in the last
+/// two frames, side included, over the contrast between it and the wall.
+fn passing_a_pillar(quality: TsrQuality, speed: f32) -> Option<(f32, f32)> {
+    let mut fixture = Fixture::new(quality, [128, 128])?;
+    let px = world_per_pixel(fixture.output);
+    const FRAMES: usize = 32;
+    const MEASURED: usize = 16;
+    const WIDTH: f32 = 20.0;
+    let (mut along, mut norm) = (0.0, 0.0);
+    let (mut error, mut uncovered) = (0.0, 0);
+    for frame in 0..FRAMES {
+        let travelled = frame as f32 * speed * px;
+        // On screen the wall moves right by `travelled`, the pillar by twice it.
+        let start = 0.6 - 2.0 * FRAMES as f32 * speed * px;
+        let content = Content {
+            wall: true,
+            bar: Some(start + travelled),
+            bar_width: WIDTH,
+            pan: -travelled,
+            ..Content::DETAIL
+        };
+        let output = fixture.frame(content);
+        if frame < FRAMES - MEASURED {
+            continue;
+        }
+        let truth = fixture.reference(content);
+        let mut wall = Vec::new();
+        for (i, (o, t)) in output.iter().zip(&truth).enumerate() {
+            let y = 1.0 - ((i / 128) as f32 + 0.5) * px;
+            // Output pixels right of the pillar's left side.
+            let x = (i % 128) as f32 + 0.5 - (start + 2.0 * travelled + 0.14 * y + 1.0) / px;
+            if (-2.0 * 2.0 * speed..1.0).contains(&x) {
+                error += (o - t).abs() / 0.6;
+                uncovered += 1;
+            } else if x > WIDTH + 8.0 {
+                wall.push((*o, *t));
+            }
+        }
+        let n = wall.len().max(1) as f32;
+        let mean = wall
+            .iter()
+            .fold((0.0, 0.0), |m, w| (m.0 + w.0 / n, m.1 + w.1 / n));
+        for (o, t) in wall {
+            along += (o - mean.0) * (t - mean.1);
+            norm += (t - mean.1) * (t - mean.1);
+        }
+    }
+    Some((along / norm, error / uncovered as f32))
+}
+
+/// Bricks keep their contrast when the camera moves: a frame below the
+/// output's resolution misses some of the joints, and clipping history to
+/// what it did see halved the contrast at Performance (0.43 to 0.53 at these
+/// speeds, against 0.88 at rest). What the pillar uncovers has no history and
+/// is one jittered sample; holding history must not leave the pillar on it.
+#[test]
+fn a_moving_view_keeps_its_bricks_and_draws_what_it_uncovers() {
+    for quality in [
+        TsrQuality::Native,
+        TsrQuality::Quality,
+        TsrQuality::Performance,
+    ] {
+        for speed in [0.0, 0.7, 1.3, 2.7] {
+            let Some((contrast, error)) = passing_a_pillar(quality, speed) else {
+                return;
+            };
+            eprintln!("TSR {quality:?}: {speed} px a frame: contrast {contrast:.3}, uncovered error {error:.4}");
+            assert!(
+                contrast > 0.7,
+                "{quality:?} at {speed} px a frame: the bricks keep {contrast} of their contrast"
+            );
+            assert!(error < 0.36, "{quality:?} at {speed} px a frame: uncovered pixels are {error} of the pillar's contrast off");
         }
     }
 }

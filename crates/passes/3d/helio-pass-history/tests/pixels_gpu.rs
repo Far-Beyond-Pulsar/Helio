@@ -497,3 +497,64 @@ fn a_clear_coat_s_roughness_guides_the_filters() {
         }
     }
 }
+
+/// The face guide is the drawn surface's own normal wherever a pixel has a
+/// neighbour on its surface along each axis, however a normal map bends the
+/// shading normal (up to 40 degrees here) and however far the scene is.
+#[test]
+fn the_face_guide_is_the_surface_s_own_normal() {
+    let Some(gpu) = support::gpu() else { return };
+    let origin = DVec3::new(4096.0, 0.0, -8192.0);
+    let mut bumped = scene();
+    for q in &mut bumped.quads {
+        q.centre += origin;
+    }
+    let bare = bumped.clone();
+    bumped.bumps = Some(std::sync::Arc::new(|x: DVec3, n: DVec3| {
+        n + DVec3::new((x.x * 31.0).sin(), (x.y * 37.0).sin(), (x.z * 29.0).sin()) * 0.45
+    }));
+    let mut f = fixture(gpu);
+    let view = camera(origin + DVec3::new(0.3, 3.0, 2.0), DVec2::ZERO);
+    f.draw(&bumped, &view, origin);
+    f.run(&[]);
+    let faces = support::read(gpu, &probe(&f).face_texture().expect("a frame ran"));
+    let quad = |x: i64, y: i64| {
+        let inside = x >= 0 && y >= 0 && x < i64::from(SIZE[0]) && y < i64::from(SIZE[1]);
+        let i = (y * i64::from(SIZE[0]) + x) as usize;
+        inside
+            .then(|| f.texels[i].hit.as_ref().map(|h| h.quad))
+            .flatten()
+    };
+    let (mut checked, mut worst) = (0, 1.0f64);
+    for (i, face) in faces.iter().enumerate() {
+        let p = [i as u32 % SIZE[0], i as u32 / SIZE[0]];
+        let (x, y) = (i64::from(p[0]), i64::from(p[1]));
+        let own = quad(x, y);
+        let whole = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .all(|(dx, dy)| quad(x + dx, y + dy) == own);
+        if own.is_none() || !whole {
+            continue;
+        }
+        let truth = bare
+            .cast(view.eye, support::ray(&view, SIZE, p))
+            .expect("the pixel's ray meets its surface")
+            .normal;
+        // `history_face`: octahedral, 16 bits an axis.
+        let bits = face[0].to_bits();
+        let e = [0, 16].map(|s| f64::from((bits >> s) as u16 as i16) / 32767.0);
+        let z = 1.0 - e[0].abs() - e[1].abs();
+        let fold = |a: f64, b: f64| (1.0 - b.abs()) * if a < 0.0 { -1.0 } else { 1.0 };
+        let n = if z < 0.0 {
+            DVec3::new(fold(e[0], e[1]), fold(e[1], e[0]), z)
+        } else {
+            DVec3::new(e[0], e[1], z)
+        };
+        worst = worst.min(n.normalize().dot(truth));
+        checked += 1;
+    }
+    let worst = worst.min(1.0).acos().to_degrees();
+    println!("face guide: {checked} pixels, the worst {worst:.3} degrees off");
+    assert!(checked > 1000, "only {checked} pixels");
+    assert!(worst < 1.0, "{worst} degrees");
+}

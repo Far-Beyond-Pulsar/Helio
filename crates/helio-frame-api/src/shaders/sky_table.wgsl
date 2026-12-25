@@ -20,19 +20,31 @@
 // atmosphere the planet's glow falls with its solid angle. Zero without an
 // atmosphere.
 fn sky_table_eval(from_camera: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    return sky_table_bands(from_camera, n, vec3<f32>(1.0));
+}
+
+// `sky_table_eval` with its harmonics of band 0, 1 and 2 times `bands`: the
+// sky about `n` through another lobe than the cosine's (`sky_lobe_eval`).
+fn sky_table_bands(from_camera: vec3<f32>, n: vec3<f32>, bands: vec3<f32>) -> vec3<f32> {
     if sky_frame.planet.w < 0.5 { return vec3<f32>(0.0); }
     // The clouds' share, cosine-convolved and divided by pi (bands 1, 2/3,
     // 1/4). Read through the binding by index: the frame is never copied.
     let basis = sky_cover_basis(n);
-    var cover = sky_frame.cover_sky[0].rgb * basis[0];
+    let share = bands * vec3<f32>(1.0, 2.0 / 3.0, 0.25);
+    var cover = sky_frame.cover_sky[0].rgb * basis[0] * share.x;
     for (var k = 1u; k < 9u; k++) {
-        cover += sky_frame.cover_sky[k].rgb * basis[k] * select(0.25, 2.0 / 3.0, k < 4u);
+        cover += sky_frame.cover_sky[k].rgb * basis[k] * select(share.z, share.y, k < 4u);
     }
-    return max(sky_table_eval_clear(from_camera, n) + cover, vec3<f32>(0.0));
+    return max(sky_table_clear_bands(from_camera, n, bands) + cover, vec3<f32>(0.0));
 }
 
 // `sky_table_eval` without the clouds: what lights the clouds themselves.
 fn sky_table_eval_clear(from_camera: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    return sky_table_clear_bands(from_camera, n, vec3<f32>(1.0));
+}
+
+// `sky_table_bands` without the clouds.
+fn sky_table_clear_bands(from_camera: vec3<f32>, n: vec3<f32>, bands: vec3<f32>) -> vec3<f32> {
     if sky_frame.planet.w < 0.5 { return vec3<f32>(0.0); }
     let pos = from_camera - sky_frame.planet.xyz;
     let r = max(length(pos), sky_frame.params.bottom_radius);
@@ -50,12 +62,12 @@ fn sky_table_eval_clear(from_camera: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         let m0 = min(u32(fm), SKY_TABLE_MU - 2u);
         let wm = fm - f32(m0);
         let basis = array<f32, 6>(
-            0.282095,
-            0.488603 * l.y,
-            0.488603 * l.x,
-            1.092548 * l.x * l.y,
-            0.315392 * (3.0 * l.z * l.z - 1.0),
-            0.546274 * (l.x * l.x - l.y * l.y),
+            bands.x * 0.282095,
+            bands.y * 0.488603 * l.y,
+            bands.y * 0.488603 * l.x,
+            bands.z * 1.092548 * l.x * l.y,
+            bands.z * 0.315392 * (3.0 * l.z * l.z - 1.0),
+            bands.z * 0.546274 * (l.x * l.x - l.y * l.y),
         );
         var e = vec3<f32>(0.0);
         for (var k = 0u; k < SKY_TABLE_COEFFS; k++) {

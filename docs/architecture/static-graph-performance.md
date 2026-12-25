@@ -183,8 +183,8 @@ come from volumes and stay dynamic.
   constants are applied, so a binding used only by a removed branch must still be bound (verify per case). Removing
   bindings needs a second layout and is not part of this.
 - Compile cost: naga re-specialises and the backend compiles once per distinct set (`wgpu-hal`
-  `vulkan/device.rs`, `dx12/device.rs`, `process_overrides`). The driver pipeline cache helps Vulkan only: wgpu
-  31's D3D12 `create_pipeline_cache` returns an empty object, and wgpu offers `PIPELINE_CACHE` on Vulkan only.
+  `vulkan/device.rs`, `dx12/device.rs`, `process_overrides`). The driver pipeline cache helps both: the fork has one
+  on D3D12 since `85551d91` (the bytecode DXC compiles; the driver still builds its state objects).
 
 ### 3.4 Expected effect and measurement
 
@@ -275,7 +275,7 @@ draw, indexed draw, single indirect draws, immediates, multiview; **no** multi-d
 | Change | Needed for | State |
 |---|---|---|
 | Multi-draw and multi-draw count in bundles | item 4 (every GPU-driven mesh draw is a multi-draw, `plugins/vendor/meshes/api/src/indirect_draw.rs`) | **Written, not built, not tested, not committed** |
-| D3D12 pipeline cache | variant compile time on D3D12 (item 3) | Not started; only if 3.4 shows the need |
+| D3D12 pipeline cache | variant compile time on D3D12 (item 3) | **Merged** (`85551d91`); one cache file per API (`driver_cache_file`) |
 | Native secondary command buffers | 4.4 | Not proposed |
 | Precomputed barriers | 1.4 | Not proposed |
 
@@ -318,12 +318,11 @@ every row: 4090 and 3060 are desktop, Quest is a tile-based headset GPU. Listed 
 ### G1. No pipeline compile on the frame
 
 - **Today:** `compile::{Compiling, Variants, SideBySide}`, `shader::batched` and `RenderPass::prewarm` build off the
-  frame. `PipelineFormatCache` still builds on the frame the first time a format set is seen. The driver cache is
-  Vulkan only (`create_pipeline_cache` on D3D12 returns an empty object) and wgpu has no asynchronous pipeline
-  creation. The editor sets `PULSAR_PIPELINE_CACHE` (`crates/core/engine/src/main.rs`); **nothing in `pulsar_game`
+  frame. `PipelineFormatCache` still builds on the frame the first time a format set is seen. The driver cache works
+  on Vulkan and D3D12, and wgpu has no asynchronous pipeline creation. The editor sets `PULSAR_PIPELINE_CACHE` (`crates/core/engine/src/main.rs`); **nothing in `pulsar_game`
   or `pulsar_package` does**, so a packaged game keeps no cache of its own.
 - **Takes:** no fork: give the game a cache file (declared to `disk_budget`); record the pipeline keys a level uses
-  at cook or play time and build them while loading. Fork: a D3D12 pipeline library; precompiled shader passthrough
+  at cook or play time and build them while loading. Fork: precompiled shader passthrough
   (`PASSTHROUGH_SHADERS` exists) only skips translation, not the driver compile.
 - **Value:** all three, high (hitches, not average frame time); first launch on Quest most.
 - **Measure:** pipelines built on the render thread after the first frame (must be zero), worst frame times on a
