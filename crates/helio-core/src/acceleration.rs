@@ -20,6 +20,14 @@
 //!   when the motion since its last build ([`TlasPolicy`]) bounds the quality
 //!   a refit loses.
 //!
+//! - **Cut-out geometry** (leaves, fences) may carry [`OpacityMicromaps`]
+//!   ([`BlasManager::build_with_opacity`]): which small parts of its triangles
+//!   are surely solid or surely holes. The hardware then stops rays at the
+//!   solid parts and passes the holes by itself, and only the edges between
+//!   them return a candidate for the shader to test. Static BLASes on a
+//!   device with `EXPERIMENTAL_OPACITY_MICROMAP`; elsewhere every hit is a
+//!   candidate, the same picture at the full cost.
+//!
 //! Memory is accounted from the sizes the backend gave each structure
 //! ([`BlasMemory`], [`TlasManager::memory`]), and both managers report their
 //! frame into the renderer's named stats ([`BlasManager::report`],
@@ -122,6 +130,8 @@ impl BufferIdentity {
 #[derive(PartialEq, Eq)]
 struct ShapeKey {
     opaque: bool,
+    /// [`OpacityMicromaps::content`] of the micromaps it was built with.
+    opacity: Option<u64>,
     topology_revision: u64,
     vertex_count: u32,
     indices: Option<BufferIdentity>,
@@ -191,9 +201,10 @@ impl BlasGeometry<'_> {
         Ok(())
     }
 
-    fn shape(&self, opaque: bool) -> ShapeKey {
+    fn shape(&self, opaque: bool, opacity: Option<&OpacityMicromaps>) -> ShapeKey {
         ShapeKey {
             opaque,
+            opacity: opacity.map(|opacity| opacity.content),
             topology_revision: self.topology_revision,
             vertex_count: self.vertex_count,
             indices: self.indices.map(BufferIdentity::of),
@@ -227,6 +238,55 @@ impl BlasGeometry<'_> {
 pub struct BlasSegment<'a> {
     pub geometry: BlasGeometry<'a>,
     pub opaque: bool,
+}
+
+/// Which parts of a cut-out geometry's triangles are surely solid or surely
+/// holes, as the hardware reads them ([`wgpu::BlasTriangleOpacity`]). Made
+/// once, by whoever knows the material's alpha, and kept as long as a BLAS
+/// may be built with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpacityMicromaps {
+    micromaps: Vec<wgpu::OpacityMicromapTriangle>,
+    data: Vec<u8>,
+    indices: Vec<i32>,
+    content: u64,
+}
+
+impl OpacityMicromaps {
+    /// `micromaps`, `data` and an index a triangle, as
+    /// [`wgpu::BlasTriangleOpacity`] has them.
+    pub fn new(
+        micromaps: Vec<wgpu::OpacityMicromapTriangle>,
+        data: Vec<u8>,
+        indices: Vec<i32>,
+    ) -> Self {
+        use std::hash::Hasher;
+        let mut hasher = std::hash::DefaultHasher::new();
+        hasher.write(bytemuck::cast_slice(&micromaps));
+        hasher.write(&data);
+        hasher.write(bytemuck::cast_slice(&indices));
+        Self {
+            micromaps,
+            data,
+            indices,
+            content: hasher.finish(),
+        }
+    }
+
+    pub fn as_wgpu(&self) -> wgpu::BlasTriangleOpacity<'_> {
+        wgpu::BlasTriangleOpacity {
+            micromaps: &self.micromaps,
+            data: &self.data,
+            indices: &self.indices,
+        }
+    }
+
+    /// Bytes a build uploads, about what the micromaps take on the GPU.
+    pub fn bytes(&self) -> u64 {
+        (std::mem::size_of_val(&self.micromaps[..])
+            + self.data.len()
+            + std::mem::size_of_val(&self.indices[..])) as u64
+    }
 }
 
 /// What [`BlasManager::build`] recorded.
@@ -440,6 +500,7 @@ pub struct BlasManager {
     entries: HashMap<u64, Entry>,
     device: Arc<wgpu::Device>,
     rt_available: bool,
+    opacity_available: bool,
     policy: BlasPolicy,
     /// Changes whenever a BLAS is built (refits included), replaced or
     /// evicted. TLAS reuse must include this generation because a geometry
@@ -466,10 +527,15 @@ impl BlasManager {
             .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
             && device.limits().max_blas_geometry_count > 0
             && device.limits().max_blas_primitive_count > 0;
+        let opacity_available = rt_available
+            && device
+                .features()
+                .contains(wgpu::Features::EXPERIMENTAL_OPACITY_MICROMAP);
         Self {
             entries: HashMap::new(),
             device,
             rt_available,
+            opacity_available,
             policy: BlasPolicy::default(),
             revision: 0,
             next_handle: 0,
@@ -485,6 +551,12 @@ impl BlasManager {
 
     pub fn is_rt_available(&self) -> bool {
         self.rt_available
+    }
+
+    /// Whether [`Self::build_with_opacity`] uses the micromaps it is given:
+    /// without this, making them is wasted work.
+    pub fn is_opacity_available(&self) -> bool {
+        self.opacity_available
     }
 
     pub fn policy(&self) -> BlasPolicy {
@@ -532,6 +604,22 @@ impl BlasManager {
         segments: Vec<BlasSegment<'_>>,
         movability: Movability,
     ) -> Result<BlasWork, AccelerationError> {
+        self.build_with_opacity(geometry_id, encoder, segments, &[], movability)
+    }
+
+    /// [`Self::build`] with the micromaps of the segments that have any:
+    /// `opacity` is empty or has an item a segment, which must be made for
+    /// that segment's triangles and is only read for one that is not opaque.
+    /// Not used for a deforming BLAS (refits cannot keep them), nor without
+    /// [`Self::is_opacity_available`].
+    pub fn build_with_opacity(
+        &mut self,
+        geometry_id: u64,
+        encoder: &mut wgpu::CommandEncoder,
+        segments: Vec<BlasSegment<'_>>,
+        opacity: &[Option<&OpacityMicromaps>],
+        movability: Movability,
+    ) -> Result<BlasWork, AccelerationError> {
         if !self.rt_available {
             return Err(AccelerationError::Unsupported);
         }
@@ -541,9 +629,26 @@ impl BlasManager {
             return Err(error);
         }
         let deforming = movability.can_deform();
+        let opacity: Vec<Option<&OpacityMicromaps>> = segments
+            .iter()
+            .enumerate()
+            .map(|(i, segment)| {
+                let used = self.opacity_available && !deforming && !segment.opaque;
+                opacity.get(i).copied().flatten().filter(|_| used)
+            })
+            .collect();
+        if segments.iter().zip(&opacity).any(|(segment, opacity)| {
+            opacity.is_some_and(|o| o.indices.len() as u64 != segment.geometry.triangles())
+        }) {
+            self.remove_blas(geometry_id);
+            return Err(AccelerationError::InvalidGeometry(
+                "opacity micromaps need an index for each triangle",
+            ));
+        }
         let shape: Vec<ShapeKey> = segments
             .iter()
-            .map(|segment| segment.geometry.shape(segment.opaque))
+            .zip(&opacity)
+            .map(|(segment, opacity)| segment.geometry.shape(segment.opaque, *opacity))
             .collect();
         let positions: Vec<PositionsKey> = segments
             .iter()
@@ -617,7 +722,11 @@ impl BlasManager {
                 wgpu::AccelerationStructureUpdateMode::Build,
             )
         };
-        let blas = self.device.create_blas(
+        let opacity: Vec<_> = opacity
+            .iter()
+            .map(|opacity| opacity.map(OpacityMicromaps::as_wgpu))
+            .collect();
+        let blas = self.device.create_blas_with_opacity(
             &wgpu::CreateBlasDescriptor {
                 label: Some(if deforming {
                     "deforming_geometry_blas"
@@ -628,6 +737,7 @@ impl BlasManager {
                 update_mode,
             },
             wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: sizes },
+            &opacity,
         );
         let index_copies = record(&self.device, encoder, &blas, &segments, None);
         let built = blas.sizes();
