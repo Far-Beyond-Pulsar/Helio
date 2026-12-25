@@ -138,7 +138,7 @@ impl Renderer {
             output_height: height,
             render_scale,
             next_render_scale: render_scale,
-            dynamic_resolution: (config.tsr_quality == Some(helio_pass_tsr::TsrQuality::Dynamic))
+            dynamic_resolution: (config.tsr_quality == Some(super::TsrQuality::Dynamic))
                 .then(|| DynamicResolution::starting_at(render_scale)),
             // A config with temporal super resolution carries the preset's
             // scale, not the host's: the default until the host sets one.

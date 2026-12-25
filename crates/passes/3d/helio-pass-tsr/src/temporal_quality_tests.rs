@@ -605,15 +605,7 @@ impl Fixture {
             helio_pass_history::HistoryReprojectionPass::standalone(),
         ));
         graph.add_pass(Box::new(
-            TsrPass::new(
-                &device,
-                internal[0],
-                internal[1],
-                output[0],
-                output[1],
-                quality,
-            )
-            .with_motion_vectors(),
+            TsrPass::new(&device, output[0], output[1]).with_motion_vectors(),
         ));
         graph.add_pass(Box::new(Sink::new(output_texture.clone())));
         graph.lock(internal[0], internal[1]);

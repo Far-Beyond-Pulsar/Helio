@@ -351,6 +351,8 @@ fn an_asset_swaps_with_failing_ones_and_none_with_no_stand_in() {
     for next in [Some(bad()), None, Some(good()), Some(bad()), Some(good())] {
         let expected_ready = next.as_ref().is_some_and(|n| n.id == "good.rendergraph");
         renderer.set_pipeline(next);
+        // A pipeline builds off the frame while the old one draws: wait for it.
+        renderer.apply_pending_pipeline();
         let frame = gpu.frame(&mut renderer);
         if expected_ready {
             assert_eq!(renderer.pipeline_status(), &PipelineStatus::Ready);

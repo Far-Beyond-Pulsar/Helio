@@ -17,14 +17,7 @@ fn prepare_uploads_the_actual_camera_sample() {
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let mut pass = TsrPass::new(
-        &device,
-        32,
-        16,
-        64,
-        32,
-        TsrQuality::Quality,
-    );
+    let mut pass = TsrPass::new(&device, 64, 32);
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("read actual TSR uniform upload"),
         source: wgpu::ShaderSource::Wgsl(
@@ -106,6 +99,7 @@ fn prepare_uploads_the_actual_camera_sample() {
             ports: helio_core::StandalonePorts::new(pass.ports()).read(),
             width: size[0],
             height: size[1],
+            display: size,
             frame_num: frame,
             resize: false,
             delta_time: time,
@@ -155,14 +149,7 @@ fn resolved_view_publication_follows_resize() {
         return;
     };
     let (device, _) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-    let mut pass = TsrPass::new(
-        &device,
-        32,
-        16,
-        64,
-        32,
-        TsrQuality::Quality,
-    );
+    let mut pass = TsrPass::new(&device, 64, 32);
     let old = pass.output_view.clone();
     for size in [None, Some((96, 48))] {
         if let Some((width, height)) = size {
