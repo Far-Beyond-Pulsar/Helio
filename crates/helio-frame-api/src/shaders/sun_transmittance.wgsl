@@ -76,14 +76,16 @@ fn sun_transmittance_cascade(maps: SunMaps, d: vec3<f32>, cascade: vec4<f32>, fi
     var z = dot(rel, maps.forward.xyz);
     if !low { z = sun_transmittance_depth(maps.forward.xyz, d); }
     let at = uv * side - 0.5;
-    let base = vec2<i32>(floor(at));
     let f = at - floor(at);
-    var lit = vec4<f32>(1.0);
-    for (var k = 0; k < 4; k++) {
-        let q = clamp(base + vec2<i32>(k & 1, k >> 1), vec2<i32>(0), vec2<i32>(i32(side) - 1));
-        lit[k] = sun_transmittance_texel(textureLoad(sun_transmittance_map, q + first, 0), z, low);
-    }
-    return vec2<f32>(mix(mix(lit.x, lit.y, f.x), mix(lit.z, lit.w, f.x), f.y), edge);
+    let last = vec2<i32>(i32(side) - 1);
+    let q0 = first + clamp(vec2<i32>(floor(at)), vec2<i32>(0), last);
+    let q1 = first + clamp(vec2<i32>(floor(at)) + 1, vec2<i32>(0), last);
+    // Written out: FXC cannot unroll a loop over them inside a loop over lights.
+    let a = sun_transmittance_texel(textureLoad(sun_transmittance_map, q0, 0), z, low);
+    let b = sun_transmittance_texel(textureLoad(sun_transmittance_map, vec2<i32>(q1.x, q0.y), 0), z, low);
+    let c = sun_transmittance_texel(textureLoad(sun_transmittance_map, vec2<i32>(q0.x, q1.y), 0), z, low);
+    let e = sun_transmittance_texel(textureLoad(sun_transmittance_map, q1, 0), z, low);
+    return vec2<f32>(mix(mix(a, b, f.x), mix(c, e, f.x), f.y), edge);
 }
 
 // One part's light at camera-relative `p` (metres): 1 while the part is off

@@ -277,6 +277,7 @@ fn test_kind(kind: Shared) -> LightSampler {
         // and the probability.
         evaluation: light_samples::SamplerEvaluation {
             prefix: "test",
+            parts: false,
             source: "fn test_draw(q: LightQuery, light: u32) -> LightDraw {\n\
                      return LightDraw(vec3<f32>(1.0), 1.0, vec3<f32>(0.0, 1.0, 0.0), 1.0, light_tree_record(light_id_sampler(light), light_id_local(light)), false);\n\
                      }\n\

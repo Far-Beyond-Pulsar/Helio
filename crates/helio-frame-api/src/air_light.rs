@@ -102,6 +102,7 @@ struct State {
     publisher: Option<AirLightPublisher>,
     sources: Vec<AirLightSource>,
     readers: Readers,
+    askers: helio_core::SharedGate,
     built: bool,
 }
 
@@ -165,18 +166,22 @@ fn add_request(
         return Ok(None);
     };
     state.readers.add(rows);
+    let askers = state.askers.clone();
+    askers.ask(build.graph);
     if std::mem::replace(&mut state.built, true) {
         return Ok(Some(VOLUME));
     }
     let (sources, readers) = (state.sources.clone(), state.readers.clone());
-    let mut volume = None;
-    for source in &sources {
-        if volume.is_none() {
-            volume =
-                source(build, &readers).map_err(|e| format!("a source of the air's light: {e}"))?;
+    build.for_askers(&askers, |build| {
+        let mut volume = None;
+        for source in &sources {
+            if volume.is_none() {
+                volume = source(build, &readers)
+                    .map_err(|e| format!("a source of the air's light: {e}"))?;
+            }
         }
-    }
-    publisher(build, &readers, volume).map_err(|e| format!("the air's light: {e}"))?;
+        publisher(build, &readers, volume).map_err(|e| format!("the air's light: {e}"))
+    })?;
     Ok(Some(VOLUME))
 }
 

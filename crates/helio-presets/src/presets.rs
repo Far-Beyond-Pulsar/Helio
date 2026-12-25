@@ -338,6 +338,7 @@ pub(crate) fn tsr_quality_name(quality: helio::TsrQuality) -> &'static str {
         TsrQuality::Balanced => "balanced",
         TsrQuality::Quality => "quality",
         TsrQuality::Native => "native",
+        TsrQuality::Dynamic => "dynamic",
     }
 }
 
