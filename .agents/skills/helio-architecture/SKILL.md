@@ -61,7 +61,8 @@ Before adding anything (a struct, WGSL function, constant, key, buffer, pass, se
   - `helio-settings` for every setting a host can change;
   - the editor's `ui_level_editor::extend` registrations;
   - the asset loader and reload registrations;
-  - by-name component methods.
+  - another kind's component, used every frame: the `component_api!` of its api crate (`pulsar_world_registry::class_access`), resolved once a frame;
+  - by-name component methods and properties, for scripts, placing and loading only.
 - If it exists, use it: include the owner's WGSL snippet and depend on the owner's api crate.
 - If it exists in the wrong place, move it to its owner in the same change, and delete the old one.
 
@@ -125,6 +126,12 @@ Each of these means the design is wrong; redesign instead of shipping it:
 - A second view (camera, targets, per-view lighting, composite) for content that is a rigid transform of what the main view already draws. Transform it into the main view instead. Portals are coordinate spaces, not views; a view is only for what really needs its own image, such as a planar reflection.
 - Raw threads, or pipeline compiles on the frame, in Helio-layer code.
 
+**Reaching another plugin**
+- A plugin that uses another past a contract its descriptor requires: a crate that is no `api` member, a class it names without the `class` contract, a copy of the other's shapes, defaults or parsing.
+- Another plugin's component read or written by name or through JSON in a frame (`get_component_property`, `call_component_method`, `to_json`). It costs a search, a lock and allocations for each object. The owner offers a `component_api!`; if it lacks the property, add it there.
+- An api that is slow at scale: it allocates for each call, returns a new list for each object, takes a lock inside a loop, or gives everything again instead of what changed. Design it for ten thousand callers: plain values, buffers the caller keeps, regions and cursors.
+- Two plugins that know each other where a neutral contract would do (what is solid, what is liquid: `pulsar_solids`, `pulsar_liquids`).
+
 **Hiding problems**
 - Hiding an artefact (bias, blur, clamp, fade, extra samples) without fixing its cause.
 - Loosening a test threshold, disabling or ignoring a test, or catching and dropping an error so a change passes.
@@ -148,7 +155,7 @@ The full rules are in the plan docs; a change must keep all of these:
 5. **`*-api` and `feature-api` crates have no `static`, `thread_local!` or `inventory::collect!`.**
 6. **Graphs are data.** Code registers nodes; presets name no kind.
 7. **A disabled plugin is absent.** A plugin registers only from its root crate (the package at its directory, `<kind>_plugin`; editor registrations behind its `editor` feature). Every registration carries `origin: pulsar_plugins::origin!()`, implements `pulsar_plugins::Contribution` (declared with `pulsar_plugins::registration!`) and is iterated through `pulsar_plugins::registered::<T>()`. No host links a plugin crate by name: hosts reach a plugin through its root (`plugins/installed` is generated).
-8. **Kinds meet only at frame contracts, extension points, draw phases, and each other's api crates.**
+8. **Kinds meet only at frame contracts, extension points, draw phases, neutral contract crates, and each other's api crates,** each one a contract the user's descriptor requires. Using another plugin that way costs the frame about what it costs its owner. Pulsar's plugin gate and `plugin_api_costs` test hold both.
 
 ## 5. Implement
 
@@ -162,6 +169,8 @@ The full rules are in the plan docs; a change must keep all of these:
 - **Gates:**
   - `just arch` (Helio layer gate);
   - `cargo test -p one_owner` (Pulsar);
+  - `cargo repo-check plugins` (Pulsar): how plugins use each other; its allow list only shrinks;
+  - `cargo test --release -p installed_plugins --test plugin_api_costs` (Pulsar) when an api crate changed: a new `api` contract needs a case there or a reason;
   - the contract layout tests;
   - clippy on the crates you touched, and no new rustc warnings in first-party crates;
   - the crates' own tests;
