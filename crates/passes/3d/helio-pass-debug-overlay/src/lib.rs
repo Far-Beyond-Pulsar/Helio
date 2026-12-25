@@ -1,7 +1,11 @@
 pub mod feature;
 pub use feature::{DebugOverlayFeature, DebugOverlayHost, DEBUG_OVERLAY_NODE};
 
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::host;
+use helio_core::graph::ports::{Contract, Io, Port, PortDecl, Ports, Texture, Value};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use std::sync::{Arc, Mutex};
 
 pub const CHAR_W: u32 = 14;
@@ -41,7 +45,7 @@ const FONT8X8: [u8; 95 * 8] = {
         0x6E, 0x66, 0x66, 0x3C, 0x00, 0x66, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00, 0x3C, 0x18,
         0x18, 0x18, 0x18, 0x18, 0x3C, 0x00, 0x1E, 0x0C, 0x0C, 0x0C, 0x0C, 0x6C, 0x38, 0x00, 0x66,
         0x6C, 0x78, 0x70, 0x78, 0x6C, 0x66, 0x00, 0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x7E, 0x00,
-        0x63, 0x77, 0x7F, 0x7F, 0x6B, 0x63, 0x63, 0x00, 0x66, 0x76, 0x7E, 0x7E, 0x6C, 0x64, 0x60,
+        0x63, 0x77, 0x7F, 0x7F, 0x6B, 0x63, 0x63, 0x00, 0x66, 0x76, 0x7E, 0x7E, 0x6E, 0x66, 0x66,
         0x00, 0x3C, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00, 0x7C, 0x66, 0x66, 0x7C, 0x60, 0x60,
         0x60, 0x00, 0x3C, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x0E, 0x00, 0x7C, 0x66, 0x66, 0x7C, 0x78,
         0x6C, 0x66, 0x00, 0x3C, 0x66, 0x60, 0x3C, 0x06, 0x66, 0x3C, 0x00, 0x7E, 0x18, 0x18, 0x18,
@@ -294,7 +298,29 @@ impl DebugOverlayState {
     }
 }
 
+/// What the overlay draws over, and the handle the host reaches its state by.
+#[derive(Clone, Copy)]
+pub struct DebugOverlayPorts {
+    target: Port<Texture>,
+    state: Port<Value<DebugOverlayHost>>,
+}
+
+/// The built node's overlay state (`graph.offered(DEBUG_OVERLAY)`).
+pub const DEBUG_OVERLAY: Contract<Value<DebugOverlayHost>> =
+    Contract::<Value<DebugOverlayHost>>::value("debug_overlay_state", "helio.debug_overlay.state");
+
+impl Ports for DebugOverlayPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            target: io.host_target("target", host::TARGET),
+            state: io.offer("state", DEBUG_OVERLAY),
+        }
+    }
+}
+
 pub struct DebugOverlayPass {
+    decls: Vec<PortDecl>,
+    io: DebugOverlayPorts,
     shared: Arc<Mutex<DebugOverlayState>>,
     pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
@@ -512,7 +538,10 @@ impl DebugOverlayPass {
             mapped_at_creation: false,
         });
 
+        let (decls, io) = DebugOverlayPorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             shared,
             pipeline,
             bgl,
@@ -551,13 +580,12 @@ impl RenderPass for DebugOverlayPass {
         "DebugOverlay"
     }
 
-    fn render_pass_descriptor<'a>(
-        &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn offer(&self, ports: &mut PassIo<'_>) {
+        ports.publish(self.io.state, DebugOverlayHost(self.shared.clone()));
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
@@ -700,8 +728,9 @@ impl RenderPass for DebugOverlayPass {
             return Ok(());
         };
 
+        let target = ctx.view(self.io.target);
         let color_attachment = wgpu::RenderPassColorAttachment {
-            view: ctx.target,
+            view: &target,
             resolve_target: None,
             depth_slice: None,
             ops: wgpu::Operations {
@@ -739,9 +768,9 @@ pub const FONT_ATLAS_COLUMNS: u32 = 16;
 /// Texels on a side of one glyph cell.
 pub const FONT_GLYPH_TEXELS: u32 = 8;
 
-/// The engine's one on-screen font as a texture: printable ASCII, one 8x8
+/// The diagnostic overlays' 8x8 font as a texture: printable ASCII, one 8x8
 /// glyph per cell, white on transparent, `FONT_ATLAS_COLUMNS` cells per row
-/// from `FONT_FIRST_GLYPH`. Other text passes (the status screen) sample it
+/// from `FONT_FIRST_GLYPH`. Other diagnostic text (editor markers) samples it
 /// instead of carrying a font of their own.
 pub fn create_font_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Texture {
     let tex_w: u32 = 128;

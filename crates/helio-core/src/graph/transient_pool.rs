@@ -10,10 +10,8 @@
 //!
 //! A buffer one pass writes and other passes read is a graph resource, and the
 //! graph knows who reads it: [`TransientBufferPool::lease`] takes it under its
-//! resource name, and the executor gives it back after the last scheduled pass
-//! that declares the name ([`TransientBufferPool::end_pass`]) and takes the
-//! name out of the frame's registry, so a pass that reads it without declaring
-//! it finds nothing instead of another stage's rows. A leased buffer holds
+//! column, and the executor gives it back after the last scheduled pass
+//! bound to the column ([`TransientBufferPool::end_pass`]). A leased buffer holds
 //! whatever its last user left: its writer clears or writes every row that is
 //! read.
 //!
@@ -54,11 +52,31 @@ struct PooledBuffer {
 struct Inner {
     frame: u64,
     slots: Vec<PooledBuffer>,
-    active: HashMap<&'static str, usize>,
+    active: HashMap<TransientKey, usize>,
     /// The last scheduled pass that declares each resource name.
-    last_uses: HashMap<&'static str, usize>,
+    last_uses: HashMap<TransientKey, usize>,
     /// The names leased this frame and the pass each ends after.
-    leases: Vec<(&'static str, usize)>,
+    leases: Vec<(TransientKey, usize)>,
+}
+
+/// What a pooled buffer is held under: a pass's own scratch name, or the
+/// column a lease was taken for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TransientKey {
+    Scratch(&'static str),
+    Column(usize),
+}
+
+impl From<&'static str> for TransientKey {
+    fn from(name: &'static str) -> Self {
+        Self::Scratch(name)
+    }
+}
+
+impl From<usize> for TransientKey {
+    fn from(column: usize) -> Self {
+        Self::Column(column)
+    }
 }
 
 /// Graph-owned pool of reusable GPU buffers aliased across disjoint stages.
@@ -110,7 +128,7 @@ impl TransientBufferPool {
 
     /// The last scheduled pass that declares each resource name, from the
     /// graph's schedule.
-    pub(crate) fn set_last_uses(&mut self, last_uses: HashMap<&'static str, usize>) {
+    pub(crate) fn set_last_uses(&mut self, last_uses: HashMap<TransientKey, usize>) {
         let inner = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
         inner.last_uses = last_uses;
     }
@@ -122,10 +140,11 @@ impl TransientBufferPool {
     pub fn lease(
         &self,
         device: &wgpu::Device,
-        name: &'static str,
+        name: impl Into<TransientKey>,
         label: &'static str,
         size: u64,
     ) -> wgpu::Buffer {
+        let name = name.into();
         let buffer = self.acquire(
             device,
             name,
@@ -137,7 +156,7 @@ impl TransientBufferPool {
         );
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if !inner.leases.iter().any(|(leased, _)| *leased == name) {
-            let last = inner.last_uses.get(name).copied().unwrap_or(usize::MAX);
+            let last = inner.last_uses.get(&name).copied().unwrap_or(usize::MAX);
             inner.leases.push((name, last));
         }
         buffer
@@ -145,7 +164,7 @@ impl TransientBufferPool {
 
     /// Ends the leases no pass after `pass` declares, handing each name to
     /// `ended`.
-    pub(crate) fn end_pass(&mut self, pass: usize, mut ended: impl FnMut(&'static str)) {
+    pub(crate) fn end_pass(&mut self, pass: usize, mut ended: impl FnMut(TransientKey)) {
         let inner = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
         let Inner {
             slots,
@@ -157,7 +176,7 @@ impl TransientBufferPool {
             if last > pass {
                 return true;
             }
-            if let Some(slot) = active.remove(name).and_then(|index| slots.get_mut(index)) {
+            if let Some(slot) = active.remove(&name).and_then(|index| slots.get_mut(index)) {
                 slot.in_use = false;
             }
             ended(name);
@@ -173,19 +192,20 @@ impl TransientBufferPool {
     pub fn acquire(
         &self,
         device: &wgpu::Device,
-        key: &'static str,
+        key: impl Into<TransientKey>,
         desc: TransientBufferDesc,
     ) -> wgpu::Buffer {
+        let key = key.into();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let frame = inner.frame;
-        if let Some(&idx) = inner.active.get(key) {
+        if let Some(&idx) = inner.active.get(&key) {
             let slot = &mut inner.slots[idx];
             if slot.size >= desc.size && slot.usage.contains(desc.usage) {
                 slot.last_used = frame;
                 return slot.buffer.clone();
             }
             slot.in_use = false;
-            inner.active.remove(key);
+            inner.active.remove(&key);
         }
 
         // Best-fit free buffer that satisfies size and usage flags (cap wasted
@@ -234,9 +254,10 @@ impl TransientBufferPool {
 
     /// Releases the buffer leased under `key`, allowing subsequent
     /// non-overlapping stages in the same frame to alias it.
-    pub fn release(&self, key: &'static str) {
+    pub fn release(&self, key: impl Into<TransientKey>) {
+        let key = key.into();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(idx) = inner.active.remove(key) {
+        if let Some(idx) = inner.active.remove(&key) {
             if let Some(slot) = inner.slots.get_mut(idx) {
                 slot.in_use = false;
             }
@@ -306,7 +327,7 @@ mod tests {
     fn a_lease_ends_after_the_last_pass_that_declares_it() {
         let (device, _queue) = wgpu::Device::noop(&Default::default());
         let mut pool = TransientBufferPool::new();
-        pool.set_last_uses(HashMap::from([("rays", 2), ("later", 4)]));
+        pool.set_last_uses(HashMap::from([("rays".into(), 2), ("later".into(), 4)]));
         let bytes = 8 * 1024 * 1024;
         for _ in 0..3 {
             pool.begin_frame();
@@ -318,10 +339,14 @@ mod tests {
             let beside = pool.lease(&device, "undeclared", "undeclared", bytes);
             assert_ne!(rays, beside, "read until pass 2");
             pool.end_pass(2, |name| ended.push(name));
-            assert_eq!(ended, ["rays"]);
+            assert_eq!(ended, ["rays".into()]);
             assert_eq!(rays, pool.lease(&device, "later", "later", bytes));
             pool.end_pass(4, |name| ended.push(name));
-            assert_eq!(ended, ["rays", "later"], "the undeclared one is held");
+            assert_eq!(
+                ended,
+                ["rays".into(), "later".into()],
+                "the undeclared one is held"
+            );
             assert_eq!(pool.allocation_count(), 2, "every frame the same two");
         }
     }

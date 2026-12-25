@@ -13,9 +13,12 @@
 //! Memory: three `Rgba16Float` pairs (history, temporal result, the spatial
 //! stage's ping), 48 bytes a pixel a view. Nothing scales with the scene.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Buffer, Contract, Io, Opt, Port, PortDecl, Texture, Value};
+use helio_core::{
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_frame_api::denoise::{self, Signal};
 use helio_frame_api::history;
 
@@ -231,19 +234,73 @@ impl Kernels {
     }
 }
 
+/// What a test or a tool reads back of one radiance signal's denoiser: the
+/// active view's outputs. The pass offers it under [`radiance_probe`].
+#[derive(Clone, Default)]
+pub struct RadianceProbe(Arc<Mutex<Option<[wgpu::Texture; 2]>>>);
+
+impl RadianceProbe {
+    pub fn textures(&self) -> Option<[wgpu::Texture; 2]> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// The handle to the radiance signal `name`'s [`RadianceProbe`]
+/// (`graph.offered(radiance_probe(name))`).
+pub fn radiance_probe(name: &str) -> Contract<Value<RadianceProbe>> {
+    Contract::<Value<RadianceProbe>>::value(
+        helio_frame_api::static_name(&format!("{name}_denoise_probe")),
+        "helio.denoise.radiance_probe",
+    )
+}
+
+/// What one signal's pass reads and writes: the signal's inputs, the
+/// frame's history, and its outputs.
+#[derive(Clone, Copy)]
+struct RadiancePorts {
+    signal: [Opt<Texture>; 2],
+    pixels: Opt<Texture>,
+    depth: Opt<Texture>,
+    normal: Opt<Texture>,
+    previous_depth: Opt<Texture>,
+    previous_normal: Opt<Texture>,
+    reprojection: Opt<Buffer>,
+    out: [Port<Texture>; 2],
+    probe: Port<Value<RadianceProbe>>,
+}
+
+impl RadiancePorts {
+    fn declare(io: &mut Io, signal: &Signal) -> Self {
+        let read = |io: &mut Io, c: Contract<Texture>| io.maybe(c.name, c);
+        Self {
+            signal: [read(io, signal.input(0)), read(io, signal.input(1))],
+            pixels: read(io, history::PIXELS),
+            depth: read(io, history::DEPTH),
+            normal: read(io, history::NORMAL),
+            previous_depth: read(io, history::PREVIOUS_DEPTH),
+            previous_normal: read(io, history::PREVIOUS_NORMAL),
+            reprojection: io.maybe(history::REPROJECTION.name, history::REPROJECTION),
+            out: [0, 1].map(|i| {
+                let c = signal.output(i);
+                io.publish(c.name, c)
+            }),
+            probe: io.offer("probe", radiance_probe(signal.name)),
+        }
+    }
+}
+
 /// The denoiser's pass for one radiance signal (module docs), its stages
 /// under the GPU scopes `Denoise reflections: temporal` and `...: spatial`.
 pub struct RadianceDenoisePass {
+    decls: Vec<PortDecl>,
+    io: RadiancePorts,
     signal: Signal,
+    probe: RadianceProbe,
     settings: DenoiseSettings,
     kernels: Kernels,
     views: Mutex<Vec<View>>,
     active: Option<usize>,
     cache: helio_core::gpu_cache::GpuCache,
-    /// This frame filtered the signal (its inputs were there).
-    ran: bool,
-    reads: &'static [&'static str],
-    writes: &'static [&'static str],
 }
 
 impl RadianceDenoisePass {
@@ -253,37 +310,19 @@ impl RadianceDenoisePass {
         signal: Signal,
         settings: DenoiseSettings,
     ) -> Self {
-        let mut reads = signal.inputs.to_vec();
-        reads.extend([
-            history::PIXELS,
-            history::DEPTH,
-            history::NORMAL,
-            history::PREVIOUS_DEPTH,
-            history::PREVIOUS_NORMAL,
-            history::REPROJECTION,
-        ]);
+        let mut declare = Io::default();
+        let io = RadiancePorts::declare(&mut declare, &signal);
         Self {
+            decls: declare.into_ports(),
+            io,
+            probe: RadianceProbe::default(),
             signal,
             settings,
             kernels: Kernels::new(device, queue),
             views: Mutex::new(Vec::new()),
             active: None,
             cache: helio_core::gpu_cache::GpuCache::new(),
-            ran: false,
-            reads: helio_frame_api::static_names(&reads),
-            writes: helio_frame_api::static_names(&signal.outputs),
         }
-    }
-
-    /// The signal this pass filters.
-    pub fn signal(&self) -> &Signal {
-        &self.signal
-    }
-
-    /// The active view's outputs (for tests and tools that read them back).
-    pub fn textures(&self) -> Option<[wgpu::Texture; 2]> {
-        let views = self.views.lock().unwrap();
-        Some(views.get(self.active?)?.targets.as_ref()?.textures.clone())
     }
 }
 
@@ -297,15 +336,16 @@ impl RenderPass for RadianceDenoisePass {
         "DenoiseRadiance"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        self.reads
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        self.writes
+    fn offer(&self, ports: &mut PassIo<'_>) {
+        ports.publish(self.io.probe, self.probe.clone());
     }
 
     fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::graph::RenderSize) {
+        *self.probe.0.lock().unwrap() = None;
         for view in self.views.get_mut().unwrap() {
             view.targets = None;
         }
@@ -346,11 +386,6 @@ impl RenderPass for RadianceDenoisePass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        self.ran = false;
-        let view = |name| {
-            ctx.registry
-                .texture_view(helio_core::ResourceKey::new(name))
-        };
         let (
             Some(signal0),
             Some(signal1),
@@ -361,14 +396,14 @@ impl RenderPass for RadianceDenoisePass {
             Some(previous_normal),
             Some(reprojection),
         ) = (
-            view(self.signal.inputs[0]),
-            view(self.signal.inputs[1]),
-            view(history::PIXELS),
-            view(history::DEPTH),
-            view(history::NORMAL),
-            view(history::PREVIOUS_DEPTH),
-            view(history::PREVIOUS_NORMAL),
-            ctx.registry.buffer_binding(history::REPROJECTION),
+            ctx.try_view(self.io.signal[0]),
+            ctx.try_view(self.io.signal[1]),
+            ctx.try_view(self.io.pixels),
+            ctx.try_view(self.io.depth),
+            ctx.try_view(self.io.normal),
+            ctx.try_view(self.io.previous_depth),
+            ctx.try_view(self.io.previous_normal),
+            ctx.try_buffer(self.io.reprojection),
         )
         else {
             // The producer or the history wrote nothing this frame: history
@@ -400,22 +435,22 @@ impl RenderPass for RadianceDenoisePass {
         let shared = group(
             &k.shared_layout,
             &[
-                texture_entry(0, depth),
-                texture_entry(1, normal),
-                texture_entry(2, pixels),
+                texture_entry(0, &depth),
+                texture_entry(1, &normal),
+                texture_entry(2, &pixels),
                 buffer_entry(3, &k.params),
             ],
         );
         let temporal_group = group(
             &k.temporal_layout,
             &[
-                texture_entry(0, signal0),
-                texture_entry(1, signal1),
+                texture_entry(0, &signal0),
+                texture_entry(1, &signal1),
                 texture_entry(2, &targets.history[0]),
                 texture_entry(3, &targets.history[1]),
-                texture_entry(4, previous_depth),
-                texture_entry(5, previous_normal),
-                buffer_entry(6, reprojection),
+                texture_entry(4, &previous_depth),
+                texture_entry(5, &previous_normal),
+                buffer_entry(6, &reprojection),
                 texture_entry(7, &targets.temp[0]),
                 texture_entry(8, &targets.temp[1]),
             ],
@@ -469,25 +504,13 @@ impl RenderPass for RadianceDenoisePass {
             ctx.end_gpu_scope(&mut cmds, scope);
         }
         targets.primed = true;
+        let outputs = targets.history.clone();
+        let textures = targets.textures.clone();
         drop(views);
-        self.ran = true;
+        for (port, view) in self.io.out.into_iter().zip(&outputs) {
+            ctx.publish_view(port, view);
+        }
+        *self.probe.0.lock().unwrap() = Some(textures);
         Ok(())
-    }
-
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        if !self.ran {
-            return;
-        }
-        let views = self.views.lock().unwrap();
-        let Some(targets) = self
-            .active
-            .and_then(|i| views.get(i))
-            .and_then(|v| v.targets.as_ref())
-        else {
-            return;
-        };
-        for (name, texture) in self.signal.outputs.iter().zip(&targets.history) {
-            frame.write_texture_binding(*name, texture, "DenoiseRadiance");
-        }
     }
 }

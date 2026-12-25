@@ -3,7 +3,7 @@
 use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
 use helio_frame_api::{FrameNode, Slot};
 
-use crate::BufferViewPass;
+use crate::{BufferViewPass, BufferViewPorts};
 
 /// Depth and normal debug views ([`crate`]).
 pub struct BufferViewFeature;
@@ -27,6 +27,7 @@ impl Feature for BufferViewFeature {
                     Ok(())
                 },
             )
+            .with_ports::<BufferViewPorts>()
             .in_slot(Slot::Display, 0),
         );
     }

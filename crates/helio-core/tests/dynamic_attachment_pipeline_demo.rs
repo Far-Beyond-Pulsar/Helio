@@ -6,17 +6,17 @@
 //!
 //! `DemoPass` below never sees a `wgpu::TextureView` or builds its own
 //! `wgpu::RenderPassDescriptor` by hand — it declares a named transient
-//! (`declare_resources`), describes its one color attachment symbolically
-//! (`render_pass_descriptor_with_pool`), and looks its pipeline up by the
+//! (`ports`), describes its one color attachment symbolically
+//! (`render_pass_descriptor`), and looks its pipeline up by the
 //! runtime format the executor resolved for that attachment
 //! (`execute`, via `ctx.pipeline_cache`). Skips (rather than fails) when no
 //! GPU adapter is available, matching this crate's other hardware tests.
 
-use helio_core::graph::{
-    attachment_format, AttachmentSlot, ColorAttachmentIntent, GraphTexturePool, PipelineFormatKey,
-    ResourceBuilder, ResourceFormat, ResourceSize,
+use helio_core::graph::ports::{Access, Contract, Extent, Port, PortDecl, Texture, TextureType};
+use helio_core::graph::{AttachmentSlot, ColorAttachmentIntent, PipelineFormatKey};
+use helio_core::{
+    DescriptorContext, PassContext, PortReads, RenderGraph, RenderPass, Result as HelioResult,
 };
-use helio_core::{PassContext, RenderGraph, RenderPass, Result as HelioResult};
 use std::sync::Arc;
 mod support;
 
@@ -28,9 +28,14 @@ mod support;
 struct DemoPass {
     pipeline_layout: Arc<wgpu::PipelineLayout>,
     shader: Arc<wgpu::ShaderModule>,
+    ports: Vec<PortDecl>,
+    color: Port<Texture>,
 }
 
-const DEMO_COLOR: &str = "demo_dynamic_color";
+const DEMO_COLOR: Contract<Texture> = Contract::texture(
+    "demo_dynamic_color",
+    TextureType::internal(wgpu::TextureFormat::Rgba8UnormSrgb).extent(Extent::Output(1)),
+);
 
 impl DemoPass {
     fn new(device: &wgpu::Device) -> Self {
@@ -57,18 +62,14 @@ impl DemoPass {
             bind_group_layouts: &[],
             immediate_size: 0,
         });
+        let (ports, color) =
+            support::declared(|io| io.write("color", DEMO_COLOR, Access::ColorAttachment));
         Self {
             pipeline_layout: Arc::new(pipeline_layout),
             shader: Arc::new(shader),
+            ports,
+            color,
         }
-    }
-
-    /// Builds the `PipelineFormatKey` for this frame's resolved attachment
-    /// format — the same key is used to look the pipeline up in
-    /// `execute()` and would be used again if the format ever changes.
-    fn format_key(&self, pool: &GraphTexturePool) -> Option<PipelineFormatKey> {
-        let color_format = attachment_format(AttachmentSlot::Named(DEMO_COLOR), pool)?;
-        Some(PipelineFormatKey::new("DemoPass", vec![color_format], None))
     }
 
     fn build_pipeline(
@@ -110,46 +111,25 @@ impl RenderPass for DemoPass {
         "DemoPass"
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.write_color(
-            DEMO_COLOR,
-            ResourceFormat::Rgba8UnormSrgb,
-            ResourceSize::Output,
-        );
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
     }
 
-    // Required by the trait, but this pass only ever resolves attachments
-    // through the pool-aware path below — so the legacy 3-arg path (which
-    // can't see named transients outside the registry) has nothing to do.
+    /// Describes the one color attachment symbolically, by the pass's handle.
     fn render_pass_descriptor<'a>(
         &'a self,
-        _target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-    ) -> Option<wgpu::RenderPassDescriptor<'a>> {
-        None
-    }
-
-    /// The dynamic-rendering entry point: describes the one color
-    /// attachment symbolically and lets the executor's `pool` resolve it to
-    /// this frame's physical view — no raw `wgpu::TextureView` plumbing.
-    fn render_pass_descriptor_with_pool<'a>(
-        &'a self,
-        target: &'a wgpu::TextureView,
-        depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
-        pool: &'a GraphTexturePool,
+        ctx: &DescriptorContext<'a>,
+        _storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         let intent = ColorAttachmentIntent::new(
-            AttachmentSlot::Named(DEMO_COLOR),
+            AttachmentSlot::Port(self.color),
             wgpu::LoadOp::Clear(wgpu::Color::BLACK),
             wgpu::StoreOp::Store,
         );
         // Leaked to satisfy the descriptor's borrow — fine for this demo;
-        // a real pass keeps the attachment array in a field (as the
-        // existing passes already do) rather than allocating one per frame.
+        // a real pass keeps the attachment array in its frame storage.
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] =
-            Box::leak(vec![Some(intent.resolve(target, depth, pool)?)].into_boxed_slice());
+            Box::leak(vec![intent.resolve(ctx)].into_boxed_slice());
         Some(wgpu::RenderPassDescriptor {
             label: Some("DemoPass"),
             color_attachments,
@@ -163,12 +143,11 @@ impl RenderPass for DemoPass {
     /// Untouched `RenderPass::execute` signature and body shape — this is
     /// exactly what "zero-breakage pass contract" means: the pass draws
     /// into whatever the executor already opened via
-    /// `render_pass_descriptor_with_pool`, unaware of how the attachment or
+    /// `render_pass_descriptor`, unaware of how the attachment or
     /// pipeline format were resolved.
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let Some(key) = self.format_key(ctx.resource_pool) else {
-            return Ok(()); // named transient not allocated this frame — skip
-        };
+        let format = ctx.texture(self.color).expect("allocated").format();
+        let key = PipelineFormatKey::new("DemoPass", vec![format], None);
         let layout = Arc::clone(&self.pipeline_layout);
         let shader = Arc::clone(&self.shader);
         let device = ctx.device.clone();
@@ -256,7 +235,7 @@ fn dynamic_attachment_and_pipeline_cache_round_trip() {
             .execute(&scene_input, &target_view, &depth_view)
             .expect("frame 2 should execute");
 
-        // Simulate a resize: the pool reallocates `demo_dynamic_color` at
+        // Simulate a resize: the pool reallocates the column at
         // the new extent (same format), so the cached pipeline is still
         // valid and DemoPass still doesn't need to re-initialize anything.
         graph.set_render_size(128, 128);

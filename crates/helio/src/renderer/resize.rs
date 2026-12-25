@@ -60,17 +60,6 @@ impl Renderer {
             self.full_res_depth_view = None;
         }
 
-        // Recreate the multiview depth array when the internal resolution
-        // changes (XR mode keeps it in sync with the window-driven resize so a
-        // headset-less rebuild can't leave it stale).
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.enable_xr {
-            let (t, v, l0) = Self::create_xr_depth_resources(&self.device, internal_w, internal_h);
-            self.xr_depth_texture = Some(t);
-            self.xr_depth_view = Some(v);
-            self.xr_depth_view_layer0 = Some(l0);
-        }
-
         helio_core::gpu_cache::release_replaced(&replaced, &old_sizes);
         self.clear_target_next_frame = true;
 

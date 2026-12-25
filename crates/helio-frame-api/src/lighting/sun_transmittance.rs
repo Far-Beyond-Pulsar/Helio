@@ -19,6 +19,11 @@
 //!   ([`LOW_BLEND`]), so casters come in any order and none knows another.
 //!   Whoever owns the suns places its axes and clears it, before the casters.
 //!
+//! In the graph the maps are two columns, [`MAP`] and [`FRAME`], published by
+//! [`MapsPass`]. A writer draws into them (`Io::modify`), a reader takes them
+//! (`Io::optional`, after the writers); without a writer a reader gets the
+//! blank map and a zeroed frame: fully lit.
+//!
 //! Who takes part:
 //!
 //! - A caster says so before the graph is built ([`casts`], naming the scene
@@ -26,23 +31,20 @@
 //!   the frames none of those buffers has a row the part is off.
 //! - A writer (the clouds, the low part's owner, a caster) asks for the
 //!   [`Maps`] when its node builds ([`request`]).
-//! - A reader asks [`current`] when it builds, declares the read and binds
-//!   them, or [`stand_in`] when nobody writes: fully lit.
 
+use helio_core::graph::ports::{Buffer, Contract, Io, Port, PortDecl, Ports, Texture};
 use helio_core::shader::ShaderSnippet;
-use helio_feature_api::BuildEnv;
+use helio_core::{PassContext, PassIo, RenderPass};
+use helio_feature_api::{BuildEnv, NodeBuild};
 
-/// Graph keys of the maps (a texture view) and of their frame (a buffer,
-/// usable as a uniform and as storage).
-pub const MAP: &str = "sun_transmittance_map";
-pub const FRAME: &str = "sun_transmittance_frame";
-
-/// The keys a reader declares and binds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SunTransmittance {
-    pub map: &'static str,
-    pub frame: &'static str,
-}
+/// The maps (world-space, both parts).
+pub const MAP: Contract<Texture> = super::internal("sun_transmittance_map", FORMAT);
+/// Their frame (`SunTransmittanceFrame`).
+pub const FRAME: Contract<Buffer> = super::words(
+    "sun_transmittance_frame",
+    "helio.sun_transmittance_frame",
+    FRAME_BYTES,
+);
 
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Bytes of one part's axes (`SunMaps`).
@@ -209,60 +211,69 @@ pub fn has_casters(env: &mut BuildEnv<'_>) -> bool {
     !shared(env).casters.is_empty()
 }
 
-/// The graph's maps, for a writer, and whether this is the first to ask: who
-/// is publishes them under [`MAP`] and [`FRAME`] every frame ([`publish`]).
-pub fn request(env: &mut BuildEnv<'_>) -> (Maps, bool) {
-    let device = env.device;
-    let shared = shared(env);
-    if let Some(maps) = &shared.maps {
-        return (maps.clone(), false);
+/// The graph's maps, for a writer's node. The first to ask adds [`MapsPass`],
+/// ahead of its own passes.
+pub fn request(build: &mut NodeBuild<'_, '_>) -> Maps {
+    let state = shared(build.env);
+    if let Some(maps) = &state.maps {
+        return maps.clone();
     }
-    let maps = Maps::new(device, shared.casters.clone());
-    shared.maps = Some(maps.clone());
-    (maps, true)
-}
-
-/// Publishes the maps for the frame, as `writer`.
-pub fn publish(maps: &Maps, frame: &mut helio_core::ResourceRegistry<'_>, writer: &'static str) {
-    frame.write_texture_binding(MAP, &maps.map, writer);
-    frame.write_buffer_binding(FRAME, &maps.frame, writer);
-}
-
-/// The sun transmittance the nodes built so far write, if any.
-pub fn current(env: &mut BuildEnv<'_>) -> Option<SunTransmittance> {
-    shared(env).maps.is_some().then_some(SunTransmittance {
-        map: MAP,
-        frame: FRAME,
-    })
-}
-
-/// What a reader binds while nobody writes: a 1x1 map and a zeroed frame (no
-/// medium: the sun reaches everywhere).
-pub fn stand_in(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Buffer) {
-    let map = device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("No sun transmittance"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        })
-        .create_view(&Default::default());
-    let frame = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("No sun transmittance frame"),
-        size: FRAME_BYTES,
-        usage: wgpu::BufferUsages::UNIFORM,
-        mapped_at_creation: false,
+    let casters = state.casters.clone();
+    let maps = Maps::new(build.env.device, casters);
+    shared(build.env).maps = Some(maps.clone());
+    let publisher = maps.clone();
+    build.hidden(|build| {
+        build.graph.add_pass(Box::new(MapsPass::new(publisher)));
     });
-    (map, frame)
+    maps
+}
+
+/// The publisher's ports.
+struct MapsPorts {
+    map: Port<Texture>,
+    frame: Port<Buffer>,
+}
+
+impl Ports for MapsPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            map: io.publish("sun_transmittance_map", MAP),
+            frame: io.publish("sun_transmittance_frame", FRAME),
+        }
+    }
+}
+
+/// Puts the graph's [`Maps`] on their columns each frame. Records nothing.
+pub struct MapsPass {
+    maps: Maps,
+    decls: Vec<PortDecl>,
+    io: MapsPorts,
+}
+
+impl MapsPass {
+    pub fn new(maps: Maps) -> Self {
+        let (decls, io) = MapsPorts::declared(Vec::new());
+        Self { maps, decls, io }
+    }
+}
+
+impl RenderPass for MapsPass {
+    fn name(&self) -> &'static str {
+        "SunTransmittanceMaps"
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn execute(&mut self, _ctx: &mut PassContext) -> helio_core::Result<()> {
+        Ok(())
+    }
+
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish_view(self.io.map, &self.maps.map);
+        ports.publish_buffer(self.io.frame, &self.maps.frame);
+    }
 }
 
 #[cfg(test)]

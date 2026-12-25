@@ -1163,6 +1163,8 @@ pub struct TlasCounters {
 /// for the policy.
 pub struct TlasManager {
     tlas: Option<wgpu::Tlas>,
+    /// `tlas` without its instance list ([`Self::shared`]).
+    shared: Option<Arc<wgpu::Tlas>>,
     device: Arc<wgpu::Device>,
     max_instances: u32,
     populated_slots: usize,
@@ -1191,6 +1193,7 @@ impl TlasManager {
             .min(device.limits().max_tlas_instance_count.max(1));
         Self {
             tlas: None,
+            shared: None,
             device,
             max_instances: max_instances.max(1),
             populated_slots: 0,
@@ -1247,6 +1250,14 @@ impl TlasManager {
         self.tlas.as_ref()
     }
 
+    /// [`Self::tlas`] to publish and keep: the same structure on the GPU,
+    /// equal to it, without the list of instances to write. A
+    /// `wgpu::Tlas` cloned copies that list, an entry and a BLAS reference
+    /// for each instance, and holds those BLASes for as long as it lives.
+    pub fn shared(&self) -> Option<Arc<wgpu::Tlas>> {
+        self.shared.clone()
+    }
+
     pub fn as_binding(&self) -> Option<wgpu::BindingResource<'_>> {
         self.tlas.as_ref().map(|t| t.as_binding())
     }
@@ -1260,6 +1271,7 @@ impl TlasManager {
 
     pub fn invalidate(&mut self) {
         self.tlas = None;
+        self.shared = None;
         self.populated_slots = 0;
         self.last_instances.clear();
         self.last_handles.clear();
@@ -1343,13 +1355,16 @@ impl TlasManager {
 
         let fresh = self.tlas.is_none();
         let tlas = self.tlas.get_or_insert_with(|| {
-            self.device.create_tlas(&wgpu::CreateTlasDescriptor {
+            let tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
                 label: Some("frame_tlas"),
                 max_instances: self.max_instances,
                 flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
                     | wgpu::AccelerationStructureFlags::ALLOW_UPDATE,
                 update_mode: wgpu::AccelerationStructureUpdateMode::PreferUpdate,
-            })
+            });
+            // Taken before any instance is written into the list.
+            self.shared = Some(Arc::new(tlas.clone()));
+            tlas
         });
 
         // Rewrite only the slots whose instance, mask or BLAS handle changed:

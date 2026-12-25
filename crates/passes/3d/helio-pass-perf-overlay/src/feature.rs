@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar, MarkerFn, NodeBuild};
 use helio_frame_api::{diagnostics, FrameNode, Slot};
 
-use crate::{PerfOverlayAnalyzerPass, PerfOverlayMode, PerfOverlayPass, PerfOverlayShared};
+use crate::{
+    OverlayPorts, PerfOverlayAnalyzerPass, PerfOverlayMode, PerfOverlayPass, PerfOverlayShared,
+};
 
 /// The overlay's accumulator, made by whichever node needs it first.
 struct PerfState(Arc<Mutex<PerfOverlayShared>>);
@@ -71,6 +73,7 @@ impl Feature for PerfOverlayFeature {
                     Ok(())
                 },
             )
+            .with_ports::<OverlayPorts>()
             .in_slot(Slot::Display, 20),
         );
     }

@@ -268,7 +268,11 @@ fn tlas_growth_removal_empty_and_missing_mesh_never_leave_stale_casters() {
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     tlas.build(&mut encoder, &[instance(7, 6.0)], &blas)
         .unwrap();
-    let readback = gpu.trace(&mut encoder, tlas.tlas().unwrap());
+    // What the frame's readers bind: this structure, without its instance list.
+    let shared = tlas.shared().unwrap();
+    assert!(*shared == *tlas.tlas().unwrap());
+    assert!(shared.get().iter().all(Option::is_none));
+    let readback = gpu.trace(&mut encoder, &shared);
     assert_eq!(gpu.read(encoder, &readback), [0, 0, 0, 1]);
 
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -276,7 +280,7 @@ fn tlas_growth_removal_empty_and_missing_mesh_never_leave_stale_casters() {
         tlas.build(&mut encoder, &[instance(999, 0.0)], &blas),
         Err(AccelerationError::MissingBlas(999))
     );
-    assert!(tlas.tlas().is_none());
+    assert!(tlas.tlas().is_none() && tlas.shared().is_none());
     tlas.build(&mut encoder, &[], &blas).unwrap();
     let readback = gpu.trace(&mut encoder, tlas.tlas().unwrap());
     assert_eq!(gpu.read(encoder, &readback), [0, 0, 0, 0]);

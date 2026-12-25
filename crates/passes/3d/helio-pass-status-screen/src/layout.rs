@@ -9,27 +9,20 @@
 //! counted (`... and N more (see the log)`), then the other blocks are
 //! shortened.
 //!
-//! The text is the engine's one 8x8 bitmap font (`helio_pass_debug_overlay`),
-//! so every character has the same advance; each style has its own size and
-//! spacing. Wrapping is in pixels, over those advances.
+//! A pipeline that is building ([`Tone::Progress`]) is a smaller card of its
+//! own: title, pipeline, stage, a two-segment progress bar and the counts
+//! behind it.
+//!
+//! The text is the status screen's font ([`crate::font`]): proportional, so
+//! every width is the sum of its glyphs' advances. Wrapping is in pixels.
 
 use crate::abi::{
-    Line, Params, Rect, FLAG_SRGB_TARGET, ICON_ALERT, ICON_IDLE, LINE_BOLD, MAX_CHARS, MAX_LINES,
+    Line, Params, Quad, Rect, FLAG_SRGB_TARGET, ICON_ALERT, ICON_IDLE, MAX_LINES, MAX_QUADS,
     MAX_RECTS, RECT_BORDERED, RECT_FADE, RECT_SOLID,
 };
 use crate::content::{Severity, StatusContent, Tone};
+use crate::font;
 use crate::theme;
-
-/// Advance over font size, for the fixed-pitch and the display styles.
-const MONO_ADVANCE: f32 = 0.68;
-const SANS_ADVANCE: f32 = 0.62;
-/// Glyph cell height over font size.
-const CELL: f32 = 0.95;
-/// Glyph width over cell height, in the shader.
-pub const GLYPH_ASPECT: f32 = 0.60;
-/// Coverage a glyph pixel needs to count: regular and bold text.
-pub const THRESHOLD_REGULAR: f32 = 0.5;
-pub const THRESHOLD_BOLD: f32 = 0.34;
 
 /// What fraction of the frame the dialog may fill, per side.
 pub const MAX_FRACTION: f32 = 0.9;
@@ -49,7 +42,7 @@ pub struct Layout {
     pub radius: f32,
     pub lines: Vec<Line>,
     pub rects: Vec<Rect>,
-    pub chars: Vec<u32>,
+    pub quads: Vec<Quad>,
     /// Centre x, centre y, size, kind.
     pub icon: [f32; 4],
     pub tone: Tone,
@@ -64,34 +57,33 @@ impl Layout {
     /// The uniform for this layout.
     pub fn params(&self, srgb_target: bool) -> Params {
         let u = self.unit;
-        let edge = match self.tone {
-            Tone::Alert => theme::EDGE_ALERT,
-            Tone::Idle => theme::EDGE_IDLE,
+        let accent = match self.tone {
+            Tone::Alert => theme::ACCENT_ALERT,
+            Tone::Idle | Tone::Progress => theme::ACCENT_NONE,
         };
         let (icon_ring, icon_ink) = match self.tone {
             Tone::Alert => (theme::ICON_RING_ALERT, theme::ICON_INK_ALERT),
-            Tone::Idle => (theme::ICON_RING_IDLE, theme::ICON_INK_IDLE),
+            Tone::Idle | Tone::Progress => (theme::ICON_RING_IDLE, theme::ICON_INK_IDLE),
         };
         Params {
             screen: [self.screen[0] as f32, self.screen[1] as f32],
             unit: u,
             flags: if srgb_target { FLAG_SRGB_TARGET } else { 0 },
             dialog: self.dialog,
-            shape: [self.radius, 1.0, 1.6 * u, 1.2 * u],
-            glyphs: [
-                helio_pass_debug_overlay::FONT_FIRST_GLYPH,
-                helio_pass_debug_overlay::FONT_ATLAS_COLUMNS,
-                helio_pass_debug_overlay::FONT_GLYPH_TEXELS,
-                0,
-            ],
+            shape: [self.radius, 1.0, 1.4 * u, 0.8 * u],
             counts: [self.lines.len() as u32, self.rects.len() as u32, 0, 0],
-            text: [GLYPH_ASPECT, THRESHOLD_REGULAR, THRESHOLD_BOLD, 0.0],
+            font: [
+                font::ATLAS_SIZE[0] as f32,
+                font::ATLAS_SIZE[1] as f32,
+                font::SPREAD,
+                0.0,
+            ],
             icon: self.icon,
             void_color: theme::VOID,
             shadow: theme::SHADOW,
-            panel_a: theme::PANEL_A,
-            panel_b: theme::PANEL_B,
-            edge,
+            panel: theme::PANEL,
+            accent,
+            edge: theme::EDGE,
             rim: theme::RIM,
             chip_border: theme::CHIP_BORDER,
             icon_ring,
@@ -100,10 +92,43 @@ impl Layout {
     }
 }
 
+/// Far enough off the frame that nothing drawn there, its shadow included,
+/// reaches it.
+const OFF_FRAME: f32 = -10_000.0;
+
+/// A screen with only the field: what a building pipeline shows when the host
+/// presents the progress itself.
+pub fn background(width: u32, height: u32) -> Layout {
+    let (width, height) = (width.max(1), height.max(1));
+    Layout {
+        screen: [width, height],
+        unit: unit_for(width, height),
+        dialog: [OFF_FRAME, OFF_FRAME, 0.0, 0.0],
+        radius: 0.0,
+        lines: Vec::new(),
+        rects: Vec::new(),
+        quads: Vec::new(),
+        icon: [OFF_FRAME, OFF_FRAME, 1.0, ICON_IDLE],
+        tone: Tone::Progress,
+        details_shown: 0,
+        details_hidden: 0,
+        text: Vec::new(),
+    }
+}
+
 /// Lays `content` out for a `width` x `height` frame.
 pub fn compute(content: &StatusContent, width: u32, height: u32) -> Layout {
     let (width, height) = (width.max(1), height.max(1));
     let unit = unit_for(width, height);
+    if content.tone == Tone::Progress {
+        return place(
+            compose_progress(content, [width as f32, height as f32], unit),
+            content.tone,
+            0,
+            [width, height],
+            unit,
+        );
+    }
     let screen = [width as f32, height as f32];
     let limit = MAX_FRACTION * screen[1];
     let fits = |layout: &Option<Composed>| {
@@ -177,6 +202,12 @@ pub fn compute(content: &StatusContent, width: u32, height: u32) -> Layout {
         compose(content, screen, unit, &Budget::minimal()).expect("the header always composes")
     });
 
+    place(composed, content.tone, total, [width, height], unit)
+}
+
+/// Centres a composed card on the frame.
+fn place(composed: Composed, tone: Tone, total: usize, frame: [u32; 2], unit: f32) -> Layout {
+    let screen = [frame[0] as f32, frame[1] as f32];
     let size = [composed.width.ceil(), composed.height.ceil()];
     let origin = [
         ((screen[0] - size[0]) / 2.0).round().max(0.0),
@@ -188,31 +219,110 @@ pub fn compute(content: &StatusContent, width: u32, height: u32) -> Layout {
         line.place[0] += origin[0];
         line.place[1] += origin[1];
     }
+    let mut quads = composed.quads;
+    for quad in &mut quads {
+        quad.bounds[0] += origin[0];
+        quad.bounds[1] += origin[1];
+    }
     for rect in &mut rects {
         rect.bounds[0] += origin[0];
         rect.bounds[1] += origin[1];
     }
     Layout {
-        screen: [width, height],
+        screen: frame,
         unit,
         dialog: [origin[0], origin[1], size[0], size[1]],
-        radius: 1.9 * unit,
+        radius: 0.75 * unit,
         lines,
         rects,
-        chars: composed.chars,
+        quads,
         icon: [
             composed.icon[0] + origin[0],
             composed.icon[1] + origin[1],
             composed.icon[2],
-            match content.tone {
+            match tone {
                 Tone::Alert => ICON_ALERT,
-                Tone::Idle => ICON_IDLE,
+                Tone::Idle | Tone::Progress => ICON_IDLE,
             },
         ],
-        tone: content.tone,
+        tone,
         details_shown: composed.details_shown,
         details_hidden: total - composed.details_shown,
         text: composed.text,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The progress card.
+
+fn compose_progress(content: &StatusContent, screen: [f32; 2], u: f32) -> Composed {
+    let title = face(1.35 * u, 0.0, theme::TITLE, true);
+    let id = face(0.95 * u, 0.0, theme::INK_SOFT, false);
+    let stage = face(0.95 * u, 0.0, theme::INK, false);
+    let small = face(0.88 * u, 0.0, theme::INK_DIM, false);
+
+    let width = (40.0 * u).min(MAX_FRACTION * screen[0]).ceil();
+    let pad = 2.0 * u;
+    let inner = (width - 2.0 * pad).max(1.0);
+    let mut b = Builder::default();
+    let mut y = pad;
+
+    // Wrapped text of one face, at most `max` lines.
+    let block = |b: &mut Builder, y: &mut f32, text: &str, face: &Face, max: usize| {
+        let lh = 1.4 * face.size;
+        for line in clip(wrap(&paragraphs(text, false, false), inner, face), max) {
+            b.run(pad, *y + (lh - face.size) / 2.0, face, &line, face.color);
+            *y += lh;
+        }
+    };
+
+    block(&mut b, &mut y, &content.title, &title, 2);
+    if let Some(pipeline) = &content.pipeline {
+        y += 0.3 * u;
+        block(&mut b, &mut y, pipeline, &id, 2);
+    }
+
+    let progress = content.progress.as_ref();
+    y += 1.4 * u;
+    let stage_text = progress.map_or("Preparing the build", |p| p.stage());
+    block(&mut b, &mut y, stage_text, &stage, 2);
+
+    // The bar: one segment a stage.
+    y += 0.5 * u;
+    let height = (0.45 * u).round().max(4.0);
+    let gap = (0.35 * u).round().max(2.0);
+    let segment = ((inner - gap) / 2.0).floor().max(1.0);
+    let filled = progress.map_or([0.0; 2], |p| p.segments());
+    for (index, ratio) in filled.into_iter().enumerate() {
+        let x = (pad + index as f32 * (segment + gap)).round();
+        let bounds = [x, y.round(), segment, height];
+        b.rect(bounds, theme::TRACK, height / 2.0, RECT_SOLID);
+        let fill = (segment * ratio).round();
+        if fill >= 1.0 {
+            let bounds = [x, y.round(), fill, height];
+            b.rect(bounds, theme::FILL, height / 2.0, RECT_SOLID);
+        }
+    }
+    y += height + 0.6 * u;
+
+    if let Some(progress) = progress {
+        block(&mut b, &mut y, &progress.counts(), &small, 2);
+    }
+    if !content.reason.is_empty() {
+        y += 0.8 * u;
+        block(&mut b, &mut y, &content.reason, &small, 2);
+    }
+    y += pad;
+
+    Composed {
+        width,
+        height: y.ceil(),
+        lines: b.lines,
+        rects: b.rects,
+        quads: b.quads,
+        icon: [OFF_FRAME, OFF_FRAME, 1.0],
+        details_shown: 0,
+        text: b.text,
     }
 }
 
@@ -324,33 +434,54 @@ fn paragraphs(text: &str, chips: bool, upper: bool) -> Vec<Vec<Cell>> {
         .collect()
 }
 
-/// How wide cells are: plain text, chip text, and the chip's padding.
-#[derive(Clone, Copy, Debug)]
-struct Metrics {
-    advance: f32,
-    code_advance: f32,
-    pad: f32,
+/// How wide cells are: each character's advance, plain or in a code chip, and
+/// the chip's padding.
+trait Widths {
+    fn advance(&self, cell: Cell) -> f32;
+    fn pad(&self) -> f32 {
+        0.0
+    }
 }
 
-fn measure(cells: &[Cell], m: &Metrics) -> f32 {
+impl Widths for Face {
+    fn advance(&self, cell: Cell) -> f32 {
+        self.glyph_advance(cell.ch)
+    }
+}
+
+impl Widths for Style {
+    fn advance(&self, cell: Cell) -> f32 {
+        if cell.code {
+            self.chip.face.glyph_advance(cell.ch)
+        } else {
+            self.text.glyph_advance(cell.ch)
+        }
+    }
+
+    fn pad(&self) -> f32 {
+        self.chip.pad
+    }
+}
+
+fn measure(cells: &[Cell], m: &impl Widths) -> f32 {
     let mut width = 0.0;
     let mut previous = false;
-    for cell in cells {
+    for &cell in cells {
         if cell.code != previous {
-            width += m.pad;
+            width += m.pad();
         }
-        width += if cell.code { m.code_advance } else { m.advance };
+        width += m.advance(cell);
         previous = cell.code;
     }
     if previous {
-        width += m.pad;
+        width += m.pad();
     }
     width
 }
 
 /// Breaks each paragraph into lines no wider than `max` pixels: at spaces
 /// where it can, inside a word that is longer than a line where it cannot.
-fn wrap(paragraphs: &[Vec<Cell>], max: f32, m: &Metrics) -> Vec<Vec<Cell>> {
+fn wrap(paragraphs: &[Vec<Cell>], max: f32, m: &impl Widths) -> Vec<Vec<Cell>> {
     let mut lines = Vec::new();
     for paragraph in paragraphs {
         let mut current: Vec<Cell> = Vec::new();
@@ -413,16 +544,21 @@ fn clip(mut lines: Vec<Vec<Cell>>, max: usize) -> Vec<Vec<Cell>> {
 
 #[derive(Clone, Copy, Debug)]
 struct Face {
-    /// Font size in pixels.
+    /// Font size in pixels: the height of its em.
     size: f32,
-    advance: f32,
+    /// Extra space after each character, in ems.
+    tracking: f32,
     color: [f32; 4],
     bold: bool,
 }
 
 impl Face {
-    fn cell(&self) -> f32 {
-        CELL * self.size
+    fn glyph_advance(&self, ch: u8) -> f32 {
+        (font::glyph(ch, self.bold).advance + self.tracking) * self.size
+    }
+
+    fn width(&self, cells: &[Cell]) -> f32 {
+        cells.iter().map(|c| self.glyph_advance(c.ch)).sum()
     }
 }
 
@@ -442,28 +578,18 @@ struct Style {
     chip: Chip,
 }
 
-impl Style {
-    fn metrics(&self) -> Metrics {
-        Metrics {
-            advance: self.text.advance,
-            code_advance: self.chip.face.advance,
-            pad: self.chip.pad,
-        }
-    }
-}
-
-fn face(size: f32, family: f32, tracking: f32, color: [f32; 4], bold: bool) -> Face {
+fn face(size: f32, tracking: f32, color: [f32; 4], bold: bool) -> Face {
     Face {
         size,
-        advance: size * (family + tracking),
+        tracking,
         color,
         bold,
     }
 }
 
-/// A style whose code chips are `chip_size` fixed-pitch text on a fill.
+/// A style whose code chips are `chip_size` text on a fill.
 fn style(text: Face, u: f32, chip_size: f32, pad_em: f32, fill: [f32; 4], bordered: bool) -> Style {
-    let chip_face = face(chip_size, MONO_ADVANCE, 0.0, theme::INK, false);
+    let chip_face = face(chip_size, 0.0, theme::INK, false);
     Style {
         text,
         chip: Chip {
@@ -485,7 +611,7 @@ struct Composed {
     height: f32,
     lines: Vec<Line>,
     rects: Vec<Rect>,
-    chars: Vec<u32>,
+    quads: Vec<Quad>,
     icon: [f32; 3],
     details_shown: usize,
     text: Vec<String>,
@@ -495,7 +621,7 @@ struct Composed {
 struct Builder {
     lines: Vec<Line>,
     rects: Vec<Rect>,
-    chars: Vec<u32>,
+    quads: Vec<Quad>,
     text: Vec<String>,
     overflow: bool,
 }
@@ -513,26 +639,43 @@ impl Builder {
         });
     }
 
-    /// One run of characters whose cell starts at (`x`, `y`).
+    /// One run of characters whose line of the face's size starts at (`x`, `y`).
     fn run(&mut self, x: f32, y: f32, face: &Face, cells: &[Cell], color: [f32; 4]) {
         if cells.is_empty() {
             return;
         }
-        if self.lines.len() >= MAX_LINES || self.chars.len() + cells.len() > MAX_CHARS {
+        if self.lines.len() >= MAX_LINES || self.quads.len() + cells.len() > MAX_QUADS {
             self.overflow = true;
             return;
         }
+        let first = self.quads.len();
+        let scale = face.size / font::EM;
+        // Whole pixels for the start and the baseline: flat strokes stay sharp.
+        let (x, y) = (x.round(), y.round());
+        let baseline = y + (font::BASELINE * face.size).round();
+        let mut pen = x;
+        for cell in cells {
+            let glyph = font::glyph(cell.ch, face.bold);
+            let [ax, ay, w, h] = glyph.atlas.map(f32::from);
+            if w > 0.0 {
+                let [left, top] = glyph.offset.map(f32::from);
+                self.quads.push(Quad {
+                    bounds: [
+                        pen + left * scale,
+                        baseline + top * scale,
+                        w * scale,
+                        h * scale,
+                    ],
+                    atlas: [ax, ay, w, h],
+                });
+            }
+            pen += face.glyph_advance(cell.ch);
+        }
         self.lines.push(Line {
-            place: [x.round(), y.round(), face.advance, face.cell()],
+            place: [x, y, pen - x, face.size],
             color,
-            text: [
-                self.chars.len() as u32,
-                cells.len() as u32,
-                if face.bold { LINE_BOLD } else { 0 },
-                0,
-            ],
+            text: [first as u32, (self.quads.len() - first) as u32, 0, 0],
         });
-        self.chars.extend(cells.iter().map(|c| u32::from(c.ch)));
         self.text.push(cells.iter().map(|c| c.ch as char).collect());
     }
 
@@ -548,8 +691,8 @@ impl Builder {
                 .position(|c| c.code != code)
                 .map_or(cells.len(), |n| index + n);
             let face = if code { &style.chip.face } else { &style.text };
-            let width = (end - index) as f32 * face.advance;
-            let y = top + (lh - face.cell()) / 2.0;
+            let width = face.width(&cells[index..end]);
+            let y = top + (lh - face.size) / 2.0;
             if code {
                 let chip = &style.chip;
                 x += chip.pad;
@@ -579,7 +722,7 @@ impl Builder {
     }
 }
 
-fn natural_width(lines: &[Vec<Cell>], m: &Metrics) -> f32 {
+fn natural_width(lines: &[Vec<Cell>], m: &impl Widths) -> f32 {
     lines.iter().map(|l| measure(l, m)).fold(0.0, f32::max)
 }
 
@@ -594,45 +737,40 @@ fn compose(content: &StatusContent, screen: [f32; 2], u: f32, budget: &Budget) -
     // The styles.
     let kicker_color = match content.tone {
         Tone::Alert => theme::ERR,
-        Tone::Idle => theme::INK_SOFT,
+        Tone::Idle | Tone::Progress => theme::INK_SOFT,
     };
-    let kicker = face(0.72 * u, MONO_ADVANCE, 0.14, kicker_color, false);
-    let title = face(1.55 * u, SANS_ADVANCE, 0.0, theme::TITLE, true);
-    let label = face(0.68 * u, MONO_ADVANCE, 0.10, theme::INK_DIM, false);
-    let pipe_id = face(0.86 * u, MONO_ADVANCE, 0.0, theme::INK, false);
-    let section = face(0.70 * u, MONO_ADVANCE, 0.14, theme::INK_DIM, false);
+    let kicker = face(0.82 * u, 0.08, kicker_color, true);
+    let title = face(1.6 * u, 0.0, theme::TITLE, true);
+    let label = face(0.8 * u, 0.06, theme::INK_DIM, false);
+    let pipe_id = face(0.95 * u, 0.0, theme::INK, false);
+    let section = face(0.8 * u, 0.08, theme::INK_DIM, false);
     let reason_style = style(
-        face(1.08 * u, SANS_ADVANCE, 0.0, theme::INK, false),
+        face(1.1 * u, 0.0, theme::INK, false),
         u,
-        0.86 * u,
+        0.95 * u,
         0.35,
         theme::CHIP_FILL,
         false,
     );
     let row_style = style(
-        face(0.86 * u, MONO_ADVANCE, 0.0, theme::INK_SOFT, false),
+        face(0.95 * u, 0.0, theme::INK_SOFT, false),
         u,
-        0.86 * u,
+        0.92 * u,
         0.35,
         theme::CHIP_FILL,
         false,
     );
-    let more_face = face(0.86 * u, MONO_ADVANCE, 0.0, theme::INK_DIM, false);
+    let more_face = face(0.92 * u, 0.0, theme::INK_DIM, false);
     let hint_style = style(
-        face(0.98 * u, SANS_ADVANCE, 0.0, theme::INK_SOFT, false),
+        face(1.0 * u, 0.0, theme::INK_SOFT, false),
         u,
-        0.86 * u,
+        0.92 * u,
         0.45,
         theme::CHIP_FILL_HINT,
         true,
     );
-    let live_face = face(0.78 * u, MONO_ADVANCE, 0.0, theme::INK_DIM, false);
+    let live_face = face(0.88 * u, 0.0, theme::INK_DIM, false);
 
-    let plain = |face: &Face| Metrics {
-        advance: face.advance,
-        code_advance: face.advance,
-        pad: 0.0,
-    };
     let reason_cells = paragraphs(&content.reason, true, false);
     let hint_cells = paragraphs(&content.hint, true, false);
     let detail_cells: Vec<Vec<Vec<Cell>>> = content.details[..shown]
@@ -656,38 +794,30 @@ fn compose(content: &StatusContent, screen: [f32; 2], u: f32, budget: &Budget) -
     let icon = 3.2 * u;
     let icon_gap = 1.2 * u;
     let mark_col = 1.1 * u + 0.7 * u;
-    let rm = reason_style.metrics();
-    let dm = row_style.metrics();
-    let hm = hint_style.metrics();
-
     // The width: the longest line, within the limits.
     let has_details = budget.section && !content.details.is_empty();
     let mut natural = icon
         + icon_gap
-        + natural_width(&kicker_cells, &plain(&kicker))
-            .max(natural_width(&title_cells, &plain(&title)));
+        + natural_width(&kicker_cells, &kicker).max(natural_width(&title_cells, &title));
     if let Some(id) = &id_cells {
-        natural = natural.max(
-            natural_width(&label_cells, &plain(&label))
-                + 0.8 * u
-                + natural_width(id, &plain(&pipe_id)),
-        );
+        natural = natural
+            .max(natural_width(&label_cells, &label) + 0.8 * u + natural_width(id, &pipe_id));
     }
-    natural = natural.max(natural_width(&reason_cells, &rm));
+    natural = natural.max(natural_width(&reason_cells, &reason_style));
     for cells in &detail_cells {
-        natural = natural.max(mark_col + natural_width(cells, &dm));
+        natural = natural.max(mark_col + natural_width(cells, &row_style));
     }
     if hidden > 0 {
-        natural = natural.max(mark_col + natural_width(&more_cells, &plain(&more_face)));
+        natural = natural.max(mark_col + natural_width(&more_cells, &more_face));
     }
     if has_details {
-        natural = natural.max(natural_width(&section_cells, &plain(&section)));
+        natural = natural.max(natural_width(&section_cells, &section));
     }
     if budget.hint {
-        natural = natural.max(natural_width(&hint_cells, &hm));
+        natural = natural.max(natural_width(&hint_cells, &hint_style));
     }
     if budget.rebuilds && content.rebuilds {
-        natural = natural.max(0.55 * u + 0.6 * u + natural_width(&live_cells, &plain(&live_face)));
+        natural = natural.max(0.55 * u + 0.6 * u + natural_width(&live_cells, &live_face));
     }
     let (pad_x, pad_top, pad_bottom) = (2.2 * u, 1.9 * u, 1.7 * u);
     let max_width = (MAX_FRACTION * screen[0]).min(64.0 * u);
@@ -700,29 +830,20 @@ fn compose(content: &StatusContent, screen: [f32; 2], u: f32, budget: &Budget) -
     let mut y = pad_top;
 
     // Header: the icon, the kicker and the title.
-    let title_lines = clip(
-        wrap(&title_cells, inner - icon - icon_gap, &plain(&title)),
-        2,
-    );
+    let title_lines = clip(wrap(&title_cells, inner - icon - icon_gap, &title), 2);
     let title_lh = 1.2 * title.size;
     let block = kicker.size + 0.4 * u + title_lines.len() as f32 * title_lh;
     let header = icon.max(block);
     let text_x = x0 + icon + icon_gap;
     let mut ty = y + (header - block) / 2.0;
     for line in &kicker_cells {
-        b.run(
-            text_x,
-            ty + (kicker.size - kicker.cell()) / 2.0,
-            &kicker,
-            line,
-            kicker.color,
-        );
+        b.run(text_x, ty, &kicker, line, kicker.color);
     }
     ty += kicker.size + 0.4 * u;
     for line in &title_lines {
         b.run(
             text_x,
-            ty + (title_lh - title.cell()) / 2.0,
+            ty + (title_lh - title.size) / 2.0,
             &title,
             line,
             title.color,
@@ -735,16 +856,16 @@ fn compose(content: &StatusContent, screen: [f32; 2], u: f32, budget: &Budget) -
     // The pipeline id.
     if let (Some(id), true) = (&id_cells, budget.pipeline_lines > 0) {
         y += 1.3 * u;
-        let label_width = natural_width(&label_cells, &plain(&label));
+        let label_width = natural_width(&label_cells, &label);
         let id_x = x0 + label_width + 0.8 * u;
         let lh = 1.35 * pipe_id.size;
         let lines = clip(
-            wrap(id, inner - label_width - 0.8 * u, &plain(&pipe_id)),
+            wrap(id, inner - label_width - 0.8 * u, &pipe_id),
             budget.pipeline_lines,
         );
         b.run(
             x0,
-            y + (lh - label.cell()) / 2.0,
+            y + (lh - label.size) / 2.0,
             &label,
             &label_cells[0],
             label.color,
@@ -752,7 +873,7 @@ fn compose(content: &StatusContent, screen: [f32; 2], u: f32, budget: &Budget) -
         for line in &lines {
             b.run(
                 id_x,
-                y + (lh - pipe_id.cell()) / 2.0,
+                y + (lh - pipe_id.size) / 2.0,
                 &pipe_id,
                 line,
                 pipe_id.color,
@@ -765,7 +886,10 @@ fn compose(content: &StatusContent, screen: [f32; 2], u: f32, budget: &Budget) -
     if !content.reason.is_empty() && budget.reason_lines > 0 {
         y += 1.2 * u;
         let lh = 1.5 * reason_style.text.size;
-        for line in clip(wrap(&reason_cells, inner, &rm), budget.reason_lines) {
+        for line in clip(
+            wrap(&reason_cells, inner, &reason_style),
+            budget.reason_lines,
+        ) {
             b.line(x0, y, lh, &line, &reason_style);
             y += lh;
         }
@@ -774,14 +898,8 @@ fn compose(content: &StatusContent, screen: [f32; 2], u: f32, budget: &Budget) -
     // The details.
     if has_details {
         y += 1.5 * u;
-        let label_width = natural_width(&section_cells, &plain(&section));
-        b.run(
-            x0,
-            y + (section.size - section.cell()) / 2.0,
-            &section,
-            &section_cells[0],
-            section.color,
-        );
+        let label_width = natural_width(&section_cells, &section);
+        b.run(x0, y, &section, &section_cells[0], section.color);
         let rule_x = x0 + label_width + 0.8 * section.size;
         b.rect(
             [
@@ -801,8 +919,7 @@ fn compose(content: &StatusContent, screen: [f32; 2], u: f32, budget: &Budget) -
         let mut first = true;
         let mark = |b: &mut Builder, y: f32, severity: Severity| {
             let col = 1.1 * u;
-            let cell = row_style.text.cell();
-            let top = y + (lh - cell) / 2.0;
+            let top = y + (lh - row_style.text.size) / 2.0;
             match severity {
                 Severity::Note => {
                     let d = (0.34 * u).round().max(2.0);
@@ -826,7 +943,7 @@ fn compose(content: &StatusContent, screen: [f32; 2], u: f32, budget: &Budget) -
                     let mut face = row_style.text;
                     face.bold = true;
                     b.run(
-                        x0 + (col - face.advance) / 2.0,
+                        x0 + (col - face.glyph_advance(ch)) / 2.0,
                         top,
                         &face,
                         &[Cell { ch, code: false }],
@@ -840,7 +957,7 @@ fn compose(content: &StatusContent, screen: [f32; 2], u: f32, budget: &Budget) -
                 y += 0.45 * u;
             }
             first = false;
-            let lines = clip(wrap(cells, row_width, &dm), 4);
+            let lines = clip(wrap(cells, row_width, &row_style), 4);
             mark(&mut b, y, detail.severity);
             for line in &lines {
                 b.line(text_x, y, lh, line, &row_style);
@@ -856,7 +973,7 @@ fn compose(content: &StatusContent, screen: [f32; 2], u: f32, budget: &Budget) -
             }
             b.run(
                 text_x,
-                y + (lh - more_face.cell()) / 2.0,
+                y + (lh - more_face.size) / 2.0,
                 &more_face,
                 &more_cells[0],
                 more_face.color,
@@ -878,7 +995,7 @@ fn compose(content: &StatusContent, screen: [f32; 2], u: f32, budget: &Budget) -
         y += 1.0 + 1.2 * u;
         if budget.hint && !content.hint.is_empty() {
             let lh = 1.5 * hint_style.text.size;
-            for line in clip(wrap(&hint_cells, inner, &hm), budget.hint_lines) {
+            for line in clip(wrap(&hint_cells, inner, &hint_style), budget.hint_lines) {
                 b.line(x0, y, lh, &line, &hint_style);
                 y += lh;
             }
@@ -897,7 +1014,7 @@ fn compose(content: &StatusContent, screen: [f32; 2], u: f32, budget: &Budget) -
             );
             b.run(
                 x0 + 0.55 * u + 0.6 * u,
-                y + (lh - live_face.cell()) / 2.0,
+                y + (lh - live_face.size) / 2.0,
                 &live_face,
                 &live_cells[0],
                 live_face.color,
@@ -915,7 +1032,7 @@ fn compose(content: &StatusContent, screen: [f32; 2], u: f32, budget: &Budget) -
         height: y.ceil(),
         lines: b.lines,
         rects: b.rects,
-        chars: b.chars,
+        quads: b.quads,
         icon: icon_center,
         details_shown: shown,
         text: b.text,
@@ -938,12 +1055,18 @@ mod tests {
             .collect()
     }
 
-    /// One pixel per character, no chip padding: widths are character counts.
-    const CHARS: Metrics = Metrics {
-        advance: 1.0,
-        code_advance: 1.0,
-        pad: 0.0,
-    };
+    /// One pixel per character, and a chip padding.
+    struct Chars(f32);
+
+    impl Widths for Chars {
+        fn advance(&self, _: Cell) -> f32 {
+            1.0
+        }
+
+        fn pad(&self) -> f32 {
+            self.0
+        }
+    }
 
     fn sample(details: usize) -> StatusContent {
         StatusContent {
@@ -968,6 +1091,7 @@ mod tests {
             hint: "Enable the plugin in `Plugins`, delete the node, or assign another pipeline."
                 .into(),
             rebuilds: true,
+            progress: None,
         }
     }
 
@@ -982,14 +1106,37 @@ mod tests {
             hint: "Call `Renderer::set_pipeline`, or build the renderer with `RendererBuilder::with_graph`."
                 .into(),
             rebuilds: false,
+            progress: None,
         }
     }
 
     #[test]
+    fn the_progress_card_draws_two_segments_of_the_counted_work() {
+        let mut content = idle();
+        content.tone = Tone::Progress;
+        content.progress = Some(helio_core::shader::BuildSnapshot {
+            pipeline: "a.rendergraph".into(),
+            nodes_done: 1,
+            nodes_total: 4,
+            ..Default::default()
+        });
+        let layout = compute(&content, 1280, 720);
+        assert_fits(&layout, "progress");
+        let count = |color| layout.rects.iter().filter(|r| r.color == color).count();
+        assert_eq!(count(theme::TRACK), 2);
+        assert_eq!(count(theme::FILL), 1, "the pipeline segment is empty");
+        assert!(background(1280, 720).lines.is_empty());
+    }
+
+    #[test]
     fn wrap_breaks_at_spaces_and_inside_long_words() {
-        let lines = wrap(&cells_of("alpha beta gamma delta"), 11.0, &CHARS);
+        let lines = wrap(&cells_of("alpha beta gamma delta"), 11.0, &Chars(0.0));
         assert_eq!(strings(&lines), ["alpha beta", "gamma delta"]);
-        let lines = strings(&wrap(&cells_of("abcdefghijklmnopqrstuvwxyz"), 10.0, &CHARS));
+        let lines = strings(&wrap(
+            &cells_of("abcdefghijklmnopqrstuvwxyz"),
+            10.0,
+            &Chars(0.0),
+        ));
         assert_eq!(lines, ["abcdefghij", "klmnopqrst", "uvwxyz"]);
         assert!(lines.iter().all(|l| l.len() <= 10));
     }
@@ -997,7 +1144,7 @@ mod tests {
     #[test]
     fn wrap_keeps_to_the_width_and_never_drops_text() {
         let text = "missing node `a.b` (plugin voxel disabled) in graph, and a_very_long_identifier_that_needs_splitting";
-        let wrapped = wrap(&paragraphs(text, true, false), 24.0, &CHARS);
+        let wrapped = wrap(&paragraphs(text, true, false), 24.0, &Chars(0.0));
         assert!(wrapped.len() > 1);
         assert!(wrapped.iter().all(|l| l.len() <= 24), "{wrapped:?}");
         let joined: String = strings(&wrapped).join("");
@@ -1008,11 +1155,7 @@ mod tests {
 
     #[test]
     fn wrap_counts_chip_padding_in_the_width() {
-        let m = Metrics {
-            advance: 1.0,
-            code_advance: 1.0,
-            pad: 2.0,
-        };
+        let m = Chars(2.0);
         let cells = paragraphs("ab `cd` ef", true, false);
         // "ab " + 2 + "cd" + 2 = 7, then " ef".
         assert_eq!(measure(&cells[0], &m), 3.0 + 2.0 + 2.0 + 2.0 + 3.0);
@@ -1057,10 +1200,10 @@ mod tests {
             ((x + w / 2.0) - sw / 2.0).abs() <= 1.0 && ((y + h / 2.0) - sh / 2.0).abs() <= 1.0,
             "{label}: centred"
         );
-        assert!(layout.lines.len() <= MAX_LINES && layout.chars.len() <= MAX_CHARS);
+        assert!(layout.lines.len() <= MAX_LINES && layout.quads.len() <= MAX_QUADS);
         // Every run lies in the dialog.
         for line in &layout.lines {
-            let right = line.place[0] + line.text[1] as f32 * line.place[2];
+            let right = line.place[0] + line.place[2];
             assert!(
                 line.place[0] >= x - 1.0 && right <= x + w + 1.0,
                 "{label}: run {:?} sticks out of [{x}, {}]",

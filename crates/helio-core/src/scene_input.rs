@@ -309,6 +309,24 @@ impl SceneBufferProjection {
             .map(|(_, buffer)| buffer)
     }
 
+    /// [`Self::get`] remembering where the key was found, so a caller asking
+    /// every frame compares one key.
+    pub(crate) fn get_at(&self, key: BufferKey, at: &mut usize) -> Option<&BufferHandle> {
+        if self.entries.get(*at).is_none_or(|(k, _)| *k != key) {
+            *at = self.entries.iter().position(|(k, _)| *k == key)?;
+        }
+        self.entries.get(*at).map(|(_, buffer)| buffer)
+    }
+
+    /// The payload published under `key`, whatever its type.
+    pub(crate) fn payload_any(&self, key: &str) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        self.payloads
+            .entries
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, value)| value.clone())
+    }
+
     pub fn contains(&self, key: BufferKey) -> bool {
         self.get(key).is_some()
     }

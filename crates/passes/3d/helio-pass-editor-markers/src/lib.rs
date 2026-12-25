@@ -46,7 +46,11 @@
 pub mod feature;
 pub use feature::EditorMarkersFeature;
 
-use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
+use helio_core::graph::host;
+use helio_core::graph::ports::{Io, Opt, Port, PortDecl, Ports, Texture, Value};
+use helio_core::{
+    DescriptorContext, PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult,
+};
 use helio_frame_api::editor_markers::{label_glyphs, EditorMarkers, EDITOR_MARKERS, MAX_MARKERS};
 
 /// One marker as the shader reads it (`Marker` in `editor_markers.wgsl`),
@@ -80,13 +84,7 @@ impl GpuMarker {
     /// The row for a marker at `frame_position` (frame space), looking along
     /// `yaw` and `pitch` as the editor's viewport camera turns (yaw about +Y,
     /// 0 down -Z; pitch up from the horizon).
-    pub fn new(
-        frame_position: [f32; 3],
-        yaw: f32,
-        pitch: f32,
-        color: u32,
-        label: &str,
-    ) -> Self {
+    pub fn new(frame_position: [f32; 3], yaw: f32, pitch: f32, color: u32, label: &str) -> Self {
         let (sy, cy) = yaw.sin_cos();
         let (sp, cp) = pitch.sin_cos();
         let forward = [sy * cp, sp, -cy * cp];
@@ -129,10 +127,20 @@ pub fn marker_rows(markers: &EditorMarkers, origin: [f64; 3], eye: [f32; 3]) -> 
                 (marker.position[1] - origin[1]) as f32,
                 (marker.position[2] - origin[2]) as f32,
             ];
-            let d = [position[0] - eye[0], position[1] - eye[1], position[2] - eye[2]];
+            let d = [
+                position[0] - eye[0],
+                position[1] - eye[1],
+                position[2] - eye[2],
+            ];
             (
                 d[0] * d[0] + d[1] * d[1] + d[2] * d[2],
-                GpuMarker::new(position, marker.yaw, marker.pitch, marker.color, &marker.label),
+                GpuMarker::new(
+                    position,
+                    marker.yaw,
+                    marker.pitch,
+                    marker.color,
+                    &marker.label,
+                ),
             )
         })
         .collect();
@@ -144,8 +152,28 @@ pub fn marker_rows(markers: &EditorMarkers, origin: [f64; 3], eye: [f32; 3]) -> 
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
+/// What [`EditorMarkersPass`] reads and draws over.
+#[derive(Clone, Copy)]
+pub struct EditorMarkersPorts {
+    markers: Opt<Value<EditorMarkers>>,
+    depth: Port<Texture>,
+    target: Port<Texture>,
+}
+
+impl Ports for EditorMarkersPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            markers: io.payload(EDITOR_MARKERS),
+            depth: io.host("depth", host::DEPTH),
+            target: io.host_target("target", host::TARGET),
+        }
+    }
+}
+
 /// Draws the editor's markers over the final image.
 pub struct EditorMarkersPass {
+    decls: Vec<PortDecl>,
+    io: EditorMarkersPorts,
     editor: bool,
     head_pipeline: wgpu::RenderPipeline,
     plane_pipeline: wgpu::RenderPipeline,
@@ -280,7 +308,10 @@ impl EditorMarkersPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let (decls, io) = EditorMarkersPorts::declared(Vec::new());
         Self {
+            decls,
+            io,
             editor: false,
             head_pipeline,
             plane_pipeline,
@@ -302,7 +333,11 @@ impl EditorMarkersPass {
 
     /// Whether `eye` is on the side of the head the camera looks toward.
     fn eye_in_front(row: &GpuMarker, eye: [f32; 3]) -> bool {
-        let d = [eye[0] - row.position[0], eye[1] - row.position[1], eye[2] - row.position[2]];
+        let d = [
+            eye[0] - row.position[0],
+            eye[1] - row.position[1],
+            eye[2] - row.position[2],
+        ];
         d[0] * row.back[0] + d[1] * row.back[1] + d[2] * row.back[2] < 0.0
     }
 
@@ -316,19 +351,27 @@ impl RenderPass for EditorMarkersPass {
         "EditorMarkers"
     }
 
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
     fn set_editor_mode(&mut self, enabled: bool) {
         self.editor = enabled;
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let published = if self.editor {
-            ctx.scene_buffers.payload(&EDITOR_MARKERS)
+            ctx.ports.try_value(self.io.markers)
         } else {
             None
         };
         let eye = ctx.camera_data.position_near;
         let rows = published.as_deref().map_or_else(Vec::new, |markers| {
-            marker_rows(markers, ctx.world_origin.to_array(), [eye[0], eye[1], eye[2]])
+            marker_rows(
+                markers,
+                ctx.world_origin.to_array(),
+                [eye[0], eye[1], eye[2]],
+            )
         });
         self.eye = [eye[0], eye[1], eye[2]];
         let params = GpuParams {
@@ -351,16 +394,15 @@ impl RenderPass for EditorMarkersPass {
         Ok(())
     }
 
-    fn render_pass_descriptor_with_storage<'a>(
+    fn render_pass_descriptor<'a>(
         &'a self,
-        target: &'a wgpu::TextureView,
-        _depth: &'a wgpu::TextureView,
-        _resources: &'a helio_core::ResourceRegistry<'a>,
+        ctx: &DescriptorContext<'a>,
         storage: &'a mut helio_core::RenderFrameStorage,
     ) -> Option<wgpu::RenderPassDescriptor<'a>> {
         if self.idle() {
             return None;
         }
+        let target = ctx.ports.view(self.io.target);
         let color_attachments: &'a [Option<wgpu::RenderPassColorAttachment<'a>>] = storage
             .retain_boxed_slice(Box::new([Some(wgpu::RenderPassColorAttachment {
                 view: target,
@@ -385,7 +427,7 @@ impl RenderPass for EditorMarkersPass {
         if self.idle() {
             return Ok(());
         }
-        let key = (ctx.camera.clone(), ctx.depth.clone());
+        let key = (ctx.camera.clone(), ctx.view(self.io.depth));
         if self.bind_group_key.as_ref() != Some(&key) {
             self.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Editor Markers BG"),
@@ -425,15 +467,27 @@ impl RenderPass for EditorMarkersPass {
             // the front they are nearer than it, from behind they are farther.
             let from_front = Self::eye_in_front(row, self.eye);
             let order = if from_front {
-                [&self.head_pipeline, &self.plane_pipeline, &self.laser_pipeline]
+                [
+                    &self.head_pipeline,
+                    &self.plane_pipeline,
+                    &self.laser_pipeline,
+                ]
             } else {
-                [&self.laser_pipeline, &self.plane_pipeline, &self.head_pipeline]
+                [
+                    &self.laser_pipeline,
+                    &self.plane_pipeline,
+                    &self.head_pipeline,
+                ]
             };
             for pipeline in order {
                 rp.set_pipeline(pipeline);
                 // The head is a 20 x 14 sphere of triangles (1680 vertices);
                 // the plane and the laser are one quad each.
-                let verts = if std::ptr::eq(pipeline, &self.head_pipeline) { 1680 } else { 6 };
+                let verts = if std::ptr::eq(pipeline, &self.head_pipeline) {
+                    1680
+                } else {
+                    6
+                };
                 rp.draw(0..verts, i..i + 1);
             }
             rp.set_pipeline(&self.tag_pipeline);
@@ -480,7 +534,10 @@ mod tests {
     #[test]
     fn a_camera_looks_down_minus_z_at_yaw_zero_and_its_axes_are_orthonormal() {
         let row = GpuMarker::new([0.0; 3], 0.0, 0.0, 0xFF3E63DD, "Ada");
-        assert!((row.back[2] - 1.0).abs() < 1e-6, "back is +Z for a camera looking down -Z");
+        assert!(
+            (row.back[2] - 1.0).abs() < 1e-6,
+            "back is +Z for a camera looking down -Z"
+        );
         assert!((row.right[0] - 1.0).abs() < 1e-6);
         assert!((row.up[1] - 1.0).abs() < 1e-6);
         assert_eq!(row.color, 0x3E63DD);

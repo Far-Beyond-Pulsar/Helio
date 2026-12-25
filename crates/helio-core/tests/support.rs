@@ -1,13 +1,23 @@
 use bytemuck::Zeroable;
+use helio_core::graph::ports::{Io, PortDecl};
 use helio_core::{GpuCameraUniforms, SceneInput};
 use std::sync::{Arc, OnceLock};
+
+/// A pass's ports and the handles `declare` returns for them.
+#[allow(dead_code)]
+pub fn declared<P>(declare: impl FnOnce(&mut Io) -> P) -> (Vec<PortDecl>, P) {
+    let mut io = Io::default();
+    let handles = declare(&mut io);
+    (io.into_ports(), handles)
+}
 
 /// Test-only equivalent of the frontend compatibility bridge. Keeping this
 /// outside helio-core verifies that the core API has no concrete-scene impl
 /// -- `helio-core` has zero knowledge of any specific scene-object type, so
 /// this adapter carries only the truly generic per-frame handles `SceneInput`
 /// asks for (device/queue/frame count/camera); everything else a pass needs
-/// comes through `scene_buffers`/the transient resource registry instead.
+/// comes through the columns.
+#[allow(dead_code)]
 pub struct SceneInputAdapter {
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
@@ -16,6 +26,7 @@ pub struct SceneInputAdapter {
     camera_data: GpuCameraUniforms,
 }
 
+#[allow(dead_code)]
 impl SceneInputAdapter {
     pub fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Self {
         let camera_data = GpuCameraUniforms::zeroed();

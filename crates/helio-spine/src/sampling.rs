@@ -11,7 +11,8 @@
 
 use std::sync::{Arc, Mutex, Weak};
 
-use helio_core::{PassContext, RenderPass, Result as HelioResult};
+use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Texture};
+use helio_core::{PassContext, PassIo, RenderPass, Result as HelioResult};
 use helio_frame_api::sampling::{
     PublishBuild, FRAMES, SCALAR, SCALAR_BYTES, SCALAR_FORMAT, SIZE, VECTOR, VECTOR_BYTES,
     VECTOR_FORMAT,
@@ -89,14 +90,38 @@ pub fn publisher() -> PublishBuild {
                 }
             }
         };
-        build.graph.add_pass(Box::new(FrameSamplingPass { masks }));
+        build.graph.add_pass(Box::new(FrameSamplingPass::new(masks)));
         Ok(())
     })
 }
 
-/// Publishes the masks under `sampling::SCALAR` and `sampling::VECTOR`.
+/// The masks the publisher offers its readers.
+struct SamplingPorts {
+    scalar: Port<Texture>,
+    vector: Port<Texture>,
+}
+
+impl Ports for SamplingPorts {
+    fn declare(io: &mut Io) -> Self {
+        Self {
+            scalar: io.publish(SCALAR.name, SCALAR),
+            vector: io.publish(VECTOR.name, VECTOR),
+        }
+    }
+}
+
+/// Publishes the masks as `sampling::SCALAR` and `sampling::VECTOR`.
 pub struct FrameSamplingPass {
+    decls: Vec<PortDecl>,
+    io: SamplingPorts,
     masks: Arc<Masks>,
+}
+
+impl FrameSamplingPass {
+    fn new(masks: Arc<Masks>) -> Self {
+        let (decls, io) = SamplingPorts::declared(Vec::new());
+        Self { decls, io, masks }
+    }
 }
 
 impl RenderPass for FrameSamplingPass {
@@ -104,16 +129,16 @@ impl RenderPass for FrameSamplingPass {
         "FrameSampling"
     }
 
-    fn writes(&self) -> &'static [&'static str] {
-        &[SCALAR, VECTOR]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn execute(&mut self, _ctx: &mut PassContext) -> HelioResult<()> {
         Ok(())
     }
 
-    fn publish<'a>(&self, frame: &mut helio_core::ResourceRegistry<'a>) {
-        frame.write_texture_binding(SCALAR, &self.masks.scalar, "FrameSampling");
-        frame.write_texture_binding(VECTOR, &self.masks.vector, "FrameSampling");
+    fn publish(&self, ports: &mut PassIo<'_>) {
+        ports.publish_view(self.io.scalar, &self.masks.scalar);
+        ports.publish_view(self.io.vector, &self.masks.vector);
     }
 }

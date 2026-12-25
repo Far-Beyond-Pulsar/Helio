@@ -139,18 +139,12 @@ fn passes_join_with_their_content_and_resize_keeps_them() {
     frames(&mut renderer, &mut scene, &view, 1);
     assert!(!has(&renderer, "BufferView"));
 
-    // A resize resizes in place: the same pass objects, at the new size.
-    let before = renderer
-        .find_pass::<helio_spine::UnlitPass>()
-        .map(|pass| pass as *const _ as usize);
+    // A resize resizes in place, with the same members at the new size.
+    let before = renderer.graph_members();
     renderer.set_render_size(80, 60);
     view = target_for(80, 60);
     frames(&mut renderer, &mut scene, &view, 2);
-    let after = renderer
-        .find_pass::<helio_spine::UnlitPass>()
-        .map(|pass| pass as *const _ as usize);
-    assert!(before.is_some());
-    assert_eq!(before, after, "a resize kept the passes");
+    assert_eq!(before, renderer.graph_members(), "a resize kept the passes");
     assert!(renderer.last_resize_ms() > 0.0);
 
     let error = pollster::block_on(errors.pop());

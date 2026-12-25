@@ -5,9 +5,11 @@
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
+use helio_core::graph::ports::{Contract, Io, Port, PortDecl, Texture};
+use helio_core::render_environment::{RenderEnvironment, ENVIRONMENT};
 use helio_core::{
-    BufferHandle, BufferKey, FrameStats, GpuCameraUniforms, PassContext, RenderGraph, RenderPass,
-    ResourceKey, ResourceRegistry, SceneBufferProjection, SceneInput,
+    BufferHandle, BufferKey, FrameStats, GpuCameraUniforms, PassContext, PortReads, RenderGraph,
+    RenderPass, SceneBufferProjection, SceneInput,
 };
 use helio_feature_api::{BuildEnv, FeatureSet, FrameDesc, NodeBuild, NodeRegistry};
 use helio_frame_api::air_light::{self, FORMAT, SIZE, VOLUME};
@@ -22,7 +24,11 @@ const SKY: [f32; 3] = [0.25, 0.5, 1.5];
 const FOG: &str = "air_light_test_fog";
 const SMOKE: &str = "air_light_test_smoke";
 /// What a source knows: the left half of the screen, half of it.
-const KNOWN: &str = "air_light_test_source";
+const KNOWN: Contract<Texture> = {
+    let mut contract = VOLUME;
+    contract.name = "air_light_test_source";
+    contract
+};
 const KNOWN_LIGHT: [f32; 3] = [4.0, 2.0, 1.0];
 const KNOWN_SHARE: f32 = 0.5;
 
@@ -62,20 +68,74 @@ impl SceneInput for Scene {
     }
 }
 
+fn declared<P>(declare: impl FnOnce(&mut Io) -> P) -> (Vec<PortDecl>, P) {
+    let mut io = Io::default();
+    let handles = declare(&mut io);
+    (io.into_ports(), handles)
+}
+
 /// Stands for a source's pass.
-struct Known(wgpu::TextureView);
+struct Known {
+    decls: Vec<PortDecl>,
+    out: Port<Texture>,
+    view: wgpu::TextureView,
+}
+
+impl Known {
+    fn new(view: wgpu::TextureView) -> Self {
+        let (decls, out) = declared(|io| io.publish("air_light_test_source", KNOWN));
+        Self { decls, out, view }
+    }
+}
 
 impl RenderPass for Known {
     fn name(&self) -> &'static str {
         "Known"
     }
-    fn writes(&self) -> &'static [&'static str] {
-        &[KNOWN]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
-    fn publish<'a>(&self, frame: &mut ResourceRegistry<'a>) {
-        frame.write_texture_binding(KNOWN, &self.0, "Known");
+    fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
+        ctx.publish_view(self.out, &self.view);
+        Ok(())
     }
-    fn execute(&mut self, _: &mut PassContext) -> helio_core::Result<()> {
+}
+
+/// Stands for the sky's pass, which publishes its frame and table.
+struct Sky {
+    decls: Vec<PortDecl>,
+    frame: Port<helio_core::graph::ports::Buffer>,
+    table: Port<helio_core::graph::ports::Buffer>,
+    buffers: [wgpu::Buffer; 2],
+}
+
+impl Sky {
+    fn new(buffers: [wgpu::Buffer; 2]) -> Self {
+        let (decls, (frame, table)) = declared(|io| {
+            (
+                io.publish("sky_frame", sky::SKY_FRAME),
+                io.publish("sky_table", sky::SKY_TABLE),
+            )
+        });
+        Self {
+            decls,
+            frame,
+            table,
+            buffers,
+        }
+    }
+}
+
+impl RenderPass for Sky {
+    fn name(&self) -> &'static str {
+        "Sky"
+    }
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+    fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
+        ctx.publish_buffer(self.frame, &self.buffers[0]);
+        ctx.publish_buffer(self.table, &self.buffers[1]);
         Ok(())
     }
 }
@@ -83,9 +143,10 @@ impl RenderPass for Known {
 /// Stands for a medium: reads the volume near and far on both halves of the
 /// screen.
 struct Read {
+    decls: Vec<PortDecl>,
+    volume: Port<Texture>,
     pipeline: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
-    none: wgpu::TextureView,
     out: wgpu::Buffer,
 }
 
@@ -110,17 +171,17 @@ impl RenderPass for Read {
     fn name(&self) -> &'static str {
         "Read"
     }
-    fn reads(&self) -> &'static [&'static str] {
-        &[VOLUME]
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
     fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
-        let volume = ctx.registry.texture_binding(VOLUME).unwrap_or(&self.none);
+        let volume = ctx.view(self.volume);
         let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
         let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.pipeline.get_bind_group_layout(0),
             entries: &[
-                entry(0, wgpu::BindingResource::TextureView(volume)),
+                entry(0, wgpu::BindingResource::TextureView(&volume)),
                 entry(1, wgpu::BindingResource::Sampler(&self.sampler)),
                 entry(2, self.out.as_entire_binding()),
             ],
@@ -215,12 +276,17 @@ fn run(setup: Setup) -> Option<(Vec<String>, [[f32; 3]; 4])> {
         air_light::offer_source(
             &mut env,
             Arc::new(move |build, _| {
-                build.graph.add_pass(Box::new(Known(known.clone())));
+                build.graph.add_pass(Box::new(Known::new(known.clone())));
                 Ok(Some(KNOWN))
             }),
         );
     }
+    let [sky_frame, sky_table] =
+        sky().map(|words| buffer(bytemuck::cast_slice(&words), wgpu::BufferUsages::UNIFORM));
     let mut graph = RenderGraph::new(&device, &queue);
+    if setup.sky {
+        graph.add_pass(Box::new(Sky::new([sky_frame, sky_table])));
+    }
     let mut build = NodeBuild {
         graph: &mut graph,
         env: &mut env,
@@ -228,10 +294,13 @@ fn run(setup: Setup) -> Option<(Vec<String>, [[f32; 3]; 4])> {
         node_id: "media",
     };
     let answers = [FOG, SMOKE].map(|rows| air_light::request(&mut build, &[rows]).unwrap());
-    assert_eq!(answers, [setup.published.then_some(VOLUME); 2]);
-    let names = (0..graph.pass_count())
-        .filter_map(|index| graph.pass_declaration(index))
-        .map(|pass| pass.pass.to_string())
+    let expected = setup.published.then_some(VOLUME.name);
+    assert_eq!(answers.map(|a| a.map(|c| c.name)), [expected; 2]);
+    let names = graph
+        .nodes()
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name != "Sky")
         .collect();
 
     let shader = helio_core::shader::module_with(
@@ -241,7 +310,10 @@ fn run(setup: Setup) -> Option<(Vec<String>, [[f32; 3]; 4])> {
         &[media::SNIPPET, air_light::SNIPPET],
     );
     let out = buffer(&[0; 64], wgpu::BufferUsages::STORAGE);
+    let (decls, volume) = declared(|io| io.optional("air_light", VOLUME));
     graph.add_pass(Box::new(Read {
+        decls,
+        volume,
         pipeline: device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: None,
             layout: None,
@@ -255,7 +327,6 @@ fn run(setup: Setup) -> Option<(Vec<String>, [[f32; 3]; 4])> {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         }),
-        none: air_light::stand_in(&device),
         out: out.clone(),
     }));
     graph.lock(16, 16);
@@ -267,8 +338,6 @@ fn run(setup: Setup) -> Option<(Vec<String>, [[f32; 3]; 4])> {
         projection: SceneBufferProjection::from_handles(rows),
         frame: 0,
     };
-    let [sky_frame, sky_table] =
-        sky().map(|words| buffer(bytemuck::cast_slice(&words), wgpu::BufferUsages::UNIFORM));
     let target = |format| {
         device
             .create_texture(&wgpu::TextureDescriptor {
@@ -291,27 +360,21 @@ fn run(setup: Setup) -> Option<(Vec<String>, [[f32; 3]; 4])> {
     };
     let colour = target(wgpu::TextureFormat::Rgba8Unorm);
     let depth = target(wgpu::TextureFormat::Depth32Float);
+    let environment = graph.host(ENVIRONMENT);
     for _ in 0..2 {
-        let mut resources = ResourceRegistry::empty();
-        resources.write(
-            helio_core::resource_keys::render_environment(),
-            helio_core::RenderEnvironment {
-                clear_color: [0.0; 4],
-                // Its strength apart from its colour.
-                ambient_color: AMBIENT.map(|c| c * 0.5),
-                ambient_intensity: 2.0,
-                tlas: None,
-            },
-            "test",
-        );
-        if setup.sky {
-            // As the sky's pass publishes them.
-            resources.write_buffer(ResourceKey::new(sky::SKY_FRAME), &sky_frame, "test");
-            resources.write_buffer(ResourceKey::new(sky::SKY_TABLE), &sky_table, "test");
+        if let Some(environment) = environment {
+            graph.set_value(
+                environment,
+                RenderEnvironment {
+                    clear_color: [0.0; 4],
+                    // Its strength apart from its colour.
+                    ambient_color: AMBIENT.map(|c| c * 0.5),
+                    ambient_intensity: 2.0,
+                    tlas: None,
+                },
+            );
         }
-        graph
-            .execute_with_registry(&scene, &colour, &depth, &mut resources)
-            .unwrap();
+        graph.execute(&scene, &colour, &depth).unwrap();
         scene.frame += 1;
     }
     let staging = device.create_buffer(&wgpu::BufferDescriptor {

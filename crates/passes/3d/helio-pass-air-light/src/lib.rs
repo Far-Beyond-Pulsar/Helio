@@ -8,16 +8,51 @@
 //! (fog, smoke) and what feeds it (the sky, a source) are frame contracts.
 
 use helio_core::gpu_cache::GpuCache;
-use helio_core::graph::{ResourceBuilder, SceneContent};
-use helio_core::{PassContext, RenderPass, ResourceKey, ResourceRegistry, Result as HelioResult};
+use helio_core::graph::ports::{Buffer, Contract, Io, Port, PortDecl, Texture, Value};
+use helio_core::graph::SceneContent;
+use helio_core::render_environment::{RenderEnvironment, ENVIRONMENT};
+use helio_core::{PassContext, PortReads, RenderPass, Result as HelioResult};
 use helio_feature_api::{Feature, FeatureRegistrar};
 use helio_frame_api::air_light::{self, Readers, RegisterAirLight, SIZE, VOLUME};
 use helio_frame_api::lighting::sky;
-use helio_frame_api::{media, static_names};
+use helio_frame_api::media;
+
+/// The source port of a graph with no source: nothing writes its column, so
+/// the pass reads a blank that answers for nothing.
+const NO_SOURCE: Contract<Texture> = {
+    let mut contract = VOLUME;
+    contract.name = "air_light_source";
+    contract
+};
+
+#[derive(Clone, Copy)]
+struct AirLightPorts {
+    environment: Port<Value<RenderEnvironment>>,
+    sky_frame: Port<Buffer>,
+    sky_table: Port<Buffer>,
+    source: Port<Texture>,
+    volume: Port<Texture>,
+}
+
+impl AirLightPorts {
+    /// The ports of a pass mixed towards `source`: chosen when the graph
+    /// builds (this pass is added by a medium's request, not from the graph
+    /// file).
+    fn declare(io: &mut Io, source: Contract<Texture>) -> Self {
+        Self {
+            environment: io.host("render_environment", ENVIRONMENT),
+            sky_frame: io.optional("sky_frame", sky::SKY_FRAME),
+            sky_table: io.optional("sky_table", sky::SKY_TABLE),
+            source: io.optional("air_light_source", source),
+            volume: io.publish("air_light", VOLUME),
+        }
+    }
+}
 
 /// Fills [`VOLUME`].
 pub struct AirLightPass {
-    source: Option<&'static str>,
+    decls: Vec<PortDecl>,
+    io: AirLightPorts,
     readers: Readers,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
@@ -25,18 +60,15 @@ pub struct AirLightPass {
     /// written.
     environment: wgpu::Buffer,
     written: Option<[f32; 4]>,
-    /// Zeroed: no planet, so no sky.
-    no_sky: wgpu::Buffer,
-    no_table: wgpu::Buffer,
-    no_source: wgpu::TextureView,
     volume: Option<wgpu::TextureView>,
-    ran: bool,
     cache: GpuCache,
 }
 
 impl AirLightPass {
     /// The pass for `readers`, mixed towards the volume `source` if any.
-    pub fn new(device: &wgpu::Device, readers: Readers, source: Option<&'static str>) -> Self {
+    pub fn new(device: &wgpu::Device, readers: Readers, source: Option<Contract<Texture>>) -> Self {
+        let mut declare = Io::default();
+        let io = AirLightPorts::declare(&mut declare, source.unwrap_or(NO_SOURCE));
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -105,27 +137,21 @@ impl AirLightPass {
                 cache: None,
             },
         );
-        let buffer = |label, size, usage| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage: wgpu::BufferUsages::UNIFORM | usage,
-                mapped_at_creation: false,
-            })
-        };
-        let none = wgpu::BufferUsages::empty();
+        let environment = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Air Light Environment"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Self {
-            source,
+            decls: declare.into_ports(),
+            io,
             readers,
             layout,
             pipeline,
-            environment: buffer("Air Light Environment", 16, wgpu::BufferUsages::COPY_DST),
+            environment,
             written: None,
-            no_sky: buffer("Air Light No Sky", sky::SKY_FRAME_BYTES, none),
-            no_table: buffer("Air Light No Sky Table", sky::SKY_TABLE_BYTES, none),
-            no_source: air_light::stand_in(device),
             volume: None,
-            ran: false,
             cache: GpuCache::new(),
         }
     }
@@ -136,18 +162,8 @@ impl RenderPass for AirLightPass {
         "AirLight"
     }
 
-    fn reads(&self) -> &'static [&'static str] {
-        let mut reads = vec![sky::SKY_FRAME, sky::SKY_TABLE];
-        reads.extend(self.source);
-        static_names(&reads)
-    }
-
-    fn writes(&self) -> &'static [&'static str] {
-        &[VOLUME]
-    }
-
-    fn scene_buffers(&self) -> &'static [&'static str] {
-        static_names(&self.readers.rows())
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
     }
 
     fn is_member(&mut self, scene: &mut SceneContent<'_>) -> bool {
@@ -156,28 +172,15 @@ impl RenderPass for AirLightPass {
 
     fn on_leave(&mut self, _device: &wgpu::Device) {
         self.volume = None;
-        self.ran = false;
         self.cache = GpuCache::new();
     }
 
-    fn declare_resources(&self, builder: &mut ResourceBuilder) {
-        builder.read_optional(sky::SKY_FRAME);
-        builder.read_optional(sky::SKY_TABLE);
-        if let Some(source) = self.source {
-            builder.read_optional(source);
-        }
-    }
-
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let registry = ctx.registry;
-        let ambient = registry
-            .get::<helio_core::RenderEnvironment<'_>>(
-                helio_core::resource_keys::render_environment(),
-            )
-            .map_or([0.0; 4], |e| {
-                let [r, g, b] = e.ambient_color.map(|c| c * e.ambient_intensity);
-                [r, g, b, 0.0]
-            });
+        let environment = ctx.value(self.io.environment);
+        let [r, g, b] = environment
+            .ambient_color
+            .map(|c| c * environment.ambient_intensity);
+        let ambient = [r, g, b, 0.0];
         if self.written != Some(ambient) {
             helio_core::upload::write_buffer(
                 ctx.queue,
@@ -187,17 +190,13 @@ impl RenderPass for AirLightPass {
             );
             self.written = Some(ambient);
         }
-        let buffer = |name| registry.buffer(ResourceKey::new(name));
-        let (sky_frame, sky_table) = buffer(sky::SKY_FRAME)
-            .zip(buffer(sky::SKY_TABLE))
-            .unwrap_or((&self.no_sky, &self.no_table));
-        let source = self
-            .source
-            .and_then(|name| registry.texture_view(ResourceKey::new(name)))
-            .unwrap_or(&self.no_source);
+        let sky_frame = ctx.buffer(self.io.sky_frame);
+        let sky_table = ctx.buffer(self.io.sky_table);
+        let source = ctx.view(self.io.source);
         let volume = self
             .volume
-            .get_or_insert_with(|| air_light::volume(ctx.device, "Air Light"));
+            .get_or_insert_with(|| air_light::volume(ctx.device, "Air Light"))
+            .clone();
         self.cache.end_frame();
         let bound = |binding, resource| wgpu::BindGroupEntry { binding, resource };
         let group = self.cache.bind_group(
@@ -210,8 +209,8 @@ impl RenderPass for AirLightPass {
                     bound(1, self.environment.as_entire_binding()),
                     bound(2, sky_frame.as_entire_binding()),
                     bound(3, sky_table.as_entire_binding()),
-                    bound(4, wgpu::BindingResource::TextureView(source)),
-                    bound(5, wgpu::BindingResource::TextureView(volume)),
+                    bound(4, wgpu::BindingResource::TextureView(&source)),
+                    bound(5, wgpu::BindingResource::TextureView(&volume)),
                 ],
             },
         );
@@ -228,14 +227,8 @@ impl RenderPass for AirLightPass {
             SIZE[2].div_ceil(4),
         );
         drop(pass);
-        self.ran = true;
+        ctx.publish_view(self.io.volume, &volume);
         Ok(())
-    }
-
-    fn publish<'a>(&self, frame: &mut ResourceRegistry<'a>) {
-        if let Some(volume) = self.volume.as_ref().filter(|_| self.ran) {
-            frame.write_texture_binding(VOLUME, volume, "AirLight");
-        }
     }
 }
 

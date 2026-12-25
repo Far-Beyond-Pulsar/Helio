@@ -8,8 +8,6 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 helio-core = { workspace = true }
-# The engine's one on-screen font (its glyph atlas); no font of our own.
-helio-pass-debug-overlay = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 

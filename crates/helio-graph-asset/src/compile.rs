@@ -1,66 +1,117 @@
 //! Compiles a graph asset into a Helio [`RenderGraph`], and wraps it as an
 //! [`IntoGraph`] pipeline.
 
-use std::ops::Range;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use helio::{GraphRebuilder, IntoGraph, PassBuildContext, PipelineFailure};
+use helio_core::graph::ports::{apply_bypass, view_bindings, ColumnType, Node, Source, ViewPolicy};
 use helio_core::RenderGraph;
 
-use crate::asset::{GraphAsset, NodeInstance};
-use crate::validate::{validate, validate_structure, Diagnostic, Severity};
+use crate::asset::GraphAsset;
+use crate::validate::{validate_with, Diagnostic, Plan, Severity};
+use crate::wiring::{saved, wire, wiring};
 use helio_feature_api::{BuildEnv, NodeBuild, NodeRegistry};
 
-/// Called after each node is built with the node, the graph so far and the
-/// range of pass indices the node added.
-pub(crate) type NodeObserver<'a> = &'a mut dyn FnMut(&NodeInstance, &RenderGraph, Range<usize>);
-
-/// Builds `asset`'s graph. Fails with the validation errors, or with the
-/// message of the first node that cannot build.
+/// Builds `asset`'s graph. Fails with the validation errors, the message of
+/// the first node that cannot build, or what is wrong with the built wiring.
 pub fn compile(
     asset: &GraphAsset,
     registry: &NodeRegistry,
     env: &mut BuildEnv<'_>,
 ) -> Result<RenderGraph, Vec<Diagnostic>> {
-    build_graph(asset, registry, env, Purpose::Pipeline, &mut |_, _, _| {})
+    build_graph(asset, registry, env, Purpose::Pipeline)
+}
+
+/// Builds the graph of a secondary view (`env` holds its
+/// [`helio_core::ViewDescription`]) from the pipeline's own asset: the nodes
+/// that run per view, wired as the user wired them
+/// ([`view_bindings`]). It is left unlocked; its requester imports what it
+/// shares and locks it (`helio_core::view`).
+pub fn compile_view(
+    asset: &GraphAsset,
+    registry: &NodeRegistry,
+    env: &mut BuildEnv<'_>,
+) -> Result<RenderGraph, Vec<Diagnostic>> {
+    build_graph(asset, registry, env, Purpose::View)
 }
 
 /// What a graph is built for.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Purpose {
-    /// A pipeline a renderer runs: checked whole (its routing to the output
-    /// included) and locked.
+enum Purpose {
+    /// A pipeline a renderer runs: checked whole and locked.
     Pipeline,
-    /// The pin probe: every registered node built once to read what its passes
-    /// declare. It is a set of nodes, not a pipeline (nothing is wired to an
-    /// output), so its structure is checked and its routing is not, and it is
-    /// left open.
-    Probe,
-    /// A secondary view's graph (`helio_core::view`): it ends where its
-    /// requester reads it (a lit colour, a G-buffer), not at an output, so
-    /// its structure is checked and its routing is not, and it is left open
-    /// for its requester to import into and lock.
+    /// A secondary view's graph: it ends where its requester reads it.
     View,
 }
 
-/// The shared build (see [`Purpose`]).
 /// A node that takes this long to build is named in the log.
 const SLOW_NODE_MS: f64 = 150.0;
 
-pub(crate) fn build_graph(
+/// The nodes a build adds passes for, and what a secondary view takes from its
+/// requester.
+struct Scope {
+    /// Indices into the flat graph's nodes, in build order.
+    build: Vec<usize>,
+    /// Columns the requester supplies (a view's shared work).
+    supplied: Vec<(String, ColumnType, Source)>,
+    /// Nodes of the plan that run nowhere here, bypassed where they can be.
+    skipped: Vec<usize>,
+}
+
+fn scope(flat: &GraphAsset, plan: &Plan, registry: &NodeRegistry, purpose: Purpose) -> Scope {
+    let disabled: HashSet<usize> = plan.disabled.iter().copied().collect();
+    if purpose == Purpose::Pipeline {
+        return Scope {
+            build: plan.order.clone(),
+            supplied: Vec::new(),
+            skipped: plan.disabled.clone(),
+        };
+    }
+    let wiring = wiring(flat, &plan.all, registry);
+    let nodes = wiring.nodes();
+    let policy: Vec<ViewPolicy> = plan
+        .all
+        .iter()
+        .map(|i| {
+            if disabled.contains(i) {
+                return ViewPolicy::MainOnly;
+            }
+            registry
+                .get(&flat.nodes[*i].kind)
+                .map_or(ViewPolicy::PerView, |d| d.view_policy())
+        })
+        .collect();
+    let view = view_bindings(&wiring.table, &nodes, &policy);
+    let skipped = plan
+        .all
+        .iter()
+        .zip(&policy)
+        .filter(|(_, p)| **p == ViewPolicy::MainOnly)
+        .map(|(i, _)| *i)
+        .collect();
+    Scope {
+        build: view.nodes.iter().map(|&n| plan.all[n]).collect(),
+        supplied: view
+            .bindings
+            .columns
+            .iter()
+            .filter(|c| c.source == Source::Requester)
+            .map(|c| (c.name.clone(), c.ty, Source::Requester))
+            .collect(),
+        skipped,
+    }
+}
+
+fn build_graph(
     asset: &GraphAsset,
     registry: &NodeRegistry,
     env: &mut BuildEnv<'_>,
     purpose: Purpose,
-    observe: NodeObserver<'_>,
 ) -> Result<RenderGraph, Vec<Diagnostic>> {
-    let lock = purpose == Purpose::Pipeline;
     let build_started = std::time::Instant::now();
     let mut node_times: Vec<(String, f64)> = Vec::new();
-    let validation = match purpose {
-        Purpose::Pipeline => validate(asset, registry),
-        Purpose::Probe | Purpose::View => validate_structure(asset, registry),
-    };
+    let validation = validate_with(asset, registry, purpose == Purpose::Pipeline);
     for diagnostic in &validation.diagnostics {
         if diagnostic.severity == Severity::Warning {
             log::debug!("render graph `{}`: {diagnostic}", asset.name);
@@ -69,9 +120,9 @@ pub(crate) fn build_graph(
     let Some(plan) = validation.plan else {
         return Err(validation.diagnostics);
     };
-    // The plan is about the flattened graph, without its buffer nodes.
+    // The plan is about the flattened graph.
     let flat = validation.flat.unwrap_or_else(|| asset.clone());
-
+    let scope = scope(&flat, &plan, registry, purpose);
     let mut graph = if env.owns_device {
         RenderGraph::new(env.device, env.queue)
     } else {
@@ -87,18 +138,21 @@ pub(crate) fn build_graph(
     }
 
     env.insert_setting(helio_feature_api::PlannedNodes(
-        plan.order
+        scope
+            .build
             .iter()
             .map(|&index| flat.nodes[index].kind.clone())
             .collect(),
     ));
-    if purpose == Purpose::Probe {
-        env.insert_setting(helio_feature_api::PinProbe);
-    }
     for prepare in registry.preparers() {
         prepare(env);
     }
-    for &index in &plan.order {
+    // A secondary view's graph is not the build being counted.
+    let counted = purpose == Purpose::Pipeline;
+    for (built, &index) in scope.build.iter().enumerate() {
+        if counted {
+            helio_core::shader::report_build_nodes(built, scope.build.len());
+        }
         if helio_core::shader::build_cancelled() {
             return Err(vec![Diagnostic {
                 severity: Severity::Error,
@@ -116,9 +170,7 @@ pub(crate) fn build_graph(
         {
             // What the node's passes allocate, now and in every frame, is the node's.
             let _vram_owner = helio_core::vram::node(&node.kind);
-            // The frame's work is what a secondary view reads from its
-            // requester (`helio_core::view`).
-            graph.set_frame_work(descriptor.once_per_frame);
+            graph.set_origin(Some(&node.id));
             let mut build = NodeBuild {
                 graph: &mut graph,
                 env: &mut *env,
@@ -132,7 +184,7 @@ pub(crate) fn build_graph(
                     message,
                 }]
             })?;
-            build.graph.set_frame_work(false);
+            build.graph.set_origin(None);
             // Performance markers belong to the compiler, not to the graph: a node
             // that ends a phase asks for one, the registry says what it is.
             if descriptor.marker_after {
@@ -161,7 +213,9 @@ pub(crate) fn build_graph(
             );
         }
         node_times.push((node.id.clone(), node_ms));
-        observe(node, &graph, first_pass..graph.pass_count());
+    }
+    if counted {
+        helio_core::shader::report_build_nodes(scope.build.len(), scope.build.len());
     }
     let nodes_ms = build_started.elapsed().as_secs_f64() * 1000.0;
     for finish in registry.finishers() {
@@ -177,11 +231,23 @@ pub(crate) fn build_graph(
     graph.set_scene_derivations(registry.scene_derivations().to_vec());
     graph.set_untraced_geometry(registry.untraced_geometry().to_vec());
 
+    let origins = bind(&mut graph, &flat, &plan, &scope, registry);
+
     let lock_started = std::time::Instant::now();
-    if lock {
-        graph.lock_sized(env.frame.render_size());
-    }
     if purpose == Purpose::Pipeline {
+        graph.lock_sized(env.frame.render_size());
+        if !graph.bind_errors().is_empty() {
+            return Err(graph
+                .bind_errors()
+                .iter()
+                .map(|e| {
+                    Diagnostic::error(
+                        origins.get(&e.node).map(String::as_str),
+                        format!("pass `{}`, port `{}`: {:?}", e.node, e.port, e.kind),
+                    )
+                })
+                .collect());
+        }
         // Where a build's time goes, in the log: the nodes (most of it their
         // pipelines' compile, queued or not), locking the graph, and the
         // slowest nodes.
@@ -204,21 +270,119 @@ pub(crate) fn build_graph(
     Ok(graph)
 }
 
-/// Builds the graph of a secondary view from `asset` (made by
-/// [`MakeViewAsset`]), unlocked: its requester imports what it shares and
-/// locks it (`helio_core::view`).
-pub fn compile_view(
-    asset: &GraphAsset,
+/// Gives the built graph the file's wiring: every pass of a node is bound as
+/// the node's records say, hidden passes included, and the nodes that run
+/// nowhere are bypassed. Returns the node each pass came from.
+fn bind(
+    graph: &mut RenderGraph,
+    flat: &GraphAsset,
+    plan: &Plan,
+    scope: &Scope,
     registry: &NodeRegistry,
-    env: &mut BuildEnv<'_>,
-) -> Result<RenderGraph, Vec<Diagnostic>> {
-    build_graph(asset, registry, env, Purpose::View, &mut |_, _, _| {})
-}
+) -> HashMap<String, String> {
+    let by_id: HashMap<&str, usize> = plan
+        .all
+        .iter()
+        .enumerate()
+        .map(|(at, &i)| (flat.nodes[i].id.as_str(), at))
+        .collect();
+    let passes = graph.nodes();
+    let origins: Vec<Option<std::sync::Arc<str>>> =
+        graph.pass_states().into_iter().map(|p| p.origin).collect();
+    let built: HashSet<&str> = origins.iter().filter_map(|o| o.as_deref()).collect();
+    // A node that runs nowhere still declares its ports, so what reads it can
+    // be bypassed to what it read.
+    let mut absent: Vec<(usize, usize)> = scope
+        .skipped
+        .iter()
+        .copied()
+        .chain(
+            scope
+                .build
+                .iter()
+                .copied()
+                .filter(|&i| !built.contains(flat.nodes[i].id.as_str())),
+        )
+        .map(|i| (by_id[flat.nodes[i].id.as_str()], i))
+        .collect();
+    absent.sort_unstable();
 
-/// Makes the asset of a secondary view's graph: the frame's members for that
-/// view ([`helio_core::ViewDescription`]), as the preset composes them.
-pub type MakeViewAsset =
-    Arc<dyn Fn(&NodeRegistry, &helio_core::ViewDescription) -> GraphAsset + Send + Sync>;
+    let mut ids = Vec::new();
+    let mut ports = Vec::new();
+    let mut runs = Vec::new();
+    let mut records = BTreeMap::new();
+    let mut origin_of = HashMap::new();
+    let mut absent = absent.into_iter().peekable();
+    let push_absent = |index: usize,
+                           ids: &mut Vec<String>,
+                           ports: &mut Vec<_>,
+                           runs: &mut Vec<bool>,
+                           records: &mut BTreeMap<String, _>| {
+        let node = &flat.nodes[index];
+        let Some(descriptor) = registry.get(&node.kind) else {
+            return;
+        };
+        let id = format!("${}", node.id);
+        records.insert(id.clone(), saved(node));
+        ids.push(id);
+        ports.push(descriptor.ports(&node.params));
+        runs.push(false);
+    };
+    for ((pass, decls), origin) in passes.into_iter().zip(&origins) {
+        let at = origin.as_deref().and_then(|o| by_id.get(o).copied());
+        if let Some(at) = at {
+            while let Some((_, index)) = absent.next_if(|(a, _)| *a < at) {
+                push_absent(index, &mut ids, &mut ports, &mut runs, &mut records);
+            }
+            let node = &flat.nodes[plan.all[at]];
+            records.insert(pass.clone(), saved(node));
+            origin_of.insert(pass.clone(), node.id.clone());
+        }
+        ids.push(pass);
+        ports.push(decls);
+        runs.push(true);
+    }
+    for (_, index) in absent {
+        push_absent(index, &mut ids, &mut ports, &mut runs, &mut records);
+    }
+
+    let mut wiring = wire(ids, ports, &records, &flat.columns, &scope.supplied);
+    for problem in &wiring.problems {
+        log::warn!("render graph `{}`: {problem}", flat.name);
+    }
+    let nodes: Vec<Node<'_>> = wiring
+        .ids
+        .iter()
+        .zip(&wiring.ports)
+        .map(|(id, ports)| Node { id, ports })
+        .collect();
+    apply_bypass(&mut wiring.table, &nodes, &runs);
+    drop(nodes);
+    // The graph's table has a row per pass only.
+    let mut table = wiring.table;
+    let row: HashMap<usize, usize> = runs
+        .iter()
+        .enumerate()
+        .filter(|(_, runs)| **runs)
+        .enumerate()
+        .map(|(new, (old, _))| (old, new))
+        .collect();
+    table.ports = std::mem::take(&mut table.ports)
+        .into_iter()
+        .zip(&runs)
+        .filter_map(|(ports, runs)| runs.then_some(ports))
+        .collect();
+    table.lists = std::mem::take(&mut table.lists)
+        .into_iter()
+        .filter_map(|((n, p), entries)| Some(((*row.get(&n)?, p), entries)))
+        .collect();
+    table.unwired = std::mem::take(&mut table.unwired)
+        .into_iter()
+        .filter_map(|(n, p)| Some((*row.get(&n)?, p)))
+        .collect();
+    graph.set_bindings(table);
+    origin_of
+}
 
 /// Makes the asset a pipeline builds, from the build's environment (its
 /// renderer config is the [`helio::RendererConfig`] setting). It may add
@@ -227,7 +391,7 @@ pub type MakeAsset = Arc<dyn Fn(&NodeRegistry, &mut BuildEnv<'_>) -> GraphAsset 
 
 /// Where a pipeline's asset comes from.
 #[derive(Clone)]
-enum Source {
+enum AssetSource {
     /// An authored asset, built as it is.
     Fixed(Arc<GraphAsset>),
     /// An asset made for each build (a shipped preset follows the config).
@@ -249,19 +413,15 @@ enum Source {
 /// constructor, not of the graph it is in, so every graph of those nodes gets
 /// it; a pass no feature vouches for rebuilds the graph whole.
 pub struct GraphAssetPipeline {
-    source: Source,
+    source: AssetSource,
     registry: Arc<NodeRegistry>,
-    /// How the graph's secondary views are composed; without it a pass's
-    /// view requests render nothing.
-    views: Option<MakeViewAsset>,
 }
 
 impl GraphAssetPipeline {
     pub fn new(asset: Arc<GraphAsset>, registry: Arc<NodeRegistry>) -> Self {
         Self {
-            source: Source::Fixed(asset),
+            source: AssetSource::Fixed(asset),
             registry,
-            views: None,
         }
     }
 
@@ -269,17 +429,9 @@ impl GraphAssetPipeline {
     /// shader reloads included, so it follows the renderer config.
     pub fn made(make: MakeAsset, registry: Arc<NodeRegistry>) -> Self {
         Self {
-            source: Source::Made(make),
+            source: AssetSource::Made(make),
             registry,
-            views: None,
         }
-    }
-
-    /// Composes the graph's secondary views with `views` (the preset's
-    /// `view_asset`): what a capture runs.
-    pub fn with_views(mut self, views: MakeViewAsset) -> Self {
-        self.views = Some(views);
-        self
     }
 }
 
@@ -287,7 +439,8 @@ impl GraphAssetPipeline {
 /// view's description and size (`helio_core::ViewGraphSource`).
 struct AssetViews {
     registry: Arc<NodeRegistry>,
-    make: MakeViewAsset,
+    /// The asset the pipeline itself was built from.
+    asset: Arc<GraphAsset>,
     config: helio::RendererConfig,
     debug_state: Arc<std::sync::Mutex<helio::DebugDrawState>>,
     debug_camera_buffer: wgpu::Buffer,
@@ -317,8 +470,7 @@ impl helio_core::ViewGraphSource for AssetViews {
         .with_setting(self.debug_state.clone())
         .with_setting(self.scene_db.clone())
         .with_setting(build.description);
-        let asset = (self.make)(&self.registry, &build.description);
-        let mut graph = compile_view(&asset, &self.registry, &mut env).map_err(|diagnostics| {
+        let mut graph = compile_view(&self.asset, &self.registry, &mut env).map_err(|diagnostics| {
             diagnostics
                 .iter()
                 .map(ToString::to_string)
@@ -342,7 +494,6 @@ impl IntoGraph for GraphAssetPipeline {
         Some(Box::new(Self {
             source: self.source.clone(),
             registry: Arc::clone(&self.registry),
-            views: self.views.clone(),
         }))
     }
 }
@@ -408,8 +559,8 @@ fn build(
     let _vram_owner = helio_core::vram::helio();
     let mut env = build_env(&ctx);
     let asset = match &pipeline.source {
-        Source::Fixed(asset) => Arc::clone(asset),
-        Source::Made(make) => Arc::new(make(&pipeline.registry, &mut env)),
+        AssetSource::Fixed(asset) => Arc::clone(asset),
+        AssetSource::Made(make) => Arc::new(make(&pipeline.registry, &mut env)),
     };
     // Resize, shader reload and a retry after a failure rebuild the same way.
     let owns_device = ctx.owns_device;
@@ -440,16 +591,14 @@ fn build(
             // What the features declared of their passes.
             graph.set_swap_policy(pipeline.registry.swap_policy().clone());
             graph.set_view_budget(ctx.config.views);
-            if let Some(make) = &pipeline.views {
-                graph.set_view_source(Arc::new(AssetViews {
-                    registry: Arc::clone(&pipeline.registry),
-                    make: Arc::clone(make),
-                    config: ctx.config.clone(),
-                    debug_state: ctx.debug_state.clone(),
-                    debug_camera_buffer: ctx.debug_camera_buffer.clone(),
-                    scene_db: ctx.scene_db.clone(),
-                }));
-            }
+            graph.set_view_source(Arc::new(AssetViews {
+                registry: Arc::clone(&pipeline.registry),
+                asset: Arc::clone(&asset),
+                config: ctx.config.clone(),
+                debug_state: ctx.debug_state.clone(),
+                debug_camera_buffer: ctx.debug_camera_buffer.clone(),
+                scene_db: ctx.scene_db.clone(),
+            }));
             graph.set_graph_data(rebuilder);
             Ok(graph)
         }
