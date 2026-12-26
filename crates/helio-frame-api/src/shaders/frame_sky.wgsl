@@ -39,7 +39,8 @@ struct SkyFrame {
     // First light's legacy illuminance (rgb); all current sky lighting reads
     // directional_lights below. w: aerial-perspective range in km.
     sun_illuminance: vec4<f32>,
-    // Camera relative to the planet centre (km); w: unused.
+    // Camera relative to the planet centre (km); w: how far from it (km)
+    // aerial perspective begins.
     eye: vec4<f32>,
     params: SkyMedium,
     // Diffuse sky irradiance / pi as L2 spherical harmonics (rgb): a
@@ -339,39 +340,40 @@ fn aerial_distance(slice: f32, range: f32) -> f32 {
     return slice * slice * range;
 }
 
-// How much of the first slice's light a point nearer than that slice's centre
-// takes. `slice` is the point's index in the volume (`aerial_slice(..) *
-// AERIAL_SLICES - 0.5`: slice 0's centre is index 0, the eye is index -0.5).
-// In-scattered light grows with the distance travelled and slices are
-// quadratic in distance, so the share is the squared index distance to the
-// eye: 0 at the eye, 1 at slice 0. A share linear in the index gave half of
-// slice 0's light at the eye itself: every near surface took the same blue
-// haze, a flat tinted floor under every shadow.
-fn aerial_near_fade(slice: f32) -> f32 {
-    let along = clamp(2.0 * slice + 1.0, 0.0, 1.0);
-    return along * along;
+// How much of the first slice's light a point `distance` km away takes. The
+// slices hold values at their centres, and the first centre is far (some
+// 280 m on Earth's ground); in-scattered light grows with the length of air
+// it is gathered over, so a point nearer takes its share by distance: none up
+// to where aerial perspective begins (`reach.x`), all of it at the centre.
+fn aerial_near_fade(distance: f32, reach: vec2<f32>) -> f32 {
+    let first = aerial_distance(0.5 / AERIAL_SLICES, reach.y);
+    let start = min(reach.x, first);
+    return clamp((distance - start) / max(first - start, 1e-6), 0.0, 1.0);
+}
+
+// Where `frame`'s aerial perspective begins and how far its volume reaches (km).
+fn sky_aerial_reach(frame: SkyFrame) -> vec2<f32> {
+    return vec2<f32>(frame.eye.w, frame.sun_illuminance.w);
 }
 
 // The air between the eye and a surface at screen `uv` of the main view,
 // `distance` km away, from the aerial-perspective volume (`SKY_AERIAL`; its
-// `range` km is the frame's `sun_illuminance.w`): rgb the light it scatters
+// `reach` is `sky_aerial_reach`): rgb the light it scatters
 // toward the eye, a its mean transmittance. A surface's radiance seen through
 // it is `radiance * a + rgb`.
-fn aerial_perspective_at(volume: texture_3d<f32>, volume_sampler: sampler, uv: vec2<f32>, distance: f32, range: f32) -> vec4<f32> {
-    let slice = aerial_slice(distance, range) * AERIAL_SLICES - 0.5;
+fn aerial_perspective_at(volume: texture_3d<f32>, volume_sampler: sampler, uv: vec2<f32>, distance: f32, reach: vec2<f32>) -> vec4<f32> {
     let air = textureSampleLevel(volume, volume_sampler,
-        vec3<f32>(uv, (max(slice, 0.0) + 0.5) / AERIAL_SLICES), 0.0);
-    return mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), air, aerial_near_fade(slice));
+        vec3<f32>(uv, max(aerial_slice(distance, reach.y), 0.5 / AERIAL_SLICES)), 0.0);
+    return mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), air, aerial_near_fade(distance, reach));
 }
 
 // The transmittance per channel of the same air (`SKY_AERIAL_TRANSMITTANCE`,
 // rgb): what `aerial_perspective_at`'s alpha averages. A surface's radiance
 // seen through the air is `radiance * this + aerial_perspective_at(..).rgb`.
-fn aerial_transmittance_at(volume: texture_3d<f32>, volume_sampler: sampler, uv: vec2<f32>, distance: f32, range: f32) -> vec3<f32> {
-    let slice = aerial_slice(distance, range) * AERIAL_SLICES - 0.5;
+fn aerial_transmittance_at(volume: texture_3d<f32>, volume_sampler: sampler, uv: vec2<f32>, distance: f32, reach: vec2<f32>) -> vec3<f32> {
     let through = textureSampleLevel(volume, volume_sampler,
-        vec3<f32>(uv, (max(slice, 0.0) + 0.5) / AERIAL_SLICES), 0.0).rgb;
-    return mix(vec3<f32>(1.0), through, aerial_near_fade(slice));
+        vec3<f32>(uv, max(aerial_slice(distance, reach.y), 0.5 / AERIAL_SLICES)), 0.0).rgb;
+    return mix(vec3<f32>(1.0), through, aerial_near_fade(distance, reach));
 }
 
 // Transmittance from a point `from_camera` (km, relative to the camera)

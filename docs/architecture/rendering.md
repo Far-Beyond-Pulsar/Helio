@@ -20,7 +20,41 @@ Two rules hold in every phase:
   is judged with them, and against a brute-force reference path tracer, not
   by eye on one scene.
 
-## 1. Where it started
+## The frame today
+
+Sections 3 to 12 are designs with what was built and measured at the time, in
+the order it was built. This is where each part stands on `main`, in the order
+the `Deferred` preset runs it (`helio-presets/src/presets.rs`).
+
+| Step | What happens | Owner | Section |
+|---|---|---|---|
+| `Slot::Prepare`, `Phase::ShadowCasters` | Per-frame tables. Shadow maps are drawn where the shadow atlas is built: without ray queries, with `DirectQuality::Analytic`, for captures, or when a pass asks for it | the kinds, `lights` | 8 |
+| `Slot::Visibility` | The depth pyramid; the kinds cull against it | spine, the kinds | |
+| `Phase::GBuffer` | Every kind draws its surfaces | the kinds | |
+| `Slot::Geometry` | GI's rays: the probes and the radiance cache | `gi` | 3, 5 |
+| `Slot::LightingInputs` | Ambient occlusion, screen-space and planar reflections, indirect diffuse (rays from the pixels by default, or the probes), direct light, traced reflections | `helio-pass-gtao`, `-ssr`, `-planar-reflection`, `gi`, `lights` | 9, 5, 8, 6 |
+| the lighting model | Adds it all up at every pixel | `lights` | 8 |
+| `Slot::Media`, `Phase::Transparent` | Fog, clouds and other media in depth order; transparent surfaces | `helio-pass-media-composite`, the kinds | |
+| anti-aliasing | The chosen upscaler (TSR unless another is registered and chosen), or FXAA. It takes the frame to the output's resolution | spine | 11, 12 |
+| `Slot::Resolved`, tone map | The lens; bloom, exposure, tone curve | `lens`, spine | |
+
+What they share:
+
+- **Ray streams** (section 3): a consumer writes rays, every kind's tracer
+  answers them, and no consumer knows a kind. Needs ray queries.
+- **Light samples and the light tree** (section 8): every kind of light
+  publishes records. `helio-pass-light-tree` builds one tree over them, for
+  pixels and for ray hits.
+- **The denoiser** (section 5): every noisy signal goes through
+  `helio_frame_api::denoise`.
+- **The radiance cache** (section 5): a ray's hit is lit from it.
+- **The reference path tracer** (section 4) and **the regression suite**
+  (section 7): what a change is checked against.
+
+Not built: the vendor upscalers of section 12 (steps 3 and 4), and from
+section 2, r8's cluster acceleration structures.
+
+## 1. Where it started (November 2026, before r1)
 
 Measured on Helio `main` c5c35846 and Pulsar-Native `main` 61f26b106.
 
@@ -1733,7 +1767,9 @@ tracer over the streams and light batches, knowing no kind:
   (`stream::trace`) and its batches' sampler passes
   (`light_samples::sample`) under one gate, open while debug view 62
   (`REFERENCE_VIEW`, the image) or 63 (`REFERENCE_DIFFUSE_VIEW`, the light
-  that reached the camera's hit by a first bounce off a diffuse lobe) is
+  that reached the camera's hit by a first bounce off a diffuse lobe, less
+  what that bounce met of a sampler's lights: direct light, the BSDF's share
+  of it) is
   shown; its buffers are freed when it leaves. What a graph holds once for
   whoever asks (the light grid, the sampling masks, the history, the air's
   light, the sun's transmittance maps) is a member while any asker can be
@@ -10144,7 +10180,11 @@ limit).
   remaining gap is step 5's finding (the pixel's specular, GI hits' BSDF).
 - The reference's furnace and direct tests; format and layer gate.
 
-### As built: step 6, the direct pass (in progress)
+### As built: step 6, the direct pass
+
+Built: the pass is on by default (`DirectQuality::Resampled`), infinite lights
+and composite included. What follows is the record of how it got there, so "not
+built" and "off by default" below were true when written.
 
 Pulsar-Native, Helio and the GI plugin on `render/r6-s6`, from the
 integration commit 450bfc084 (steps 0-5 and 8a). Built so far: the design
@@ -11571,8 +11611,7 @@ Nothing scales with objects, lights or world size.
 
 ### Not wired
 
-The HLFS lighting model keeps its own ambient and does not read the texture
-yet; the pass is built only for the deferred model.
+The pass is built only for the deferred model.
 
 ## 10. Lighting realism against Cycles (night 2026-12-06, merged from main)
 
@@ -11589,7 +11628,7 @@ the eye itself, so every surface within the first slice took half of that slice'
 blue, albedo-independent haze (0.29, 0.58, 1.37)e-3 on everything, shade included (it showed as the "direct" view's
 whole value in shade). In-scatter grows with distance and slices are quadratic in distance, so the share is the
 squared index distance to the eye (`aerial_near_fade` in `frame_sky.wgsl`, used by the composite and the cloud
-trace). No pass, no cost (Atmosphere 0.25 ms before and after).
+trace; "Clear air indoors" measures it from where the haze begins). No pass, no cost (Atmosphere 0.25 ms before and after).
 
 Result (nave/colonnade/atrium, 4090): darkest-quarter cells' ratio to Cycles 5.2 / 2.5 / 2.1 -> 2.5 / 1.2 / 1.1;
 display-space range of cell luminance (p90/p10, EV +4) 6.5 / 5.3 -> 7.7 / 6.4 stops (Cycles 10.4 / 8.0).
@@ -12497,6 +12536,24 @@ render pixels are read by their old size.
 
 - Carrying the reservoirs and the denoiser's histories to another size.
 - Drawing into a part of larger targets, so a step also makes no textures.
+
+## As built: Clear air indoors
+
+**The haze in a room.** Over all of Bistro's bar lay an even blue light, three
+times what bounces there, that the path tracer lacks. It was the sky's aerial
+perspective: its volume is sunlit air and knows no roof, and a sun of 40 over a
+bar lit at some thousandths makes five metres of clear air outshine its walls.
+Aerial perspective begins at 100 m now (`AERIAL_START_KM`, the component's
+`aerial_haze_start_m`, as Unreal's Sky Atmosphere), and
+`aerial_near_fade` measures a near point's share from there: before it, a start
+of any distance still left a share of the first slice's haze on the nearest
+wall.
+
+**The reference's indirect diffuse holds no direct light.** View 63 (the path
+tracer's bounced light) counted a glowing mesh its first bounce met, which the
+direct pass samples and view 23 leaves out: a room lit by glowing meshes read
+as if GI lost most of its light. It is left out of the diffuse image where the
+direct light holds it.
 
 ## 12. r9: one contract for upscalers
 

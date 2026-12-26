@@ -1,7 +1,8 @@
 //! Frame inputs a feature supplies.
 //!
-//! A host input (`helio_frame_api::host_input`) is a resource the passes
-//! read that no pass writes: it is in its column before the first pass runs. Most come from the host (the render environment, the camera).
+//! A host input (`Io::host`) is a resource the passes read that no pass
+//! writes: it is in its column before the first pass runs. Most come from the
+//! host (the render environment, the camera).
 //! Some belong to a kind instead: the materials' texture table is built from
 //! the scene's texture store, and the host knows no material. Such a kind's
 //! node adds a [`FrameInputPublisher`] to the graph when it builds

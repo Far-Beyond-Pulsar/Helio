@@ -599,9 +599,9 @@ pub mod sky {
     /// (`aerial_slice`): rgb the light the air scatters toward the eye, a its
     /// mean transmittance. The lit opaque scene takes it in the sky's
     /// composite; a surface drawn after it (water, a transparent surface)
-    /// applies it itself (`aerial_perspective_at` in `frame_sky.wgsl`, the
-    /// range the sky frame's `sun_illuminance.w`), so it
-    /// is as hazed as the ground behind it. Absent without a sky.
+    /// applies it itself (`aerial_perspective_at` in `frame_sky.wgsl`, its
+    /// reach `sky_aerial_reach` of the sky frame), so it is as hazed as the
+    /// ground behind it. Absent without a sky.
     pub const SKY_AERIAL: Contract<Texture> = {
         let mut ty = TextureType::internal(wgpu::TextureFormat::Rgba16Float);
         ty.dim = wgpu::TextureViewDimension::D3;

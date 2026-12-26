@@ -175,6 +175,7 @@ impl Renderer {
             cpu_options: Default::default(),
             upscale_options: Default::default(),
             host_work: Vec::new(),
+            finisher: None,
             frame_times: vec![0.0; 200],
             frame_times_cursor: 0,
             enable_jitter: false,
