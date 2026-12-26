@@ -280,6 +280,10 @@ pub struct PassContext<'a> {
 
     /// The graph's uploads ([`Self::write_buffer`]).
     pub(crate) uploads: &'a crate::upload::FrameUploads,
+
+    /// What [`Self::submit_after`] was given; `None` inside a render pass the
+    /// graph has open, which no other command buffer can come into.
+    pub(crate) own_commands: Option<Vec<wgpu::CommandBuffer>>,
 }
 
 impl<'a> PassContext<'a> {
@@ -414,6 +418,23 @@ impl<'a> PassContext<'a> {
             );
         }
         CommandRecorder::from_ptr(self.encoder_ptr, self.profiler.frame_stats().cloned())
+    }
+
+    /// Submits commands the pass recorded itself: after what the graph and
+    /// this pass recorded on the graphics stream, before the next pass's
+    /// graphics work. For a library that needs a raw command buffer to itself
+    /// and leaves its state unknown to wgpu. Its textures' states are the
+    /// pass's to set on [`Self::graphics_cmds`] first.
+    ///
+    /// # Panics
+    ///
+    /// In a pass that draws into a render pass of the graph's, or that is
+    /// `chain_transparent()` between the passes of an open one.
+    pub fn submit_after(&mut self, commands: wgpu::CommandBuffer) {
+        self.own_commands
+            .as_mut()
+            .expect("a pass inside the graph's render pass submits no commands of its own")
+            .push(commands);
     }
 
     /// The pre-graphics compute stream, submitted before all graphics work

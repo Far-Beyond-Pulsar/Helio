@@ -7,9 +7,10 @@
 //! registers one ([`RegisterUpscaler`]); the frame's anti-aliasing adds the
 //! one [`chosen`], and nothing else names it:
 //!
-//! - **The choice** is [`UpscalerChoice`], by id. Without one, or when it is
-//!   not registered or does not support the graph, it is the first registered
-//!   that supports it: Helio's own (`helio-pass-tsr`), which runs anywhere.
+//! - **The choice** is [`UpscalerChoice`]: the first of the ones it asks for
+//!   that is registered and supports the graph. Without any, it is the first
+//!   registered that supports it: Helio's own (`helio-pass-tsr`), which runs
+//!   anywhere.
 //! - **The resolution** is the renderer's
 //!   (`helio_settings::upscale`): an upscaler reads what it is given.
 //! - **The camera** follows the running upscaler: its projection jitter and
@@ -180,10 +181,29 @@ pub struct Upscaler {
     pub build: UpscaleBuild,
 }
 
-/// The id of the upscaler a graph's builder asks for: a setting of the build
-/// environment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UpscalerChoice(pub &'static str);
+/// The upscalers a graph's builder asks for, by id and in order: a setting of
+/// the build environment. Each one is asked by who registers it, and several
+/// vendors' can be, so that each card gets what runs on it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpscalerChoice(Vec<&'static str>);
+
+impl UpscalerChoice {
+    /// Asks for `id` before the others: one made for some cards alone.
+    pub fn prefer(&mut self, id: &'static str) {
+        self.0.retain(|asked| *asked != id);
+        self.0.insert(0, id);
+    }
+
+    /// Asks for `id` where none of the others runs: one made for any card.
+    pub fn otherwise(&mut self, id: &'static str) {
+        self.0.retain(|asked| *asked != id);
+        self.0.push(id);
+    }
+
+    pub fn asks_for(&self, id: &str) -> bool {
+        self.0.contains(&id)
+    }
+}
 
 #[derive(Default)]
 struct Upscalers(Vec<Upscaler>);
@@ -206,21 +226,25 @@ pub fn offer(env: &mut BuildEnv<'_>, upscaler: Upscaler) {
     env.shared(Upscalers::default).0.push(upscaler);
 }
 
-/// The upscaler this graph resolves with (module docs, "The choice").
+/// The upscaler this graph resolves with (module docs, "The choice"). One is
+/// asked whether it runs only once those before it do not.
 pub fn chosen(env: &mut BuildEnv<'_>) -> Option<Upscaler> {
-    let mut supported = env.shared(Upscalers::default).0.clone();
-    supported.retain(|upscaler| (upscaler.supports)(env));
-    let wanted = env.setting::<UpscalerChoice>().and_then(|choice| {
-        let found = supported.iter().position(|u| u.id == choice.0);
-        if found.is_none() {
-            log::warn!(
-                "the upscaler `{}` is not registered or does not run here",
-                choice.0
-            );
-        }
-        found
-    });
-    (!supported.is_empty()).then(|| supported.swap_remove(wanted.unwrap_or(0)))
+    let registered = env.shared(Upscalers::default).0.clone();
+    let choice = env.setting::<UpscalerChoice>().cloned().unwrap_or_default();
+    let asked = choice
+        .0
+        .iter()
+        .filter_map(|id| registered.iter().find(|upscaler| upscaler.id == *id));
+    let others = registered
+        .iter()
+        .filter(|upscaler| !choice.asks_for(upscaler.id));
+    let found = asked
+        .chain(others)
+        .find(|upscaler| (upscaler.supports)(env))?;
+    if !choice.0.is_empty() && !choice.asks_for(found.id) {
+        log::warn!("{} draws: none of {:?} runs here", found.id, choice.0);
+    }
+    Some(found.clone())
 }
 
 /// Adds the passes of the upscaler this graph resolves with here.
@@ -242,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn the_choice_is_the_one_named_else_the_first_that_runs() {
+    fn the_choice_is_the_first_asked_that_runs_else_the_first_that_does() {
         crate::test_env::with_env(|env| {
             let id = |env: &mut BuildEnv<'_>| chosen(env).map(|u| u.id);
             assert_eq!(id(env), None);
@@ -250,12 +274,19 @@ mod tests {
             offer(env, upscaler("own", true));
             offer(env, upscaler("vendor", true));
             assert_eq!(id(env), Some("own"));
-            env.insert_setting(UpscalerChoice("vendor"));
-            assert_eq!(id(env), Some("vendor"));
+            let mut choice = UpscalerChoice::default();
             for missing in ["elsewhere", "nowhere"] {
-                env.insert_setting(UpscalerChoice(missing));
+                choice.prefer(missing);
+                env.insert_setting(choice.clone());
                 assert_eq!(id(env), Some("own"), "{missing}");
             }
+            choice.otherwise("vendor");
+            env.insert_setting(choice.clone());
+            assert_eq!(id(env), Some("vendor"));
+            offer(env, upscaler("card's", true));
+            choice.prefer("card's");
+            env.insert_setting(choice);
+            assert_eq!(id(env), Some("card's"));
         });
     }
 

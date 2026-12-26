@@ -1882,6 +1882,7 @@ impl RenderGraph {
                             active_compute_pass: None,
                             pipeline_cache: &self.pipeline_cache,
                             uploads: &self.uploads,
+                            own_commands: None,
                             #[cfg(debug_assertions)]
                             chain_transparent: false,
                         };
@@ -2079,6 +2080,7 @@ impl RenderGraph {
                             active_compute_pass: None,
                             pipeline_cache: &self.pipeline_cache,
                             uploads: &self.uploads,
+                            own_commands: None,
                             #[cfg(debug_assertions)]
                             chain_transparent: false,
                         };
@@ -2156,6 +2158,7 @@ impl RenderGraph {
                                 active_compute_pass: None,
                                 pipeline_cache: &self.pipeline_cache,
                                 uploads: &self.uploads,
+                                own_commands: None,
                                 #[cfg(debug_assertions)]
                                 chain_transparent: false,
                             };
@@ -2217,6 +2220,7 @@ impl RenderGraph {
                         active_compute_pass: None,
                         pipeline_cache: &self.pipeline_cache,
                         uploads: &self.uploads,
+                        own_commands: (!bridged).then(Vec::new),
                         #[cfg(debug_assertions)]
                         chain_transparent: bridged,
                     };
@@ -2225,6 +2229,20 @@ impl RenderGraph {
                     let _vram_owner =
                         crate::vram::root_scope(pass_owner(&self.pass_owners, &**pass));
                     pass.execute(&mut ctx)?;
+                    let own_commands = ctx.own_commands.take().unwrap_or_default();
+                    if !own_commands.is_empty() {
+                        cut_segment!();
+                        if finish_breakdown {
+                            // A segment of both streams, as every other.
+                            compute_segments.push(new_encoder("Compute Graph").finish());
+                            self.finish_breakdown.push(FinishSegment {
+                                passes: vec![pass_name],
+                                compute: std::time::Duration::ZERO,
+                                graphics: std::time::Duration::ZERO,
+                            });
+                        }
+                        graphics_segments.extend(own_commands.into_iter().map(FinishedCommands::from));
+                    }
                 }
 
                 // execute() may record raw commands on either encoder even

@@ -91,6 +91,8 @@ helio-pass-hiz = { layer = "spine" }
 # The frame's pixel history (helio_frame_api::history), which the spine publishes.
 helio-pass-history = { layer = "spine" }
 helio-pass-tsr = { layer = "spine" }
+# Upscalers from outside the engine (vendors' libraries, each a plugin): what they are handed of the frame.
+helio-pass-external-upscaler = { layer = "spine" }
 helio-pass-postprocess = { layer = "spine" }
 # On-screen text, and the glyph atlas the status screen samples.
 helio-pass-debug-overlay = { layer = "spine" }
