@@ -2241,7 +2241,7 @@ impl RenderGraph {
                                 graphics: std::time::Duration::ZERO,
                             });
                         }
-                        graphics_segments.extend(own_commands.into_iter().map(Some));
+                        graphics_segments.extend(own_commands.into_iter().map(FinishedCommands::from));
                     }
                 }
 

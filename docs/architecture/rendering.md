@@ -12607,7 +12607,9 @@ own in the frame.
   saved it, and no one reads a key.
 
 What fills `UpscalerChoice` is the plugin that registers the upscaler, by its
-own project setting.
+own project setting. A plugin only adds its id, so a host that configures a
+running renderer again starts from an empty choice; otherwise an upscaler that
+was switched off would still be asked for.
 
 A vendor's upscaler is a plugin outside Helio, because its files have their
 own licence and an engine without them must build and run the same. The vendors
