@@ -1,3 +1,4 @@
+use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 #[cfg(target_arch = "wasm32")]
@@ -220,6 +221,7 @@ impl Renderer {
     /// The camera must have been uploaded already (`upload_camera` /
     /// `upload_stereo_camera`) and the frontend's SceneDB flushed.
     fn submit_frame(&mut self, target: &wgpu::TextureView) -> HelioResult<()> {
+        let finisher = Arc::clone(self.finisher());
         // The frame's ray-traced scene, if its builder published one for this
         // frame (`helio_frame_api::rays`): good for this frame only.
         let rays = self.scene_payloads.take(&helio_frame_api::rays::SCENE_RAYS);
@@ -277,8 +279,7 @@ impl Renderer {
         for work in self.host_work.drain(..) {
             self.graph.submit_with_next_frame(work);
         }
-        self.graph
-            .set_finish_workers(self.cpu_options.encode_workers);
+        self.graph.set_finisher(Arc::clone(&finisher));
         self.graph
             .set_finish_segment_budget(self.cpu_options.finish_segment_budget);
         self.graph
@@ -330,7 +331,8 @@ impl Renderer {
             .profiler_mut()
             .end_gpu_pass(&mut clear_encoder, "__renderer_target_clear");
         // It goes out in the graph's first submission.
-        self.graph.submit_with_next_frame(clear_encoder.finish());
+        self.graph
+            .submit_with_next_frame(finisher.finish(clear_encoder));
 
         let _graph_start = Instant::now();
         let scene_input = {

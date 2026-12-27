@@ -1767,7 +1767,9 @@ tracer over the streams and light batches, knowing no kind:
   (`stream::trace`) and its batches' sampler passes
   (`light_samples::sample`) under one gate, open while debug view 62
   (`REFERENCE_VIEW`, the image) or 63 (`REFERENCE_DIFFUSE_VIEW`, the light
-  that reached the camera's hit by a first bounce off a diffuse lobe) is
+  that reached the camera's hit by a first bounce off a diffuse lobe, less
+  what that bounce met of a sampler's lights: direct light, the BSDF's share
+  of it) is
   shown; its buffers are freed when it leaves. What a graph holds once for
   whoever asks (the light grid, the sampling masks, the history, the air's
   light, the sun's transmittance maps) is a member while any asker can be
@@ -11626,7 +11628,7 @@ the eye itself, so every surface within the first slice took half of that slice'
 blue, albedo-independent haze (0.29, 0.58, 1.37)e-3 on everything, shade included (it showed as the "direct" view's
 whole value in shade). In-scatter grows with distance and slices are quadratic in distance, so the share is the
 squared index distance to the eye (`aerial_near_fade` in `frame_sky.wgsl`, used by the composite and the cloud
-trace). No pass, no cost (Atmosphere 0.25 ms before and after).
+trace; "Clear air indoors" measures it from where the haze begins). No pass, no cost (Atmosphere 0.25 ms before and after).
 
 Result (nave/colonnade/atrium, 4090): darkest-quarter cells' ratio to Cycles 5.2 / 2.5 / 2.1 -> 2.5 / 1.2 / 1.1;
 display-space range of cell luminance (p90/p10, EV +4) 6.5 / 5.3 -> 7.7 / 6.4 stops (Cycles 10.4 / 8.0).
@@ -12535,6 +12537,24 @@ render pixels are read by their old size.
 - Carrying the reservoirs and the denoiser's histories to another size.
 - Drawing into a part of larger targets, so a step also makes no textures.
 
+## As built: Clear air indoors
+
+**The haze in a room.** Over all of Bistro's bar lay an even blue light, three
+times what bounces there, that the path tracer lacks. It was the sky's aerial
+perspective: its volume is sunlit air and knows no roof, and a sun of 40 over a
+bar lit at some thousandths makes five metres of clear air outshine its walls.
+Aerial perspective begins at 100 m now (`AERIAL_START_KM`, the component's
+`aerial_haze_start_m`, as Unreal's Sky Atmosphere), and
+`aerial_near_fade` measures a near point's share from there: before it, a start
+of any distance still left a share of the first slice's haze on the nearest
+wall.
+
+**The reference's indirect diffuse holds no direct light.** View 63 (the path
+tracer's bounced light) counted a glowing mesh its first bounce met, which the
+direct pass samples and view 23 leaves out: a room lit by glowing meshes read
+as if GI lost most of its light. It is left out of the diffuse image where the
+direct light holds it.
+
 ## 12. r9: one contract for upscalers
 
 ### The problem
@@ -12548,7 +12568,7 @@ own in the frame.
 
 ### What the others ask for
 
-| | TSR | DLSS (`dlss_wgpu` 7.0) | FSR 3.1 and later |
+| | TSR | DLSS (SDK 310.9) | FSR 3.1 and later |
 |---|---|---|---|
 | Colour, depth, motion | internal, linear | the same | the same |
 | Motion vectors | unjittered, UV | unjittered, any scale | unjittered, any scale |
@@ -12574,28 +12594,57 @@ own in the frame.
   tuning, of which an upscaler reads what it has) and the **`CameraSampling`**
   it reconstructs from, its jitter and its texture bias. The renderer reads
   both there and names no upscaler.
-- **The choice** is `UpscalerChoice`, an id in the build's settings. Without
-  one it is the first registered upscaler that supports the graph, which is
-  TSR; so is one that is missing or not supported, with a warning.
+- **The choice** is `UpscalerChoice`, the ids the build's settings ask for, in
+  order: the first that is registered and supports the graph. Without any it is
+  the first registered upscaler that supports it, which is TSR; so it is when
+  none of the asked runs, with a warning. An upscaler for some cards alone is
+  asked for before the others (`prefer`, DLSS) and one for any card after them
+  (`otherwise`, FSR), so a project with both draws with DLSS on an RTX card and
+  with FSR on the rest.
 - **The resolution** is not the upscaler's: `helio_settings::upscale` owns the
   presets (`TsrQuality`, their names and scales), and an upscaler reads the
   size it is given. The setting keeps its key, `tsr_quality`: projects have
   saved it, and no one reads a key.
 
-The project setting that fills `UpscalerChoice` comes with the first upscaler
-there is to choose besides TSR.
+What fills `UpscalerChoice` is the plugin that registers the upscaler, by its
+own project setting. A plugin only adds its id, so a host that configures a
+running renderer again starts from an empty choice; otherwise an upscaler that
+was switched off would still be asked for.
 
 A vendor's upscaler is a plugin outside Helio, because its files have their
-own licence and an engine without them must build and run the same. It needs
-two things from the core that nothing else does:
+own licence and an engine without them must build and run the same. The vendors
+ask for the same frame, so what they are handed has one owner in Helio,
+`helio-pass-external-upscaler`:
 
-- **Commands of its own.** A pass declares that it records into a raw
-  encoder. The graph ends the open segment there and submits the pass's
-  command buffer between that one and the next, in graph order.
-- **Extensions at device creation.** `helio_core` has one place that creates
-  the instance and the device for every host, and a list of callbacks that
-  add extensions there. A plugin adds its callback before the device exists,
-  and one that is refused leaves the upscaler unsupported.
+- **`ExternalUpscaler`** is the feature a plugin registers: an id, a name and
+  an `Engine`, which says whether the library runs on a device and makes an
+  `Evaluator` for each view.
+- **`ExternalUpscalerPass`** draws the motion the libraries reproject by (every
+  texel's, without the jitter), and hands the evaluator the frame: colour,
+  depth, motion, the reactive mask, the jitter as the picture's shift, the
+  sizes, the time, the camera's near plane and field of view, and whether to
+  start over. An evaluator that fails is not asked again, and the frame is
+  stretched.
+- **`SAMPLING`** is the jitter and the texture bias of the table above: the
+  same Halton sequence and `log2(scale) - 1` serve both vendors.
+- **`conformance`** (a feature, for a plugin's tests) draws a known picture
+  through an engine on a card that runs it, still and moving, and fails when
+  the result is no nearer the truth than a stretched frame or when a flipped
+  jitter or motion does as well: a sign that is wrong still looks like
+  anti-aliasing.
+
+A library needs two things from the engine that nothing else does:
+
+- **Commands of its own.** `PassContext::submit_after` takes command buffers a
+  pass recorded itself, and the graph submits them in order between what was
+  drawn before the pass and what is drawn after.
+- **Extensions and shader features at device creation.** wgpu's
+  `open_with_callback` adds them. The host that opens the device owns the list
+  (Pulsar's `services::device_extensions`), because the device is older than
+  the plugins; an adapter without them gets the device it always did, and the
+  library is then not supported. AMD's library brings its own shaders and picks
+  them by what the *adapter* supports, so every feature it looks at has to be
+  on, not only the ones Helio's shaders use.
 
 NVIDIA's ray reconstruction is not an `Upscaler`: it takes the noisy light
 and replaces the denoiser as well. It gets its own contract when it is built.
@@ -12645,5 +12694,7 @@ that no pipeline is built does not depend on the device. The measurement is
    and being chosen (`graph_parity`), the camera takes its jitter
    (`render_scale`), and every preset builds the passes it built before.
 2. A step of the scale, measured, and made in place. **Built**.
-3. Raw commands and device extensions, then DLSS on Vulkan.
-4. FSR.
+3. Commands of its own and what a library is handed of the frame. **Built**,
+   with a stand-in for the library in the tests. DLSS on Vulkan is its first
+   user, a plugin in its own repository (Plugin_DLSS).
+4. FSR, the second.

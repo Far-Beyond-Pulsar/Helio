@@ -400,7 +400,7 @@ impl GpuProfiler {
     ///
     /// The render thread does not poll a device it shares: that waits behind
     /// the host's submits and presents. The graph's finish threads do, once a
-    /// frame (`EncoderFinishPool::retire`).
+    /// frame (`EncoderFinisher::retire`).
     /// (In April 2026, on an older wgpu, a `PollType::Poll` from a thread that
     /// did not own the device was seen to end in "Parent device is lost" on
     /// DX12 and Vulkan. If that returns, `retire` is the first suspect.)
@@ -494,7 +494,7 @@ impl GpuProfiler {
             {
                 Ok(data) => data,
                 Err(error) => {
-                    eprintln!(
+                    log::warn!(
                         "Helio GPU profiler: timestamp readback resource is gone ({error}); GPU profiling disabled"
                     );
                     self.dropped_readbacks = self.dropped_readbacks.saturating_add(1);
