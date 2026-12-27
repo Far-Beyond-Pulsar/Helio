@@ -22,12 +22,16 @@ fn reporter() -> &'static mpsc::Sender<u64> {
                     if frames_since_print >= 100 {
                         let mib = bytes_since_print as f64 / (1024.0 * 1024.0);
                         let kib_per_frame = bytes_since_print as f64 / frames_since_print as f64 / 1024.0;
-                        eprintln!(
-                            "[helio][debug] GPU uploads last {} frames: {:.2} MiB total ({:.1} KiB/frame avg)",
-                            frames_since_print,
-                            mib,
-                            kib_per_frame,
-                        );
+                        // On this service thread, so a slow output holds no frame.
+                        #[allow(clippy::print_stderr)]
+                        {
+                            eprintln!(
+                                "[helio][debug] GPU uploads last {} frames: {:.2} MiB total ({:.1} KiB/frame avg)",
+                                frames_since_print,
+                                mib,
+                                kib_per_frame,
+                            );
+                        }
                         frames_since_print = 0;
                         bytes_since_print = 0;
                     }
