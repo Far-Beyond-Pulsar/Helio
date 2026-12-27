@@ -677,7 +677,7 @@ impl RenderGraph {
         self.rebuild_gpu_render_bundles();
         let elapsed = started.elapsed();
         if elapsed >= std::time::Duration::from_millis(100) {
-            eprintln!(
+            log::warn!(
                 "[RenderGraph] slow resize to {:?} (output {:?}) took {:.1} ms (textures {:.1} ms,                  pass callbacks {:.1} ms, bundles {:.1} ms)",
                 size.internal,
                 size.output,
@@ -2450,7 +2450,7 @@ impl RenderGraph {
             }
             self.resize_pending = true;
         }
-        eprintln!(
+        log::info!(
             "[RenderGraph] {} scheduled, {} dormant ({:.2} ms{}): {}",
             self.passes.len(),
             self.dormant.len(),
@@ -2697,7 +2697,7 @@ impl RenderGraph {
                     .map(|&c| self.table.columns[c].name.as_str())
                     .collect()
             };
-            eprintln!(
+            log::info!(
                 "[RenderGraph] {} passes, {} chain(s):",
                 self.passes.len(),
                 self.subpass_chains.len()
@@ -2723,7 +2723,7 @@ impl RenderGraph {
                 } else {
                     names(&r_set[i]).join(",")
                 };
-                eprintln!("  {:>2}. {:<28} W: {}  R: {}", i, name, w_str, r_str);
+                log::info!("  {:>2}. {:<28} W: {}  R: {}", i, name, w_str, r_str);
                 if i + 1 < self.passes.len() {
                     let can_fuse = names(&w_set[i])
                         .iter()
@@ -2733,7 +2733,7 @@ impl RenderGraph {
                         .iter()
                         .any(|c| c.contains(&i) && c.contains(&(i + 1)));
                     if is_fused && !can_fuse && self.passes[i + 1].chain_transparent() {
-                        eprintln!(
+                        log::info!(
                             "  {:>2}.{:>2} CHAINED  (bridged over transparent pass '{}')",
                             "",
                             "",
@@ -2760,13 +2760,13 @@ impl RenderGraph {
                             reasons.join("; ")
                         };
                         if is_fused {
-                            eprintln!("  {:>2}.{:>2} CHAINED  ({})", "", "", why);
+                            log::info!("  {:>2}.{:>2} CHAINED  ({})", "", "", why);
                         } else if can_fuse {
-                            eprintln!("  {:>2}.{:>2} NOT CHAINED — both must implement render_pass_descriptor. ({})", "", "", why);
+                            log::info!("  {:>2}.{:>2} NOT CHAINED — both must implement render_pass_descriptor. ({})", "", "", why);
                         }
                     }
                 }
-                eprintln!("  {}", marker);
+                log::info!("  {}", marker);
             }
         }
         self.locked = true;
