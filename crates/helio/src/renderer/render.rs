@@ -109,13 +109,10 @@ impl Renderer {
 
         let [internal_w, internal_h] = self.render_size().internal;
 
-        // Frame sequencing is renderer scheduling state; scene identity comes
-        // from the SceneDB projection below.
-        let frame_idx = self.frame_times_cursor as u64;
         let (jitter_mat, jx, jy) = if self.enable_jitter || self.camera_jitter_override.is_some() {
-            let jitter = self
-                .camera_jitter_override
-                .unwrap_or_else(|| (self.camera_sampling().jitter)(frame_idx, self.render_scale));
+            let jitter = self.camera_jitter_override.unwrap_or_else(|| {
+                (self.camera_sampling().jitter)(self.frame_count, self.render_scale)
+            });
             let jx = jitter[0] * 2.0 / (internal_w as f32);
             let jy = jitter[1] * 2.0 / (internal_h as f32);
             let jitter_mat = glam::Mat4::from_translation(glam::Vec3::new(jx, jy, 0.0));
@@ -235,6 +232,7 @@ impl Renderer {
                 upscale.filter_sigma,
                 upscale.sharpening,
             );
+            upscaler.set_follows_budget(self.dynamic_resolution.is_some());
         }
         // The depth is a column: its view goes with the frame.
         let depth_view = self.depth_view.clone();
