@@ -1215,7 +1215,7 @@ maps included). Only the standalone hosts trace proxies: their VG objects
 carry placeholder classic geometry. The engine projection traces a VG mesh's
 full geometry, which its `StaticMeshComponent` holds and mirrors anyway. A
 proxy there only added memory and error, and the error showed as wrong
-shadows and GI (Pulsar-Native `.agents/plans/virtual-geometry.md`, "Rays trace
+shadows and GI (Pulsar-Native `docs/public/docs/engine-dev/geometry/virtual-geometry.md`, "Rays trace
 the full mesh").
 
 **The leaf's back.** What leaves the back of a thin two-sided surface lit
@@ -6918,7 +6918,7 @@ fixed in the phase, or an intended change: then `just render-regress bless
 plugin's `regression/refs/` diff (`expect.toml`, the PNGs) goes into the same
 pull request with the reason in its description. A tolerance is never
 widened by hand. A phase that adds a technique adds the case that would catch
-its fault (Pulsar `.agents/RENDER_REGRESSION.md`, "Add a case").
+its fault (Pulsar `docs/public/docs/engine-dev/rendering/render-regression.md`, "Add a case").
 
 ## 8. r6: direct light and shadows
 
@@ -8220,7 +8220,7 @@ bless and gate run held the build slot). No renderer behaviour changed.
   bounced.
 - The regression tool's `path_traced` metric measures regions of the image
   (`regions`): masks another case stores, by a channel's level or excess
-  (Pulsar `.agents/RENDER_REGRESSION.md`).
+  (Pulsar `docs/public/docs/engine-dev/rendering/render-regression.md`).
 - The lights' `light_benchmark`, rewritten: a city 2 km across at night,
   `HELIO_LIGHT_COUNT` street lights (half point, half spot, a fixed seed), the
   lights' total power fixed (each fainter as there are more), the city's
