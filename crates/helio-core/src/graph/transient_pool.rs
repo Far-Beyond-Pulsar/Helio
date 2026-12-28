@@ -18,7 +18,10 @@
 //! At the start of each frame [`TransientBufferPool::begin_frame`] returns any
 //! still-held keys to the free list (so a skipped or errored pass never leaks a
 //! lease) and drops backing buffers unused for [`IDLE_FRAMES`] frames so VRAM
-//! shrinks cleanly after resizes or scene switches.
+//! shrinks cleanly after resizes or scene switches. A column keeps what it was
+//! last given for as long as no pass writes it, so the graph takes the dropped
+//! ones out of its columns too: the passes that would have written them may
+//! have left with the content they drew.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -106,7 +109,10 @@ impl TransientBufferPool {
 
     /// Advances the frame clock, reclaims any unreleased leases from the
     /// previous frame, and drops buffers idle longer than [`IDLE_FRAMES`].
-    pub fn begin_frame(&mut self) {
+    /// Returns the ones it dropped: their memory goes once nothing else holds
+    /// them.
+    #[must_use]
+    pub fn begin_frame(&mut self) -> Vec<wgpu::Buffer> {
         let inner = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
         inner.frame = inner.frame.wrapping_add(1);
         inner.leases.clear();
@@ -116,14 +122,18 @@ impl TransientBufferPool {
             }
         }
         let frame = inner.frame;
-        inner.slots.retain(|slot| {
-            let keep = frame.saturating_sub(slot.last_used) <= IDLE_FRAMES;
-            if !keep {
-                // A bind group over it would keep its memory.
-                crate::gpu_cache::release_replaced_buffer(&slot.buffer);
-            }
-            keep
-        });
+        let idle: Vec<wgpu::Buffer> = inner
+            .slots
+            .extract_if(.., |slot| {
+                frame.saturating_sub(slot.last_used) > IDLE_FRAMES
+            })
+            .map(|slot| slot.buffer)
+            .collect();
+        for buffer in &idle {
+            // A bind group over it would keep its memory.
+            crate::gpu_cache::release_replaced_buffer(buffer);
+        }
+        idle
     }
 
     /// The last scheduled pass that declares each resource name, from the
@@ -162,9 +172,8 @@ impl TransientBufferPool {
         buffer
     }
 
-    /// Ends the leases no pass after `pass` declares, handing each name to
-    /// `ended`.
-    pub(crate) fn end_pass(&mut self, pass: usize, mut ended: impl FnMut(TransientKey)) {
+    /// Ends the leases no pass after `pass` declares.
+    pub(crate) fn end_pass(&mut self, pass: usize) {
         let inner = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
         let Inner {
             slots,
@@ -179,7 +188,6 @@ impl TransientBufferPool {
             if let Some(slot) = active.remove(&name).and_then(|index| slots.get_mut(index)) {
                 slot.in_use = false;
             }
-            ended(name);
             false
         });
     }
@@ -314,9 +322,10 @@ mod tests {
         assert_eq!(pool.physical_bytes(), bytes);
 
         // Idle eviction after IDLE_FRAMES frames without use.
-        for _ in 0..=IDLE_FRAMES + 1 {
-            pool.begin_frame();
-        }
+        let dropped: Vec<_> = (0..=IDLE_FRAMES + 1)
+            .flat_map(|_| pool.begin_frame())
+            .collect();
+        assert_eq!(dropped, [a], "what holds it is told once");
         assert_eq!(pool.allocation_count(), 0);
         assert_eq!(pool.physical_bytes(), 0);
     }
@@ -330,23 +339,17 @@ mod tests {
         pool.set_last_uses(HashMap::from([("rays".into(), 2), ("later".into(), 4)]));
         let bytes = 8 * 1024 * 1024;
         for _ in 0..3 {
-            pool.begin_frame();
+            assert!(pool.begin_frame().is_empty());
             let rays = pool.lease(&device, "rays", "rays", bytes);
-            let mut ended = Vec::new();
-            pool.end_pass(0, |name| ended.push(name));
-            pool.end_pass(1, |name| ended.push(name));
-            assert!(ended.is_empty());
+            pool.end_pass(0);
+            pool.end_pass(1);
             let beside = pool.lease(&device, "undeclared", "undeclared", bytes);
             assert_ne!(rays, beside, "read until pass 2");
-            pool.end_pass(2, |name| ended.push(name));
-            assert_eq!(ended, ["rays".into()]);
+            pool.end_pass(2);
             assert_eq!(rays, pool.lease(&device, "later", "later", bytes));
-            pool.end_pass(4, |name| ended.push(name));
-            assert_eq!(
-                ended,
-                ["rays".into(), "later".into()],
-                "the undeclared one is held"
-            );
+            pool.end_pass(4);
+            let last = pool.lease(&device, "last", "last", bytes);
+            assert_eq!(rays, last, "`later` ended, the undeclared one is held");
             assert_eq!(pool.allocation_count(), 2, "every frame the same two");
         }
     }
