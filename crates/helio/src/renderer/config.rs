@@ -89,6 +89,7 @@ pub fn required_wgpu_features_with(
         wgpu::Features::PIPELINE_CACHE | // persistent driver-validated pipeline cache
         wgpu::Features::SHADER_INT64 | // hardware wide multiplies (fixed-point world math)
         wgpu::Features::SHADER_EARLY_DEPTH_TEST | // conservative depth: early tests for marched depth
+        wgpu::Features::CLIP_DISTANCES | // several depth maps of an atlas in one pass, cut at their tiles
         wgpu::Features::POLYGON_MODE_LINE; // wireframe debug view
                                            // Both or neither: a kernel that needs them falls back without them.
     if adapter_features.contains(INT64_ATOMIC_FEATURES) {
