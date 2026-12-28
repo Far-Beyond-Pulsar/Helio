@@ -1969,9 +1969,6 @@ Every comparison here is to be rerun at integration with
   (`PULSAR_PIPELINE_CACHE`, one file per graphics API); compiling the ray kernels a stream's detail
   needs first (the trace and the `Diffuse` surfaces before `Full`'s) would
   let GI start sooner. The terrain's owners'.
-- `HELIO_STILL=2` (rows written once) culls the cathedral's objects: Hi-Z
-  history faults when nothing writes a row; the comparisons use
-  `HELIO_STILL=1` (rows rewritten unchanged).
 - Emissive surfaces are not light samples: paths find them only by
   bouncing, the fireflies.
 - HLFS still evaluates its lights itself (its compacted light rows, its own
@@ -3865,7 +3862,8 @@ one copy for the probes', the cache's and the pixels' rays.
    side (`gi_shadow_ray`, likewise shared), compacted into the occlusion
    stream `gi_pixels_shadow`. The tracers answer.
 5. `GIGatherSignal`, two dispatches over the traced texels: *validate* (the
-   re-traced rays' light against what it was: the confidence written for the
+   re-traced rays' light against what it was, 64 of a tile together ("What is
+   a change of light", below): the confidence written for the
    denoiser) and *signal* (each texel's own rays' light and what the lamps'
    rays bring it; the probes' irradiance where it has no ray), written
    undivided (`denoise_irradiance_add`), its hit distance no nearer than the
@@ -12580,6 +12578,29 @@ What it costs: in a cell across a shadow's edge the lit side takes some of the
 shade's light. In `pixel_gather`'s lamp test the floor behind the screen gets
 0.70 to 0.81 of its integral, which is 0.2 to 0.3% of the light on the open
 floor beside it; that floor gets 0.99 to 1.00.
+
+**What is a change of light.** The denoiser forgets by the gather's confidence, and
+fast: a change of 3% leaves 4 of its 32 frames. A ray sent again was taken for a
+change where it met something else than before, or where its cache cell had fewer
+updates. Neither means one. Through leaves a ray meets something else each time (a
+cut-out stops it by a draw over its width, and leaves move), and a cell's count
+falls with its noise between 16 and 64. Under Bistro's awning, with nothing
+moving, most of the picture stood on under 8 frames, and single rays showed as
+soft spots. Now the rays that meet something else count by how far their sum leans
+one way, past three times what chance makes of as many, over the 64 rays of 16x16
+texels; and a cell started again only where a part of it fell below its least
+history. Nearly all of that picture stands on 28 frames or more. Between two still
+frames, 50 apart (640x360), the green wood changes by 1.4 of 255, 3.4 before; the
+red cloth by 1.2, 2.1 before. The denoiser is told the mean of eight frames, so one ray
+wrong once in a while costs nothing. A lamp that goes out leaves the room dark
+within 74 frames, 68 before. An object that takes less than about a seventh of a place's
+light is no longer told from chance: its light leaves over the 32 frames.
+
+**Reflections have a guide too.** A rough lobe finds the same small bright places as
+rarely as a cosine does. Walking through the bar, its polished wall was full of pale
+spots, gone with traced reflections off. The lobes wider than one find's share of
+the hemisphere use the guide's code with cells of their own, and the same limit and
+account ("A rough lobe has a guide too", GI's README).
 
 **Rays into their own surface.** The hemisphere about a normal map's normal
 dips below the drawn face. Such a ray met the floor from inside and brought
