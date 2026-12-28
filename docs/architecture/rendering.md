@@ -558,9 +558,14 @@ the cache (stride 32) and the mesh's index pool. `positions_revision` is the
 cache's revision of the instance, so a pose refits, the acceleration policy
 rebuilds after `refits_per_rebuild` refits, and an unchanged pose records
 nothing. Refits are budgeted in triangles a frame (`ray_tracing`'s
-`skinned_refit_triangles`, 262,144 by default: about 0.5 ms of refits on an RTX 3060, below), nearest first with each
-frame waited counting as nearer (none waits for ever); one over the budget
-keeps last frame's BLAS, a frame stale. Its rows carry `RAY_INSTANCE_SKINNED`
+`skinned_refit_triangles`, 1,048,576 by default: at most about 2 ms of refits on an RTX 3060, below), nearest first with
+each frame waited counting as nearer (none waits for ever); one over the budget
+keeps the BLAS of an earlier pose, and shadows itself where it moved since.
+With 10,000 people in a street, 262,144 triangles left late people from 5.5 m
+on, and 20 of 40 pictures showed dark patches on heads and chests; with
+1,048,576 the nearest late person was 16 m away, 2 of 40 pictures showed one,
+and the graphics card's frame took 21.0 ms instead of 22.6 (one run each, so
+no measurable cost). Its rows carry `RAY_INSTANCE_SKINNED`
 and the cache's first vertex (`RayInstance::skinned_vertex`, where the
 transmission's fourth float was): the meshes' tracer reads a skinned triangle's
 corners and normals from the cache (`RAY_SKINNED_VERTICES`, published beside
@@ -635,7 +640,8 @@ bandwidth. What goes faster next is the input, not the kernel: skin weights
 as four 8-bit joints and four 16-bit weights (12 bytes a vertex for the
 current 32) once the importer writes them (open). The refits dominate
 (about 2 ns a triangle), which is why they are budgeted: the default budget
-of 262,144 triangles is about 0.5 ms of them on this GPU.
+of 1,048,576 triangles is about 2 ms of them on this GPU, which only a
+crowd reaches.
 
 Frames (`installed_plugins`' `skinned_frames`: the engine path, a two-joint
 skinned tube, a tree, ground, a sun, GI, ray-traced shadows, TSR at native
