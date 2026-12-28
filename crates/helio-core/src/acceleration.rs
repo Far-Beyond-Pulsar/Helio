@@ -1385,6 +1385,12 @@ impl TlasManager {
         self.shared.clone()
     }
 
+    /// Whether a build of `instances` fills the TLAS that [`Self::shared`]
+    /// gives out now, and makes no other.
+    pub fn holds(&self, instances: usize) -> bool {
+        self.tlas.is_some() && instances <= self.max_instances as usize
+    }
+
     pub fn as_binding(&self) -> Option<wgpu::BindingResource<'_>> {
         self.tlas.as_ref().map(|t| t.as_binding())
     }
