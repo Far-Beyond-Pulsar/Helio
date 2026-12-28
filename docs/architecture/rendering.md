@@ -11669,7 +11669,7 @@ the light itself, which no guide (depth, normal, hit distance) shows.
   block, as irradiance is, where it was the equal mean of 3x3 blocks. What a
   moved history is held to is still those 3x3 blocks' spread.
 - *The radiance history is stored without a rounding bias*, as irradiance's
-  is (`shaders/half_unbiased.wgsl`, now both shaders'). A half-float store
+  is (`//!use frame_half`, the frame's). A half-float store
   that truncates lost half a step a frame, which the running mean amplified:
   a constant 1 read back 0.985 at 32 frames, traced reflections included.
 - *Not changed:* a radiance history still takes the short history's widened
@@ -12400,6 +12400,27 @@ probability the tile says: the mean is unchanged
 and the test above, which holds a mesh against the same triangles as meshes of
 their own). What it saves on the laptop is not timed yet.
 
+## As built: A still view keeps its light
+
+**TSR stores its colour without a rounding bias.** Its history is a running
+mean in half floats, read back and moved a little each frame. Cards that
+truncate when they store a half lose half a step a frame. The mean amplifies
+that by its length, so a view that stood still got darker for hundreds of
+frames, most where few input samples reach a pixel: at half resolution
+(performance) the test's scene lost 0.47 of 255 over 400 frames, at native
+almost nothing. On an RTX 3060 a real level lost about 0.2 of 255, too little
+to see, but it showed as error when TSR was measured against its own
+reference.
+
+The denoiser already rounded its history at random to avoid the same thing.
+That function is now the frame's (`helio_frame_api::sampling`,
+`//!use frame_half`), and TSR and the denoiser both store through it. The test
+(`a_still_view_does_not_darken`) now changes by 0.02 of 255. Unreal's
+temporal anti-aliasing dithers what it stores in its history too, against
+banding (UE-21858). The other history targets
+(weights, detectors, depths) still store as the card rounds: they are compared
+with tolerances far wider than a half's step.
+
 ## 11. r9: dynamic resolution
 
 ### The problem
@@ -12696,9 +12717,9 @@ own in the frame.
   shows them, whatever runs.
 - **`UpscaleControl`**, which the running upscaler offers under
   `upscale::CONTROL`: what a host controls (drop the history, trust it less, the
-  tuning, of which an upscaler reads what it has) and the **`CameraSampling`**
-  it reconstructs from, its jitter and its texture bias. The renderer reads
-  both there and names no upscaler.
+  tuning, of which an upscaler reads what it has), whether the scale follows a
+  frame budget, and the **`CameraSampling`** it reconstructs from, its jitter and
+  its texture bias. The renderer reads both there and names no upscaler.
 - **The choice** is `UpscalerChoice`, the ids the build's settings ask for, in
   order: the first that is registered and supports the graph. Without any it is
   the first registered upscaler that supports it, which is TSR; so it is when
@@ -12728,15 +12749,22 @@ ask for the same frame, so what they are handed has one owner in Helio,
   texel's, without the jitter), and hands the evaluator the frame: colour,
   depth, motion, the reactive mask, the jitter as the picture's shift, the
   sizes, the time, the camera's near plane and field of view, and whether to
-  start over. An evaluator that fails is not asked again, and the frame is
-  stretched.
+  start over. It also says whether the render size follows a frame budget: a
+  library made for a quality (DLSS) is made again, without its history, when
+  the user picks another, but keeps the one it has while the size moves by
+  itself and still fits. An evaluator that fails is not asked again, and the
+  frame is stretched.
 - **`SAMPLING`** is the jitter and the texture bias of the table above: the
   same Halton sequence and `log2(scale) - 1` serve both vendors.
 - **`conformance`** (a feature, for a plugin's tests) draws a known picture
-  through an engine on a card that runs it, still and moving, and fails when
-  the result is no nearer the truth than a stretched frame or when a flipped
-  jitter or motion does as well: a sign that is wrong still looks like
-  anti-aliasing.
+  through an engine on a card that runs it, still and moving. It fails when
+  the result is no nearer the truth than a stretched frame (a still one has to
+  be well nearer), or when a flipped jitter, or a flipped, halved or doubled
+  motion does as well: a wrong one still looks like anti-aliasing. It judges
+  the brightness and prints the colour beside it, which some libraries rebuild
+  more coarsely. How much detail is left while the picture moves is the
+  library's own trade. FSR 3.1 gives the frames before little weight then, and
+  comes out just ahead of the stretched frame on the test's thin lines.
 
 A library needs two things from the engine that nothing else does:
 

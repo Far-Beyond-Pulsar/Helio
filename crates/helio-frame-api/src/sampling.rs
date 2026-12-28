@@ -8,6 +8,10 @@
 //!   path tracer's numbers (an unbiased reference draws white noise), a
 //!   lattice's gradients. No pass keeps a copy; [`hash`] and the others
 //!   mirror them on the CPU.
+//! - **Half floats without a bias** ([`HALF_SNIPPET`], `//!use frame_half`,
+//!   with `frame_hash`): `frame_half4` rounds what a pass stores in half
+//!   floats and blends with again next frame at random, so that a running
+//!   mean stays where it is whatever way the card rounds.
 //! - **Spatiotemporal blue noise** ([`SNIPPET`], `//!use frame_sampling`, with
 //!   `frame_hash`): a scalar and a vec2 mask of [`SIZE`]^2 texels over
 //!   [`FRAMES`] frames (Wolfe et al., "Spatiotemporal Blue Noise Masks", EGSR
@@ -49,6 +53,13 @@ pub const HASH_MARKER: &str = "//!use frame_hash";
 /// `frame_hash2`, `frame_hash3`, `frame_hash4` and `frame_unit`.
 pub const HASH_SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(HASH_MARKER, "shaders/frame_hash.wgsl");
+
+/// Marker opting a shader into [`HALF_SNIPPET`] (with [`HASH_MARKER`]).
+pub const HALF_MARKER: &str = "//!use frame_half";
+/// Storing a running mean in half floats (`shaders/frame_half.wgsl`):
+/// `frame_half` and `frame_half4`.
+pub const HALF_SNIPPET: ShaderSnippet =
+    helio_core::wgsl_snippet!(HALF_MARKER, "shaders/frame_half.wgsl");
 
 /// Marker opting a shader into [`SNIPPET`] (with [`HASH_MARKER`]).
 pub const MARKER: &str = "//!use frame_sampling";

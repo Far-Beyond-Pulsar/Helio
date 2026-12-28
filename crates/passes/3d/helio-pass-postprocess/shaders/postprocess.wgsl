@@ -786,7 +786,7 @@ fn tonemap_film_wide(x: vec3<f32>, slope: f32, toe: f32, shoulder: f32, white_cl
 // The wide-gamut operator's grade, in AP1 and in the order saturation, contrast
 // (around 0.18), gamma, gain, offset.
 fn color_grade_wide(color: vec3<f32>) -> vec3<f32> {
-    if postprocess.lut_platform > 0u { return color; }
+    if grading_lut_given() { return color; }
     var c = ap1_from_rec709(color);
     let luma = dot(c, AP1_LUMA);
     let range_gain = tonal_gain(luma, postprocess.shadows_gain, postprocess.midtones_gain,
@@ -821,38 +821,15 @@ fn apply_tonemap(color: vec3<f32>) -> vec3<f32> {
 
 // ── Color grading ──────────────────────────────────────────────────────────────
 
-fn apply_lift_gamma_gain(c: vec3<f32>) -> vec3<f32> {
-    // Lift/Gamma/Gain colour wheels
-    // shadows = c * (1 - lift) + lift  (lift shifts shadows)
-    // midtones = pow(c, gamma)
-    // highlights = c * gain
-    var result = c;
-    let lift  = postprocess.lift_color;
-    let gamma = postprocess.gamma_color;
-    let gain  = postprocess.gain_color;
-    result = result * (vec3<f32>(1.0) - lift) + lift;
-    result = pow(max(result, vec3<f32>(0.0)), gamma + vec3<f32>(1.0));
-    result = result * gain;
-    return result;
-}
-
-fn hue_shift_rgb(c: vec3<f32>, shift_deg: f32) -> vec3<f32> {
-    if abs(shift_deg) < 0.001 { return c; }
-    let angle = shift_deg * 3.14159265 / 180.0;
-    let cos_a = cos(angle);
-    let sin_a = sin(angle);
-    // RGB hue rotation matrix
-    let m = mat3x3<f32>(
-        vec3<f32>(0.213, 0.213 - 0.213 * cos_a + 0.144 * sin_a, 0.213 - 0.213 * cos_a - 0.756 * sin_a),
-        vec3<f32>(0.715, 0.715 - 0.715 * cos_a - 0.283 * sin_a, 0.715 - 0.715 * cos_a + 0.416 * sin_a),
-        vec3<f32>(0.072, 0.072 - 0.072 * cos_a + 0.860 * sin_a, 0.072 - 0.072 * cos_a - 0.461 * sin_a),
-    );
-    return m * c;
+// Whether the settings ask for a LUT and one is loaded: the texture bound
+// without one has a single texel (`lut_builder::no_lut`).
+fn grading_lut_given() -> bool {
+    return postprocess.lut_platform > 0u && textureDimensions(lut_tex).x > 1u;
 }
 
 fn sample_lut(c: vec3<f32>) -> vec3<f32> {
-    let uv = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-    return textureSampleLevel(lut_tex, linear_samp, uv, 0.0).rgb;
+    let uvw = grading_lut_uvw(c, f32(textureDimensions(lut_tex).x));
+    return textureSampleLevel(lut_tex, linear_samp, uvw, 0.0).rgb;
 }
 
 // The grading LUT (hue shift, lift/gamma/gain baked over [0, 1]) on
@@ -878,8 +855,15 @@ fn grading_wheels_active() -> bool {
 // and costs a 3x3 multiply and a pow per pixel, only while a wheel is set.
 fn apply_wheel_grade(color: vec3<f32>) -> vec3<f32> {
     if !grading_wheels_active() { return color; }
-    let graded = apply_lift_gamma_gain(hue_shift_rgb(color, postprocess.hue_shift));
+    let graded = grade_wheels(color);
     return mix(color, graded, postprocess.lut_intensity);
+}
+
+// The grade of display-referred colour: the LUT's, or without one the wheels
+// it would bake.
+fn grade_display(color: vec3<f32>) -> vec3<f32> {
+    if grading_lut_given() { return apply_lut_grade(color); }
+    return apply_wheel_grade(color);
 }
 
 // The gain of light of luminance `l` from the gains of the three tonal ranges:
@@ -899,7 +883,7 @@ fn tonal_gain(l: f32, shadows: vec3<f32>, midtones: vec3<f32>, highlights: vec3<
 // log2 around middle grey (it keeps 0.18 and spreads stops), saturation
 // around luminance (it keeps brightness).
 fn color_grade(color: vec3<f32>) -> vec3<f32> {
-    if postprocess.lut_platform > 0u { return color; }
+    if grading_lut_given() { return color; }
     var c = color;
     let range_gain = tonal_gain(luminance(c), postprocess.shadows_gain, postprocess.midtones_gain,
         postprocess.highlights_gain, postprocess.shadows_max, postprocess.highlights_min);
@@ -1167,13 +1151,8 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     // 5. Tonemapping
     color = apply_tonemap(color);
 
-    // 5b. The grading LUT, on display-referred colour; without a LUT the
-    // wheels it would bake, evaluated directly.
-    if postprocess.lut_platform > 0u {
-        color = apply_lut_grade(color);
-    } else {
-        color = apply_wheel_grade(color);
-    }
+    // 5b. The grading LUT, on display-referred colour, or the wheels.
+    color = grade_display(color);
 
     //%P1
 
