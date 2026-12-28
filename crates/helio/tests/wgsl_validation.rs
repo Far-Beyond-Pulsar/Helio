@@ -61,6 +61,7 @@ const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_frame_api::rays::light_samples::TREE_SNIPPET,
     helio_frame_api::rays::radiance_cache::SNIPPET,
     helio_frame_api::sampling::HASH_SNIPPET,
+    helio_frame_api::sampling::HALF_SNIPPET,
     helio_frame_api::sampling::SNIPPET,
 ];
 

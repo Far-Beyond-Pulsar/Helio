@@ -20,7 +20,41 @@ Two rules hold in every phase:
   is judged with them, and against a brute-force reference path tracer, not
   by eye on one scene.
 
-## 1. Where it started
+## The frame today
+
+Sections 3 to 12 are designs with what was built and measured at the time, in
+the order it was built. This is where each part stands on `main`, in the order
+the `Deferred` preset runs it (`helio-presets/src/presets.rs`).
+
+| Step | What happens | Owner | Section |
+|---|---|---|---|
+| `Slot::Prepare`, `Phase::ShadowCasters` | Per-frame tables. Shadow maps are drawn where the shadow atlas is built: without ray queries, with `DirectQuality::Analytic`, for captures, or when a pass asks for it | the kinds, `lights` | 8 |
+| `Slot::Visibility` | The depth pyramid; the kinds cull against it | spine, the kinds | |
+| `Phase::GBuffer` | Every kind draws its surfaces | the kinds | |
+| `Slot::Geometry` | GI's rays: the probes and the radiance cache | `gi` | 3, 5 |
+| `Slot::LightingInputs` | Ambient occlusion, screen-space and planar reflections, indirect diffuse (rays from the pixels by default, or the probes), direct light, traced reflections | `helio-pass-gtao`, `-ssr`, `-planar-reflection`, `gi`, `lights` | 9, 5, 8, 6 |
+| the lighting model | Adds it all up at every pixel | `lights` | 8 |
+| `Slot::Media`, `Phase::Transparent` | Fog, clouds and other media in depth order; transparent surfaces | `helio-pass-media-composite`, the kinds | |
+| anti-aliasing | The chosen upscaler (TSR unless another is registered and chosen), or FXAA. It takes the frame to the output's resolution | spine | 11, 12 |
+| `Slot::Resolved`, tone map | The lens; bloom, exposure, tone curve | `lens`, spine | |
+
+What they share:
+
+- **Ray streams** (section 3): a consumer writes rays, every kind's tracer
+  answers them, and no consumer knows a kind. Needs ray queries.
+- **Light samples and the light tree** (section 8): every kind of light
+  publishes records. `helio-pass-light-tree` builds one tree over them, for
+  pixels and for ray hits.
+- **The denoiser** (section 5): every noisy signal goes through
+  `helio_frame_api::denoise`.
+- **The radiance cache** (section 5): a ray's hit is lit from it.
+- **The reference path tracer** (section 4) and **the regression suite**
+  (section 7): what a change is checked against.
+
+Not built: the vendor upscalers of section 12 (steps 3 and 4), and from
+section 2, r8's cluster acceleration structures.
+
+## 1. Where it started (November 2026, before r1)
 
 Measured on Helio `main` c5c35846 and Pulsar-Native `main` 61f26b106.
 
@@ -1935,9 +1969,6 @@ Every comparison here is to be rerun at integration with
   (`PULSAR_PIPELINE_CACHE`, one file per graphics API); compiling the ray kernels a stream's detail
   needs first (the trace and the `Diffuse` surfaces before `Full`'s) would
   let GI start sooner. The terrain's owners'.
-- `HELIO_STILL=2` (rows written once) culls the cathedral's objects: Hi-Z
-  history faults when nothing writes a row; the comparisons use
-  `HELIO_STILL=1` (rows rewritten unchanged).
 - Emissive surfaces are not light samples: paths find them only by
   bouncing, the fireflies.
 - HLFS still evaluates its lights itself (its compacted light rows, its own
@@ -3831,7 +3862,8 @@ one copy for the probes', the cache's and the pixels' rays.
    side (`gi_shadow_ray`, likewise shared), compacted into the occlusion
    stream `gi_pixels_shadow`. The tracers answer.
 5. `GIGatherSignal`, two dispatches over the traced texels: *validate* (the
-   re-traced rays' light against what it was: the confidence written for the
+   re-traced rays' light against what it was, 64 of a tile together ("What is
+   a change of light", below): the confidence written for the
    denoiser) and *signal* (each texel's own rays' light and what the lamps'
    rays bring it; the probes' irradiance where it has no ray), written
    undivided (`denoise_irradiance_add`), its hit distance no nearer than the
@@ -10167,7 +10199,11 @@ limit).
   remaining gap is step 5's finding (the pixel's specular, GI hits' BSDF).
 - The reference's furnace and direct tests; format and layer gate.
 
-### As built: step 6, the direct pass (in progress)
+### As built: step 6, the direct pass
+
+Built: the pass is on by default (`DirectQuality::Resampled`), infinite lights
+and composite included. What follows is the record of how it got there, so "not
+built" and "off by default" below were true when written.
 
 Pulsar-Native, Helio and the GI plugin on `render/r6-s6`, from the
 integration commit 450bfc084 (steps 0-5 and 8a). Built so far: the design
@@ -11596,8 +11632,7 @@ Nothing scales with objects, lights or world size.
 
 ### Not wired
 
-The HLFS lighting model keeps its own ambient and does not read the texture
-yet; the pass is built only for the deferred model.
+The pass is built only for the deferred model.
 
 ## 10. Lighting realism against Cycles (night 2026-12-06, merged from main)
 
@@ -11741,7 +11776,7 @@ the light itself, which no guide (depth, normal, hit distance) shows.
   block, as irradiance is, where it was the equal mean of 3x3 blocks. What a
   moved history is held to is still those 3x3 blocks' spread.
 - *The radiance history is stored without a rounding bias*, as irradiance's
-  is (`shaders/half_unbiased.wgsl`, now both shaders'). A half-float store
+  is (`//!use frame_half`, the frame's). A half-float store
   that truncates lost half a step a frame, which the running mean amplified:
   a constant 1 read back 0.985 at 32 frames, traced reflections included.
 - *Not changed:* a radiance history still takes the short history's widened
@@ -12501,6 +12536,27 @@ probability the tile says: the mean is unchanged
 and the test above, which holds a mesh against the same triangles as meshes of
 their own). What it saves on the laptop is not timed yet.
 
+## As built: A still view keeps its light
+
+**TSR stores its colour without a rounding bias.** Its history is a running
+mean in half floats, read back and moved a little each frame. Cards that
+truncate when they store a half lose half a step a frame. The mean amplifies
+that by its length, so a view that stood still got darker for hundreds of
+frames, most where few input samples reach a pixel: at half resolution
+(performance) the test's scene lost 0.47 of 255 over 400 frames, at native
+almost nothing. On an RTX 3060 a real level lost about 0.2 of 255, too little
+to see, but it showed as error when TSR was measured against its own
+reference.
+
+The denoiser already rounded its history at random to avoid the same thing.
+That function is now the frame's (`helio_frame_api::sampling`,
+`//!use frame_half`), and TSR and the denoiser both store through it. The test
+(`a_still_view_does_not_darken`) now changes by 0.02 of 255. Unreal's
+temporal anti-aliasing dithers what it stores in its history too, against
+banding (UE-21858). The other history targets
+(weights, detectors, depths) still store as the card rounds: they are compared
+with tolerances far wider than a half's step.
+
 ## 11. r9: dynamic resolution
 
 ### The problem
@@ -12633,14 +12689,18 @@ thousands, each hit is as many times too bright, and the denoiser spreads it
 into a disc.
 
 **The guide** (`gi_guide.wgsl`, GI's README, "The guide"). All the rays that
-leave one part of a room see much the same places. A hash of 2048 world cells
+leave one part of a room see much the same places. A hash of 8192 world cells
 (a sixteenth of a radian wide from the eye, one of six sides) keeps up to 8 places each,
 learned from the cell's own rays; a ray goes to one of them or by the cosine,
 and counts by the density of the mixture. So the mean is the integral's
 whatever the cells hold. Cells share what they find through a coarser one.
 What one sample brings over 4 times what its texel got of late, before its
 place is known, the lamps' rays' too, is taken from it and goes back to the
-cell's texels by what each gets: no light lost, none a dot. The cell keeps an
+cell's texels by what each gets: no light lost, none a dot. A ray is judged by
+what it would bring were the cosine to send them all, the measure a place is
+learned by (`guide_most`): judged by what it counts, up to 3 times that, a wall
+that fills a sixth of a floor's view was cut with every ray and its colour
+spread over the floor. The cell keeps an
 account of it. Its running mean, tried first, gave a new cell's first finds back
 three times over: rooms were too bright for a second after each move.
 
@@ -12681,6 +12741,33 @@ What it costs: in a cell across a shadow's edge the lit side takes some of the
 shade's light. In `pixel_gather`'s lamp test the floor behind the screen gets
 0.70 to 0.81 of its integral, which is 0.2 to 0.3% of the light on the open
 floor beside it; that floor gets 0.99 to 1.00.
+
+**What is a change of light.** The denoiser forgets by the gather's confidence, and
+fast: a change of 3% leaves 4 of its 32 frames. A ray sent again was taken for a
+change where it met something else than before, or where its cache cell had fewer
+updates. Neither means one. Through leaves a ray meets something else each time (a
+cut-out stops it by a draw over its width, and leaves move), and a cell's count
+falls with its noise between 16 and 64. Under Bistro's awning, with nothing
+moving, most of the picture stood on under 8 frames, and single rays showed as
+soft spots. Now the rays that meet something else count by how far their sum leans
+one way, past three times what chance makes of as many, over the 64 rays of 16x16
+texels; and a cell started again only where a part of it fell below its least
+history. Nearly all of that picture stands on 28 frames or more. Between two still
+frames, 50 apart (640x360), the green wood changes by 1.4 of 255, 3.4 before; the
+red cloth by 1.2, 2.1 before. The denoiser is told the mean of eight frames, so one ray
+wrong once in a while costs nothing. A lamp that goes out leaves the room dark
+within 74 frames, 68 before. An object that takes less than about a seventh of a place's
+light is no longer told from chance: its light leaves over the 32 frames.
+
+**Reflections have a guide too.** A rough lobe finds the same small bright places as
+rarely as a cosine does. Walking through the bar, its polished wall was full of pale
+spots, gone with traced reflections off. The lobes wider than one find's share of
+the hemisphere use the guide's code with cells of their own, and the same account
+("A rough lobe has a guide too", GI's README). Their limit goes by the cell's mean
+alone. By each texel's own late frames, as the gather's, a lobe that met the glass
+round one of Bistro's lamps let more of it through with every find and stayed a white
+disc under a still camera (10 pixels in 10,000 of the bar; none now, with the light
+of its walls and wood within 0.06 of what it was over the path tracer's).
 
 **Rays into their own surface.** The hemisphere about a normal map's normal
 dips below the drawn face. Such a ray met the floor from inside and brought
@@ -12792,7 +12879,7 @@ own in the frame.
 
 ### What the others ask for
 
-| | TSR | DLSS (`dlss_wgpu` 7.0) | FSR 3.1 and later |
+| | TSR | DLSS (SDK 310.9) | FSR 3.1 and later |
 |---|---|---|---|
 | Colour, depth, motion | internal, linear | the same | the same |
 | Motion vectors | unjittered, UV | unjittered, any scale | unjittered, any scale |
@@ -12815,31 +12902,67 @@ own in the frame.
   shows them, whatever runs.
 - **`UpscaleControl`**, which the running upscaler offers under
   `upscale::CONTROL`: what a host controls (drop the history, trust it less, the
-  tuning, of which an upscaler reads what it has) and the **`CameraSampling`**
-  it reconstructs from, its jitter and its texture bias. The renderer reads
-  both there and names no upscaler.
-- **The choice** is `UpscalerChoice`, an id in the build's settings. Without
-  one it is the first registered upscaler that supports the graph, which is
-  TSR; so is one that is missing or not supported, with a warning.
+  tuning, of which an upscaler reads what it has), whether the scale follows a
+  frame budget, and the **`CameraSampling`** it reconstructs from, its jitter and
+  its texture bias. The renderer reads both there and names no upscaler.
+- **The choice** is `UpscalerChoice`, the ids the build's settings ask for, in
+  order: the first that is registered and supports the graph. Without any it is
+  the first registered upscaler that supports it, which is TSR; so it is when
+  none of the asked runs, with a warning. An upscaler for some cards alone is
+  asked for before the others (`prefer`, DLSS) and one for any card after them
+  (`otherwise`, FSR), so a project with both draws with DLSS on an RTX card and
+  with FSR on the rest.
 - **The resolution** is not the upscaler's: `helio_settings::upscale` owns the
   presets (`TsrQuality`, their names and scales), and an upscaler reads the
   size it is given. The setting keeps its key, `tsr_quality`: projects have
   saved it, and no one reads a key.
 
-The project setting that fills `UpscalerChoice` comes with the first upscaler
-there is to choose besides TSR.
+What fills `UpscalerChoice` is the plugin that registers the upscaler, by its
+own project setting. A plugin only adds its id, so a host that configures a
+running renderer again starts from an empty choice; otherwise an upscaler that
+was switched off would still be asked for.
 
 A vendor's upscaler is a plugin outside Helio, because its files have their
-own licence and an engine without them must build and run the same. It needs
-two things from the core that nothing else does:
+own licence and an engine without them must build and run the same. The vendors
+ask for the same frame, so what they are handed has one owner in Helio,
+`helio-pass-external-upscaler`:
 
-- **Commands of its own.** A pass declares that it records into a raw
-  encoder. The graph ends the open segment there and submits the pass's
-  command buffer between that one and the next, in graph order.
-- **Extensions at device creation.** `helio_core` has one place that creates
-  the instance and the device for every host, and a list of callbacks that
-  add extensions there. A plugin adds its callback before the device exists,
-  and one that is refused leaves the upscaler unsupported.
+- **`ExternalUpscaler`** is the feature a plugin registers: an id, a name and
+  an `Engine`, which says whether the library runs on a device and makes an
+  `Evaluator` for each view.
+- **`ExternalUpscalerPass`** draws the motion the libraries reproject by (every
+  texel's, without the jitter), and hands the evaluator the frame: colour,
+  depth, motion, the reactive mask, the jitter as the picture's shift, the
+  sizes, the time, the camera's near plane and field of view, and whether to
+  start over. It also says whether the render size follows a frame budget: a
+  library made for a quality (DLSS) is made again, without its history, when
+  the user picks another, but keeps the one it has while the size moves by
+  itself and still fits. An evaluator that fails is not asked again, and the
+  frame is stretched.
+- **`SAMPLING`** is the jitter and the texture bias of the table above: the
+  same Halton sequence and `log2(scale) - 1` serve both vendors.
+- **`conformance`** (a feature, for a plugin's tests) draws a known picture
+  through an engine on a card that runs it, still and moving. It fails when
+  the result is no nearer the truth than a stretched frame (a still one has to
+  be well nearer), or when a flipped jitter, or a flipped, halved or doubled
+  motion does as well: a wrong one still looks like anti-aliasing. It judges
+  the brightness and prints the colour beside it, which some libraries rebuild
+  more coarsely. How much detail is left while the picture moves is the
+  library's own trade. FSR 3.1 gives the frames before little weight then, and
+  comes out just ahead of the stretched frame on the test's thin lines.
+
+A library needs two things from the engine that nothing else does:
+
+- **Commands of its own.** `PassContext::submit_after` takes command buffers a
+  pass recorded itself, and the graph submits them in order between what was
+  drawn before the pass and what is drawn after.
+- **Extensions and shader features at device creation.** wgpu's
+  `open_with_callback` adds them. The host that opens the device owns the list
+  (Pulsar's `services::device_extensions`), because the device is older than
+  the plugins; an adapter without them gets the device it always did, and the
+  library is then not supported. AMD's library brings its own shaders and picks
+  them by what the *adapter* supports, so every feature it looks at has to be
+  on, not only the ones Helio's shaders use.
 
 NVIDIA's ray reconstruction is not an `Upscaler`: it takes the noisy light
 and replaces the denoiser as well. It gets its own contract when it is built.
@@ -12889,5 +13012,7 @@ that no pipeline is built does not depend on the device. The measurement is
    and being chosen (`graph_parity`), the camera takes its jitter
    (`render_scale`), and every preset builds the passes it built before.
 2. A step of the scale, measured, and made in place. **Built**.
-3. Raw commands and device extensions, then DLSS on Vulkan.
-4. FSR.
+3. Commands of its own and what a library is handed of the frame. **Built**,
+   with a stand-in for the library in the tests. DLSS on Vulkan is its first
+   user, a plugin in its own repository (Plugin_DLSS).
+4. FSR, the second.

@@ -2,22 +2,22 @@
 
 Helio's post-process (`helio-pass-postprocess`) applies a local exposure after the global one. It is on
 by default. Shade under tree canopies, cloud shadows and other dark regions move toward middle grey,
-and bright regions keep most of their exposure. There is no fill light to tune, no halo at
+and bright regions keep their exposure. There is no fill light to tune, no halo at
 silhouettes, and no dark rim along soft shadow edges.
 
 ## Settings
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `local_exposure_shadow_contrast` | 0.5 | Contrast kept by regions darker than middle grey. 1 leaves shade as it is; a region 4 EV under grey is lifted by 4 × (1 − 0.5) = 2 EV. |
-| `local_exposure_highlight_contrast` | 0.85 | Contrast kept by regions brighter than middle grey. A region 2 EV over grey is darkened by 0.3 EV. |
+| `local_exposure_shadow_contrast` | 0.7 | Contrast kept by regions darker than middle grey. 1 leaves shade as it is; a region 4 EV under grey is lifted by 4 × (1 − 0.7) = 1.2 EV. |
+| `local_exposure_highlight_contrast` | 1.0 | Contrast kept by regions brighter than middle grey. At 0.85, a region 2 EV over grey is darkened by 0.3 EV. |
 | `local_exposure_detail_strength` | 1.0 | Contrast within a region. At 1 the texture keeps its contrast; above 1 it is sharpened, below 1 flattened. |
 
 All three at 1 turn the effect off. The GPU kernels then return at once, and `fs_uber` skips the lookup.
 
-The defaults were tuned on voxel_craft after the flat shade fill was removed. Forest floor there sits
-about 4 EV under sunlit grass; AgX punchy's toe shows that as near black, and 0.5 brings it to about
-−2 EV, where it reads as shade. Sunlit grass sits near the pivot and keeps its exposure.
+The defaults were chosen on Sponza and a forest. A forest floor sits about 4 EV under sunlit grass, which
+AgX punchy's toe shows as near black; 0.7 brings it to about −2.8 EV, where it reads as shade. Bright
+regions keep all of their exposure.
 
 The settings live in `PostProcessSettings` and `GpuPostProcessUniforms` (bytes 192..204, which held the
 removed post-process chromatic aberration). The post plugin's post-process volumes blend them

@@ -1,9 +1,10 @@
 # Typed pass bindings
 
-Status: **core built** (section 12): `helio-core` binds by handle only. Nothing that depends on it is converted.
-Written against Helio `2b404b18` and the Pulsar-Native checkout that pins it. Per the user's decision (2026-12-24)
-the rework is designed at the size the renderer needs, and no upstream is pulled into Pulsar-Native or any
-submodule while it is built.
+Status: **built** and on `main` in Helio, the plugins and Pulsar-Native: passes bind by handle only. This is the
+design and what the graph does with ports. To write a pass, read
+[custom-render-pass.md](../custom-render-pass.md).
+Sections 2, 7 and 10 describe the state before the rework or a plan for the editor; where they and the code
+differ, the code is right.
 
 ## 0. Decisions (user, 2026-12-24)
 
@@ -14,6 +15,7 @@ These override anything below that says otherwise.
 2. A required input whose producer is inactive or off that frame gets a **blank stand-in**; the pass is **not
    skipped**. A warning is filed in the Problems panel (`pulsar_findings`, `.agents/PROBLEMS.md`), deduplicated:
    published only when the set of missing inputs changes. Replaces 5.4's third rule and trade-off 3.
+   (Today the warning goes to the log and `RenderGraph::stand_ins()`; nothing files the finding yet.)
 3. Open drafts by others that overlap: build on local branches, push nothing.
 4. Old `.rendergraph` files are converted **and rewritten on load**. The original is kept in
    `.pulsar/trash/rendergraph-v1/` under a declared limit (`.agents/DISK_USAGE.md`). Graphs served from plugin
@@ -47,7 +49,7 @@ Column identity is **(name, type)**.
 - At build, Helio type-checks every binding and hands each pass **handles**. `execute` uses only handles.
 - Nothing is found by name after the graph is built. The by-name path is deleted, not kept beside the new one.
 
-## 2. What exists today
+## 2. What this replaced
 
 | Mechanism | Where | How it finds things |
 |---|---|---|
@@ -509,12 +511,11 @@ are tested against those dumps.
    validation error.
 5. Migration goldens (9.3), `graph_parity`, `plugin_pass_lists`, `render_acceptance`, `just render-regress`.
 
-## 12. Conversion
+## 12. As built
 
-### As built: core (`feat/typed-bindings`)
+### Core
 
-`helio-core` binds by handle only; the by-name path is deleted, so **no crate that depends on it builds** until
-converted.
+`helio-core` binds by handle only; the by-name path is deleted.
 
 | Built | Where (`helio-core/src`) |
 |---|---|
@@ -534,12 +535,6 @@ Deleted: `registry.rs`, `resource_keys.rs`, `frame_demands.rs`, `graph/routing.r
 `execute_with_registry`, `pass_declaration`/`pass_resources`, the reflected by-name binding path
 (`declare_bindings`, `reflected_shader`, `BindingOverrideBuilder`, `create_reflected_*`), and the write-group and
 external-input tests.
-
-`helio-core/tests/wgsl_validation.rs` moved to `helio/tests/`: it needs pass crates, which do not build until
-converted. It runs again after batch A.
-
-**Baseline** (release, before any of this): `plugin_pass_lists` passed (with `PRESET_SNAPSHOT_OUT`, about 13 min),
-`render_acceptance` 45 passed, 3 ignored. The render regression suite was not run.
 
 ### What the graph does each frame
 
@@ -596,131 +591,7 @@ gives); publisher values reach it through the view graph's own publishers. A `Ma
 must declare `io.bypass(input, output)`, or its consumers see no producer. A capture stays a separate instance per
 `ViewRequest::key`. Seeds are typed: `seeds: &[(color::SCENE_COLOR, &texture, &view)]`.
 
-For shipped graphs a capture should run the same passes as `view_graphs_for` composes today; batch A checks that
-against `plugin_pass_lists`.
-
-### Recipe for one crate
-
-A compiling, running version of this is `helio-core/tests/pass_recipe.rs`.
-
-```rust
-// api crate: one const per column.
-pub const DECALS: BufferContract<DecalRow> = BufferContract::new("decals");
-pub const ALBEDO: Contract<Texture> =
-    Contract::texture("gbuffer_albedo", TextureType::internal(wgpu::TextureFormat::Rgba8Unorm));
-pub const REMAPS: Contract<Value<Vec<u32>>> =
-    Contract::<Value<Vec<u32>>>::value("view_remaps", "helio.view_remaps").with_blank();
-pub const STATS: Contract<Value<DecalStats>> =
-    Contract::<Value<DecalStats>>::value("decal_stats", "helio.decal_stats");
-
-// feature crate.
-#[derive(Clone, Copy)]
-struct DecalPorts {
-    albedo: Port<Texture>,
-    decals: Port<Buffer>,
-    remaps: Opt<Value<Vec<u32>>>,
-    stats: Port<Value<DecalStats>>,
-}
-
-impl Ports for DecalPorts {
-    fn declare(io: &mut Io) -> Self {
-        Self {
-            albedo: io.draw("albedo", ALBEDO),
-            decals: io.scene(DECALS),
-            remaps: io.maybe("remaps", REMAPS),
-            stats: io.offer("stats", STATS),
-        }
-    }
-}
-
-// In `new`: let (decls, io) = DecalPorts::declared(params);   // params: saved values, or Vec::new()
-
-impl RenderPass for DecalPass {
-    fn ports(&self) -> &[PortDecl] { &self.decls }
-
-    fn offer(&self, ports: &mut PassIo<'_>) {                   // once per built graph
-        ports.publish(self.io.stats, DecalStats::default());
-    }
-
-    fn prepare(&mut self, ctx: &PrepareContext) -> Result<()> {
-        self.rows = ctx.rows(self.io.decals).map_or(0, |r| (r.buffer.size() / r.row_bytes.max(1)) as u32);
-        Ok(())
-    }
-
-    fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
-        let decals: wgpu::Buffer = ctx.buffer(self.io.decals);
-        let remaps: Option<Arc<Vec<u32>>> = ctx.try_value(self.io.remaps);
-        let load = ctx.load_op(self.io.albedo, wgpu::Color::BLACK);
-        let view = ctx.view(self.io.albedo);
-        // bind and record
-        Ok(())
-    }
-}
-```
-
-`PortReads` (import it) gives `view`, `view_2d`, `texture`, `try_view`, `buffer`, `try_buffer`, `rows`, `value`,
-`try_value`, `written`, `demanded`, `load_op` on `PrepareContext`, `PassContext`, `DescriptorContext`,
-`ViewContext`, `PassRead` and `PassIo`. These return owned clones; `ctx.ports.read()` (execute) or `ctx.ports`
-(prepare, descriptor) gives borrowing access and the list readers `views`, `buffers`, `values`.
-
-Other pieces:
-
-```rust
-io.write("out", OUT, Access::StorageWrite)        // graph-allocated texture
-io.publish("atlas", ATLAS)                         // the pass's own resource; in `publish` or `execute`:
-ports.publish_view(h, &view); ports.publish_buffer(h, &buf); ports.publish(h, value)   // PassIo
-ctx.publish_view(h, &view); ctx.publish_buffer(h, &buf); ctx.publish_value(h, value)   // PassContext
-let out = io.forward("out", OUT, input, Access::ColorAttachment); ctx.forward(out, input);
-io.entry("layer", LAYER) / io.list("layers", LAYER)     // variadic: ctx.ports.read().views(h)
-io.host("env", ENVIRONMENT) / io.host_target("depth", host::DEPTH) / io.host_write("target", host::TARGET)
-io.payload(SCENE_TLAS)                                  // Opt<Value<T>>
-let rows = ctx.lease_buffer(h, "rows", size); ctx.publish_buffer(h, &rows);
-ColorAttachmentIntent::new(AttachmentSlot::Port(h), load, store).resolve(ctx)          // in the descriptor
-fn declare_frame_demands(&mut self, _: &PrepareContext, d: &mut Demands<'_>) { d.demand(self.io.velocity) }
-fn on_schedule(&mut self, written_before: &dyn Fn(usize) -> bool) { .. written_before(self.io.mask.index()) }
-fn build_gpu_render_bundle(&mut self, device: &wgpu::Device, ports: PassRead<'_>) -> Option<wgpu::RenderBundle>
-fn render_pass_descriptor<'a>(&'a self, ctx: &DescriptorContext<'a>, storage: &'a mut RenderFrameStorage) -> ..
-```
-
-Steps:
-
-1. For each pass write the ports struct: one `io` call per name in the old `declare_resources`, `reads`, `writes`,
-   `scene_buffers` and per `registry` lookup in `execute` or `prepare`, including ones never declared. The label is
-   the old resource name unless two ports would share it. Labels are unique per pass.
-2. Required or optional: an `execute` path that returned early on `None` is `read` (the graph blanks it or turns
-   the pass off); one with a fallback is `optional` (silent blank) or `maybe` (the pass branches). Delete the
-   fallback buffer or texture and the early return. A `Value` contract gets `with_blank()` only when its default is
-   a correct "nothing" (an empty table); otherwise requiring it turns the pass off.
-3. A name both read and written is `modify` (or `draw` for an attachment, `contribute` for one of several
-   writers). A read of last frame's value is `previous`. A pass that only reads a name a later pass writes must say
-   `previous`, or the graph reports `NoWriter`.
-4. Access and type come from the WGSL and the bind group layout, not from the old declaration. The graph allocates
-   only 2D and 2D array textures; publish anything else. An input sampled by UV calls `io.any_extent()` after it.
-5. A new column used by more than this crate gets its `Contract` const in the owning api crate. Two instances of
-   one pass that offer handles need two contracts (one column holds one value).
-6. Registration (after step R): the builder takes the ports, declares the `ViewPolicy`, and replaces runtime
-   `env.shared` hand-offs and `find_pass` with value ports. A rebuild that reused GPU state found through
-   `find_pass` uses `inherit_persistent_state`.
-7. Hosts, tests and examples of the crate: the table under "Hosts and tests". A test that reached a pass to read a
-   counter makes the pass `offer` it. A `feature.rs` that asked "is X already added" uses the builder's own
-   knowledge (step R), not the graph's passes.
-8. A node that can be disabled or left out of a view and has consumers declares `io.bypass`.
-9. Do not touch another crate. Report a missing contract instead of adding a local copy.
-
-### Batches
-
-Agents edit without building; one integrator builds. Core (step 1) is done.
-
-**Done** (built and tested with `-p`):
-
-| Step | State |
-|---|---|
-| Passes | `hiz`, `media-composite`, `ssr`, `fxaa`, `gtao`, `planar-reflection`, `air-light`, `light-tree`, `selection-outline`, `buffer-view`, `debug-overlay`, `editor-markers`, `status-screen`, `perf-overlay`, `reference`. `denoise` and its tests, `history`, `tsr`, `postprocess` |
-| A (part): `helio-spine`, `helio` | See "Hosts as built" below. `helio-presets` is not converted |
-| R: `helio-feature-api` | `NodeDescriptor::with_ports::<P>()` gives pins (`ports(params)`) and parameters; the pin type system (`pins.rs`, `NodePins`, probes, data-only and alternative inputs) is deleted; `once_per_frame` / `main_only` set a `ViewPolicy` |
-| F: `helio-frame-api` | key consts are `Contract`s; G-buffer is eight columns with `GBufferTargets` / `GBufferReads` bundles; streams and light batches declare port bundles (`declare_owner`, `declare_tracer` / `declare_answerer`, `declare_reader`); samplers declare through `SamplerBinder::declare` and `LightEvaluation::declare`; `host_input` is deleted (`Io::host`) |
-
-**F as built.**
+### The frame's contracts
 
 | Piece | Now |
 |---|---|
@@ -730,14 +601,14 @@ Agents edit without building; one integrator builds. Core (step 1) is done.
 | Ray transmission | `rays::RAY_TRANSMISSION` is a buffer contract the renderer sets; `SceneRays::buffers` is keyed by contract |
 | Tile counts | `diagnostics::TILE_COUNTS`; `TileCounter` is the tile size only |
 
-Core additions since the first pass: `Io::host_maybe` (a host input a pass branches on, no warning), `Io::read_as`
+Core also has: `Io::host_maybe` (a host input a pass branches on, no warning), `Io::read_as`
 (an input with another usage, e.g. copy source), `Bindings::unwired` (an input the user disconnected, which
 default wiring leaves alone), a chain input with no earlier link is not wired to a later writer, the frame depth
 is a host column when no pass writes it, a graph texture with a mip chain has `COPY_DST`, and
 `RenderGraph::set_origin` / `pass_states` (per pass: the node that added it, its timing name, and whether it ran,
 is off and why, or is not a member).
 
-**Hosts as built** (`helio`, `helio-spine`).
+### Hosts (`helio`, `helio-spine`)
 
 | Was | Now |
 |---|---|
@@ -747,12 +618,11 @@ is off and why, or is not a member).
 | `DebugDrawPass` reading names | `DebugScenePorts` (editor overlay in the lit image, against scene depth) or `DebugOutputPorts` |
 | Multiview depth array (never selected: XR draws each eye mono) | Deleted |
 
-**Shared pieces the plugin conversions asked for.** `Renderer::{offered, view_of, buffer_of}` (in place of
-`find_pass`); `NodeDescriptor::with_declare(Fn(&mut Io))`; `Contract<Buffer>::with_blank_size(bytes)` for a reader
+`Renderer::{offered, view_of, buffer_of}` for hosts; `NodeDescriptor::with_declare(Fn(&mut Io))`; `Contract<Buffer>::with_blank_size(bytes)` for a reader
 whose binding is a fixed-size array (`VIEW_REMAPS`); `rays::radiance_cache::{FRAME, SLOTS, ENTRIES}` are buffer
 contracts. A port that reads a column only its own pass writes is left unbound unless it asks for `previous`.
 
-### As built: chain contracts
+### Chain contracts
 
 `Contract::chain()` marks an image each pass replaces (`color::SCENE_COLOR`, name `pre_aa`). An input or modify
 port takes the latest link written before its node; every output after the first writes a new column
@@ -762,60 +632,9 @@ port takes the latest link written before its node; every output after the first
 before it and publishes its own. A published chain output has no bypass, so a gated-off later publisher leaves its
 link unwritten.
 
-**Wait for R and F** (every remaining crate depends on one of them):
-
-| Batch | Crates | Also waits for |
-|---|---|---|
-| A presets | `helio-presets` (view graphs from `view_bindings`; host inputs gone; the material table's `Slot::Prepare`; `find_pass` in `tests/graph_parity.rs` and `scene_driven_graph.rs`), then `helio_dylib`, `examples`, `helio-wasm` | G0 (presets builds on graph assets) |
-| G0 graph files | `helio-graph-asset` v2 (serialize `Bindings.lists` and `unwired` too), validate, compile (a node's saved bindings apply to every pass the node adds, hidden ones included), v1 migration; delete `probe.rs`, `buffers.rs`, `routing.rs`, pin records | |
-| D lights and materials | `plugins/vendor/lights/{api,feature/*}`, `materials/{.,api,feature}`; first of the plugins | A |
-| E meshes raster | `meshes/{api,feature/gbuffer,forward,shadow,shadow-dirty,object-batch,indirect-dispatch,occlusion-cull,instance-sets,transparent}` | D |
-| F2 meshes VG and rays | `meshes/feature/{vg,vg-bvh,vg-cull,vg-raster,vg-shade,rays,impostor}`, `meshes/web-demos` | D, E |
-| G gi, sky, fog, water | | D |
-| H foliage, voxel, particles | | D, E |
-| I small plugins | `cables`, `portals`, `sprites`, `lens`, `post`, `view_icons`, `neural_fluids`, `light2d`, `bake`, `ui_editor`, `decals` | D |
-| J hosts | `engine_backend` (`find_pass` in `frame_steps.rs` and `renderer.rs`, rewrite-on-load, stand-in findings), `default_pipelines`, `render_bps`, `one_owner`, the gates of section 11 | G0 |
-
-`find_pass` callers to convert (core and `helio` are done): `engine_backend`
-`frame_steps.rs`, `renderer.rs`; feature builds in `meshes/impostor`, `meshes/occlusion-cull`,
-`foliage/gbuffer`, `helio-pass-debug-overlay`; and tests and examples, mostly `voxel`, `gi`, `meshes`, `water`,
-`sprites`, `fog`, `denoise`.
-
-### Size
-
-A text scan before core was converted: about 2,250 lookup or declaration sites in 233 source files and about 670
-in 142 test and example files (matches, so approximate). About 23 plugin repositories need a change and a pin.
-
-## 13. Open work by others that overlaps
-
-Listed 2026-12-24 with `gh`; none of these branches was touched. 82 of the files this conversion edits are
-changed by open PRs.
-
-| PR | Author | Overlapping files | Main ones |
-|---|---|---|---|
-| Helio 474 (draft) | Tuafo | 23 | frame-api history/lighting/rays, TSR, history, denoise |
-| Helio 481 (draft) | Tuafo | 6 | sun transmittance, media composite |
-| Helio 477 (draft) | Tuafo | 4 | frame-api lighting, media composite |
-| Helio 480 (draft) | Tuafo | 1 | `graph/pipeline_cache.rs` |
-| Voxel 40, 39 (draft), 24 (tristanpoland), 21 (CatzPop) | | 10, 2, 1, 0 | chunk pass, feature.rs |
-| Lights 46, 49 (draft) | Tuafo | 8, 2 | deferred, direct, shadows |
-| Meshes 139 (draft) | Tuafo | 5 | rays, transparent |
-| Water 46 (draft) | Tuafo | 5 | feature lib, transmission |
-| GI 25, 26 (draft) | Tuafo | 4, 3 | gather, reflections, cache |
-| Sky 40, 38, 39 (draft) | Tuafo | 3, 3, 1 | atmosphere, clouds |
-| RenderGraph 5 | Tuafo | 3 | render_bps tests, sharing |
-| Foliage 44, Lens 17, Post 20 (draft), NeuralFluids 16 | Tuafo | 1, 1, 1, 2 | |
-| Pulsar-Native 2632, 2627, 2634 (draft) | Tuafo | 4, 2, 1 | `helio_renderer/renderer.rs`, `frame_steps.rs` |
-
-Also local and not in a PR: `plugins/vendor/render_bps` in this checkout (branch `feat/table-editor`) has
-uncommitted work: `buffers_panel.rs`, `collapse.rs`, `profile.rs`, `sections_panel.rs` and `theme.rs` staged as
-deleted and `document.rs` modified. These are the files the editor step rewrites; settle that work first.
-
 ## 14. Trade-offs
 
-Decided: section 0.
-
-Made while building core, open to change:
+Decided: section 0. Made while building, open to change:
 
 1. **An unbound required port is not a build error**: it is a missing producer (decision 7). Only a read before the
    only writer, a type the port refuses, a sample-and-write conflict and unequal attachments fail the build.
@@ -826,26 +645,3 @@ Made while building core, open to change:
 5. **A change of the pass list rebuilds the column table**, so hosts resolve handles again.
 6. **Publisher values are not copied into views**: a view graph registers its own publishers, as it builds its own
    passes.
-
-## 15. Not verified
-
-- All plugins under `plugins/vendor` are reported converted by their authors but have never been compiled. Open
-  shared items from them: `helio_light_api::SHADOW_ATLAS_WORK` (a value contract the shadow atlas pass offers),
-  probe handles the GI passes offer for the voxel tests, the `helio.pass.voxel_capture` node in the shipped
-  pipelines and `plugins/installed/tests/default_pipelines.rs`, and the installed tests' and examples' calls to
-  removed APIs (`find_pass`, `build_order_declarations`, `LensFlarePass::new_hdr`, `OUTPUT_KEY`).
-- The crates listed as done build and pass their tests (release). No whole frame of a real pipeline has been
-  rendered with the new graph, nothing was measured, and neither the render acceptance tests nor the regression
-  suite ran: they need `helio-presets`, `helio-graph-asset`, the plugins and the engine.
-- `helio-graph-asset`, `helio-presets`, `engine_backend` and every plugin do not build.
-- Debug-profile GPU tests that create a `SceneGpuStore` crash with an access violation in this checkout; the same
-  tests pass in release. Cause not found.
-- `runtime_statics` fails on `shader/hot.rs`, `shader/reuse.rs` and `helio-settings`, which this branch does not
-  change. `agx_lut_matches_catmull_rom_and_stays_monotone` fails on an unchanged file.
-- The layer gate reports one new kind name: `GBufferMaterial` in `helio-frame-api` (rename with its users in the
-  lights plugin).
-- `compile.rs` calls `set_origin` but has not been built.
-- `helio-graph-asset/src/v2.rs` was written before core changed and does not serialize list bindings.
-- Counts are text matches, not a compile-driven inventory.
-- Whether any current previous-frame read hits an aliased transient; the baseline dump should check it.
-- Whether any project outside this repository has a `.rendergraph` that reuses a name across types.

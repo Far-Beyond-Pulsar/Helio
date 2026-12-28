@@ -131,8 +131,9 @@ pub struct DebugViewLegendStop {
 /// write `fn as_any` / `fn as_any_mut` — the compiler generates the correct
 /// body automatically and it can never be written incorrectly.
 ///
-/// `RenderGraph::find_pass` / `find_pass_mut` use this to downcast a
-/// `Box<dyn RenderPass>` back to a concrete pass type in O(1).
+/// The graph uses it to match the passes of a rebuilt graph with the old
+/// one's. No host finds a pass by its type: it reads what a pass offers
+/// (`RenderGraph::offered`).
 pub trait AsAny: std::any::Any {
     /// Returns `self` as a `&dyn Any` so `downcast_ref` can be called.
     fn as_any(&self) -> &dyn std::any::Any;
@@ -165,8 +166,8 @@ impl<T: std::any::Any> AsAny for T {
 /// - Return a **unique name** for profiling and debugging
 /// - **Record GPU commands** in `execute()` without blocking the CPU
 /// - **Upload uniforms** in `prepare()` if needed (optional)
-/// - Treat declared `reads()`/`writes()` (including `declare_resources()`)
-///   as the complete ordering contract: an independent pass may be recorded
+/// - Treat the declared [`ports()`](RenderPass::ports) as the complete
+///   ordering contract: an independent pass may be recorded
 ///   before, after, or concurrently with this pass, so `execute()` must not
 ///   rely on incidental ordering or hidden mutable global state
 ///
@@ -174,7 +175,7 @@ impl<T: std::any::Any> AsAny for T {
 ///
 /// For each frame, the `RenderGraph` calls methods in this order:
 ///
-/// 1. `declare_resources()` (once at graph construction)
+/// 1. `ports()` (once at graph construction)
 /// 2. `prepare()` (per-frame, CPU-side uniform uploads)
 /// 3. `execute()` (per-frame, record GPU commands)
 ///

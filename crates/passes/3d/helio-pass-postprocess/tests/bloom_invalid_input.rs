@@ -2,7 +2,7 @@
 //! texels, and a bright finite texel still blooms. Moved from Pulsar's
 //! engine_backend tests to the pass that owns the shader.
 
-use helio_pass_postprocess::{gpu_types::GpuPostProcessUniforms, with_post_settings};
+use helio_pass_postprocess::{gpu_types::GpuPostProcessUniforms, validation_sources};
 use wgpu::util::DeviceExt;
 
 #[test]
@@ -15,7 +15,7 @@ fn bloom_extraction_rejects_invalid_texels_before_filtering() {
         let shader = helio_core::shader::module(
             &device,
             "Bloom overflow regression",
-            &with_post_settings(include_str!("../shaders/postprocess.wgsl")),
+            &validation_sources().remove(0).1,
         );
         let texture = |usage| {
             device.create_texture(&wgpu::TextureDescriptor {

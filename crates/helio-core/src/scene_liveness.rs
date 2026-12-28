@@ -20,6 +20,13 @@
 //! an input may have moved them (any object's transform, for rows placed by
 //! their owner), so in a game `content_generation` moves every frame over
 //! rows that stay the same.
+//!
+//! A reader that only asks about the current contents
+//! ([`SceneBufferLiveness::current_only`]) gets nothing from a readback of
+//! contents that are replaced before it arrives: it is treated as live either
+//! way. Such a reader starts one only for contents that have held still for as
+//! long as its last readback took, so rows rewritten every frame cost no copy,
+//! submit or scan.
 
 use std::hash::Hasher;
 use std::sync::{Arc, Mutex};
@@ -49,8 +56,49 @@ pub struct SceneBufferLiveness {
     keyed: bool,
     bytes: Option<u64>,
     revision: u64,
+    /// When a readback is worth starting, for a reader that only asks about
+    /// the current contents ([`Self::current_only`]).
+    settle: Option<Settle>,
     /// Whether one row counts as live.
     row_is_live: fn(&[u8]) -> bool,
+}
+
+/// How long contents have held still, against how long a readback takes, in
+/// calls of [`SceneBufferLiveness::update`].
+#[derive(Default)]
+struct Settle {
+    seen: Option<ContentKey>,
+    held: u32,
+    /// Calls since the last readback started.
+    age: u32,
+    /// Calls the last harvested readback took.
+    latency: u32,
+}
+
+impl Settle {
+    fn observe(&mut self, key: ContentKey) {
+        self.age = self.age.saturating_add(1);
+        if self.seen.replace(key) == Some(key) {
+            self.held = self.held.saturating_add(1);
+        } else {
+            self.held = 0;
+        }
+    }
+
+    /// Whether contents that held this long are likely to still be current
+    /// when their readback arrives.
+    fn worth_reading(&self) -> bool {
+        self.held >= self.latency.max(1)
+    }
+
+    fn started(&mut self) {
+        self.age = 0;
+    }
+
+    fn harvested(&mut self) {
+        // The harvesting call's `observe` has not run yet.
+        self.latency = self.age.saturating_add(1);
+    }
 }
 
 impl Default for SceneBufferLiveness {
@@ -75,12 +123,24 @@ impl SceneBufferLiveness {
             keyed: false,
             bytes: None,
             revision: 0,
+            settle: None,
             row_is_live,
         }
     }
 
+    /// For a reader that only asks about the current contents
+    /// ([`Self::maybe_live`], [`Self::answer`]): contents that keep changing
+    /// are not read back. Not for [`Self::last_answer`] or
+    /// [`Self::revision`], which need the readbacks of replaced contents.
+    pub fn current_only(mut self) -> Self {
+        debug_assert!(!self.keyed);
+        self.settle = Some(Settle::default());
+        self
+    }
+
     /// Also tells contents apart, for [`Self::revision`].
     pub fn keyed(mut self) -> Self {
+        debug_assert!(self.settle.is_none());
         self.keyed = true;
         self
     }
@@ -102,6 +162,9 @@ impl SceneBufferLiveness {
                 .take();
             if let Some(result) = result {
                 self.in_flight = None;
+                if let Some(settle) = &mut self.settle {
+                    settle.harvested();
+                }
                 if result.is_ok() {
                     let staging = self
                         .staging
@@ -137,6 +200,12 @@ impl SceneBufferLiveness {
         };
         let key = (handle.epoch, handle.content_generation);
         let size = handle.buffer.size();
+        if let Some(settle) = &mut self.settle {
+            settle.observe(key);
+            if !settle.worth_reading() {
+                return;
+            }
+        }
         if self.in_flight.is_some()
             || self.known.is_some_and(|(known, _)| known == key)
             || size > MAX_READBACK_BYTES
@@ -170,6 +239,9 @@ impl SceneBufferLiveness {
                 *slot.lock().expect("scene liveness slot poisoned") = Some(result);
             });
         self.in_flight = Some((key, handle.row_bytes));
+        if let Some(settle) = &mut self.settle {
+            settle.started();
+        }
     }
 
     /// False only when the current contents are known to hold no live row
@@ -211,5 +283,50 @@ impl SceneBufferLiveness {
     /// first readback has arrived.
     pub fn last_answer(&self) -> Option<bool> {
         self.known.map(|(_, live)| live)
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::Settle;
+
+    /// One `update` with the contents `generation`: whether it would read.
+    fn update(settle: &mut Settle, generation: u64) -> bool {
+        settle.observe((0, generation));
+        settle.worth_reading()
+    }
+
+    #[test]
+    fn contents_that_change_every_update_are_never_read() {
+        let mut settle = Settle::default();
+        assert!((0..100).all(|generation| !update(&mut settle, generation)));
+    }
+
+    #[test]
+    fn still_contents_are_read_on_the_second_update() {
+        let mut settle = Settle::default();
+        assert!(!update(&mut settle, 1));
+        assert!(update(&mut settle, 1));
+    }
+
+    #[test]
+    fn a_slow_readback_asks_for_contents_that_hold_longer() {
+        let mut settle = Settle::default();
+        update(&mut settle, 1);
+        assert!(update(&mut settle, 1));
+        settle.started();
+        // It arrives at the third call after the one that started it.
+        update(&mut settle, 1);
+        update(&mut settle, 1);
+        settle.harvested();
+        assert_eq!(settle.latency, 3);
+        // Contents replaced every second or third update are now skipped.
+        for generation in 2..20 {
+            assert!(!update(&mut settle, generation));
+            assert!(!update(&mut settle, generation));
+            assert!(!update(&mut settle, generation));
+        }
+        // Held for as long as a readback takes, they are read.
+        assert!(update(&mut settle, 19));
     }
 }

@@ -1,12 +1,12 @@
 # Helio layered rewrite: Pulsar plugin → (components + Helio features) → passes
 
-Status: proposal, 2026-10-31. Measured against Helio `main` (3ea02d06),
-Pulsar-Native `main` (edfbcf35a) and `plugin-api-v2-phase1` (9363348e2,
-not merged), SceneDB `main` (30ab68d; Helio and Pulsar pin 017252c).
-Built in phases 0 to 5 (the "As built" notes below); phase 6 and the
-per-kind work are `plugin-migration.md`. Section 1 is the measurement that
-motivated the rewrite, not today's tree: the repository README describes
-Helio as it is.
+Status: built. The repository README describes Helio as it is.
+
+- **Live:** section 3 (the rules, the contracts, stats, views, the selection
+  outline, why this shape) and section 6 (what keeps it from rotting).
+- **Record:** sections 1, 2, 4, 5 and 7: the measurements of 2026-10-31 that
+  motivated the rewrite, and its phases with their "As built" notes. Phase 6
+  and the per-kind work are in `plugin-migration.md`.
 
 Goal: every change touches one feature and the contracts it uses, never the
 whole tree. A voxel change builds and tests voxel, not the renderer, the
@@ -125,17 +125,16 @@ PULSAR PLUGIN  (pulsar.water, pulsar.voxel, pulsar.mesh, pulsar.character …)
         └─ passes
 
 HELIO (no components, no SceneStore, no inventory)
-  presets         .rendergraph assets + feature lists (data, no code)
-  helio           Renderer facade: device, graph, views, FeatureSet (≈15 fields)
-  features        sky · gi · fog · water · foliage · vg · lens · decals · portals ·
-                  sprites2d · debug · voxel-render      (impl crates, never imported by peers)
-  feature APIs    sky-api · water-api · voxel-api …     (buffer contracts, row ABIs, handle traits; no statics)
-  spine           visibility · gbuffer · lighting · shadows · TSR/output + extension points
-  feature-api     Feature trait, registrar, extension-point traits, settings, debug views
-  scene-input     buffer contracts: key + row ABI + version; SceneBuffers projection;
-                  materials ABI; ray proxies         (no SceneDB derive, ideally no SceneDB dep)
-  graph           render graph, slim RenderPass, views, typed frame blackboard
-  gpu             device ctx, FrameUploads, caches, pipelines, shaders, profiling, readback
+  presets         graphs as data + the feature list
+  helio           Renderer facade: device, graph, views
+  features        kind-agnostic ones here (SSR, GTAO, denoiser, FXAA …), each kind's in its plugin
+                  (impl crates, never imported by peers)
+  feature APIs    each plugin's api crate              (buffer contracts, row ABIs, WGSL; no statics)
+  spine           background · depth pyramid · history · TSR · tone map
+  feature-api     Feature trait, registrar, nodes; the frame (slots, phases, its contracts)
+  scene           the generic row join and the hierarchy resolve (no SceneDB derive)
+  core            one crate, helio-core: render graph, typed ports, views, contracts,
+                  uploads, caches, pipelines, shaders, profiling
 ```
 
 World systems that are not rendering (the voxel generator, edits,
@@ -147,14 +146,14 @@ and the voxel-render feature.
 
 1. Dependencies point down only.
 2. Helio defines no SceneDB components. It declares **buffer contracts**
-   (key, row ABI, version) and reads whatever SceneDB publishes under them.
-3. A feature impl crate depends on `gpu`, `graph`, `scene-input`,
-   `feature-api`, `spine` extension points, and other features' **`*-api`
-   crates only**. Never on another feature's impl.
+   (key and row ABI) and reads whatever SceneDB publishes under them.
+3. A feature impl crate depends on core, scene, feature-api, the spine and
+   other features' **`*-api` crates only**. Never on another feature's impl.
 4. `*-api` and `feature-api` crates contain no `static`, `thread_local!` or
    `inventory::collect!` (same rule as #1536), so they are safe across
    statically linked copies and a future DLL.
-5. Hosts never downcast to a pass. They hold a feature handle.
+5. Hosts never downcast to a pass. They read what a pass offers
+   (`RenderGraph::offered(CONTRACT)`).
 6. Graphs are data. Code registers nodes; it does not assemble pipelines.
 
 ### Buffer contracts: the seam between components and features
@@ -164,112 +163,46 @@ feature's `*-api` crate owns the row ABI; the plugin's component produces
 rows in it.
 
 ```rust
-// water-api (Helio): what the water feature reads
+// the water plugin's api crate: what the water feature reads
 pub const WATER_VOLUMES: BufferContract<WaterVolumeRow> =
-    BufferContract::new("water.volumes", /*version*/ 3);
+    BufferContract::new("water.volumes");
 
 #[repr(C)] #[derive(Pod, Zeroable, Clone, Copy)]
 pub struct WaterVolumeRow { pub bounds_min: [f32; 4], pub bounds_max: [f32; 4], /* … */ }
 // + the matching WGSL struct, generated or checked by a layout test
 
-// pulsar.water plugin (Pulsar): the authored component, SceneDB's business
+// its component crate: the authored component, SceneDB's business
 #[derive(SceneStore)]
 #[gpu(layout = packed, buffer = "water.volumes")]
 pub struct WaterVolumeComponent { /* fields laid out as WaterVolumeRow */ }
-const _: () = water_api::WATER_VOLUMES.assert_layout::<WaterVolumeComponent>();
+const _: () = water_api::WATER_VOLUMES.assert_producer::<WaterVolumeComponent>("water.volumes");
 ```
 
 - The component can match the row directly (as above), map into it through
-  SceneDB's upload mapper, or be joined into it by a derivation the plugin
-  registers (what `environment_join`/`scene_join` do today with
-  helio-component's `*SourceRow`s).
-- At bind time the feature checks `BufferHandle.row_bytes` and the contract
-  version and reports a named error instead of reading garbage.
-- Helio's `scene-input` only needs `(key → wgpu::Buffer, epoch,
-  content_generation, flushed rows)`. That is what `SceneBufferProjection`
-  already is. If Helio owns that small type and Pulsar fills it from
-  `SceneGpuStore`, **Helio stops depending on `pulsar_scenedb` at all**:
-  no inventory identity, no shared-resolution `[patch]` tricks, standalone
-  Helio builds and tests without Pulsar.
-- Base contracts (mesh vertex/index pools, materials, static objects, render
-  groups, lights, reflection captures) belong to the spine's API. Their
-  components move to Pulsar (a core `pulsar.mesh`/`pulsar.lighting` plugin or
-  engine core), together with helio-component's source rows.
+  SceneDB's upload mapper, or be joined into it by a scene derivation the
+  plugin registers.
+- At bind time the graph checks `BufferHandle.row_bytes` against the row. A
+  buffer of another stride is named in the log and not bound, instead of
+  being read as garbage. The contract's version is in the plugin's
+  `pulsar-plugin.toml`.
 - Helio's own examples and tests produce rows without Pulsar components: the
   test host writes contract rows by key (or registers test-only SceneStore
   structs in the example crate, which is allowed: examples are hosts).
 
 ### The units
 
-**Pass** (graph layer): one GPU step. `RenderPass` keeps only what the graph
-needs: `name`, `declare_resources`/`reads`/`writes`, `declare_pipelines`,
-`prepare`, `execute`, `on_resize`. Everything else moves to `Feature`.
+- **Pass** (`helio_core::RenderPass`): one GPU step with typed ports. How to
+  write one: [custom-render-pass.md](../custom-render-pass.md).
+- **Feature** (`helio_feature_api::Feature`): an id and `register`, which adds
+  nodes (each builds passes), the buffer contracts they read, scene
+  derivations and what else the registrar offers.
+- **Plugin** (Pulsar): file types, editors, components and features, all
+  registered from its root crate.
 
-**Feature** (Helio): a rendering system that owns its persistent GPU state,
-passes, settings and debug views, and declares the buffer contracts it
-consumes.
-
-```rust
-// helio-feature-api
-pub trait Feature: Send + Sync + 'static {
-    fn id(&self) -> FeatureId;                       // "helio.water"
-    fn requires(&self) -> &[FeatureDep] { &[] }      // other feature ids, by version
-    fn register(&self, r: &mut FeatureRegistrar);    // one-time, before the pin probe
-    fn instantiate(&self, ctx: &FeatureContext) -> Box<dyn FeatureInstance>;
-}
-
-pub trait FeatureInstance: Send + Sync {
-    fn prepare(&mut self, frame: &FrameContext) {}           // per frame, before graph prepare
-    fn is_member(&mut self, scene: &SceneContent) -> bool;   // present when its buffers have rows
-    fn handle(&self) -> Option<&dyn FeatureHandle> { None }  // typed control surface for hosts
-}
-
-impl FeatureRegistrar {
-    fn consumes<R: Pod>(&mut self, c: BufferContract<R>, need: Need); // Required | Optional
-    fn graph_node(&mut self, d: NodeDescriptor);             // nodes for .rendergraph assets
-    fn settings(&mut self, s: SettingsSchema);               // helio-settings, per feature
-    fn debug_view(&mut self, v: DebugViewDescriptor);
-    fn contribute<E: ExtensionPoint>(&mut self, c: E::Contribution);
-    fn publish<R: FrameResource>(&mut self, key: FrameKey<R>); // e.g. voxel.surface_height
-}
-```
-
-**Plugin** (Pulsar): file types + editors + components + features (+ world
-systems). `p.components().class(..)` and `p.gpu()` register the SceneDB side
-(#1534, #1535); `p.render().feature(WaterFeature)` registers the Helio side and
-replaces `p.render().pass_node(..)`; the feature registers its own nodes. The
-plugin manifest's `requires` covers both: `pulsar.water` requires
-`pulsar.voxel` only if its component or editor needs voxel; its Helio feature
-reads terrain through the spine's `SurfaceQuery`, not through the voxel
-plugin.
-
-### Extension points (the spine's public surface)
-
-The spine is where features meet. Instead of water importing deferred-light
-and voxel-planet, both sides talk to a spine trait:
-
-| Extension point | Contributors today |
-|---|---|
-| `GBufferContributor` (draws into the G-buffer, shares depth/MV/material ABI) | voxel chunks, VG, foliage, water surface, portals, decals |
-| `ShadowCaster` (draws into cascades / sun occlusion pages) | meshes, voxel, foliage, VG |
-| `RayProxySource` (TLAS instances, GI/ray-query geometry) | meshes, VG proxies, voxel |
-| Ray-stream `Tracer` (answers any consumer's rays: `rays::stream`, `rendering.md` r1) | meshes (the TLAS), voxel (the chunk walk) |
-| `LightingContributor` (adds radiance / visibility terms) | GI, reflection captures, sky ambient |
-| `ParticipatingMedia` (fog, clouds, underwater) | fog, sky/clouds, water |
-| `PostEffect` (ordered post stack slots) | lens, flare, exposure, fog composite |
-| `SurfaceQuery` (heights, materials, hits for other features) | voxel → water shore, foliage placement |
-| `HistoryInvalidation` (TSR/denoiser reset) | anything that teleports or cuts |
-
-Each existing downcast becomes one of these, a handle method or SceneDB data:
-TSR reset → `HistoryInvalidation`; fog `set_active` / post-process defaults →
-component rows the plugin writes; `ChunkPass::set_appearance/diagnostics` →
-`VoxelHandle`; `WaterSimPass::sim_texture` → a debug view.
-
-As built (phases A to p25b): none of these became a trait. They are the
-frame's slots, draw phases and contracts (`helio_frame_api`: `Slot`,
-`Phase` drawers, lighting inputs, media, the colour chain, `SCENE_RAYS`),
-and surface queries are the reading kind's api; the README's
-extension-point table maps each row.
+Features meet at the frame's slots, draw phases and contracts, and at each
+other's api crates. The README's section 3 lists them. The extension-point
+traits this document first proposed (`GBufferContributor`, `PostEffect`, ...)
+were not needed and not built.
 
 ### Frame stats and the frame budget (as built)
 
@@ -301,8 +234,8 @@ Two kind-agnostic frame facts every pass can use, owned by `helio-core`:
 A frame renders its primary view and the captures features ask for
 (`helio_core::view`): a capture renders into the requester's target (a
 planar reflection). A pass that renders views (`RenderPass::renders_views`)
-asks for them at a pass boundary; each runs a view graph the preset composes
-from the frame's members (`Preset::view_nodes`), so no feature names
+asks for them at a pass boundary; each runs a view graph made of the running
+graph's own nodes and wires, less the `main_only` ones, so no feature names
 another's pass. Nodes marked `once_per_frame` (object batches, shadow views,
 GI's probe update) are the frame's and views read their outputs; everything
 else runs per view. Drawers read the view's facts from the build environment
@@ -996,10 +929,9 @@ derivations and `engine_backend`.
   an `AtmosphereFrame` passed by value, deferred lighting wrote 3 KiB a pixel
   and took 15 ms at 1080p for one sun). `helio_core::shader::value_array_copies` finds such indexes; the
   WGSL validation walk and the hot passes' shader tests assert there are none.
-- **Test host** (`helio-test-host`): headless device + spine + chosen
-  features + contract rows written by key; golden frames and GPU timings per
-  feature. A feature PR runs its own suite + a spine smoke test; the preset
-  matrix (default, voxel_craft, voxel_flight, minimal) runs on merge.
+- **Real frames**: each plugin's host crates and examples, Pulsar's
+  `installed_plugins` tests (`plugin_pass_lists`, `render_acceptance`) and
+  the render regression suite (`rendering.md`, section 7).
 - **Co-change report** per PR: crates touched outside the feature and its
   APIs. A PR that touches two impl crates is a review flag.
 - **Rebuild budget**: changing a feature impl rebuilds that crate, the preset

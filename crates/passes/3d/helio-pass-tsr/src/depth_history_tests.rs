@@ -304,7 +304,8 @@ fn run_depth_history_fixture(translated_origin: bool) {
                 moving_history_frames: 2.0,
                 filter_sigma: 0.4,
                 sharpening: 1.0,
-                _pad: [0.0; 2],
+                frame: 0,
+                _pad: 0.0,
             };
             queue.write_buffer(&pass.uniform_buf, 0, bytemuck::bytes_of(&uniform));
             let mut raster_depth = 0.5;

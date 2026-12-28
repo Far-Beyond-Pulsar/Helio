@@ -5,6 +5,7 @@
 //!use frame_bsdf
 //!use frame_denoise_irradiance
 //!use frame_hash
+//!use frame_half
 //!use denoise_half
 // The denoiser's stages for a radiance signal (a specular lobe's sampled
 // directions; `helio_frame_api::denoise`, "Radiance"). Used for traced
@@ -43,7 +44,7 @@
 // `DENOISE_OUTLIER` times it before it is kept (`denoise_outlier_share`).
 //
 // State: A Rgba16Float (radiance, history length; below 0: none), stored
-// without a rounding bias (`half_unbiased`), B R32Float (hit distance:
+// without a rounding bias (`half4`), B R32Float (hit distance:
 // `temporal`'s, which the spatial stage reads and never writes again).
 
 struct DenoiseParams {

@@ -41,7 +41,8 @@ pub const EXTRA: Contract<Texture> = target("gbuffer_extra", EXTRA_FORMAT);
 /// this frame minus the same surface point's last frame, both with that
 /// frame's camera jitter (fragment position minus the point projected by the
 /// previous, jittered view-projection and its previous transform or
-/// animation). Bit 0 of `w` (as an integer) is set for geometry that moves
+/// animation; a point behind the previous camera moved from off the target).
+/// Bit 0 of `w` (as an integer) is set for geometry that moves
 /// by itself: a moving or skinned instance, animated foliage. Elsewhere
 /// (static geometry, drawers that write none, the cleared target) a reader
 /// (TSR) derives the camera's motion from depth, which is exact where a
