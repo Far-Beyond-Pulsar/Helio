@@ -131,14 +131,16 @@ fn probe_graph(
     queue: &Arc<wgpu::Queue>,
     config: &RendererConfig,
     given: &Arc<Mutex<[f32; 2]>>,
-    sampling: Option<CameraSampling>,
+    control: Option<UpscaleControl>,
 ) -> RenderGraph {
     let mut graph = RenderGraph::new_with_external_device(device, queue);
     let mut declared = Io::default();
-    let io = sampling.map(|_| declared.offer("control", upscale::CONTROL));
+    let io = control
+        .is_some()
+        .then(|| declared.offer("control", upscale::CONTROL));
     graph.add_pass(Box::new(JitterProbe {
         asks: config.tsr_quality.is_some(),
-        control: sampling.map(UpscaleControl::new),
+        control: control.clone(),
         ports: declared.into_ports(),
         io,
         given: given.clone(),
@@ -146,7 +148,7 @@ fn probe_graph(
     graph.lock_sized(config.render_size());
     let given = given.clone();
     let rebuilder: GraphRebuilder = Arc::new(move |device, queue, config, _, _, _, _| {
-        Ok(probe_graph(device, queue, &config, &given, sampling))
+        Ok(probe_graph(device, queue, &config, &given, control.clone()))
     });
     graph.set_graph_data(rebuilder);
     graph
@@ -194,12 +196,19 @@ fn the_camera_follows_the_upscaler_that_runs() {
     };
     let given = Arc::new(Mutex::new([0.0; 2]));
     let probe = given.clone();
-    let sampling = CameraSampling {
+    let control = UpscaleControl::new(CameraSampling {
         jitter: |_, scale| [scale * 0.5, -0.25],
         texture_bias: -1.0,
-    };
+    });
+    let offered = control.clone();
     let pipeline = NamedPipeline::new("probe", move |ctx: PassBuildContext<'_>| {
-        probe_graph(ctx.device, ctx.queue, &ctx.config, &probe, Some(sampling))
+        probe_graph(
+            ctx.device,
+            ctx.queue,
+            &ctx.config,
+            &probe,
+            Some(offered.clone()),
+        )
     });
     let mut renderer = gpu.renderer([64, 64], Some(pipeline));
     for _ in 0..5 {
@@ -207,6 +216,12 @@ fn the_camera_follows_the_upscaler_that_runs() {
     }
     // 0.25 and -0.25 of a pixel of 32, as the projection's offset.
     assert_eq!(*given.lock().unwrap(), [0.5 / 32.0, -0.5 / 32.0]);
+    // The upscaler is told whether the scale is the user's.
+    assert!(!control.follows_budget());
+    frame(&gpu, &mut renderer, Some(TsrQuality::Dynamic), 1.0);
+    assert!(control.follows_budget());
+    frame(&gpu, &mut renderer, Some(TsrQuality::Performance), 1.0);
+    assert!(!control.follows_budget());
 }
 
 /// The size and the render scale a frame was given.

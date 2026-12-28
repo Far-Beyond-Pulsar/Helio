@@ -235,6 +235,7 @@ impl Renderer {
                 upscale.filter_sigma,
                 upscale.sharpening,
             );
+            upscaler.set_follows_budget(self.dynamic_resolution.is_some());
         }
         // The depth is a column: its view goes with the frame.
         let depth_view = self.depth_view.clone();

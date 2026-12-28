@@ -12591,9 +12591,9 @@ own in the frame.
   shows them, whatever runs.
 - **`UpscaleControl`**, which the running upscaler offers under
   `upscale::CONTROL`: what a host controls (drop the history, trust it less, the
-  tuning, of which an upscaler reads what it has) and the **`CameraSampling`**
-  it reconstructs from, its jitter and its texture bias. The renderer reads
-  both there and names no upscaler.
+  tuning, of which an upscaler reads what it has), whether the scale follows a
+  frame budget, and the **`CameraSampling`** it reconstructs from, its jitter and
+  its texture bias. The renderer reads both there and names no upscaler.
 - **The choice** is `UpscalerChoice`, the ids the build's settings ask for, in
   order: the first that is registered and supports the graph. Without any it is
   the first registered upscaler that supports it, which is TSR; so it is when
@@ -12623,8 +12623,11 @@ ask for the same frame, so what they are handed has one owner in Helio,
   texel's, without the jitter), and hands the evaluator the frame: colour,
   depth, motion, the reactive mask, the jitter as the picture's shift, the
   sizes, the time, the camera's near plane and field of view, and whether to
-  start over. An evaluator that fails is not asked again, and the frame is
-  stretched.
+  start over. It also says whether the render size follows a frame budget: a
+  library made for a quality (DLSS) is made again, without its history, when
+  the user picks another, but keeps the one it has while the size moves by
+  itself and still fits. An evaluator that fails is not asked again, and the
+  frame is stretched.
 - **`SAMPLING`** is the jitter and the texture bias of the table above: the
   same Halton sequence and `log2(scale) - 1` serve both vendors.
 - **`conformance`** (a feature, for a plugin's tests) draws a known picture

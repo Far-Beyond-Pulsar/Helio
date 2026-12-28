@@ -236,6 +236,7 @@ impl<'a> Bench<'a> {
                 output: &output,
                 render_size: RENDER,
                 output_size: OUTPUT,
+                follows_budget: false,
                 jitter: jitter.map(|jitter| jitter * jitter_sign),
                 reset: frame == 0,
                 seconds: 1.0 / 60.0,
