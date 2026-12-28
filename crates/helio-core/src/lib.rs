@@ -126,7 +126,7 @@ pub use view::{
 
 // Re-export managers
 pub use crate::acceleration::{
-    default_static_build, set_default_static_build, AccelerationError, BlasCounters, BlasGeometry,
+    default_static_build, set_default_static_build, AccelerationError, BlasBatch, BlasCounters, BlasGeometry,
     BlasManager, BlasMemory, BlasPolicy, BlasSegment, BlasWork, OpacityMicromaps, StaticBuild,
     TlasCounters, TlasInstanceInput, TlasManager, TlasPolicy,
 };

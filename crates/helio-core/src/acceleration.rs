@@ -28,6 +28,10 @@
 //!   device with `EXPERIMENTAL_OPACITY_MICROMAP`; elsewhere every hit is a
 //!   candidate, the same picture at the full cost.
 //!
+//! - **Many builds in a frame** go through one [`BlasBatch`]
+//!   ([`BlasManager::batch`]): one command, one scratch allocation and one
+//!   barrier for all of them, and the GPU works on them side by side.
+//!
 //! Memory is accounted from the sizes the backend gave each structure
 //! ([`BlasMemory`], [`TlasManager::memory`]), and both managers report their
 //! frame into the renderer's named stats ([`BlasManager::report`],
@@ -37,7 +41,7 @@
 //! were recorded. A refit recorded before a different build of the same
 //! structure but submitted after it is rejected at submit.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::movability::Movability;
@@ -607,6 +611,17 @@ impl BlasManager {
         self.build_with_opacity(geometry_id, encoder, segments, &[], movability)
     }
 
+    /// The builds of one frame together, see [`BlasBatch`].
+    pub fn batch<'a>(&'a mut self, encoder: &'a mut wgpu::CommandEncoder) -> BlasBatch<'a> {
+        BlasBatch {
+            manager: self,
+            encoder,
+            queued: Vec::new(),
+            ids: HashSet::new(),
+            scratch: 0,
+        }
+    }
+
     /// [`Self::build`] with the micromaps of the segments that have any:
     /// `opacity` is empty or has an item a segment, which must be made for
     /// that segment's triangles and is only read for one that is not opaque.
@@ -620,6 +635,20 @@ impl BlasManager {
         opacity: &[Option<&OpacityMicromaps>],
         movability: Movability,
     ) -> Result<BlasWork, AccelerationError> {
+        self.batch(encoder)
+            .build_with_opacity(geometry_id, segments, opacity, movability)
+    }
+
+    /// Everything of a build but its command, which the batch records. A
+    /// pool's copies are recorded here, ahead of it.
+    fn prepare(
+        &mut self,
+        geometry_id: u64,
+        encoder: &mut wgpu::CommandEncoder,
+        segments: Vec<BlasSegment<'_>>,
+        opacity: &[Option<&OpacityMicromaps>],
+        movability: Movability,
+    ) -> Result<(BlasWork, Option<QueuedBuild>), AccelerationError> {
         if !self.rt_available {
             return Err(AccelerationError::Unsupported);
         }
@@ -663,13 +692,13 @@ impl BlasManager {
                     .as_ref()
                     .is_some_and(|d| d.rebuild_requested);
                 if entry.positions == positions && !requested {
-                    return Ok(BlasWork::Unchanged);
+                    return Ok((BlasWork::Unchanged, None));
                 }
                 if let Some(state) = entry.deforming.as_mut() {
                     let rebuild = requested || state.refits_left == 0;
                     let refits_per_rebuild = self.policy.refits_per_rebuild;
                     let sizes = entry.blas.sizes();
-                    let work = if rebuild {
+                    let (work, scratch) = if rebuild {
                         entry.blas.request_rebuild();
                         state.refits_left = refits_per_rebuild;
                         state.rebuild_requested = false;
@@ -677,28 +706,27 @@ impl BlasManager {
                         if !requested {
                             self.counters.policy_rebuilds += 1;
                         }
-                        self.counters.scratch_bytes += sizes.build_scratch;
-                        BlasWork::Built
+                        (BlasWork::Built, sizes.build_scratch)
                     } else {
                         state.refits_left -= 1;
                         self.counters.refits += 1;
-                        self.counters.scratch_bytes += sizes.update_scratch;
-                        BlasWork::Refit
+                        (BlasWork::Refit, sizes.update_scratch)
                     };
-                    record(
-                        &self.device,
-                        encoder,
-                        &entry.blas,
-                        &segments,
-                        Some(&state.index_copies),
-                    );
+                    self.counters.scratch_bytes += scratch;
+                    let (inputs, _) =
+                        build_inputs(&self.device, encoder, &segments, Some(&state.index_copies));
+                    let queued = QueuedBuild {
+                        blas: entry.blas.clone(),
+                        inputs,
+                        scratch,
+                    };
                     entry.positions = positions;
                     // Its bounds changed: the TLAS holding it must be built
                     // after it (wgpu rejects a TLAS older than its BLASes).
                     entry.handle = self.next_handle;
                     self.next_handle += 1;
                     self.revision = self.revision.wrapping_add(1);
-                    return Ok(work);
+                    return Ok((work, Some(queued)));
                 }
             }
         }
@@ -739,8 +767,13 @@ impl BlasManager {
             wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: sizes },
             &opacity,
         );
-        let index_copies = record(&self.device, encoder, &blas, &segments, None);
+        let (inputs, index_copies) = build_inputs(&self.device, encoder, &segments, None);
         let built = blas.sizes();
+        let queued = QueuedBuild {
+            blas: blas.clone(),
+            inputs,
+            scratch: built.build_scratch,
+        };
         self.counters.builds += 1;
         self.counters.scratch_bytes += built.build_scratch;
         let deforming = deforming.then(|| {
@@ -788,7 +821,7 @@ impl BlasManager {
         self.memory.bytes += built.structure;
         self.memory.bytes_before_compaction += built.structure;
         self.revision = self.revision.wrapping_add(1);
-        Ok(BlasWork::Built)
+        Ok((BlasWork::Built, Some(queued)))
     }
 
     fn validate(&self, segments: &[BlasSegment<'_>]) -> Result<(), AccelerationError> {
@@ -953,6 +986,117 @@ impl BlasManager {
     }
 }
 
+/// Scratch memory one command of a [`BlasBatch`] takes, at most (or one
+/// build's). It is one allocation, so a level's worth of builds must not
+/// become a single one of gigabytes; a crowd's refits fit in one or two.
+const BATCH_SCRATCH: u64 = 64 << 20;
+
+/// Builds recorded as one command. A command a build costs an allocation of
+/// scratch memory, a barrier and a wait for the build before it each time,
+/// which is most of the time a few hundred refits take the thread that
+/// records them.
+///
+/// What it was given is recorded when it is dropped, at the latest: use it
+/// up before recording anything that reads the BLASes (a TLAS build).
+pub struct BlasBatch<'a> {
+    manager: &'a mut BlasManager,
+    encoder: &'a mut wgpu::CommandEncoder,
+    queued: Vec<QueuedBuild>,
+    /// The geometry ids of `queued`.
+    ids: HashSet<u64>,
+    scratch: u64,
+}
+
+struct QueuedBuild {
+    blas: wgpu::Blas,
+    inputs: Vec<BuildInput>,
+    scratch: u64,
+}
+
+/// A segment as its build reads it.
+struct BuildInput {
+    size: wgpu::BlasTriangleGeometrySizeDescriptor,
+    vertices: wgpu::Buffer,
+    first_vertex: u32,
+    vertex_stride: u64,
+    indices: Option<(wgpu::Buffer, u32)>,
+}
+
+impl BlasBatch<'_> {
+    /// [`BlasManager::build`], recorded with the batch.
+    pub fn build(
+        &mut self,
+        geometry_id: u64,
+        segments: Vec<BlasSegment<'_>>,
+        movability: Movability,
+    ) -> Result<BlasWork, AccelerationError> {
+        self.build_with_opacity(geometry_id, segments, &[], movability)
+    }
+
+    /// [`BlasManager::build_with_opacity`], recorded with the batch.
+    pub fn build_with_opacity(
+        &mut self,
+        geometry_id: u64,
+        segments: Vec<BlasSegment<'_>>,
+        opacity: &[Option<&OpacityMicromaps>],
+        movability: Movability,
+    ) -> Result<BlasWork, AccelerationError> {
+        // One command builds a structure once.
+        if self.ids.contains(&geometry_id) {
+            self.record();
+        }
+        let (work, queued) =
+            self.manager
+                .prepare(geometry_id, self.encoder, segments, opacity, movability)?;
+        if let Some(queued) = queued {
+            if self.scratch + queued.scratch > BATCH_SCRATCH {
+                self.record();
+            }
+            self.scratch += queued.scratch;
+            self.queued.push(queued);
+            self.ids.insert(geometry_id);
+        }
+        Ok(work)
+    }
+
+    fn record(&mut self) {
+        self.scratch = 0;
+        self.ids.clear();
+        let queued = std::mem::take(&mut self.queued);
+        if queued.is_empty() {
+            return;
+        }
+        let entries: Vec<_> = queued.iter().map(QueuedBuild::entry).collect();
+        self.encoder
+            .build_acceleration_structures(&entries, std::iter::empty::<&wgpu::Tlas>());
+    }
+}
+
+impl Drop for BlasBatch<'_> {
+    fn drop(&mut self) {
+        self.record();
+    }
+}
+
+impl QueuedBuild {
+    fn entry(&self) -> wgpu::BlasBuildEntry<'_> {
+        let triangles = self.inputs.iter().map(|input| wgpu::BlasTriangleGeometry {
+            size: &input.size,
+            vertex_buffer: &input.vertices,
+            first_vertex: input.first_vertex,
+            vertex_stride: input.vertex_stride,
+            index_buffer: input.indices.as_ref().map(|(buffer, _)| buffer),
+            first_index: input.indices.as_ref().map(|(_, first)| *first),
+            transform_buffer: None,
+            transform_buffer_offset: None,
+        });
+        wgpu::BlasBuildEntry {
+            blas: &self.blas,
+            geometry: wgpu::BlasGeometries::TriangleGeometries(triangles.collect()),
+        }
+    }
+}
+
 /// Where a [`TlasManager`] finds the BLASes its instances name.
 pub trait BlasSource {
     /// Changes whenever a BLAS of this source is built, replaced or evicted.
@@ -1017,19 +1161,18 @@ fn size_descriptor(
     }
 }
 
-/// Record a build of `blas` from `segments`. Pools without BLAS_INPUT are
+/// What a build reads of `segments`. Pools without BLAS_INPUT are
 /// copied on the GPU into build inputs, each distinct range once: a sectioned
 /// mesh's segments all index its whole vertex range, so a copy per segment
 /// would cost the mesh's vertices once per section. `kept_indices` are earlier
 /// index copies to build from instead (a refit must keep its index buffer).
-/// Returns the index copies, for a deforming BLAS to keep.
-fn record(
+/// Returns the index copies too, for a deforming BLAS to keep.
+fn build_inputs(
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,
-    blas: &wgpu::Blas,
     segments: &[BlasSegment<'_>],
     kept_indices: Option<&[Option<wgpu::Buffer>]>,
-) -> Vec<Option<wgpu::Buffer>> {
+) -> (Vec<BuildInput>, Vec<Option<wgpu::Buffer>>) {
     let mut copies: HashMap<(wgpu::Buffer, u64, u64), wgpu::Buffer> = HashMap::new();
     let mut copy_input = |source: &wgpu::Buffer, offset: u64, size: u64| {
         if source.usage().contains(wgpu::BufferUsages::BLAS_INPUT) {
@@ -1076,45 +1219,29 @@ fn record(
             })
             .collect(),
     };
-    let sizes: Vec<_> = segments
+    let inputs = segments
         .iter()
-        .map(|segment| size_descriptor(&segment.geometry, segment.opaque))
-        .collect();
-    let triangles = segments
-        .iter()
-        .zip(vertex_copies.iter().zip(&index_copies))
-        .zip(&sizes)
-        .map(|((segment, (vertex_copy, index_copy)), size)| {
+        .zip(vertex_copies.into_iter().zip(&index_copies))
+        .map(|(segment, (vertex_copy, index_copy))| {
             let geometry = &segment.geometry;
-            wgpu::BlasTriangleGeometry {
-                size,
-                vertex_buffer: vertex_copy.as_ref().unwrap_or(geometry.vertices),
-                first_vertex: if vertex_copy.is_some() {
-                    0
-                } else {
-                    geometry.first_vertex
-                },
+            // A copy holds the segment's range alone.
+            let (vertices, first_vertex) = match vertex_copy {
+                Some(copy) => (copy, 0),
+                None => (geometry.vertices.clone(), geometry.first_vertex),
+            };
+            BuildInput {
+                size: size_descriptor(geometry, segment.opaque),
+                vertices,
+                first_vertex,
                 vertex_stride: geometry.vertex_stride,
-                index_buffer: index_copy.as_ref().or(geometry.indices),
-                first_index: geometry.indices.map(|_| {
-                    if index_copy.is_some() {
-                        0
-                    } else {
-                        geometry.first_index
-                    }
+                indices: geometry.indices.map(|indices| match index_copy {
+                    Some(copy) => (copy.clone(), 0),
+                    None => (indices.clone(), geometry.first_index),
                 }),
-                transform_buffer: None,
-                transform_buffer_offset: None,
             }
         })
         .collect();
-    let entry = wgpu::BlasBuildEntry {
-        blas,
-        geometry: wgpu::BlasGeometries::TriangleGeometries(triangles),
-    };
-    encoder
-        .build_acceleration_structures(std::iter::once(&entry), std::iter::empty::<&wgpu::Tlas>());
-    index_copies
+    (inputs, index_copies)
 }
 
 /// When a [`TlasManager`] rebuilds instead of refitting. The defaults are the
