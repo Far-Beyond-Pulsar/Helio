@@ -12599,8 +12599,12 @@ light is no longer told from chance: its light leaves over the 32 frames.
 **Reflections have a guide too.** A rough lobe finds the same small bright places as
 rarely as a cosine does. Walking through the bar, its polished wall was full of pale
 spots, gone with traced reflections off. The lobes wider than one find's share of
-the hemisphere use the guide's code with cells of their own, and the same limit and
-account ("A rough lobe has a guide too", GI's README).
+the hemisphere use the guide's code with cells of their own, and the same account
+("A rough lobe has a guide too", GI's README). Their limit goes by the cell's mean
+alone. By each texel's own late frames, as the gather's, a lobe that met the glass
+round one of Bistro's lamps let more of it through with every find and stayed a white
+disc under a still camera (10 pixels in 10,000 of the bar; none now, with the light
+of its walls and wood within 0.06 of what it was over the path tracer's).
 
 **Rays into their own surface.** The hemisphere about a normal map's normal
 dips below the drawn face. Such a ray met the floor from inside and brought
