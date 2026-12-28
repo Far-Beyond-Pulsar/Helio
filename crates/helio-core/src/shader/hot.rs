@@ -588,16 +588,9 @@ impl State {
                 for (shader_path, entries) in &self.shaders {
                     let source = self.current_text(shader_path).unwrap_or("");
                     for entry in entries {
-                        let uses_snippet = entry.snippets.iter().any(|snippet| {
-                            snippet.used_by(source)
-                                && snippet
-                                    .file
-                                    .as_ref()
-                                    .and_then(|file| self.paths.get(&path_key(file)))
-                                    .and_then(|found| found.as_ref())
-                                    == Some(path)
-                        });
-                        if (is_prelude && super::uses_prelude(source)) || uses_snippet {
+                        if (is_prelude && super::uses_prelude(source))
+                            || self.pulls_in(entry, source, path)
+                        {
                             dependents += 1;
                             out.owners.push(entry.owner());
                         }
@@ -626,6 +619,54 @@ impl State {
         out.owners.sort();
         out.owners.dedup();
         out
+    }
+
+    /// Whether `source`, the text of the registered shader `entry`, pulls in
+    /// the snippet file `path` by its marker.
+    fn pulls_in(&self, entry: &ShaderEntry, source: &str, path: &Path) -> bool {
+        entry.snippets.iter().any(|snippet| {
+            snippet.used_by(source)
+                && snippet
+                    .file
+                    .as_ref()
+                    .and_then(|file| self.paths.get(&path_key(file)))
+                    .and_then(|found| found.as_deref())
+                    == Some(path)
+        })
+    }
+
+    /// [`files_in_use`]. A snippet file is watched as soon as a shader lists
+    /// it, so that an edit adding its marker is picked up, but it is in use
+    /// only once a shader opts into it: a list shared by several shaders
+    /// names files none of those built so far has.
+    fn files_in_use(&self) -> Vec<PathBuf> {
+        let prelude = self
+            .paths
+            .get(&path_key(&PRELUDE_FILE))
+            .and_then(|path| path.as_deref());
+        let opted_into = |path: &PathBuf| {
+            prelude == Some(path.as_path())
+                || self.shaders.iter().any(|(shader_path, entries)| {
+                    let source = self.current_text(shader_path).unwrap_or("");
+                    entries
+                        .iter()
+                        .any(|entry| self.pulls_in(entry, source, path))
+                })
+                || self
+                    .composed
+                    .iter()
+                    .any(|shader| self.expands(shader, path, false))
+        };
+        let mut files: Vec<PathBuf> = self
+            .shaders
+            .keys()
+            .chain(self.snippet_files.keys().filter(|path| opted_into(path)))
+            .chain(self.composed.iter().flat_map(|shader| &shader.parts))
+            .cloned()
+            .collect();
+        files.sort();
+        files.dedup();
+        files
     }
 
     /// Whether `shader` pulls in the prelude or snippet file `path` by its
@@ -1372,17 +1413,7 @@ pub fn not_reached(batch: &ReloadBatch) -> Vec<PathBuf> {
 /// Every file of the source tree a shader built so far has in it, sorted.
 /// For tools and tests that edit them all; call [`index_composed`] first.
 pub fn files_in_use() -> Vec<PathBuf> {
-    let state = state();
-    let mut files: Vec<PathBuf> = state
-        .shaders
-        .keys()
-        .chain(state.snippet_files.keys())
-        .chain(state.composed.iter().flat_map(|shader| &shader.parts))
-        .cloned()
-        .collect();
-    files.sort();
-    files.dedup();
-    files
+    state().files_in_use()
 }
 
 /// Which shaders (and so which crates' passes) the `changed` files affect.
@@ -1556,6 +1587,42 @@ mod tests {
             current_source(&source, "plain", &[], true, Location::caller()),
             "fn plain() {}"
         );
+    }
+
+    #[test]
+    fn a_snippet_listed_but_not_opted_into_is_not_in_use() {
+        const SHADER: ShaderFile = ShaderFile {
+            embedded: "//!use hot_test_opted_into",
+            ..SELF_FILE
+        };
+        const OPTED_INTO: ShaderFile = ShaderFile {
+            rel: "directives.rs",
+            ..SELF_FILE
+        };
+        const LISTED_ONLY: ShaderFile = ShaderFile {
+            rel: "mod.rs",
+            ..SELF_FILE
+        };
+        // Its own registry: the process's is shared with the other tests.
+        let mut state = State::default();
+        let path = state.path_of(&SHADER).expect("hot.rs should be locatable");
+        state.register_shader(
+            path,
+            &SHADER,
+            "test",
+            &[
+                ShaderSnippet::from_file("//!use hot_test_opted_into", OPTED_INTO),
+                ShaderSnippet::from_file("//!use hot_test_listed_only", LISTED_ONLY),
+            ],
+            true,
+        );
+        let opted_into = state.path_of(&OPTED_INTO).unwrap();
+        let listed_only = state.path_of(&LISTED_ONLY).unwrap();
+        let files = state.files_in_use();
+        assert!(files.contains(&opted_into));
+        assert!(!files.contains(&listed_only), "{files:?}");
+        // Still watched.
+        assert!(state.snippet_files.contains_key(&listed_only));
     }
 
     #[test]
