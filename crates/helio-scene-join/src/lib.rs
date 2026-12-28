@@ -11,8 +11,10 @@
 //!   each have one in their crate (the meshes and the lights, whose joins
 //!   are their own, too). The hierarchy resolve is `helio-scene-derivations`'.
 
+mod placement_watch;
 mod row_join;
 
+pub use placement_watch::{PlacementKeys, PlacementWatch, OBJECT_FRAMES_KEY, OBJECT_PARENTS_KEY};
 pub use row_join::{placement, placement_source, Placement, RowJoin, RowJoinKeys, RowTable};
 
 pub use helio_core::{
@@ -24,7 +26,8 @@ pub use helio_core::{
 /// row, keyed by the instance entity): the rows SceneDB publishes and every join
 /// and selection drawer reads. The one place the key is spelled.
 pub const COMPONENT_OWNERS_KEY: BufferKey = BufferKey::of("component_owners");
-/// An owner row: `entity index`, `generation`, `owner index` (`u32` each).
+/// An owner row: the owner's entity index and generation, and whether the
+/// instance is enabled (`u32` each).
 pub const OWNER_ROW_BYTES: u64 = 12;
 /// One `u32` generation per entity index.
 pub const GENERATION_ROW_BYTES: u64 = 4;
