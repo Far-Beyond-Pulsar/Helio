@@ -12393,7 +12393,7 @@ radiance cache's. A lobe that wide gathers nearly the same, so it starts from th
 the probes say only how the light changes from the normal to the lobe's direction
 (`gi_irradiance_turned`, one read of each probe for both). Where they hold more light
 than the surface has, the change is scaled down with it, so probes a hundred times too
-bright change nothing much (`reflect_probes`; test: `reflect_probes_gpu`). Their light
+bright change nothing much (`reflect_probes`; test: `shader_functions_gpu`). Their light
 itself remains only for a hit the cache does not know yet.
 
 **Neighbours that cannot see a sample leave its share.** The gather's spatial step
@@ -12822,6 +12822,33 @@ into the drawn face. The reflection ray met the floor it had left and showed
 its light along every bump (0.19 of what the floor sends out, in the test).
 It goes on as the face mirrors it, as Cycles bends such a normal
 (`ensure_valid_specular_reflection`), and leaves along the face's normal.
+
+## As built: A lamp's light leaves a hit where its surface throws it
+
+A ray's hit lit by a light sample reflected it by the BSDF's directional albedo,
+diffuse and specular alike sent out evenly (r6, step 5). That is right for light
+from all round, which is what a cache cell holds. A lamp is one direction, and
+what it lights most is what holds it, straight on: a metal shade or a varnished
+panel throws that light back at the lamp. Sent out evenly it reached every
+corner. In Bistro's bar it was 36% of the first bounce, and the first bounce was
+1.5 times the path tracer's, 7 times on the wall under the lamps' panelling.
+
+A light sample at a hit now goes through the BSDF (`gi_hit_direct`), for the
+pixels' rays, the probes' and the cache's alike. A smooth surface's lobe is then a
+caustic: one ray in thousands finds it. So the lobe is no narrower than roughness
+0.67 at the end of a diffuse ray (`GI_PATH_ROUGHNESS`): path space regularization
+(Kaplanyan and Dachsbacher, 2013), at the width Cycles' "Filter Glossy" gives
+after a diffuse bounce. It keeps the lobe's energy. The light a cell of the cache
+holds still leaves by the directional albedo.
+
+| Bistro's bar, first bounce (view 23, no emission met) | over the path tracer's |
+|---|---:|
+| before | 1.41 |
+| after | 1.03 |
+
+(The path tracer at 3,000 samples a pixel; the real-time picture at 320 x 180 on a
+software driver. A reference of 100 samples a pixel reads 40% dark here: what
+lamps light close by is found by one path in a hundred thousand.)
 
 ## A sun the roof keeps out does not take the lamps' samples
 
