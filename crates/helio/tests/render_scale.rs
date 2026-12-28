@@ -236,12 +236,13 @@ fn the_jitters_frame_never_starts_again() {
     };
     let given = Arc::new(Mutex::new([0.0; 2]));
     let probe = given.clone();
-    let sampling = CameraSampling {
+    let control = UpscaleControl::new(CameraSampling {
         jitter: |frame, _| [frame as f32, 0.0],
         texture_bias: 0.0,
-    };
+    });
     let pipeline = NamedPipeline::new("probe", move |ctx: PassBuildContext<'_>| {
-        probe_graph(ctx.device, ctx.queue, &ctx.config, &probe, Some(sampling))
+        let control = Some(control.clone());
+        probe_graph(ctx.device, ctx.queue, &ctx.config, &probe, control)
     });
     let mut renderer = gpu.renderer([64, 64], Some(pipeline));
     // The first frames build the graph and the upscaler's control.
