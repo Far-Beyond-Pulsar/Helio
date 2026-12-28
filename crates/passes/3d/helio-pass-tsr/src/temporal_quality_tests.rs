@@ -472,6 +472,9 @@ struct Fixture {
     /// Depth of the background plane, of the foliage's nearer blocks and of
     /// the far edge of the foliage's receding ground.
     plane_depths: [f32; 3],
+    /// World units the picture moves by each frame, unknown to depth and
+    /// motion: a wave.
+    drift: f32,
     scene_pipeline: wgpu::RenderPipeline,
     scene_uniform: wgpu::Buffer,
     scene_bind: wgpu::BindGroup,
@@ -645,6 +648,7 @@ impl Fixture {
             reference,
             reference_depth_view: reference_depth.create_view(&Default::default()),
             plane_depths,
+            drift: 0.0,
             scene_pipeline,
             scene_uniform,
             scene_bind,
@@ -656,8 +660,14 @@ impl Fixture {
 
     /// TSR keeping transparency coverage (a graph whose transparent passes
     /// mark what they cover, as water does), with nothing covered.
-    fn with_transparency_coverage(mut self) -> Self {
-        let coverage = self.device().create_texture(&wgpu::TextureDescriptor {
+    fn with_transparency_coverage(self) -> Self {
+        self.covered(0.0)
+    }
+
+    /// The same, with all of the view covered by `coverage`.
+    fn covered(mut self, coverage: f32) -> Self {
+        let value = (coverage * 255.0).round() as u8;
+        let texture = self.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("TSR fixture coverage"),
             size: wgpu::Extent3d {
                 width: self.internal[0],
@@ -672,7 +682,17 @@ impl Fixture {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        self.coverage_view = Some(coverage.create_view(&Default::default()));
+        self.queue().write_texture(
+            texture.as_image_copy(),
+            &vec![value; (self.internal[0] * self.internal[1]) as usize],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.internal[0]),
+                rows_per_image: None,
+            },
+            texture.size(),
+        );
+        self.coverage_view = Some(texture.create_view(&Default::default()));
         self
     }
 
@@ -828,7 +848,7 @@ impl Fixture {
             &self.color_view,
             &self.depth_view,
             &self.motion_view,
-            view_proj.inverse(),
+            (proj * Self::view(content.pan + self.drift * frame as f32)).inverse(),
             previous,
             bar_shift,
             content,
@@ -935,6 +955,9 @@ struct StillMetrics {
     changing: f32,
 }
 
+/// What the water plugin writes to the reactive mask.
+const WATER: f32 = 0.8;
+
 /// Display-referred luma.
 fn display(l: f32) -> f32 {
     l / (1.0 + l)
@@ -942,7 +965,13 @@ fn display(l: f32) -> f32 {
 
 /// Flicker of a converged still frame of `content`.
 fn still_metrics(quality: TsrQuality, content: Content) -> Option<StillMetrics> {
-    let mut fixture = Fixture::new(quality, [128, 128])?;
+    Some(still_metrics_of(
+        Fixture::new(quality, [128, 128])?,
+        content,
+    ))
+}
+
+fn still_metrics_of(mut fixture: Fixture, content: Content) -> StillMetrics {
     let truth = fixture.reference(content);
     // Pixels whose 3x3 footprint holds any contrast.
     let edges: Vec<bool> = (0..truth.len())
@@ -1001,7 +1030,7 @@ fn still_metrics(quality: TsrQuality, content: Content) -> Option<StillMetrics> 
         previous = Some((output, input));
     }
     metrics.error = mean_abs_difference(&average, &truth);
-    Some(metrics)
+    metrics
 }
 
 /// Frames until a converged still image follows a light switching by
@@ -1824,4 +1853,76 @@ fn a_still_view_does_not_darken() {
     let later = shown(400);
     println!("settled {settled:.3}, 400 frames later {later:.3} of 255");
     assert!((later - settled).abs() < 0.1, "{settled} became {later}");
+}
+
+/// Under water, or any other surface whose motion TSR isn't told, history
+/// can be wrong and the pass that draws it says so (0.8 for water). Where
+/// nothing moves history is right, and dropping it shows the jitter: a still
+/// view must stay still, at half resolution too, where most frames have no
+/// sample near a pixel.
+#[test]
+fn a_still_view_under_water_does_not_shimmer() {
+    for quality in [TsrQuality::Performance, TsrQuality::Quality] {
+        let Some(fixture) = Fixture::new(quality, [128, 128]) else {
+            return;
+        };
+        let m = still_metrics_of(fixture.covered(WATER), Content::DETAIL);
+        println!(
+            "TSR {quality:?} under water: display {:.5}, {:.2} % changing >2 %, error {:.5}",
+            m.display_flicker,
+            m.changing * 100.0,
+            m.error
+        );
+        assert!(
+            m.display_flicker < 0.005,
+            "{quality:?}: a still view under water shimmers: {:.5} mean |dT| per frame",
+            m.display_flicker
+        );
+        assert!(
+            m.error < 0.023,
+            "{quality:?}: it strays from ground truth: {:.5}",
+            m.error
+        );
+    }
+}
+
+/// What moves there without motion vectors (a wave) must still leave less
+/// behind than it does where no pass says that it may move.
+#[test]
+fn a_wave_leaves_less_behind_than_unmarked_motion() {
+    // Mean |dT| from the truth of a picture that drifts by `speed` output
+    // pixels a frame while depth and motion say it is still.
+    let error = |quality, speed: f32, coverage| {
+        let mut fixture = Fixture::new(quality, [128, 128])?.covered(coverage);
+        fixture.plane_depths = [fixture.plane_depths[1]; 3];
+        fixture.drift = speed * world_per_pixel(fixture.output);
+        let mut sum = 0.0;
+        for frame in 0..40 {
+            let shown = fixture.frame(Content::DETAIL);
+            if frame >= 24 {
+                let truth = fixture.reference(Content {
+                    pan: fixture.drift * frame as f32,
+                    ..Content::DETAIL
+                });
+                let [shown, truth] =
+                    [shown, truth].map(|image| image.into_iter().map(display).collect::<Vec<_>>());
+                sum += mean_abs_difference(&shown, &truth) / 16.0;
+            }
+        }
+        Some(sum)
+    };
+    for quality in [TsrQuality::Performance, TsrQuality::Quality] {
+        for speed in [0.25, 1.0, 4.0] {
+            let (Some(marked), Some(unmarked)) =
+                (error(quality, speed, WATER), error(quality, speed, 0.0))
+            else {
+                return;
+            };
+            println!("TSR {quality:?}, a wave at {speed} px a frame: {marked:.4}, unmarked {unmarked:.4}");
+            assert!(
+                marked < 0.99 * unmarked,
+                "{quality:?} at {speed} px a frame: {marked} against {unmarked} unmarked"
+            );
+        }
+    }
 }
