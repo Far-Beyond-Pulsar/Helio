@@ -12528,14 +12528,18 @@ thousands, each hit is as many times too bright, and the denoiser spreads it
 into a disc.
 
 **The guide** (`gi_guide.wgsl`, GI's README, "The guide"). All the rays that
-leave one part of a room see much the same places. A hash of 2048 world cells
+leave one part of a room see much the same places. A hash of 8192 world cells
 (a sixteenth of a radian wide from the eye, one of six sides) keeps up to 8 places each,
 learned from the cell's own rays; a ray goes to one of them or by the cosine,
 and counts by the density of the mixture. So the mean is the integral's
 whatever the cells hold. Cells share what they find through a coarser one.
 What one sample brings over 4 times what its texel got of late, before its
 place is known, the lamps' rays' too, is taken from it and goes back to the
-cell's texels by what each gets: no light lost, none a dot. The cell keeps an
+cell's texels by what each gets: no light lost, none a dot. A ray is judged by
+what it would bring were the cosine to send them all, the measure a place is
+learned by (`guide_most`): judged by what it counts, up to 3 times that, a wall
+that fills a sixth of a floor's view was cut with every ray and its colour
+spread over the floor. The cell keeps an
 account of it. Its running mean, tried first, gave a new cell's first finds back
 three times over: rooms were too bright for a second after each move.
 
