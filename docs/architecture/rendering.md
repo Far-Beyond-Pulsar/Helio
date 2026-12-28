@@ -441,6 +441,13 @@ instance lists. Helio pins the wgpu fork branch `helio/as-refit`: refit
   buffer. A refit or rebuild changes the BLAS's generation, so the next TLAS
   build refits the instances holding it (wgpu rejects a TLAS older than its
   BLASes).
+- **Many builds in a frame** go through `BlasManager::batch(encoder)`: the
+  `BlasBatch` records all it was given as one command when it is dropped.
+  A command for each build costs an allocation of scratch memory, a barrier
+  and a wait for the build before it, every time: 400 refits took the
+  recording thread 3.9 ms that way and 1.6 ms as a batch (a software
+  device; the test is `what_a_batch_saves`). One command's scratch memory
+  stays under 64 MiB, so a batch may record several.
 - **TLAS**: `PREFER_FAST_TRACE | ALLOW_UPDATE`, `PreferUpdate`, always fast
   trace: every ray of the frame starts in it and its build is linear in
   instances, so build-speed flags would trade every ray's cost for a small
