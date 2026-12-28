@@ -27,6 +27,10 @@
 //! The repository README tours the layers above this one; how to write a
 //! pass is `docs/custom-render-pass.md`.
 
+// The render and planner threads must never wait on whoever reads the process's
+// output: diagnostics go to the host's logger (`log`), not to stderr.
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
+
 /// Whether reflection features (screen-space, planar, and cubemap-capture
 /// reflections) are available on this target.
 ///
