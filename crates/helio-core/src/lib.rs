@@ -280,7 +280,7 @@ pub use scene_derivation::{
     SceneDerivationOutput,
 };
 pub use scene_input::{
-    BufferContract, BufferHandle, BufferKey, BuildHints, ContractError, FlushedRows,
+    AuthoredColumns, BufferContract, BufferHandle, BufferKey, BuildHints, ContractError, FlushedRows,
     PayloadContract, PoolContract, SceneBufferProjection, SceneInput, ScenePayloads,
     CAMERA_BUFFER_KEY, ENTITY_GENERATIONS_KEY,
 };

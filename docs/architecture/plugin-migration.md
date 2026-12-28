@@ -358,6 +358,14 @@ crate; the hierarchy resolve stays in `helio-scene-derivations`.
   list and the editor's light billboards) is
   `helio-pass-light-cull::scene_rows`. A host installs the lights' join
   before the row joins (water takes its sun from the light list).
+- A join runs again only when something it places by changed. The
+  transforms, owner links and visibility are one column each for the whole
+  scene, so their generations move with any object; `PlacementWatch` (in
+  `helio-scene-join`, used by `RowJoin` and `LightJoin`) follows which rows
+  SceneDB's flushes wrote (`helio_core::AuthoredColumns`) and gives the join
+  generations that move with its own instances' owners and what those are
+  parented to. A published buffer's generation therefore stands while a
+  crowd walks past, and so does what passes keep by it.
 - Pulsar groups the kinds' joins (`DerivationGroup`) in `helio_bridge`
   until each kind's plugin installs its own derivation (phase B).
 - Not changed: the placements are still WGSL ops of one shader
