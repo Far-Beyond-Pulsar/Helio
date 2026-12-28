@@ -1,5 +1,7 @@
 //!use helio_prelude
 //!use frame_history
+//!use frame_hash
+//!use frame_half
 // Temporal Super-Resolution: a reconstruction dispatch, one resolve dispatch
 // and one sharpening draw.
 //
@@ -102,7 +104,9 @@
 //      blurs, a slow pan's as much as a fast one's, and the reads of all the
 //      frames held add up. Blending happens in a
 //      reversible max-channel tonemap, so a single bright sample cannot
-//      dominate (Karis).
+//      dominate (Karis). The colour is stored as a half float, rounded at
+//      random (`frame_half4`): cards that truncate darkened a still view a
+//      little every frame, the more the longer its history.
 // Sharpen: RCAS on the accumulated history. History itself stays
 // unsharpened (no feedback), and sharpening only the converged image cannot
 // put the jitter back.
@@ -204,8 +208,8 @@ struct TsrUniform {
     filter_sigma: f32,
     // Share of the sharpening's strength applied: 1 all, 0 none.
     sharpening: f32,
-    _pad0: f32,
-    _pad1: f32,
+    frame: u32,
+    _pad: f32,
 }
 @group(0) @binding(6) var<uniform> tsr: TsrUniform;
 // The frame's reprojection of this view (`helio_frame_api::history`).
@@ -671,7 +675,8 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
         return;
     }
     let out = resolve(id.xy, tile_origin);
-    textureStore(out_color, id.xy, out.color);
+    let texel = id.y * textureDimensions(history_frame).x + id.x;
+    textureStore(out_color, id.xy, frame_half4(out.color, frame_hash(texel ^ frame_hash(tsr.frame))));
     textureStore(out_depth_coarse, id.xy, vec4<f32>(out.view_depth, out.coarse));
     textureStore(out_state, id.xy, out.state);
     textureStore(out_noise, id.xy, out.noise);

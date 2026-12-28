@@ -406,6 +406,7 @@ impl RenderPass for ExternalUpscalerPass {
                 output: &self.output.view,
                 render_size,
                 output_size: self.output.size(),
+                follows_budget: self.control.follows_budget(),
                 jitter: self.jitter,
                 reset: self.reset,
                 seconds: self.seconds,
