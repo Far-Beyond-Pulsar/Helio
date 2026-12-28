@@ -491,7 +491,7 @@ impl GpuProfiler {
             {
                 Ok(data) => data,
                 Err(error) => {
-                    eprintln!(
+                    log::warn!(
                         "Helio GPU profiler: timestamp readback resource is gone ({error}); GPU profiling disabled"
                     );
                     self.dropped_readbacks = self.dropped_readbacks.saturating_add(1);

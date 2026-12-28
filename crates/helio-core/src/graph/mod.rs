@@ -3,6 +3,7 @@ mod barriers;
 mod binding;
 mod execution;
 mod executor;
+mod finish;
 mod membership;
 mod pipeline_cache;
 pub mod ports;
@@ -25,6 +26,7 @@ pub use executor::{
     DebugPassInfo, DebugResourceInfo, FinishSegment, FrameDebugData, GraphTimelineData,
     GraphTimelinePass, RenderGraph,
 };
+pub use finish::{EncoderFinisher, FinishedCommands};
 pub(crate) use membership::SceneRows;
 pub use membership::{DisplayPixels, MemberGate, RenderSize, SceneContent, SharedGate};
 pub use pipeline_cache::{driver_cache_file, PipelineFormatCache, PipelineFormatKey};
