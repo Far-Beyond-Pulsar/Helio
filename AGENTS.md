@@ -48,6 +48,10 @@ only point to it, so change the skill rather than copying rules here.
 | `architecture/layers.toml` | The layer gate (`just arch`); `architecture/layer-violations.txt` only shrinks |
 | `architecture/std-fs-allowed.txt` | The files that may touch the real disk (`clippy.toml` bans it elsewhere; `just arch`); only shrinks |
 
+The engine documentation is the [docs repository](https://github.com/Far-Beyond-Pulsar/docs), which Pulsar-Native
+mounts at `docs` and the website shows. When a change makes a page wrong or adds something that a page should say,
+change the page with it: open a pull request there and merge it with the change.
+
 ## Key commands
 
 ```
