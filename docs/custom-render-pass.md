@@ -286,7 +286,7 @@ Three rules keep a pass cheap:
 
 ### A small network in a shader
 
-Some functions are too costly to compute in a frame, for example light scattered hundreds of times inside a cloud. A **small network** can stand in for one: a few hundred numbers fitted to the true values. `helio-network-fit` is the only place that trains, writes and evaluates such networks. A plugin that wants one does four things:
+Some functions are too costly to compute in a frame, for example light scattered hundreds of times inside a cloud. A **small network** can stand in for one: a few hundred numbers fitted to the true values. `helio-network-fit` is the one place that trains, writes and evaluates such networks. (The smoke's in Neural Fluids was trained by its own program before the crate existed, and only its numbers were moved.) A plugin that wants one does four things:
 
 1. Put the code that makes the network's inputs in a WGSL snippet. The frame and the training use the same snippet, so the two cannot drift apart.
 2. Write a generator, for example an ignored test, that computes the true values offline. It pushes them into `Examples`, each with the scene it is from, and calls `fit`. The scenes that `held_out` names are never trained on, and the error on them is the one to trust.
