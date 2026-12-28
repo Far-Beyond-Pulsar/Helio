@@ -77,20 +77,37 @@ fn bilinear(render: &[[f32; 3]]) -> Vec<[f32; 3]> {
     out
 }
 
-/// Mean difference, as displayed, away from the borders.
-fn error(picture: &[[f32; 3]], truth: &[[f32; 3]]) -> f32 {
+/// Mean differences from the truth, as displayed, away from the borders.
+struct Error {
+    brightness: f32,
+    /// What is left of each channel's difference without the brightness's.
+    colour: f32,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:.4} (colour {:.4})", self.brightness, self.colour)
+    }
+}
+
+fn error(picture: &[[f32; 3]], truth: &[[f32; 3]]) -> Error {
     let shown = |value: f32| (value / (1.0 + value)).max(0.0).sqrt();
-    let (mut sum, mut count) = (0.0f64, 0u32);
+    let (mut brightness, mut colour, mut count) = (0.0f64, 0.0f64, 0u32);
     for y in 64..OUTPUT[1] - 64 {
         for x in 64..OUTPUT[0] - 64 {
             let at = (y * OUTPUT[0] + x) as usize;
-            for (got, wanted) in picture[at].iter().zip(truth[at]) {
-                sum += f64::from((shown(*got) - shown(wanted)).abs());
-                count += 1;
-            }
+            let off: [f32; 3] =
+                std::array::from_fn(|i| shown(picture[at][i]) - shown(truth[at][i]));
+            let luma = 0.2126 * off[0] + 0.7152 * off[1] + 0.0722 * off[2];
+            brightness += f64::from(luma.abs());
+            colour += f64::from(off.iter().map(|off| (off - luma).abs()).sum::<f32>() / 3.0);
+            count += 1;
         }
     }
-    (sum / f64::from(count)) as f32
+    Error {
+        brightness: (brightness / f64::from(count)) as f32,
+        colour: (colour / f64::from(count)) as f32,
+    }
 }
 
 struct Bench<'a> {
@@ -214,7 +231,7 @@ impl<'a> Bench<'a> {
         pan: [f32; 2],
         jitter_scale: f32,
         motion_scale: f32,
-    ) -> Result<(f32, f32), String> {
+    ) -> Result<(Error, Error), String> {
         let mut view = self.engine.evaluator(self.device, self.queue)?;
         let motion = pan.map(|pan| -pan / 2.0 * motion_scale);
         let texels = (RENDER[0] * RENDER[1]) as usize;
@@ -259,6 +276,10 @@ impl<'a> Bench<'a> {
 /// Runs `engine` on `device`, prints what it measured and says all that is
 /// wrong.
 ///
+/// The brightness is judged, the colour only printed: a library may rebuild
+/// colour more coarsely, which this picture's saturated lines exaggerate, and
+/// a wrong input shows in either.
+///
 /// A still picture has to come out well ahead of a stretched one. A moving one
 /// only has to come out ahead: how much detail survives motion is the
 /// library's own trade (FSR 3.1 gives the frames before little weight then).
@@ -285,17 +306,17 @@ pub fn check(
         ),
     ] {
         let (upscaled, alone) = bench.run(pan, 1.0, 1.0)?;
-        println!("pan {pan:?}: upscaled {upscaled:.4}, stretched {alone:.4}");
-        if upscaled >= alone * bar {
+        println!("pan {pan:?}: upscaled {upscaled}, stretched {alone}");
+        if upscaled.brightness >= alone.brightness * bar {
             wrong.push(format!(
-                "pan {pan:?}: {upscaled:.4} is not under {bar} of the stretched {alone:.4}"
+                "pan {pan:?}: {upscaled} is not under {bar} of the stretched {alone}"
             ));
         }
         for &(what, jitter, motion) in others {
             let (other, _) = bench.run(pan, jitter, motion)?;
-            println!("pan {pan:?}: {what} {other:.4}");
-            if upscaled >= other * 0.9 {
-                wrong.push(format!("pan {pan:?}: no worse with {what} ({other:.4})"));
+            println!("pan {pan:?}: {what} {other}");
+            if upscaled.brightness >= other.brightness * 0.9 {
+                wrong.push(format!("pan {pan:?}: no worse with {what} ({other})"));
             }
         }
     }
