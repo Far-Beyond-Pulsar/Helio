@@ -94,11 +94,16 @@ struct TsrUniform {
     moving_history_frames: f32,
     filter_sigma: f32,
     sharpening: f32,
-    _pad: [f32; 2],
+    frame: u32, // what the stored colour's rounding is drawn from
+    _pad: f32,
 }
 
 /// The snippets `tsr_main.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 1] = [helio_frame_api::history::SNIPPET];
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 3] = [
+    helio_frame_api::history::SNIPPET,
+    helio_frame_api::sampling::HASH_SNIPPET,
+    helio_frame_api::sampling::HALF_SNIPPET,
+];
 
 // ── History ───────────────────────────────────────────────────────────────────
 
@@ -1009,7 +1014,8 @@ impl RenderPass for TsrPass {
             moving_history_frames: tuning[1],
             filter_sigma: tuning[2],
             sharpening: tuning[3],
-            _pad: [0.0; 2],
+            frame: ctx.frame_num as u32,
+            _pad: 0.0,
         };
 
         ctx.queue

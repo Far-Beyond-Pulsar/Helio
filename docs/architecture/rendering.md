@@ -11755,7 +11755,7 @@ the light itself, which no guide (depth, normal, hit distance) shows.
   block, as irradiance is, where it was the equal mean of 3x3 blocks. What a
   moved history is held to is still those 3x3 blocks' spread.
 - *The radiance history is stored without a rounding bias*, as irradiance's
-  is (`shaders/half_unbiased.wgsl`, now both shaders'). A half-float store
+  is (`//!use frame_half`, the frame's). A half-float store
   that truncates lost half a step a frame, which the running mean amplified:
   a constant 1 read back 0.985 at 32 frames, traced reflections included.
 - *Not changed:* a radiance history still takes the short history's widened
@@ -12485,6 +12485,27 @@ probability the tile says: the mean is unchanged
 (`tile_presampling_matches_brute_force_…`, `the_reused_estimate_is_the_plain_one`
 and the test above, which holds a mesh against the same triangles as meshes of
 their own). What it saves on the laptop is not timed yet.
+
+## As built: A still view keeps its light
+
+**TSR stores its colour without a rounding bias.** Its history is a running
+mean in half floats, read back and moved a little each frame. Cards that
+truncate when they store a half lose half a step a frame. The mean amplifies
+that by its length, so a view that stood still got darker for hundreds of
+frames, most where few input samples reach a pixel: at half resolution
+(performance) the test's scene lost 0.47 of 255 over 400 frames, at native
+almost nothing. On an RTX 3060 a real level lost about 0.2 of 255, too little
+to see, but it showed as error when TSR was measured against its own
+reference.
+
+The denoiser already rounded its history at random to avoid the same thing.
+That function is now the frame's (`helio_frame_api::sampling`,
+`//!use frame_half`), and TSR and the denoiser both store through it. The test
+(`a_still_view_does_not_darken`) now changes by 0.02 of 255. Unreal's
+temporal anti-aliasing dithers what it stores in its history too, against
+banding (UE-21858). The other history targets
+(weights, detectors, depths) still store as the card rounds: they are compared
+with tolerances far wider than a half's step.
 
 ## 11. r9: dynamic resolution
 

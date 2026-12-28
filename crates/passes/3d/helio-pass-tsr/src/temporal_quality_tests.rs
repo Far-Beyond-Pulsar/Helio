@@ -1717,3 +1717,29 @@ fn the_output_is_opaque_with_transparency_coverage() {
         );
     }
 }
+
+/// A view that stands still keeps its light. History is stored as half floats,
+/// which many cards truncate: half a step lost every frame, which the longest
+/// histories (the fewest input samples a pixel) amplify most.
+#[test]
+fn a_still_view_does_not_darken() {
+    let Some(mut fixture) = Fixture::new(TsrQuality::Performance, [128, 128]) else {
+        eprintln!("skipping: no GPU adapter available");
+        return;
+    };
+    // The mean light shown, of 255, over sixteen frames of the jitter.
+    let mut shown = |skip: u32| {
+        for _ in 0..skip {
+            fixture.frame(Content::DETAIL);
+        }
+        (0..16)
+            .flat_map(|_| fixture.frame(Content::DETAIL))
+            .map(|l| display(l) * 255.0)
+            .sum::<f32>()
+            / (16 * 128 * 128) as f32
+    };
+    let settled = shown(64);
+    let later = shown(400);
+    println!("settled {settled:.3}, 400 frames later {later:.3} of 255");
+    assert!((later - settled).abs() < 0.1, "{settled} became {later}");
+}
