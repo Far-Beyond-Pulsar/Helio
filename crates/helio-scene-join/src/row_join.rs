@@ -195,8 +195,6 @@ struct Uniforms {
     /// positions: every table is in the frame's space.
     origin_hi: [f32; 4],
     origin_lo: [f32; 4],
-    /// The origin's X and Z modulo the table's phase period.
-    phase: [f32; 4],
 }
 
 /// One output buffer and what it is made from.
@@ -220,7 +218,6 @@ pub struct RowTable {
     gate_bits: u32,
     /// Records each source row holds ([`RowTable::records`]).
     records: u32,
-    phase_period: f64,
     /// The kind's placement, if its rows need one.
     placement: Option<Placement>,
     /// Sources written over this one (see [`RowTable::over`]).
@@ -253,7 +250,6 @@ impl RowTable {
             gate_word: NO_GATE_WORD,
             gate_bits: u32::MAX,
             records: 1,
-            phase_period: 0.0,
             placement: None,
             layers: Vec::new(),
         }
@@ -315,15 +311,6 @@ impl RowTable {
         }
     }
 
-    /// Rows carry the origin's X and Z modulo `period` (a world tiling's
-    /// phase, exact however far the origin is).
-    pub fn phase_period(self, phase_period: f64) -> Self {
-        Self {
-            phase_period,
-            ..self
-        }
-    }
-
     /// Also write `layer`'s placed rows into this table, after this
     /// table's own and any earlier layer's: a packed table's leading rows
     /// then hold the last source that placed any, so later layers take
@@ -379,18 +366,6 @@ impl RowTable {
 
     fn output_row_bytes(&self) -> u64 {
         u64::from(self.output_words) * 4
-    }
-
-    fn phase(&self, origin: glam::DVec3) -> [f32; 4] {
-        if self.phase_period <= 0.0 {
-            return [0.0; 4];
-        }
-        [
-            origin.x.rem_euclid(self.phase_period) as f32,
-            origin.z.rem_euclid(self.phase_period) as f32,
-            0.0,
-            0.0,
-        ]
     }
 }
 
@@ -791,7 +766,6 @@ impl SceneDerivation for RowJoin {
                         _pad: 0,
                         origin_hi,
                         origin_lo,
-                        phase: spec.phase(ctx.world_origin),
                     }),
                 );
                 let key = spec.placement.map(|placement| placement.name);
@@ -862,7 +836,7 @@ mod tests {
 
     #[test]
     fn the_uniforms_keep_their_layout() {
-        // `row_join.wgsl`'s `JoinUniforms`: twelve words, then three vec4s.
-        assert_eq!(std::mem::size_of::<Uniforms>(), 12 * 4 + 3 * 16);
+        // `row_join.wgsl`'s `JoinUniforms`: twelve words, then two vec4s.
+        assert_eq!(std::mem::size_of::<Uniforms>(), 12 * 4 + 2 * 16);
     }
 }
