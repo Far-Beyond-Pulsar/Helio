@@ -821,38 +821,9 @@ fn apply_tonemap(color: vec3<f32>) -> vec3<f32> {
 
 // ── Color grading ──────────────────────────────────────────────────────────────
 
-fn apply_lift_gamma_gain(c: vec3<f32>) -> vec3<f32> {
-    // Lift/Gamma/Gain colour wheels
-    // shadows = c * (1 - lift) + lift  (lift shifts shadows)
-    // midtones = pow(c, gamma)
-    // highlights = c * gain
-    var result = c;
-    let lift  = postprocess.lift_color;
-    let gamma = postprocess.gamma_color;
-    let gain  = postprocess.gain_color;
-    result = result * (vec3<f32>(1.0) - lift) + lift;
-    result = pow(max(result, vec3<f32>(0.0)), gamma + vec3<f32>(1.0));
-    result = result * gain;
-    return result;
-}
-
-fn hue_shift_rgb(c: vec3<f32>, shift_deg: f32) -> vec3<f32> {
-    if abs(shift_deg) < 0.001 { return c; }
-    let angle = shift_deg * 3.14159265 / 180.0;
-    let cos_a = cos(angle);
-    let sin_a = sin(angle);
-    // RGB hue rotation matrix
-    let m = mat3x3<f32>(
-        vec3<f32>(0.213, 0.213 - 0.213 * cos_a + 0.144 * sin_a, 0.213 - 0.213 * cos_a - 0.756 * sin_a),
-        vec3<f32>(0.715, 0.715 - 0.715 * cos_a - 0.283 * sin_a, 0.715 - 0.715 * cos_a + 0.416 * sin_a),
-        vec3<f32>(0.072, 0.072 - 0.072 * cos_a + 0.860 * sin_a, 0.072 - 0.072 * cos_a - 0.461 * sin_a),
-    );
-    return m * c;
-}
-
 fn sample_lut(c: vec3<f32>) -> vec3<f32> {
-    let uv = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-    return textureSampleLevel(lut_tex, linear_samp, uv, 0.0).rgb;
+    let uvw = grading_lut_uvw(c, f32(textureDimensions(lut_tex).x));
+    return textureSampleLevel(lut_tex, linear_samp, uvw, 0.0).rgb;
 }
 
 // The grading LUT (hue shift, lift/gamma/gain baked over [0, 1]) on
@@ -878,7 +849,7 @@ fn grading_wheels_active() -> bool {
 // and costs a 3x3 multiply and a pow per pixel, only while a wheel is set.
 fn apply_wheel_grade(color: vec3<f32>) -> vec3<f32> {
     if !grading_wheels_active() { return color; }
-    let graded = apply_lift_gamma_gain(hue_shift_rgb(color, postprocess.hue_shift));
+    let graded = grade_wheels(color);
     return mix(color, graded, postprocess.lut_intensity);
 }
 

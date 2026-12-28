@@ -263,7 +263,17 @@ pub const POST_SETTINGS_WGSL: &str = include_str!("../shaders/post_settings.wgsl
 
 /// The colour-grading LUT build shader as [`LutBuilder`] compiles it.
 pub fn lut_build_source() -> String {
-    with_post_settings(include_str!("../shaders/lut_build.wgsl"))
+    with_grading(include_str!("../shaders/lut_build.wgsl"))
+}
+
+/// `source` with the post settings and the grade (`grading.wgsl`) that the
+/// tone map and the LUT build share.
+fn with_grading(source: &str) -> String {
+    format!(
+        "{}\n{}",
+        with_post_settings(source),
+        include_str!("../shaders/grading.wgsl")
+    )
 }
 
 /// The crate's shaders as compiled, for shader validation without a device:
@@ -273,7 +283,7 @@ pub fn validation_sources() -> Vec<(String, String)> {
     vec![
         (
             concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/postprocess.wgsl").to_string(),
-            with_post_settings(include_str!("../shaders/postprocess.wgsl")),
+            with_grading(include_str!("../shaders/postprocess.wgsl")),
         ),
         (
             concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/lut_build.wgsl").to_string(),
@@ -412,7 +422,7 @@ pub struct PostProcessPass {
     // ── Custom effect infrastructure ───────────────────────────────────────
     noise_view: wgpu::TextureView,
     noise_sampler: wgpu::Sampler,
-    /// 1x1x1 identity LUT bound at b19 when no LUT is loaded.
+    /// Identity LUT bound at b19 when no LUT is loaded.
     fallback_lut_view: wgpu::TextureView,
     /// Baked 1024x2 R16Float AgX contrast LUT bound at b27.
     agx_lut_view: wgpu::TextureView,
@@ -985,51 +995,7 @@ impl PostProcessPass {
             ..Default::default()
         });
 
-        // 1x1x1 identity LUT fallback (maps (0,0,0)→black, (1,1,1)→white)
-        let fallback_lut_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("PostProcess LUT Fallback"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        // Identity: (0,0,0,1) = black input maps to black, but for LUT we use
-        // the identity where coord (r,g,b) returns (r,g,b). 1x1x1 can't hold
-        // a true identity but it won't be sampled when lut_platform == 0.
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &fallback_lut_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[
-                0x00, 0x00, 0x80, 0x3C, 0x00, 0x00, 0x80, 0x3C, 0x00, 0x00, 0x80, 0x3C, 0x00, 0x00,
-                0x80, 0x3C,
-            ],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(16),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        let fallback_lut_view = fallback_lut_texture.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D3),
-            ..Default::default()
-        });
+        let fallback_lut_view = lut_builder::identity_lut(device, queue);
 
         let agx_lut_texture = agx_lut::create_agx_lut_texture(device, queue);
         let agx_lut_view = agx_lut_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1131,7 +1097,7 @@ impl PostProcessPass {
             "PostProcess Shader",
             helio_core::include_wgsl!("../shaders/postprocess.wgsl"),
         );
-        let mut result = with_post_settings(&base);
+        let mut result = with_grading(&base);
 
         // Collect module-scope definitions and per-position calls.
         let mut defs = String::new();
