@@ -33,13 +33,14 @@ use crate::{
 };
 
 /// The snippets `radiance.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 7] = [
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 8] = [
     history::SNIPPET,
     history::SURFACE_STOPS_SNIPPET,
     helio_frame_api::gbuffer::SURFACE_SNIPPET,
     helio_frame_api::gbuffer::BSDF_SNIPPET,
     denoise::IRRADIANCE_SNIPPET,
     helio_frame_api::sampling::HASH_SNIPPET,
+    helio_frame_api::sampling::HALF_SNIPPET,
     crate::HALF_SNIPPET,
 ];
 

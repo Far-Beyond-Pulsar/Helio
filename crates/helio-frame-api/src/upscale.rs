@@ -22,7 +22,7 @@
 //! Cost: one upscaler a graph. The registered ones that were not chosen add
 //! no pass and hold nothing.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use helio_core::graph::ports::{Buffer, Contract, Io, Port, Ports, Texture, Value};
@@ -101,6 +101,7 @@ struct ControlState {
     reactivity: AtomicU32,
     /// Counts `reset_history` calls.
     resets: AtomicU32,
+    follows_budget: AtomicBool,
 }
 
 impl UpscaleControl {
@@ -111,6 +112,7 @@ impl UpscaleControl {
             tuning: Mutex::new([64.0, 2.0, 0.4, 1.0]),
             reactivity: AtomicU32::new(0f32.to_bits()),
             resets: AtomicU32::new(0),
+            follows_budget: AtomicBool::new(false),
         }))
     }
 
@@ -151,6 +153,18 @@ impl UpscaleControl {
 
     pub fn reactivity(&self) -> f32 {
         f32::from_bits(self.0.reactivity.load(Ordering::Relaxed))
+    }
+
+    /// Whether the render scale follows a frame budget, and so moves by itself,
+    /// or is the one the user chose.
+    pub fn set_follows_budget(&self, follows: bool) {
+        self.0.follows_budget.store(follows, Ordering::Relaxed);
+    }
+
+    /// The value of [`Self::set_follows_budget`]. An upscaler that is made for
+    /// a scale keeps the one it has, and its history, while this holds.
+    pub fn follows_budget(&self) -> bool {
+        self.0.follows_budget.load(Ordering::Relaxed)
     }
 
     /// How often [`Self::reset_history`] was called: an upscaler starts again
