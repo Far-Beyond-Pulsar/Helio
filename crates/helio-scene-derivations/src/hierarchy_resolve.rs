@@ -562,6 +562,7 @@ impl SceneDerivation for HierarchyResolve {
                     // this is the most it can be, for sizing only.
                     count: rows.max(1),
                     sequence: self.sequence,
+                    rows: None,
                 },
             ));
             output.buffers.push((
