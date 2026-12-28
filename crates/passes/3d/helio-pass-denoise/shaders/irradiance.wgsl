@@ -5,6 +5,7 @@
 //!use frame_denoise_irradiance
 //!use frame_denoise_visibility
 //!use frame_hash
+//!use frame_half
 //!use denoise_half
 // The denoiser's stages for an irradiance signal (lib.rs documents them and
 // where each constant comes from). Light is spread where the information is,
@@ -1045,7 +1046,7 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let inv = 1.0 / total;
-    // Rounded without bias, as every stored state (`half_unbiased`).
+    // Rounded without bias, as every stored state (`half4`).
     let stream = 4u + 2u * iteration.x;
     // A weighted mean of independent estimates of n_q samples each holds
     // (sum w)^2 / sum (w^2 / n_q) samples' worth.

@@ -49,6 +49,10 @@ pub struct Frame<'a> {
     pub output: &'a wgpu::TextureView,
     pub render_size: [u32; 2],
     pub output_size: [u32; 2],
+    /// `render_size` moves by itself, to stay in a frame budget, and is not one
+    /// the user chose: a library made for a size keeps the one it has while
+    /// that takes this size.
+    pub follows_budget: bool,
     /// How far the jitter moved the picture, in render pixels (y down).
     pub jitter: [f32; 2],
     /// Nothing of the last frame is to be used.

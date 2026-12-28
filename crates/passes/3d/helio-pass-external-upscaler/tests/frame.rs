@@ -138,6 +138,7 @@ struct Asked {
     reset: bool,
     reactive: bool,
     sizes: [[u32; 2]; 2],
+    follows_budget: bool,
     seconds: f32,
     near: f32,
     fov_y: f32,
@@ -160,6 +161,7 @@ impl Evaluator for StandIn {
             reset: frame.reset,
             reactive: frame.reactive.is_some(),
             sizes: [frame.render_size, frame.output_size],
+            follows_budget: frame.follows_budget,
             seconds: frame.seconds,
             near: frame.near,
             fov_y: frame.fov_y,
@@ -545,6 +547,7 @@ fn the_library_is_told_the_jitter_the_sizes_the_coverage_and_when_to_start_again
         if reset_first {
             control.reset_history();
         }
+        control.set_follows_budget(covered);
         let shift = fixture.frame(0.0, Scene::Wall, covered);
         let asked = fixture.asked();
         for axis in 0..2 {
@@ -558,6 +561,7 @@ fn the_library_is_told_the_jitter_the_sizes_the_coverage_and_when_to_start_again
         assert_eq!(asked.reset, frame == 0 || reset_first, "frame {frame}");
         assert_eq!(asked.reactive, covered, "frame {frame}");
         assert_eq!(asked.sizes, [RENDER, OUTPUT]);
+        assert_eq!(asked.follows_budget, covered, "frame {frame}");
         assert_eq!((asked.seconds, asked.near), (1.0 / 60.0, NEAR));
         assert!((asked.fov_y - FOV_Y).abs() < 1e-5, "{}", asked.fov_y);
     }
