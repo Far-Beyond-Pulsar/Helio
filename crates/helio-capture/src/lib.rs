@@ -1,5 +1,5 @@
 //! What a standalone Helio host needs to take part in a render regression
-//! case (Pulsar-Native `tools/render_regress`, `.agents/RENDER_REGRESSION.md`):
+//! case (Pulsar-Native `tools/render_regress`, `docs/public/docs/engine-dev/rendering/render-regression.md`):
 //!
 //! - [`SurfaceCapture`]: `HELIO_CAPTURE=<png>` saves frames of a windowed
 //!   host at a fixed step of 1/60 s, counted from the first frame that drew
