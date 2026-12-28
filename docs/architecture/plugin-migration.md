@@ -408,7 +408,7 @@ test host excluded):
 | `helio-pass-lens` | flare |
 | `helio-pass-portal-cull` | portal-instances |
 | `helio-pass-sprite-cull` | sprite-batch |
-| `helio-pass-postprocess`, `-hiz`, `-tsr` | spine and post passes (spine passes: they stay) |
+| `helio-pass-postprocess`, `-hiz`, `-tsr`, `-external-upscaler` | spine and post passes (spine passes: they stay) |
 
 Order:
 1. **Leaf kinds** (nothing left in Helio reads them): splines (no Helio

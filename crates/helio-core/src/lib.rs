@@ -27,6 +27,10 @@
 //! The repository README tours the layers above this one; how to write a
 //! pass is `docs/custom-render-pass.md`.
 
+// The render and planner threads must never wait on whoever reads the process's
+// output: diagnostics go to the host's logger (`log`), not to stderr.
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
+
 /// Whether reflection features (screen-space, planar, and cubemap-capture
 /// reflections) are available on this target.
 ///
@@ -135,10 +139,11 @@ pub use frame_input_publisher::{FrameInputContext, FrameInputPublisher};
 pub use frame_inputs::{CoordinateSpaceAllocator, RenderFrameInputs};
 pub use frame_storage::RenderFrameStorage;
 pub use graph::{
-    host, DebugPassInfo, DebugResourceInfo, Demands, DisplayPixels, FinishSegment, FrameDebugData,
-    GraphTimelineData, GraphTimelinePass, HostColumn, MemberGate, PassIdentity, PassIo, PassRead,
-    PassState, PipelineFormatCache, PipelineFormatKey, PortReads, RenderGraph, RenderSize,
-    RunState, SceneContent, SharedGate, StandalonePorts, SwapPlan, SwapPolicy,
+    host, DebugPassInfo, DebugResourceInfo, Demands, DisplayPixels, EncoderFinisher, FinishSegment,
+    FinishedCommands, FrameDebugData, GraphTimelineData, GraphTimelinePass, HostColumn, MemberGate,
+    PassIdentity, PassIo, PassRead, PassState, PipelineFormatCache, PipelineFormatKey, PortReads,
+    RenderGraph, RenderSize, RunState, SceneContent, SharedGate, StandalonePorts, SwapPlan,
+    SwapPolicy,
 };
 pub use instance::wgpu_instance_descriptor;
 
