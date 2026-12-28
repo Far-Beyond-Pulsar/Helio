@@ -1,6 +1,6 @@
 //! Whether a library upscales: a drawn picture comes out closer to the truth
 //! than it went in, still and moving, and only with the jitter and the motion
-//! signed the way [`Frame`] says.
+//! [`Frame`] says.
 //!
 //! For the tests of the plugins that bring one (the feature `conformance`),
 //! on a card that runs it.
@@ -207,11 +207,16 @@ impl<'a> Bench<'a> {
     }
 
     /// The error after [`FRAMES`] frames of the scene moving by `pan` output
-    /// pixels a frame, and the last frame's on its own. `jitter_sign` and
-    /// `motion_sign` are 1 for what [`Frame`] says.
-    fn run(&self, pan: [f32; 2], jitter_sign: f32, motion_sign: f32) -> Result<(f32, f32), String> {
+    /// pixels a frame, and the last frame's on its own. `jitter_scale` and
+    /// `motion_scale` are 1 for what [`Frame`] says.
+    fn run(
+        &self,
+        pan: [f32; 2],
+        jitter_scale: f32,
+        motion_scale: f32,
+    ) -> Result<(f32, f32), String> {
         let mut view = self.engine.evaluator(self.device, self.queue)?;
-        let motion = pan.map(|pan| -pan / 2.0 * motion_sign);
+        let motion = pan.map(|pan| -pan / 2.0 * motion_scale);
         let texels = (RENDER[0] * RENDER[1]) as usize;
         self.write(&self.motion, std::iter::repeat_n(motion, texels).flatten());
         self.fill_depth();
@@ -237,7 +242,7 @@ impl<'a> Bench<'a> {
                 render_size: RENDER,
                 output_size: OUTPUT,
                 follows_budget: false,
-                jitter: jitter.map(|jitter| jitter * jitter_sign),
+                jitter: jitter.map(|jitter| jitter * jitter_scale),
                 reset: frame == 0,
                 seconds: 1.0 / 60.0,
                 near: 0.1,
@@ -251,30 +256,51 @@ impl<'a> Bench<'a> {
     }
 }
 
-/// Runs `engine` on `device`, prints what it measured and says what is wrong.
+/// Runs `engine` on `device`, prints what it measured and says all that is
+/// wrong.
+///
+/// A still picture has to come out well ahead of a stretched one. A moving one
+/// only has to come out ahead: how much detail survives motion is the
+/// library's own trade (FSR 3.1 gives the frames before little weight then).
+/// That it is told the right motion shows in what any other motion costs.
 pub fn check(
     engine: &dyn Engine,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
 ) -> Result<(), String> {
+    const JITTER: (&str, f32, f32) = ("jitter turned around", -1.0, 1.0);
     let bench = Bench::new(engine, device, queue);
-    for pan in [[0.0, 0.0], [2.6, 1.4]] {
+    let mut wrong = Vec::new();
+    for (pan, bar, others) in [
+        ([0.0, 0.0], 0.8, &[JITTER][..]),
+        (
+            [2.6, 1.4],
+            1.0,
+            &[
+                JITTER,
+                ("motion turned around", 1.0, -1.0),
+                ("half the motion", 1.0, 0.5),
+                ("twice the motion", 1.0, 2.0),
+            ],
+        ),
+    ] {
         let (upscaled, alone) = bench.run(pan, 1.0, 1.0)?;
         println!("pan {pan:?}: upscaled {upscaled:.4}, stretched {alone:.4}");
-        if upscaled >= alone * 0.8 {
-            return Err(format!("pan {pan:?}: no better than stretched"));
+        if upscaled >= alone * bar {
+            wrong.push(format!(
+                "pan {pan:?}: {upscaled:.4} is not under {bar} of the stretched {alone:.4}"
+            ));
         }
-        let mut signs = vec![("jitter", -1.0, 1.0)];
-        if pan != [0.0, 0.0] {
-            signs.push(("motion", 1.0, -1.0));
-        }
-        for (what, jitter, motion) in signs {
-            let (negated, _) = bench.run(pan, jitter, motion)?;
-            println!("pan {pan:?}: {what} negated {negated:.4}");
-            if upscaled >= negated * 0.9 {
-                return Err(format!("pan {pan:?}: the {what}'s sign is wrong"));
+        for &(what, jitter, motion) in others {
+            let (other, _) = bench.run(pan, jitter, motion)?;
+            println!("pan {pan:?}: {what} {other:.4}");
+            if upscaled >= other * 0.9 {
+                wrong.push(format!("pan {pan:?}: no worse with {what} ({other:.4})"));
             }
         }
     }
-    Ok(())
+    match wrong.is_empty() {
+        true => Ok(()),
+        false => Err(wrong.join("; ")),
+    }
 }

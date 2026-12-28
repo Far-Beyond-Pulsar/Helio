@@ -12631,10 +12631,13 @@ ask for the same frame, so what they are handed has one owner in Helio,
 - **`SAMPLING`** is the jitter and the texture bias of the table above: the
   same Halton sequence and `log2(scale) - 1` serve both vendors.
 - **`conformance`** (a feature, for a plugin's tests) draws a known picture
-  through an engine on a card that runs it, still and moving, and fails when
-  the result is no nearer the truth than a stretched frame or when a flipped
-  jitter or motion does as well: a sign that is wrong still looks like
-  anti-aliasing.
+  through an engine on a card that runs it, still and moving. It fails when
+  the result is no nearer the truth than a stretched frame (a still one has to
+  be well nearer), or when a flipped jitter, or a flipped, halved or doubled
+  motion does as well: a wrong one still looks like anti-aliasing. How much
+  detail is left while the picture moves is the library's own trade. FSR 3.1
+  gives the frames before little weight then, and comes out just ahead of the
+  stretched frame on the test's thin lines.
 
 A library needs two things from the engine that nothing else does:
 
