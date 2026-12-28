@@ -1,7 +1,7 @@
 name: Release shared library
 
 # This repository's shared library (`helio_dylib`) is released from here, once; the editor and every plugin link it
-# dynamically (.agents/PLUGIN_SYSTEM.md in Pulsar-Native, "Shared libraries"). A push to `main` that raises the
+# dynamically (docs/public/docs/engine-dev/foundations/plugin-system.md in Pulsar-Native, "Shared libraries"). A push to `main` that raises the
 # version in `crates/helio_dylib/Cargo.toml` (or a manual run) builds it for six platforms and attaches the library, its SDK
 # (the crates inside it, already compiled: https://github.com/Far-Beyond-Pulsar/Cargo-SDK) and a manifest to the
 # release `shared-v<version>`. The build is written once, in Pulsar-Native:

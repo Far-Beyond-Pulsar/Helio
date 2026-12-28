@@ -109,7 +109,7 @@ repository (the table's second column), a submodule at
 | `pulsar.fog` | [Plugin_Fog](https://github.com/Far-Beyond-Pulsar/Plugin_Fog) | GlobalFog, LocalFogVolume | volumetric fog and its composite | done (batch 2): `plugins/vendor/fog/` (root = `fog_plugin`, `fog_component`, `feature` = helio-pass-volumetric-fog, `fog_editor`, `fog-examples`); publishes the frame's participating media |
 | `pulsar.post` | [Plugin_Post](https://github.com/Far-Beyond-Pulsar/Plugin_Post) | PostProcessVolume, CameraPostProcess | volume blend, publishes post settings | done (batch 2): `plugins/vendor/post/` (root = `post_plugin`, `post_component`, `feature` = helio-pass-post-volumes, `post_editor`, `post-examples`); blends over the host's `POST_BASELINE` |
 | `pulsar.lens` | [Plugin_Lens](https://github.com/Far-Beyond-Pulsar/Plugin_Lens) | CameraLens | lens, flare (reads `light_list` via lights api) | done (batch 1): `plugins/vendor/lens/` (root = `lens_plugin`, `lens_component`, `feature/{lens,flare,optics}`, `lens-examples`; no editor crate); the view overscan through `ViewOverscanRegistration` |
-| `pulsar.water` | [Plugin_Water](https://github.com/Far-Beyond-Pulsar/Plugin_Water) | WaterVolume (+ physics hitbox rows via physics api) | water sim and draw, caustics as `transmission` | done (batch 2): `plugins/vendor/water/` (root = `water_plugin`, `water_component`, `api` = helio-water-api, `feature` = helio-pass-water-sim, `water_editor`, `water-examples`) |
+| `pulsar.water` | [Plugin_Water](https://github.com/Far-Beyond-Pulsar/Plugin_Water) | WaterVolume | water sim and draw, caustics as `transmission` | done (batch 2): `plugins/vendor/water/` (root = `water_plugin`, `water_component`, `api` = helio-water-api, `feature` = helio-pass-water-sim, `water_editor`, `water-examples`) |
 | `pulsar.foliage` | [Plugin_Foliage](https://github.com/Far-Beyond-Pulsar/Plugin_Foliage) | Foliage, Wind | placement, drawers | done (batch 2): `plugins/vendor/foliage/` (root = `foliage_plugin`, `foliage_component`, `api` = helio-foliage-api, `feature/{place,gbuffer}`, `foliage_editor`, `foliage-examples`) |
 | `pulsar.voxel` | [Plugin_Voxel](https://github.com/Far-Beyond-Pulsar/Plugin_Voxel) | VoxelTerrain, VoxelTerrainLayers | chunk passes, drawers, GI tracer, foliage ground, water terrain | done (layered-rewrite step 6.6): Pulsar `plugins/vendor/voxel/` with root `voxel_plugin` (every registration, p19), `component` (voxel_component), `api` (helio-voxel-data), `world` (helio-voxel-world), `feature` (helio-pass-voxel-planet, a G-buffer drawer since Phase A), `editor` (voxel_editor), `examples` (helio-voxel-examples: voxel_craft, voxel_flight, water_world); the Helio repo has no voxel crate. The sculpt tool and terrain panel are the plugin's (`editor`) |
 | `pulsar.decals` | [Plugin_Decals](https://github.com/Far-Beyond-Pulsar/Plugin_Decals) | Decal | decal drawer (after GBuffer) | done (batch 1): `plugins/vendor/decals/` |
@@ -117,11 +117,11 @@ repository (the table's second column), a submodule at
 | `pulsar.sprites` | [Plugin_Sprites](https://github.com/Far-Beyond-Pulsar/Plugin_Sprites) | Sprite | sprite cull/batch/simulate, 2D radiance cascades | done (batch 1): `plugins/vendor/sprites/` |
 | `pulsar.portals` | [Plugin_Portals](https://github.com/Far-Beyond-Pulsar/Plugin_Portals) | Portal (SubLevelDisplay stays in the engine: it places level instances, which rigid frames use too) | portal cull, draws, projection derivation, view remaps | done (batch 1): `plugins/vendor/portals/`; counts as the `PORTAL_COUNTS` payload, pairing and projection as a space producer |
 | `pulsar.splines` | [Plugin_Splines](https://github.com/Far-Beyond-Pulsar/Plugin_Splines) | Spline | debug-line drawing through the facade's debug draw | done (batch 1): `plugins/vendor/splines/` (component and editor crates; lines through `EditorLinesRegistration`) |
-| `pulsar.physics` | [Plugin_Physics](https://github.com/Far-Beyond-Pulsar/Plugin_Physics) | (exists: physics_plugin + pulsar_physics) | water hitbox rows through water's api | done (batch 2): `pulsar_physics` derives them under `helio_water_api::WATER_HITBOX_SOURCES_BUFFER` |
+| `pulsar.physics` | [Plugin_Physics](https://github.com/Far-Beyond-Pulsar/Plugin_Physics) | (exists: physics_plugin + pulsar_physics) | none | done (batch 2). What floats moves water through `pulsar.fluids`; physics publishes no water rows |
 
 Plugins added since (fluids, neural fluids, 2D lights, cables, bake, view
 icons, default pipelines, ...) follow the same shape. Every plugin and its
-repository: Pulsar-Native `.agents/CRATES.md`, "plugins/vendor/".
+repository: Pulsar-Native `docs/public/docs/engine-dev/foundations/crates.md`, "plugins/vendor/".
 
 Hard cases, and their answer:
 1. **The spine drew meshes** (G-buffer, shadows, object batch, culling,
@@ -339,15 +339,15 @@ crate; the hierarchy resolve stays in `helio-scene-derivations`.
   run as one, each seeing the earlier ones' buffers), and **`RowJoin`**:
   the environment join's engine made kind-agnostic. A kind describes its
   tables (`RowTable`: source key and row size, output key and words,
-  packing, slice, gate, layers written over it, a particle pool, a phase
-  period) and picks placements from `placement` (`OWNER_AABB`,
+  packing, slice, gate, layers written over it, a particle pool)
+  and picks placements from `placement` (`OWNER_AABB`,
   `GATE_HIDDEN`, `SURFACE_HEIGHT`, `SQUARE_LAYER`, `CENTRED`, `OWNER_BOX`,
   `POOL_RANGE`, `SUN`, `WIND`, `MESH_BOUNDS`, `PLANAR_2D`).
 - Each kind's crate has `scene_rows::scene_rows(device, RowJoinKeys,
   sources) -> RowJoin` and owns its source row sizes, output keys and
   capacities: fog (global/local media), post-process volumes (volumes,
   camera baselines), the lens (camera lenses), water (volumes with the
-  sun, wind and world phase; hitboxes), foliage (types, layers, wind),
+  sun and wind), foliage (types, layers, wind),
   the sky (atmospheres), decals, corona (emitters and the particle pool),
   sprites. The level's wind rows are the foliage api's
   (`WIND_SOURCE_ROW_BYTES`, `GLOBAL_WIND_MARK_WORD`); water reads them by
@@ -604,8 +604,7 @@ helio-foliage-api, helio-pass-foliage-place, helio-pass-foliage-gbuffer).
   names; foliage `feature/{place,gbuffer}`), `editor` (`<kind>_plugin`) and
   `examples` (`<kind>-examples`). Water and foliage keep their api crates
   (`water/api` = helio-water-api, `foliage/api` = helio-foliage-api): other
-  plugins read them (voxel reads both, water reads foliage's wind rows,
-  physics reads water's hitbox rows). Fog's component crate uses the post
+  plugins read them (voxel reads both, water reads foliage's wind rows). Fog's component crate uses the post
   plugin's `FogMode` (the post settings' fog block and a medium share it);
   the voxel component spawns and syncs the fog, post and foliage plugins'
   components (its presets, the planet haze).
@@ -656,9 +655,7 @@ helio-foliage-api, helio-pass-foliage-place, helio-pass-foliage-gbuffer).
     registration per component the answer reads).
   - `HelioRenderer::debug_pass::<T>()` (read-only diagnostics) replaced
     `debug_water_sim_texture`.
-  - `environment_join` keeps the atmospheres and runs every plugin's join;
-    `ensure_gpu_mirror` still registers physics' water hitbox columns
-    (physics is the engine's), whose layout and buffer are water's api's.
+  - `environment_join` keeps the atmospheres and runs every plugin's join.
 - **Component methods**: these kinds have no editor operation besides
   property edits, which go through their reflected properties' accessors
   (the same setters scripts call); the World Settings fog, post-process,
@@ -939,10 +936,6 @@ helio-asset-compat, helio-snapshot, the web and Android demos).
     - Water's reflection capture builds its own graph of the meshes' passes
       (object batch, indirect dispatch, occlusion culling, G-buffer,
       forward). Waits on captures as views of the frame's phases.
-    - Helio core: the row join's `MESH_BOUNDS` placement (water hitboxes
-      from mesh instances' bounding spheres, `helio-scene-join`) reads a
-      mesh row. Waits on an owner-bounds contract the meshes publish (an
-      owner's box), which water and physics read.
     - The materials' templates (`DEFAULT_PBR`, `transparent_base.wgsl`)
       declare the instance row and the vertex input: the materials batch
       (the surface function apart from the drawer that hosts it), with the
@@ -1514,7 +1507,7 @@ rewrite plugins:
 | `matter_editor` (Plugin_Matter) | `.pif` texture painting (layers, history, brushes, tile compositor) | none in code: nothing reads `.pif`, painted textures do not reach the material texture table | **Separate, with a contract**: it produces images; the texture-asset pipeline (`texture_assets`, cooked textures) imports them, as any image. |
 | `asset_viewer` (in tree) | viewers for `.fbx`, `.mesh`, `.png`; per-slot default materials of a mesh | its own mesh pipeline and graph-material program; the `Globals` copy above | Its mesh viewer and slot materials become `pulsar.meshes`' editor (drawing through the engine renderer); the image viewer stays generic. |
 | `render_bps` (in tree) | the `.rendergraph` editor over `helio-graph-asset` | none (it uses the graph asset and the engine's node registry) | Stays; the frame owns the graph asset. |
-| `physics_plugin` (Plugin_Physics) | physics assets, rigid bodies, colliders, joints, Rapier | `RigidBodyComponent` duplicates the legacy `pulsar_physics::RigidbodyComponent` (still read by `level_migrate`) | Owner of physics; the legacy components go once `level_migrate` stops reading them. No rendering overlap (water hitboxes go through water's api). |
+| `physics_plugin` (Plugin_Physics) | physics assets, rigid bodies, colliders, joints, Rapier | `RigidBodyComponent` duplicates the legacy `pulsar_physics::RigidbodyComponent` (still read by `level_migrate`) | Owner of physics; the legacy components go once `level_migrate` stops reading them. No rendering overlap. |
 | `input_plugin`, `ui_editor`, `blueprint_editor`, `code_editor`, `table_editor` | input actions/maps; widgets; blueprints; script editing; SQLite tables | none with the rewrite plugins | Stay. |
 
 How others split these, and why ours: another engine keeps skeletal meshes,
@@ -2628,7 +2621,7 @@ not run on submodules; clippy; nextest's `ci` profile). In Pulsar-Native:
   a repository enrolls whatever directory it adds. CI's vendor-member guard
   checks that rule for every plugin submodule instead of listing seven crate
   names;
-- `.agents/CRATES.md` has the plugin table (path, repository, plugin) and
+- `docs/public/docs/engine-dev/foundations/crates.md` has the plugin table (path, repository, plugin) and
   says how plugin repositories are checked and pinned; `AGENTS.md` says to
   clone recursively.
 
@@ -2754,7 +2747,7 @@ decision of its own, not a move):
 
 As built, p19 (2026-11-09, branch `rewrite/p19-plugin-catalog` in Helio,
 Pulsar-Native and the plugin repos; phases 0 and 1 of the plugin API plan,
-Pulsar-Native#1608; today's description is `.agents/PLUGIN_SYSTEM.md` there):
+Pulsar-Native#1608; today's description is `docs/public/docs/engine-dev/foundations/plugin-system.md` there):
 
 - **Feature-to-node ownership.** `FeatureRegistrar::node` records its
   feature as the node kind's owner; `NodeRegistry::feature_of(kind)` and
@@ -2784,7 +2777,7 @@ Pulsar-Native#1608; today's description is `.agents/PLUGIN_SYSTEM.md` there):
 
 As built, p20 (2026-11-09, branch `rewrite/p20-kernel` in Helio,
 Pulsar-Native and the plugin repos it touched; Pulsar-Native#1605, the
-kernel; `.agents/CRATES.md` there, "The layers"):
+kernel; `docs/public/docs/engine-dev/foundations/crates.md` there, "The layers"):
 
 - **Helio's rule one level up.** Pulsar's core and editor know no kind,
   subsystem or tool. Pulsar runs this repository's layer checker over its
@@ -2875,7 +2868,7 @@ per-invocation table copies"):
 
 As built, p22 (2026-11-11, branch `rewrite/p22-plugin-contracts` in Helio,
 Pulsar-Native and the plugin repositories; Pulsar-Native#1608 phases 2-5 and
-T5; Pulsar's `.agents/PLUGIN_SYSTEM.md`):
+T5; Pulsar's `docs/public/docs/engine-dev/foundations/plugin-system.md`):
 
 - **Buffer contracts link to their provider.** Every plugin feature declares
   each scene buffer its passes read with `FeatureRegistrar::consumes` (the
@@ -2949,7 +2942,7 @@ As built, the default graph as data (2026-11-11, `helio-presets`):
   preset path as the engine default.
 
 As built, p23 (2026-11-11, branch `rewrite/p23-render-runtimes` in Helio and
-Pulsar-Native; Pulsar's `.agents/RENDER_RUNTIMES.md`):
+Pulsar-Native; Pulsar's `docs/public/docs/engine-dev/rendering/render-runtimes.md`):
 
 - **Helio registers no pipeline and has no default.** `helio-presets`'
   `pipelines` module (`register_builtin_pipelines`, the `helio.deferred` /
@@ -3684,7 +3677,7 @@ its existing rigid routes using the engine's space producer extension.
 - A shape is placed as physics simulates it: the owner's position and
   rotation, not its scale (the old fog placement scaled it, and divided by
   the scale vector instead of the axis' scale). Hidden owners still collide.
-- Pulsar's `.agents/COLLISION_SOURCES.md` has the layout, the cost and how a
+- Pulsar's `docs/public/docs/engine-dev/scene-data/collision-sources.md` has the layout, the cost and how a
   consumer plugs in.
 
 ## As built: particles on one pool
