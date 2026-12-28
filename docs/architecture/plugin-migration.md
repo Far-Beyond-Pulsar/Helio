@@ -121,7 +121,7 @@ repository (the table's second column), a submodule at
 
 Plugins added since (fluids, neural fluids, 2D lights, cables, bake, view
 icons, default pipelines, ...) follow the same shape. Every plugin and its
-repository: Pulsar-Native `.agents/CRATES.md`, "plugins/vendor/".
+repository: Pulsar-Native `docs/public/docs/engine-dev/foundations/crates.md`, "plugins/vendor/".
 
 Hard cases, and their answer:
 1. **The spine drew meshes** (G-buffer, shadows, object batch, culling,
@@ -2628,7 +2628,7 @@ not run on submodules; clippy; nextest's `ci` profile). In Pulsar-Native:
   a repository enrolls whatever directory it adds. CI's vendor-member guard
   checks that rule for every plugin submodule instead of listing seven crate
   names;
-- `.agents/CRATES.md` has the plugin table (path, repository, plugin) and
+- `docs/public/docs/engine-dev/foundations/crates.md` has the plugin table (path, repository, plugin) and
   says how plugin repositories are checked and pinned; `AGENTS.md` says to
   clone recursively.
 
@@ -2754,7 +2754,7 @@ decision of its own, not a move):
 
 As built, p19 (2026-11-09, branch `rewrite/p19-plugin-catalog` in Helio,
 Pulsar-Native and the plugin repos; phases 0 and 1 of the plugin API plan,
-Pulsar-Native#1608; today's description is `.agents/PLUGIN_SYSTEM.md` there):
+Pulsar-Native#1608; today's description is `docs/public/docs/engine-dev/foundations/plugin-system.md` there):
 
 - **Feature-to-node ownership.** `FeatureRegistrar::node` records its
   feature as the node kind's owner; `NodeRegistry::feature_of(kind)` and
@@ -2784,7 +2784,7 @@ Pulsar-Native#1608; today's description is `.agents/PLUGIN_SYSTEM.md` there):
 
 As built, p20 (2026-11-09, branch `rewrite/p20-kernel` in Helio,
 Pulsar-Native and the plugin repos it touched; Pulsar-Native#1605, the
-kernel; `.agents/CRATES.md` there, "The layers"):
+kernel; `docs/public/docs/engine-dev/foundations/crates.md` there, "The layers"):
 
 - **Helio's rule one level up.** Pulsar's core and editor know no kind,
   subsystem or tool. Pulsar runs this repository's layer checker over its
@@ -2875,7 +2875,7 @@ per-invocation table copies"):
 
 As built, p22 (2026-11-11, branch `rewrite/p22-plugin-contracts` in Helio,
 Pulsar-Native and the plugin repositories; Pulsar-Native#1608 phases 2-5 and
-T5; Pulsar's `.agents/PLUGIN_SYSTEM.md`):
+T5; Pulsar's `docs/public/docs/engine-dev/foundations/plugin-system.md`):
 
 - **Buffer contracts link to their provider.** Every plugin feature declares
   each scene buffer its passes read with `FeatureRegistrar::consumes` (the
@@ -2949,7 +2949,7 @@ As built, the default graph as data (2026-11-11, `helio-presets`):
   preset path as the engine default.
 
 As built, p23 (2026-11-11, branch `rewrite/p23-render-runtimes` in Helio and
-Pulsar-Native; Pulsar's `.agents/RENDER_RUNTIMES.md`):
+Pulsar-Native; Pulsar's `docs/public/docs/engine-dev/rendering/render-runtimes.md`):
 
 - **Helio registers no pipeline and has no default.** `helio-presets`'
   `pipelines` module (`register_builtin_pipelines`, the `helio.deferred` /
@@ -3684,7 +3684,7 @@ its existing rigid routes using the engine's space producer extension.
 - A shape is placed as physics simulates it: the owner's position and
   rotation, not its scale (the old fog placement scaled it, and divided by
   the scale vector instead of the axis' scale). Hidden owners still collide.
-- Pulsar's `.agents/COLLISION_SOURCES.md` has the layout, the cost and how a
+- Pulsar's `docs/public/docs/engine-dev/scene-data/collision-sources.md` has the layout, the cost and how a
   consumer plugs in.
 
 ## As built: particles on one pool

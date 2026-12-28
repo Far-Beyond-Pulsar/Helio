@@ -23,7 +23,7 @@ Never design from memory, from a summary, or from what the code "probably" does.
   - `typed-bindings.md`: ports and columns, how a pass gets what it reads. The guide with a whole pass is `docs/custom-render-pass.md`.
   - `rendering.md`: how the frame is lit. Start with "The frame today", then the section of what you touch.
 - **Layer gate:** `architecture/layers.toml`, plus `architecture/layer-violations.txt` (this list only shrinks).
-- **Pulsar agent docs:** `AGENTS.md` and the relevant `.agents/*.md` (SceneDB, ECS, render graph, plugin system, frames, lens, LOD, memory, and so on).
+- **Pulsar docs:** `AGENTS.md` and the relevant pages of the docs repository, which Pulsar-Native mounts at `docs/public/docs/engine-dev/` (SceneDB, ECS, render graph, plugin system, frames, lens, LOD, memory, and so on).
 - **The code itself:**
   - The owning plugin's crates.
   - The api crate of each concept you will touch.
@@ -165,7 +165,7 @@ The full rules are in the plan docs; a change must keep all of these:
 - Make the smallest change that puts the logic in the right place with the right design. A big change is fine when the right place needs it.
 - **Delete what you replace in the same change:** old paths, dead code, stale tests, env switches, and docs that describe the old way. Keep a copied baseline exe for A/B instead of old code.
 - **Fix what you find in your scope** (stale tests you touch, copies, wrong owners). Don't leave "follow-up" lists for things you could fix now. Hand off only another phase's design decision, with the reason.
-- **Update the docs that describe what you changed:** the plan doc's "As built" sections and the relevant `.agents/*.md`. Do it in the same change.
+- **Update the docs that describe what you changed:** the plan doc's "As built" sections, and the relevant pages of the docs repository (`Far-Beyond-Pulsar/docs`, shown on the website). Do it in the same change. A page there is its own pull request, merged with the change it describes.
 
 ## 6. Verify before you claim it works
 
