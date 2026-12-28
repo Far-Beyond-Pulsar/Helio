@@ -786,7 +786,7 @@ fn tonemap_film_wide(x: vec3<f32>, slope: f32, toe: f32, shoulder: f32, white_cl
 // The wide-gamut operator's grade, in AP1 and in the order saturation, contrast
 // (around 0.18), gamma, gain, offset.
 fn color_grade_wide(color: vec3<f32>) -> vec3<f32> {
-    if postprocess.lut_platform > 0u { return color; }
+    if grading_lut_given() { return color; }
     var c = ap1_from_rec709(color);
     let luma = dot(c, AP1_LUMA);
     let range_gain = tonal_gain(luma, postprocess.shadows_gain, postprocess.midtones_gain,
@@ -821,6 +821,12 @@ fn apply_tonemap(color: vec3<f32>) -> vec3<f32> {
 
 // ── Color grading ──────────────────────────────────────────────────────────────
 
+// Whether the settings ask for a LUT and one is loaded: the texture bound
+// without one has a single texel (`lut_builder::no_lut`).
+fn grading_lut_given() -> bool {
+    return postprocess.lut_platform > 0u && textureDimensions(lut_tex).x > 1u;
+}
+
 fn sample_lut(c: vec3<f32>) -> vec3<f32> {
     let uvw = grading_lut_uvw(c, f32(textureDimensions(lut_tex).x));
     return textureSampleLevel(lut_tex, linear_samp, uvw, 0.0).rgb;
@@ -853,6 +859,13 @@ fn apply_wheel_grade(color: vec3<f32>) -> vec3<f32> {
     return mix(color, graded, postprocess.lut_intensity);
 }
 
+// The grade of display-referred colour: the LUT's, or without one the wheels
+// it would bake.
+fn grade_display(color: vec3<f32>) -> vec3<f32> {
+    if grading_lut_given() { return apply_lut_grade(color); }
+    return apply_wheel_grade(color);
+}
+
 // The gain of light of luminance `l` from the gains of the three tonal ranges:
 // shadows fade out from black to `shadows_max`, highlights fade in from
 // `highlights_min` to 1, midtones take the rest.
@@ -870,7 +883,7 @@ fn tonal_gain(l: f32, shadows: vec3<f32>, midtones: vec3<f32>, highlights: vec3<
 // log2 around middle grey (it keeps 0.18 and spreads stops), saturation
 // around luminance (it keeps brightness).
 fn color_grade(color: vec3<f32>) -> vec3<f32> {
-    if postprocess.lut_platform > 0u { return color; }
+    if grading_lut_given() { return color; }
     var c = color;
     let range_gain = tonal_gain(luminance(c), postprocess.shadows_gain, postprocess.midtones_gain,
         postprocess.highlights_gain, postprocess.shadows_max, postprocess.highlights_min);
@@ -1138,13 +1151,8 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     // 5. Tonemapping
     color = apply_tonemap(color);
 
-    // 5b. The grading LUT, on display-referred colour; without a LUT the
-    // wheels it would bake, evaluated directly.
-    if postprocess.lut_platform > 0u {
-        color = apply_lut_grade(color);
-    } else {
-        color = apply_wheel_grade(color);
-    }
+    // 5b. The grading LUT, on display-referred colour, or the wheels.
+    color = grade_display(color);
 
     //%P1
 

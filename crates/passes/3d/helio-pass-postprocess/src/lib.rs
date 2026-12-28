@@ -193,8 +193,8 @@ pub const POST_BASELINE: helio_core::PayloadContract<PostProcessSettings> =
     helio_core::PayloadContract::new("post_settings_baseline");
 
 /// The camera's 3D colour-grading LUT (a renderer config's `features`):
-/// `Rgba16Float`, `TextureDimension::D3`. Without it grading uses the
-/// identity LUT.
+/// `Rgba16Float`, `TextureDimension::D3`, more than one texel a side. Without
+/// it the grading settings are evaluated per pixel, whatever `lut_platform` says.
 #[derive(Clone, Debug)]
 pub struct ColorGradingLut(pub wgpu::TextureView);
 
@@ -422,11 +422,11 @@ pub struct PostProcessPass {
     // ── Custom effect infrastructure ───────────────────────────────────────
     noise_view: wgpu::TextureView,
     noise_sampler: wgpu::Sampler,
-    /// Identity LUT bound at b19 when no LUT is loaded.
+    /// Bound at b19 when no LUT is loaded; the shader takes it for none.
     fallback_lut_view: wgpu::TextureView,
     /// Baked 1024x2 R16Float AgX contrast LUT bound at b27.
     agx_lut_view: wgpu::TextureView,
-    /// The grading LUT ([`ColorGradingLut`]); identity without.
+    /// The grading LUT ([`ColorGradingLut`]).
     color_grading_lut: Option<wgpu::TextureView>,
     custom_params_buf: wgpu::Buffer,
     custom_params: Vec<[f32; 4]>,
@@ -503,7 +503,7 @@ fn uber_pipelines(
 }
 
 impl PostProcessPass {
-    /// Grades with `lut` instead of the identity LUT.
+    /// Grades with `lut` where the post settings ask for one.
     pub fn with_color_grading_lut(mut self, lut: Option<wgpu::TextureView>) -> Self {
         self.color_grading_lut = lut;
         self
@@ -995,7 +995,7 @@ impl PostProcessPass {
             ..Default::default()
         });
 
-        let fallback_lut_view = lut_builder::identity_lut(device, queue);
+        let fallback_lut_view = lut_builder::no_lut(device);
 
         let agx_lut_texture = agx_lut::create_agx_lut_texture(device, queue);
         let agx_lut_view = agx_lut_texture.create_view(&wgpu::TextureViewDescriptor::default());

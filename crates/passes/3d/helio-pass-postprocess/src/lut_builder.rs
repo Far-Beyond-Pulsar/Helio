@@ -1,37 +1,16 @@
-/// A LUT that leaves every colour as it is: the eight corners of the colour
-/// cube, linear between them (`grading_lut_uvw`).
-pub(crate) fn identity_lut(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
-    /// 1.0 as a half float.
-    const ONE: u16 = 0x3C00;
-    let size = wgpu::Extent3d {
-        width: 2,
-        height: 2,
-        depth_or_array_layers: 2,
-    };
+/// What the shader takes for no LUT (`grading_lut_given`): a single texel.
+pub(crate) fn no_lut(device: &wgpu::Device) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("PostProcess Identity LUT"),
-        size,
+        label: Some("PostProcess No LUT"),
+        size: wgpu::Extent3d::default(),
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D3,
         format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
-    let texels: [[u16; 4]; 8] =
-        std::array::from_fn(|i| [(i & 1) as u16, (i >> 1 & 1) as u16, (i >> 2) as u16, 1])
-            .map(|corner: [u16; 4]| corner.map(|v| v * ONE));
-    queue.write_texture(
-        texture.as_image_copy(),
-        bytemuck::cast_slice(&texels),
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(16),
-            rows_per_image: Some(2),
-        },
-        size,
-    );
     texture.create_view(&Default::default())
 }
 

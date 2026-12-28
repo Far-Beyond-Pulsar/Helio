@@ -1,8 +1,8 @@
-//! The grading wheels, applied directly (`apply_wheel_grade`) and through a LUT
-//! (`apply_lut_grade`), on a software adapter. Identity wheels and the LUT
-//! bound when none is loaded leave colour untouched, lift/gamma/gain follow
-//! their formula, a hue shift is a rotation around grey, and the LUT holds the
-//! same grade.
+//! The grade of display-referred colour (`grade_display`), from the wheels and
+//! through a LUT, on a software adapter. Identity wheels leave colour untouched,
+//! lift/gamma/gain follow their formula, a hue shift is a rotation around grey,
+//! the LUT holds the same grade, and a LUT asked for but not loaded changes
+//! nothing.
 
 use super::*;
 use wgpu::util::DeviceExt;
@@ -20,7 +20,7 @@ const INPUTS: [[f32; 3]; 6] = [
 #[derive(Clone, Copy)]
 enum Grade {
     Wheels,
-    /// The LUT bound when none is loaded.
+    /// The settings ask for a LUT and none is loaded.
     NoLut,
     /// [`LutBuilder`]'s, of this many texels a side.
     Built(u32),
@@ -39,16 +39,16 @@ fn graded(settings: &PostProcessSettings, grade: Grade, inputs: &[[f32; 3]]) -> 
             .expect("a software adapter is required for the grading wheel tests");
         adapter.request_device(&Default::default()).await.unwrap()
     });
-    let call = match grade {
-        Grade::Wheels => "apply_wheel_grade",
-        Grade::NoLut | Grade::Built(_) => "apply_lut_grade",
+    let settings = PostProcessSettings {
+        lut_platform: u32::from(!matches!(grade, Grade::Wheels)),
+        ..settings.clone()
     };
     let source = format!(
         "{}
 @group(0) @binding(30) var<storage, read_write> probe: array<vec4<f32>>;
 @compute @workgroup_size(1)
 fn probe_wheels(@builtin(global_invocation_id) id: vec3<u32>) {{
-    probe[id.x] = vec4<f32>({call}(probe[id.x].rgb), 1.0);
+    probe[id.x] = vec4<f32>(grade_display(probe[id.x].rgb), 1.0);
 }}
 ",
         PostProcessPass::build_shader_source(&[])
@@ -89,15 +89,14 @@ fn probe_wheels(@builtin(global_invocation_id) id: vec3<u32>) {{
         ..Default::default()
     });
     let lut = match grade {
-        Grade::Wheels => None,
-        Grade::NoLut => Some(lut_builder::identity_lut(&device, &queue)),
+        Grade::Wheels | Grade::NoLut => lut_builder::no_lut(&device),
         Grade::Built(size) => {
             let mut builder = LutBuilder::new(&device, size);
             assert!(builder.build_if_needed(&device, &queue, &uniform, 0));
-            Some(builder.lut_view().clone())
+            builder.lut_view().clone()
         }
     };
-    let mut entries = vec![
+    let entries = [
         wgpu::BindGroupEntry {
             binding: 0,
             resource: uniform.as_entire_binding(),
@@ -106,17 +105,15 @@ fn probe_wheels(@builtin(global_invocation_id) id: vec3<u32>) {{
             binding: 30,
             resource: data.as_entire_binding(),
         },
-    ];
-    if let Some(lut) = &lut {
-        entries.push(wgpu::BindGroupEntry {
+        wgpu::BindGroupEntry {
             binding: 19,
-            resource: wgpu::BindingResource::TextureView(lut),
-        });
-        entries.push(wgpu::BindGroupEntry {
+            resource: wgpu::BindingResource::TextureView(&lut),
+        },
+        wgpu::BindGroupEntry {
             binding: 4,
             resource: wgpu::BindingResource::Sampler(&sampler),
-        });
-    }
+        },
+    ];
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &pipeline.get_bind_group_layout(0),
@@ -172,15 +169,26 @@ fn identity_wheels_leave_colour_untouched() {
     }
 }
 
-/// A camera that asks for a LUT and has none loaded.
+/// A camera that asks for a LUT and has none loaded: the picture is the one of
+/// a camera that asks for none, to the bit. Sampling a coarse identity LUT is
+/// not (a sampler's 8-bit weights show in dark tones).
 #[test]
-fn without_a_lut_loaded_the_lut_grade_leaves_colour_untouched() {
-    if crate::test_gpu::no_adapter("without_a_lut_loaded_the_lut_grade_leaves_colour_untouched") {
+fn a_lut_asked_for_and_not_loaded_changes_nothing() {
+    if crate::test_gpu::no_adapter("a_lut_asked_for_and_not_loaded_changes_nothing") {
         return;
     }
-    let out = graded(&PostProcessSettings::default(), Grade::NoLut, &INPUTS);
-    // Sampler weights have 8 bits.
-    assert_near(&out, &INPUTS, 1.0 / 256.0, "no LUT");
+    let wheels = PostProcessSettings {
+        hue_shift: 12.0,
+        gain_color: [1.05, 1.0, 0.92],
+        ..Default::default()
+    };
+    let dark = [[0.004, 0.0037, 0.0041], [0.02, 0.018, 0.021]];
+    let colours = [&INPUTS[..], &dark].concat();
+    for settings in [PostProcessSettings::default(), wheels] {
+        let with = graded(&settings, Grade::NoLut, &colours);
+        let without = graded(&settings, Grade::Wheels, &colours);
+        assert_eq!(with, without);
+    }
 }
 
 #[test]
