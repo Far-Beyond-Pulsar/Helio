@@ -11,9 +11,11 @@
 //! it into the frame's space. Every other output row is zero, which passes
 //! treat as inert.
 //!
-//! A table that places nothing from the owners' transforms is re-derived
-//! only when its own source, the owners, generations or visibility change,
-//! so moving an unrelated object does not re-derive it.
+//! A table is re-derived when its own source changes, when an instance of the
+//! join changes owner or its owner is shown or hidden, and, for a table that
+//! places from the owners' transforms, when an owner moves
+//! ([`PlacementWatch`]): an unrelated object that moves, spawns or hides
+//! re-derives nothing.
 //!
 //! The kind that owns the rows describes its tables and builds its own
 //! `RowJoin` (fog, post-process volumes, the lens, water, foliage, the sky,
@@ -26,9 +28,10 @@
 //! join names no kind and a new kind places its rows without changing it.
 
 use crate::{
-    entry, signature, BufferHandle, BufferKey, SceneBufferProjection, SceneDerivation,
-    SceneDerivationContext, SceneDerivationOutput, GENERATION_ROW_BYTES, HIDDEN_ROW_BYTES,
-    OWNER_BOUNDS_ROW_BYTES, OWNER_ROW_BYTES, TRANSFORM_ROW_BYTES,
+    entry, signature, BufferHandle, BufferKey, PlacementKeys, PlacementWatch,
+    SceneBufferProjection, SceneDerivation, SceneDerivationContext, SceneDerivationOutput,
+    GENERATION_ROW_BYTES, HIDDEN_ROW_BYTES, OWNER_BOUNDS_ROW_BYTES, OWNER_ROW_BYTES,
+    TRANSFORM_ROW_BYTES,
 };
 
 /// What the join itself does with a table's placed rows (bits; see
@@ -510,6 +513,8 @@ pub struct RowJoin {
     bind_layout: wgpu::BindGroupLayout,
     empty: wgpu::Buffer,
     tables: Vec<Table>,
+    /// What the tables' instances are placed by.
+    placed_by: PlacementWatch,
     reported: Vec<BufferKey>,
 }
 
@@ -564,9 +569,21 @@ impl RowJoin {
                 ));
             }
         }
+        let placed_by = PlacementWatch::new(
+            PlacementKeys {
+                owners: keys.owners,
+                hidden: keys.hidden,
+                transforms: keys.transforms,
+            },
+            tables
+                .iter()
+                .flat_map(|table| std::iter::once(table).chain(&table.layers))
+                .map(|table| table.source),
+        );
         Self {
             name,
             keys,
+            placed_by,
             pipelines,
             bind_layout,
             empty: device.create_buffer(&wgpu::BufferDescriptor {
@@ -664,6 +681,10 @@ impl SceneDerivation for RowJoin {
             keys.owner_bounds,
             OWNER_BOUNDS_ROW_BYTES,
         );
+        self.placed_by.follow(inputs);
+        let owner_links = self.placed_by.links(owners);
+        let visibility = self.placed_by.links(hidden);
+        let moves = self.placed_by.moves(transforms);
         let mut recorded = false;
         let (origin_hi, origin_lo) = crate::origin_pair(ctx.world_origin);
         let origin_key = crate::origin_bits(ctx.world_origin)
@@ -688,7 +709,7 @@ impl SceneDerivation for RowJoin {
                     .layers
                     .iter()
                     .any(|(layer, _)| layer.reads_transforms());
-            let placed_from = transforms.filter(|_| reads_transforms);
+            let placed_from = moves.as_ref().filter(|_| reads_transforms);
             let lit_by = lights.filter(|_| {
                 spec.reads_lights() || table.layers.iter().any(|(layer, _)| layer.reads_lights())
             });
@@ -700,9 +721,9 @@ impl SceneDerivation for RowJoin {
                         .any(|(layer, _)| layer.reads_owner_bounds())
             });
             let mut table_inputs = vec![
-                owners,
+                owner_links.as_ref(),
                 generations,
-                hidden,
+                visibility.as_ref(),
                 placed_from,
                 lit_by,
                 bounded_by,

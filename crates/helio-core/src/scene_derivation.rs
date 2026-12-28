@@ -8,7 +8,9 @@
 //! latter on the GPU, each frame the inputs change, and publishes its
 //! outputs into the frame's [`SceneBufferProjection`] under the keys passes
 //! already resolve. No CPU iteration over scene entities is involved, and a
-//! derivation keeps no CPU copy of the scene.
+//! derivation keeps no CPU copy of the scene's rows. Whether it has work at
+//! all it may read from the rows a frame wrote ([`crate::AuthoredColumns`],
+//! `helio_scene_join::PlacementWatch`).
 //!
 //! Derivation outputs are execution data: owned by the derivation, rebuilt
 //! from their inputs, never written by the frontend. Their
