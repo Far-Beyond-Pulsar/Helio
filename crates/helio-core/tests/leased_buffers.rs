@@ -1,9 +1,11 @@
 //! A buffer a pass leases for a graph resource
 //! (`PassContext::lease_buffer`) is its readers' until the last pass that
-//! declares the name, then the next stage's.
+//! declares the name, then the next stage's, and nobody's once its passes have
+//! left the frame.
 
 use helio_core::graph::ports::{Buffer, Contract, Layout, Opt, Port, PortDecl};
-use helio_core::{PassContext, PortReads, RenderGraph, RenderPass, Result};
+use helio_core::{PassContext, PortReads, RenderGraph, RenderPass, Result, SceneContent};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 mod support;
 
@@ -26,6 +28,8 @@ struct Writes {
     ports: Vec<PortDecl>,
     out: Port<Buffer>,
     seen: Seen,
+    /// Whether the scene has what it writes rows for.
+    wanted: Arc<AtomicBool>,
 }
 
 impl RenderPass for Writes {
@@ -35,8 +39,11 @@ impl RenderPass for Writes {
     fn ports(&self) -> &[PortDecl] {
         &self.ports
     }
+    fn is_member(&mut self, _scene: &mut SceneContent<'_>) -> bool {
+        self.wanted.load(Ordering::Relaxed)
+    }
     fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
-        let buffer = ctx.lease_buffer(self.out, "rows", 4 << 20);
+        let buffer = ctx.lease_buffer(self.out, self.pass, 4 << 20);
         ctx.publish_buffer(self.out, &buffer);
         self.seen.lock().unwrap().push((self.pass, Some(buffer)));
         Ok(())
@@ -64,10 +71,7 @@ impl RenderPass for Reads {
     }
 }
 
-#[test]
-fn a_leased_buffer_is_its_readers_then_the_next_stage_s() {
-    let (device, queue) = wgpu::Device::noop(&Default::default());
-    let (device, queue) = (Arc::new(device), Arc::new(queue));
+fn target(device: &wgpu::Device) -> wgpu::TextureView {
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -83,7 +87,14 @@ fn a_leased_buffer_is_its_readers_then_the_next_stage_s() {
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
-    let view = target.create_view(&Default::default());
+    target.create_view(&Default::default())
+}
+
+#[test]
+fn a_leased_buffer_is_its_readers_then_the_next_stage_s() {
+    let (device, queue) = wgpu::Device::noop(&Default::default());
+    let (device, queue) = (Arc::new(device), Arc::new(queue));
+    let view = target(&device);
     let seen = Seen::default();
     let writes = |pass, name| {
         let (ports, out) = support::declared(|io| io.publish("rows", rows(name)));
@@ -92,6 +103,7 @@ fn a_leased_buffer_is_its_readers_then_the_next_stage_s() {
             ports,
             out,
             seen: seen.clone(),
+            wanted: Arc::new(AtomicBool::new(true)),
         }
     };
     let reads = |pass, name| {
@@ -134,4 +146,57 @@ fn a_leased_buffer_is_its_readers_then_the_next_stage_s() {
     for frame in &frames[1..] {
         assert!(frame.iter().all(|buffer| frames[0].contains(buffer)));
     }
+}
+
+/// A column keeps what it was last given, but not past the pool's own keeping:
+/// the memory of a lease goes though no pass writes or binds the column again.
+#[test]
+fn a_leased_buffer_goes_once_its_passes_have_left() {
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        return;
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let (device, queue) = (Arc::new(device), Arc::new(queue));
+    let held = || {
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let report = device.generate_allocator_report()?;
+        let names = report.allocations.iter().map(|a| &a.name);
+        Some(names.filter(|name| name.contains("left behind")).count())
+    };
+    if held().is_none() {
+        return; // This backend reports no allocations.
+    }
+    let wanted = Arc::new(AtomicBool::new(true));
+    let seen = Seen::default();
+    let (ports, out) = support::declared(|io| io.publish("rows", rows("left behind")));
+    let mut graph = RenderGraph::new(&device, &queue);
+    graph.add_pass(Box::new(Writes {
+        pass: "left behind",
+        ports,
+        out,
+        seen: seen.clone(),
+        wanted: wanted.clone(),
+    }));
+    let (ports, input) = support::declared(|io| io.maybe("rows", rows("left behind")));
+    graph.add_pass(Box::new(Reads {
+        pass: "stays",
+        ports,
+        input,
+        seen: seen.clone(),
+    }));
+    graph.lock(1, 1);
+    let view = target(&device);
+    let scene = support::SceneInputAdapter::new(device.clone(), queue.clone());
+    graph.execute(&scene, &view, &view).unwrap();
+    assert_eq!(held(), Some(1));
+    wanted.store(false, Ordering::Relaxed);
+    for _ in 0..=helio_core::graph::IDLE_FRAMES + 1 {
+        graph.execute(&scene, &view, &view).unwrap();
+    }
+    let last = seen.lock().unwrap().drain(..).last();
+    assert_eq!(last, Some(("stays", None)), "nothing was written");
+    assert_eq!(held(), Some(0));
 }
