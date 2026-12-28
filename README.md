@@ -152,7 +152,7 @@ A frame renders its primary view and the captures features ask for (`helio_core:
 
 A portal is not a view. It is a rigid map between coordinate spaces, drawn in the frame's own G-buffer.
 
-- The renderer owns the frame's coordinate-space table (slot 0 the frame's own space, then the host's spaces, current and previous frame), published as `helio_core::frame_values::COORDINATE_SPACES` and `COORDINATE_SPACES_PREV`. Every kind's culling and drawers place an instance through its space.
+- The renderer owns the frame's coordinate-space table (slot 0 the frame's own space, then the host's spaces, current and previous frame, both relative to this frame's origin), published as `helio_core::frame_values::COORDINATE_SPACES` and `COORDINATE_SPACES_PREV`. Every kind's culling and drawers place an instance through its space.
 - World positions are f64 (`Camera::eye`). Each frame renders about an origin the renderer picks near the camera (`Renderer::origin_for`), and pass rows are relative to it.
 - A portals plugin publishes its chains through its own api crate. Each drawer draws its content through them. The pixels a chain draws carry its remap (`helio_frame_api::lighting::VIEW_REMAPS`), so lighting and decals take them back to their own world.
 
