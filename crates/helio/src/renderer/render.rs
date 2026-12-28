@@ -273,7 +273,7 @@ impl Renderer {
         self.set_frame_columns(editor_guides, rays.as_deref());
 
         // What the host recorded for this frame runs first
-        // ([`Renderer::submit_with_frame`]).
+        // ([`Renderer::record_with_frame`]).
         for work in self.host_work.drain(..) {
             self.graph.submit_with_next_frame(work);
         }
