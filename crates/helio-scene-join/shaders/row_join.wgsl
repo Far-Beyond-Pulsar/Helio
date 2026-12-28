@@ -55,8 +55,6 @@ struct JoinUniforms {
     // relative to it, the frame's space every pass draws in.
     origin_hi: vec4<f32>,
     origin_lo: vec4<f32>,
-    // The world origin's X and Z modulo the table's phase period (`xy`).
-    phase: vec4<f32>,
 }
 
 const OWNER_AABB: u32 = 1u;
