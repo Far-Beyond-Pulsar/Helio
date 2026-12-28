@@ -46,6 +46,7 @@ Write down, for yourself, what owns the thing you are changing and how data flow
 | Kind-agnostic pieces: views and their budget, cameras, jitter, motion vectors, coordinate spaces, draw phases, G-buffer layout, scene colour chain, lighting-input contracts, uploads, the graph | The frame and spine in Helio core |
 | Host settings: every setting a host can change | `helio-settings`; Pulsar's schema, editor UI and game config are generated from it |
 | Threads and pipeline compiles in Helio-layer code | `helio-tasks` (run by the host's task system) and `helio_core::compile` |
+| Small networks that stand in for a costly function in a shader: training, scoring, the WGSL they ship as | `helio-network-fit`; the function's owner has the inputs, the examples and the generated file |
 | CPU profiling scopes | The `profiling` crate in the public Pulsar-Profiling repository |
 | Creating, drawing and presenting renderers in Pulsar | Pulsar's engine-owned `render_runtimes` service; plugins get handles and outputs and never build Helio themselves |
 
