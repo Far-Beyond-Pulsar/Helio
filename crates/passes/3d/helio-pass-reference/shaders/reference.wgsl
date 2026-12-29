@@ -512,7 +512,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
             }
             let c = o.throughput * scattered * light_sample_radiance(sample) * w;
             if luminance(c) > 0.0 {
-                shadow = light_occlusion_ray(at, side, 0.0, dir, light_sample_distance(sample), REFERENCE_REACH, exact_cone(scene_ray_space(ray)));
+                shadow = light_occlusion_ray(at, side, dir, light_sample_distance(sample), REFERENCE_REACH, exact_cone(scene_ray_space(ray)));
                 light = vec4<u32>(bitcast<vec3<u32>>(c), o.path);
                 asked = scene_occlusion_ask(sample.light, select(scene_hit_origin(hit), 0u, in_medium(hit)));
                 want = true;
