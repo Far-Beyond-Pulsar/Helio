@@ -14,7 +14,9 @@ pub const COORDINATE_SPACES: Contract<Buffer> = Contract::buffer(
         stride: 64,
     },
 );
-/// [`COORDINATE_SPACES`] as the last frame had it (motion vectors).
+/// The last frame's [`COORDINATE_SPACES`], relative to this frame's world
+/// origin (motion vectors). A slot that had another space, or none,
+/// holds this frame's matrix.
 pub const COORDINATE_SPACES_PREV: Contract<Buffer> = Contract::buffer(
     "coordinate_spaces_prev",
     Layout {
