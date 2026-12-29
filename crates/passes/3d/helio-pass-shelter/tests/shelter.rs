@@ -11,7 +11,7 @@ use helio_core::{
 };
 use helio_feature_api::{BuildEnv, FeatureSet, FrameDesc, NodeBuild, NodeRegistry};
 use helio_frame_api::rays::stream::{self, Stream, Tracer, TracerId};
-use helio_frame_api::shelter::{self, PARTS};
+use helio_frame_api::shelter::{self, Level, PARTS};
 use helio_pass_shelter::ShelterFeature;
 
 /// Places asked in a frame.
@@ -182,8 +182,9 @@ fn tracer(roof: wgpu::Buffer) -> Tracer {
 /// the sky over it is open.
 struct Falls {
     decls: Vec<PortDecl>,
-    frame: Port<Buffer>,
-    map: Port<Texture>,
+    /// Of the near map and of the far one.
+    frames: [Port<Buffer>; 2],
+    maps: [Port<Texture>; 2],
     pipeline: wgpu::ComputePipeline,
     places: wgpu::Buffer,
     out: wgpu::Buffer,
@@ -195,10 +196,12 @@ const FALLS: &str = r#"
 @group(0) @binding(1) var<storage, read> places: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> out: array<vec2<f32>>;
 @group(0) @binding(3) var map: texture_2d<f32>;
+@group(0) @binding(4) var<uniform> far: FrameShelter;
+@group(0) @binding(5) var far_map: texture_2d<f32>;
 @compute @workgroup_size(1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = places[id.x].xyz;
-    out[id.x] = vec2<f32>(shelter_over(shelter, map, p), shelter_open(shelter, map, p, 0.1));
+    out[id.x] = vec2<f32>(shelter_over(shelter, map, p), shelter_open_far(shelter, map, far, far_map, p, 0.1, 0.0));
 }
 "#;
 
@@ -210,7 +213,12 @@ impl RenderPass for Falls {
         &self.decls
     }
     fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
-        let (frame, map) = (ctx.buffer(self.frame), ctx.view(self.map));
+        let [frame, far] = self.frames.map(|port| ctx.buffer(port));
+        let [map, far_map] = self.maps.map(|port| ctx.view(port));
+        let view = |binding, view| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        };
         let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.pipeline.get_bind_group_layout(0),
@@ -218,10 +226,9 @@ impl RenderPass for Falls {
                 entry(0, &frame),
                 entry(1, &self.places),
                 entry(2, &self.out),
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&map),
-                },
+                view(3, &map),
+                entry(4, &far),
+                view(5, &far_map),
             ],
         });
         let mut cmds = ctx.graphics_cmds();
@@ -245,6 +252,11 @@ struct Stage {
 
 impl Stage {
     fn new(traced: bool) -> Option<Self> {
+        Self::with(traced, &[Level::Near])
+    }
+
+    /// Whose reader asks for the maps of `levels`.
+    fn with(traced: bool, levels: &[Level]) -> Option<Self> {
         let (device, queue) = pollster::block_on(async {
             let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
             let adapter = instance.request_adapter(&Default::default()).await.ok()?;
@@ -308,20 +320,22 @@ impl Stage {
             node_id: "falls",
         };
         // Two readers, one map.
-        for _ in 0..2 {
-            assert_eq!(shelter::request(&mut build).unwrap(), traced);
+        for level in levels.iter().chain(levels) {
+            assert_eq!(level.request(&mut build).unwrap(), traced);
         }
         // The rays, who answers them, and the map; none without an answer.
-        assert_eq!(graph.nodes().len(), if traced { 3 } else { 0 });
+        let nodes = if traced { 3 * levels.len() } else { 0 };
+        assert_eq!(graph.nodes().len(), nodes);
 
         let (places, out) = (buffer(PLACES * 16), buffer(PLACES * 8));
         let mut io = Io::default();
-        let of_frame = io.optional(shelter::FRAME.name, shelter::FRAME);
-        let map = io.optional(shelter::MAP.name, shelter::MAP);
+        let both = [Level::Near, Level::Far];
+        let frames = both.map(|level| io.optional(level.frame().name, level.frame()));
+        let maps = both.map(|level| io.optional(level.map().name, level.map()));
         graph.add_pass(Box::new(Falls {
             decls: io.into_ports(),
-            frame: of_frame,
-            map,
+            frames,
+            maps,
             pipeline: pipeline(&device, FALLS, shelter::SNIPPET),
             places: places.clone(),
             out: out.clone(),
@@ -537,4 +551,26 @@ fn the_map_follows_what_moves() {
     is_under_the_roof(&stage.frame(eye, there, &line(there))).unwrap();
     let said = stage.frame(eye, there, &[DVec3::Y]);
     assert_eq!(said[0][1], 1.0, "it is no longer over here");
+}
+
+/// A roof across the road, where only the far map reaches, and one close by,
+/// where the near map says it to a column of its own.
+#[test]
+fn the_far_map_goes_on_where_the_near_one_ends() {
+    let Some(mut stage) = Stage::with(true, &[Level::Near, Level::Far]) else {
+        return;
+    };
+    let eye = DVec3::Y * 1.7;
+    let middle = |x: f64| DVec3::new(x, 1.0, 0.3);
+    for x in [100.0, 30.0, -180.0] {
+        let roof = DVec3::X * x;
+        stage.settle(eye, roof);
+        let places = [x, x + 7.0, x - 7.0, x + 300.0].map(middle);
+        let said = stage.frame(eye, roof, &places);
+        let open: Vec<f32> = said.iter().map(|said| said[1]).collect();
+        assert_eq!(open, [0.0, 1.0, 1.0, 1.0], "a roof {x} m off");
+    }
+    let roof = DVec3::ZERO;
+    stage.settle(eye, roof);
+    is_under_the_roof(&stage.frame(eye, roof, &line(roof))).unwrap();
 }
