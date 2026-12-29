@@ -13006,6 +13006,15 @@ glass, by 1.9; the wall and the wood a hand's breadth beside them have 1.01 and 
 their light. The path tracer sees through that glass, and the real-time picture draws it
 as a white body: the wall's rays that end behind it count since hits without a cell do.
 
+With no limit on a ray's light at all, the wall at the right has 1.17 of its light and the
+pillar's left side 1.15, but a picture differs from the next by five times as much. What
+was tried in between: a texel keeps what is cut from its own ray, the more the oftener its
+cell finds such light. The shade of `what_many_sunlit_spots_bring_stays_out_of_the_shade`
+had less than half of its leak, and under the table the bar had 1.58, but the two dark
+sides kept their 1.36 and 1.38 and the pictures differed by a tenth more. It is not built: in
+those corners the light that is cut is found by one ray in thousands, and no texel finds
+it often enough to know it for its own.
+
 **What it costs.** At 2240x1260 on an RTX 4090 with DX12 a frame of the bar takes 7.61 ms
 (7.56 before) and one of a cathedral 5.51 ms (5.43 before). It is the denoiser: all its
 passes together went from 0.82 to 0.88 ms and from 0.83 to 0.90 ms.
