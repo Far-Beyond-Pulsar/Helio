@@ -13001,7 +13001,10 @@ sample itself decides, and ReBLUR leaves it to the hit distance.
 
 What is open: the later bounces still bring the corners a third too much, the open wall
 has a twentieth too little (the limit on a ray's light takes it there and gives it back
-elsewhere), and nothing explains the bar's right end yet.
+elsewhere). At the bar's right end what is too bright is the wall between a jar and a pint
+glass, by 1.9; the wall and the wood a hand's breadth beside them have 1.01 and 0.92 of
+their light. The path tracer sees through that glass, and the real-time picture draws it
+as a white body: the wall's rays that end behind it count since hits without a cell do.
 
 **What it costs.** At 2240x1260 on an RTX 4090 with DX12 a frame of the bar takes 7.61 ms
 (7.56 before) and one of a cathedral 5.51 ms (5.43 before). It is the denoiser: all its
