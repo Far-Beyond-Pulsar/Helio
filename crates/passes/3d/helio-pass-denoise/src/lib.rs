@@ -289,14 +289,36 @@ fn filter(build: &mut NodeBuild<'_, '_>, signal: &Signal, shortcuts: bool) -> Re
 /// view's textures, as its last filtered frame left them. The pass offers it
 /// under [`probe`].
 #[derive(Clone, Default)]
-pub struct DenoiseProbe(Arc<Mutex<Option<([wgpu::Texture; 3], [wgpu::Texture; 2])>>>);
+pub struct DenoiseProbe {
+    textures: Arc<Mutex<Option<([wgpu::Texture; 3], [wgpu::Texture; 2])>>>,
+    /// Whether M is a filtered history's (`held_pack` in irradiance.wgsl).
+    fed_back: bool,
+}
 
 impl DenoiseProbe {
-    /// `[A, B, M]` (A and B are the outputs; M the history's length, its x, or
-    /// the temporal result's A where that holds it, its w: `Rgba16Float`) and
-    /// the outputs `[out0, out1]`.
+    /// `[A, B, M]` (A and B are the outputs; M, or the temporal result's A
+    /// (`Rgba16Float`), holds the history's length: [`Self::length`]) and the
+    /// outputs `[out0, out1]`.
     pub fn textures(&self) -> Option<([wgpu::Texture; 3], [wgpu::Texture; 2])> {
-        self.0.lock().unwrap().clone()
+        self.textures.lock().unwrap().clone()
+    }
+
+    /// The history's length in `texel` of [`Self::textures`]' third, whose
+    /// format is `format`.
+    pub fn length(&self, format: wgpu::TextureFormat, texel: [f32; 4]) -> f32 {
+        if format == HALF {
+            // (-1: no light.)
+            texel[3].max(0.0)
+        } else if self.fed_back {
+            // The upper half float: 0, or a normal one.
+            let bits = texel[0].to_bits() >> 16;
+            if bits == 0 {
+                return 0.0;
+            }
+            f32::from_bits((bits << 13) + ((127 - 15) << 23))
+        } else {
+            texel[0]
+        }
     }
 }
 
@@ -691,6 +713,7 @@ impl Kernels {
                 storage(19, LENGTH),
                 uniform(20),
                 tile(30),
+                texture(31),
             ],
         );
         let reconstruct_layout = layout(
@@ -897,7 +920,10 @@ impl DenoisePass {
         Self {
             decls: declare.into_ports(),
             io,
-            probe: DenoiseProbe::default(),
+            probe: DenoiseProbe {
+                fed_back: signal.filtered_history && !visibility,
+                ..Default::default()
+            },
             signal,
             visibility,
             settings,
@@ -943,7 +969,7 @@ impl RenderPass for DenoisePass {
     }
 
     fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::graph::RenderSize) {
-        *self.probe.0.lock().unwrap() = None;
+        *self.probe.textures.lock().unwrap() = None;
         for view in self.views.get_mut().unwrap() {
             view.targets = None;
         }
@@ -1123,6 +1149,7 @@ impl RenderPass for DenoisePass {
                         texture_entry(19, &output[2]),
                         buffer_entry(20, &k.iterations[i]),
                         texture_entry(30, around),
+                        texture_entry(31, tm),
                     ],
                 )
             };
@@ -1238,7 +1265,7 @@ impl RenderPass for DenoisePass {
         if let Some(out1) = self.io.out1 {
             ctx.publish_view(out1, &outputs[1]);
         }
-        *self.probe.0.lock().unwrap() = Some(textures);
+        *self.probe.textures.lock().unwrap() = Some(textures);
         Ok(())
     }
 }
