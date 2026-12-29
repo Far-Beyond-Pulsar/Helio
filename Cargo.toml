@@ -83,6 +83,7 @@ helio-pass-hiz = { path = "crates/passes/3d/helio-pass-hiz" }
 helio-pass-gtao = { path = "crates/passes/3d/helio-pass-gtao" }
 helio-pass-air-light = { path = "crates/passes/3d/helio-pass-air-light" }
 helio-pass-wind = { path = "crates/passes/3d/helio-pass-wind" }
+helio-pass-shelter = { path = "crates/passes/3d/helio-pass-shelter" }
 helio-pass-media-composite = { path = "crates/passes/3d/helio-pass-media-composite" }
 helio-controls = { path = "crates/helio-controls" }
 helio-capture = { path = "crates/helio-capture" }

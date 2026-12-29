@@ -124,6 +124,7 @@ helio-pass-media-composite = { layer = "feature", group = "media" }
 helio-pass-air-light = { layer = "feature", group = "media" }
 # The frame's wind and its travelling gusts (helio_frame_api::wind), from what the owner of the level's wind says of it.
 helio-pass-wind = { layer = "feature", group = "wind" }
+helio-pass-shelter = { layer = "feature", group = "shelter" }
 
 # renderer
 helio = { layer = "renderer" }
