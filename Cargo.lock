@@ -1203,6 +1203,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "helio-pass-shelter"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "helio-core",
+ "helio-feature-api",
+ "helio-frame-api",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "helio-pass-ssr"
 version = "0.1.0"
 dependencies = [
@@ -1287,6 +1300,7 @@ dependencies = [
  "helio-pass-postprocess",
  "helio-pass-reference",
  "helio-pass-selection-outline",
+ "helio-pass-shelter",
  "helio-pass-ssr",
  "helio-pass-tsr",
  "helio-pass-wind",
