@@ -261,13 +261,32 @@ fn lobe_pixels(g: Guide, hit: f32) -> f32 {
     return hit * g.roughness * g.roughness / (params.pixel_scale * (g.depth + hit) + 1e-6);
 }
 
+// The point `far` metres behind `g`'s surface along the view ray of raster position
+// `uv` in the previous frame's clip space, by the camera's motion alone.
+fn was_at(g: Guide, uv: vec2<f32>, far: f32) -> vec4<f32> {
+    let vd = -g.x.z * (1.0 + far / max(length(g.x), 1e-4));
+    let z = params.proj_zw;
+    let c = vec4<f32>(helio_uv_to_ndc(uv), (z.z - vd * z.x) / (z.w - vd * z.y), 1.0);
+    return reprojection.clip_to_previous_clip * c / dot(reprojection.clip_to_world_w, c);
+}
+
 // Where the image of what `g`, at raster position `uv`, reflects `hit` metres
 // away was on the previous raster (xy; z not above 0: behind the eye), the camera's
 // jitter in it: the point as far again along the view ray.
-fn image_was(g: Guide, uv: vec2<f32>, hit: f32) -> vec4<f32> {
-    let vd = -g.x.z * (1.0 + hit / max(length(g.x), 1e-4));
-    let z = params.proj_zw;
-    return history_reproject(reprojection, uv, (z.z - vd * z.x) / (z.w - vd * z.y));
+//
+// A surface that moves by itself (`was`) takes the image along: what stands close to
+// it mostly moves with it (a ship's cabin, a car's seats), and what is far away
+// shifts by next to nothing for it. By the camera's motion alone the image of a wall that
+// rides along with the camera flew past it, and no history was kept.
+fn image_was(g: Guide, uv: vec2<f32>, hit: f32, was: HistoryPixel) -> vec3<f32> {
+    var image = was_at(g, uv, hit);
+    if (was.flags & HISTORY_PIXEL_MOVES) != 0u {
+        // As deep as it is now (`frame_history`'s rule for such a surface).
+        let depth = -g.x.z;
+        let ndc = helio_uv_to_ndc(was.previous / vec2<f32>(params.size) + reprojection.jitter);
+        image += vec4<f32>(ndc * depth, 0.0, depth) - was_at(g, uv, 0.0);
+    }
+    return vec3<f32>(helio_ndc_to_uv(image.xy / image.w), image.w);
 }
 
 // The mean luminance the histories of the 5x5 blocks around pixel `p` hold (a
@@ -476,7 +495,7 @@ fn temporal_pixel(p: vec2<i32>) {
         if reprojection.info.x != 0u {
             let uv = (vec2<f32>(p) + 0.5) / vec2<f32>(params.size);
             let distance = select(MISS, reflected_at, has_finite_hit);
-            let seen_at = image_was(g, uv, distance);
+            let seen_at = image_was(g, uv, distance, was);
             // Without the jitter's step, as the surface's own
             // (`helio_frame_api::history::PIXELS`); with it where the
             // texels there held something else.
