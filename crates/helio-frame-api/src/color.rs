@@ -57,7 +57,8 @@ pub struct TemporalResolve;
 #[derive(Clone, Copy, Debug)]
 pub struct ReactiveMask;
 
-/// The reactive mask: per-pixel coverage (1 = do not accumulate) that what
+/// The reactive mask: per-pixel coverage (1 = do not accumulate, less = drop
+/// that share of the history where it disagrees with the frame) that what
 /// draws over the scene colour after lighting writes and the temporal resolve
 /// reads.
 ///
