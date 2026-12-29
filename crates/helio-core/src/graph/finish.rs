@@ -7,10 +7,13 @@
 //! encoder to the frame's one [`EncoderFinisher`] as soon as it is recorded and
 //! goes on; the graph waits for the buffers where it submits them. Work that
 //! nothing of the frame reads the result of can be recorded there as well
-//! ([`EncoderFinisher::record`]).
+//! ([`EncoderFinisher::record`]). The other end of a command buffer's life runs
+//! here too ([`EncoderFinisher::retire`]).
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{mpsc, Arc, Mutex};
+use super::work_queue::WorkQueue;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{mpsc, Arc};
 
 /// A command buffer that is finished, or is being finished on a thread of an
 /// [`EncoderFinisher`].
@@ -19,7 +22,10 @@ pub struct FinishedCommands(State);
 enum State {
     Ready(wgpu::CommandBuffer),
     #[cfg(not(target_arch = "wasm32"))]
-    Finishing(mpsc::Receiver<std::thread::Result<wgpu::CommandBuffer>>),
+    Finishing {
+        reply: mpsc::Receiver<std::thread::Result<wgpu::CommandBuffer>>,
+        jobs: Arc<WorkQueue<Job>>,
+    },
 }
 
 impl From<wgpu::CommandBuffer> for FinishedCommands {
@@ -29,7 +35,8 @@ impl From<wgpu::CommandBuffer> for FinishedCommands {
 }
 
 impl FinishedCommands {
-    /// The buffer, waited for if it is still being finished.
+    /// The buffer, waited for if it is still being finished. Encoders that
+    /// still wait for a thread are finished here meanwhile.
     ///
     /// # Panics
     ///
@@ -40,21 +47,70 @@ impl FinishedCommands {
         match self.0 {
             State::Ready(buffer) => buffer,
             #[cfg(not(target_arch = "wasm32"))]
-            State::Finishing(reply) => match reply.recv() {
-                Ok(Ok(buffer)) => buffer,
-                Ok(Err(payload)) => std::panic::resume_unwind(payload),
-                Err(_) => panic!("helio encoder-finish thread exited mid-frame"),
-            },
+            State::Finishing { reply, jobs } => {
+                let finished = loop {
+                    match reply.try_recv() {
+                        Err(mpsc::TryRecvError::Empty) => {}
+                        finished => break finished.ok(),
+                    }
+                    match jobs.try_take(|job| matches!(job, Job::Finish { .. })) {
+                        Some(job) => job.run(),
+                        None => break reply.recv().ok(),
+                    }
+                };
+                match finished {
+                    Some(Ok(buffer)) => buffer,
+                    Some(Err(payload)) => std::panic::resume_unwind(payload),
+                    None => panic!("helio encoder-finish thread exited mid-frame"),
+                }
+            }
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct Job {
-    record: Box<dyn FnOnce() -> wgpu::CommandEncoder + Send>,
-    /// The buffer's own channel: a frame that ends early (a pass error) drops
-    /// its receivers, so its late results reach nobody.
-    reply: mpsc::Sender<std::thread::Result<wgpu::CommandBuffer>>,
+enum Job {
+    Finish {
+        encoder: wgpu::CommandEncoder,
+        reply: Reply,
+    },
+    /// See [`EncoderFinisher::record`]. It may take long, so a thread that
+    /// waits for another buffer leaves it to the finish threads.
+    Record {
+        record: Box<dyn FnOnce() -> wgpu::CommandEncoder + Send>,
+        reply: Reply,
+    },
+    /// See [`EncoderFinisher::retire`].
+    Retire(wgpu::Device),
+}
+
+/// A buffer's own channel: a frame that ends early (a pass error) drops its
+/// receivers, so its late results reach nobody.
+#[cfg(not(target_arch = "wasm32"))]
+type Reply = mpsc::Sender<std::thread::Result<wgpu::CommandBuffer>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Job {
+    fn run(self) {
+        match self {
+            Self::Finish { encoder, reply } => finish(move || encoder, &reply),
+            Self::Record { record, reply } => finish(record, &reply),
+            Self::Retire(device) => {
+                profiling::profile_scope!("RenderGraph: retire finished frames");
+                let _ = device.poll(wgpu::PollType::Poll);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish(record: impl FnOnce() -> wgpu::CommandEncoder, reply: &Reply) {
+    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let encoder = record();
+        profiling::profile_scope!("RenderGraph: encoder.finish (segment)");
+        encoder.finish()
+    }));
+    let _ = reply.send(finished);
 }
 
 /// Resident threads that finish command encoders while the render thread keeps
@@ -62,7 +118,7 @@ struct Job {
 /// fixed set of thread ids. On the web it finishes at once, on the caller.
 pub struct EncoderFinisher {
     #[cfg(not(target_arch = "wasm32"))]
-    jobs: Option<mpsc::Sender<Job>>,
+    jobs: Arc<WorkQueue<Job>>,
     #[cfg(not(target_arch = "wasm32"))]
     threads: Vec<helio_tasks::Service>,
     workers: usize,
@@ -78,11 +134,10 @@ impl EncoderFinisher {
             .map(|n| n.get().saturating_sub(1))
             .unwrap_or(2)
             .clamp(1, workers);
-        let (jobs, queue) = mpsc::channel::<Job>();
-        let queue = Arc::new(Mutex::new(queue));
+        let jobs = Arc::new(WorkQueue::<Job>::new());
         let threads = (0..count)
             .map(|i| {
-                let queue = Arc::clone(&queue);
+                let jobs = Arc::clone(&jobs);
                 helio_tasks::spawn_service(
                     helio_tasks::ServiceSpec::new(
                         format!("Helio encoder finish {i}"),
@@ -91,25 +146,17 @@ impl EncoderFinisher {
                     .owner("helio")
                     .role(helio_tasks::Role::Compute)
                     .pool("helio-encoder-finish"),
-                    move |ctx| loop {
-                        // One worker waits on the queue and the others on its
-                        // lock: both are waiting for work, so both are idle.
-                        let job = ctx.wait(|| queue.lock().ok()?.recv().ok());
-                        let Some(job) = job else { break };
-                        let finished =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let encoder = (job.record)();
-                                profiling::profile_scope!("RenderGraph: encoder.finish (segment)");
-                                encoder.finish()
-                            }));
-                        let _ = job.reply.send(finished);
+                    move |ctx| {
+                        while let Some(job) = ctx.wait(|| jobs.take()) {
+                            job.run();
+                        }
                     },
                 )
                 .expect("failed to spawn helio encoder-finish thread")
             })
             .collect();
         Self {
-            jobs: Some(jobs),
+            jobs,
             threads,
             workers,
         }
@@ -126,8 +173,9 @@ impl EncoderFinisher {
     }
 
     /// Finishes `encoder` on the next free thread.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn finish(&self, encoder: wgpu::CommandEncoder) -> FinishedCommands {
-        self.record(move || encoder)
+        self.push(|reply| Job::Finish { encoder, reply })
     }
 
     /// Records an encoder with `record` on the next free thread, and finishes
@@ -137,18 +185,34 @@ impl EncoderFinisher {
         &self,
         record: impl FnOnce() -> wgpu::CommandEncoder + Send + 'static,
     ) -> FinishedCommands {
-        let (reply, finished) = mpsc::channel();
         let record = Box::new(record);
-        let job = Job { record, reply };
-        let refused = match &self.jobs {
-            Some(jobs) => jobs.send(job).err().map(|refused| refused.0),
-            None => Some(job),
-        };
-        match refused {
-            // Every thread is gone: the caller finishes it.
-            Some(job) => (job.record)().finish().into(),
-            None => FinishedCommands(State::Finishing(finished)),
-        }
+        self.push(|reply| Job::Record { record, reply })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn push(&self, job: impl FnOnce(Reply) -> Job) -> FinishedCommands {
+        let (reply, finished) = mpsc::channel();
+        self.jobs.push(job(reply));
+        FinishedCommands(State::Finishing {
+            reply: finished,
+            jobs: Arc::clone(&self.jobs),
+        })
+    }
+
+    /// Frees what the GPU is done with on `device`, on the next free thread:
+    /// the command buffers of the frames it finished are reset and let go of
+    /// all they used, and the callbacks waiting on them run. wgpu does that
+    /// for whoever calls it next, which was the render thread inside its
+    /// `Queue::submit`, a quarter of its time. Asked at the start of a frame,
+    /// it is over by that frame's submit.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn retire(&self, device: &wgpu::Device) {
+        self.jobs.push(Job::Retire(device.clone()));
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn finish(&self, encoder: wgpu::CommandEncoder) -> FinishedCommands {
+        encoder.finish().into()
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -163,7 +227,7 @@ impl EncoderFinisher {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for EncoderFinisher {
     fn drop(&mut self) {
-        self.jobs = None;
+        self.jobs.close();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
