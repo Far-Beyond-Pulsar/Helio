@@ -1108,7 +1108,6 @@ dependencies = [
  "glam",
  "helio-core",
  "helio-frame-api",
- "log",
  "pollster",
  "wgpu",
 ]

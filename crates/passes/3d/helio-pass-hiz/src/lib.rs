@@ -1,39 +1,33 @@
 //! Hi-Z (Hierarchical Z) pyramid builder.
 //!
-//! Two-phase build each frame — fully GPU-driven, O(1) CPU. Every frame, a
+//! Built on the GPU each frame, O(1) CPU. Every frame, a
 //! still camera's too: what reaches depth changes with neither the camera nor
 //! the scene (a mesh's detail arrives, a plant sways), and a pyramid kept from
 //! before that hides what is there now, or misses what hides.
 //!
-//!  Phase 1 — Depth copy  (texture -> buffer -> texture)
-//!    Copies the exact previous-frame `Depth32Float` render-target bytes into
-//!    mip-0 of the R32Float HiZ textures. The intermediate buffer avoids depth
-//!    operations in translated shaders. Downlevel GL adapters that cannot copy
-//!    depth textures receive a conservative far-depth pyramid instead, keeping
-//!    rendering correct while disabling dynamic occlusion and SSR.
-//!
-//!  Phase 2 — Mip chain  (hiz_build.wgsl, ~log2(max_dim) dispatches)
-//!    Downsamples so each texel stores the farthest depth in its 2x2
-//!    footprint — "conservative Hi-Z" — the last texel of an odd-sized level
-//!    also that of the row or column left over, so every pixel is under a
-//!    texel at every level. Under the engine's reversed depth
-//!    (`helio_core::depth`) farthest is the *smallest* value; the shader
-//!    names its reductions by meaning, not by min/max.
+//! Level 0 is the frame's depth, read in the compute shader as any texture is.
+//! Not copied: a copy of a depth texture costs some cards many times the
+//! whole pyramid (0.5 ms of a 2560x1440 frame on an RTX 4090 under Vulkan).
+//! Each further level stores the farthest depth in its 2x2
+//! footprint — "conservative Hi-Z" — the last texel of an odd-sized level
+//! also that of the row or column left over, so every pixel is under a
+//! texel at every level. Under the engine's reversed depth
+//! (`helio_core::depth`) farthest is the *smallest* value; the shader
+//! names its reductions by meaning, not by min/max.
 //!
 //! The finished pyramid is consumed NEXT FRAME by a kind's occlusion culling
 //! (the meshes plugin's, in `Slot::Visibility`; temporal approach: frame N-1
 //! depth tests visibility of frame N geometry).
 //!
 //! The pyramids are graph columns the pass declares as ports
-//! ([`HiZPorts`]); it builds mip views and bind groups lazily from them.
+//! ([`HiZPorts`]); it builds mip views and bind groups from them.
 
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::graph::ports::{Access, Contract, Io, Port, PortDecl, Ports, Texture, Value};
 use helio_core::{
-    CommandRecorder, PassContext, PassIo, PortReads, PrepareContext, RenderPass,
-    Result as HelioResult,
+    PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
 use helio_frame_api::{depth, gbuffer};
 
@@ -58,6 +52,7 @@ pub const HIZ_SNIPPET: helio_core::shader::ShaderSnippet =
 /// The reduction of one pyramid level into the next (`main_farthest`, `main_nearest`), for a pass
 /// that builds a pyramid of a depth of its own at its own point of the frame. Group 0: 0 the
 /// uniform `{src_size, dst_size}` (`vec2<u32>` each), 1 the source level, 2 the destination.
+/// `main_depth` seeds the first level from a depth texture of its size.
 /// Needs the prelude it opts into (`helio_core::shader::module`).
 pub const HIZ_REDUCE: &str = include_str!("../shaders/hiz_build.wgsl");
 
@@ -83,7 +78,7 @@ pub struct HiZPorts {
 
 fn pyramid_ports(io: &mut Io, farthest: Contract<Texture>, label: &'static str) -> HiZPorts {
     HiZPorts {
-        depth: io.read_as("depth", gbuffer::DEPTH, Access::CopySrc),
+        depth: io.read("depth", gbuffer::DEPTH),
         farthest: io.write(label, farthest, Access::StorageReadWrite),
         nearest: None,
         sampler: None,
@@ -99,46 +94,32 @@ impl Ports for HiZPorts {
     }
 }
 
+/// The levels of one pyramid, each a dispatch: its group reads the level before it, the first
+/// the frame's depth.
+struct Pyramid {
+    texture: wgpu::Texture,
+    levels: Vec<wgpu::BindGroup>,
+}
+
 pub struct HiZBuildPass {
     decls: Vec<PortDecl>,
     io: HiZPorts,
     name: &'static str,
 
-    // Mip-chain downsampling pipeline
-    mip_pipeline: wgpu::ComputePipeline,
-    mip_bgl: wgpu::BindGroupLayout,
-    mip_bind_groups: Vec<wgpu::BindGroup>,
-    mip_uniforms: Vec<wgpu::Buffer>,
-    mip_dispatch_groups: Vec<(u32, u32)>,
+    layout: wgpu::BindGroupLayout,
+    /// Level 0, of either pyramid: nearest and farthest of one texel are the same.
+    seed: wgpu::ComputePipeline,
+    farthest: wgpu::ComputePipeline,
+    nearest: wgpu::ComputePipeline,
 
-    // Exact GPU copy staging (Depth32Float -> bytes -> R32Float mip-0).
-    depth_copy_buffer: wgpu::Buffer,
-    depth_copy_bytes_per_row: u32,
-    depth_copy_supported: bool,
+    /// Per level the sizes the shader reads, and its workgroups. Both pyramids are of one size.
+    sizes: Vec<(wgpu::Buffer, (u32, u32))>,
+    /// The depth the pyramids are bound to, and they: the farthest, then the nearest where the
+    /// node has one.
+    built: Option<(wgpu::Texture, Vec<Pyramid>)>,
 
-    // Safe fallback for downlevel adapters without depth texture/buffer copies.
-    // Both pyramids are filled with far depth (the depth clear value),
-    // conservatively disabling dynamic occlusion and SSR instead of rejecting
-    // the entire renderer.
-    fallback_pipeline: wgpu::ComputePipeline,
-    fallback_bgl: wgpu::BindGroupLayout,
-    fallback_bind_group: Option<wgpu::BindGroup>,
-
-    // ── Nearest pyramid ("hiz_nearest") ─────────────────────────────────────
-    // Same policy and same dimensions as the farthest chain above, opposite
-    // reduction. Shares this pass so pyramid sizing/mip-count/resize logic lives
-    // in exactly one place; a consumer that needs nearest depth reads the
-    // resource rather than growing its own builder. Mip 0 is identical to the
-    // farthest chain's (a plain depth copy — nearest and farthest of one texel
-    // are the same); only levels 1+ diverge.
-    nearest_mip_pipeline: wgpu::ComputePipeline,
-    nearest_mip_bind_groups: Vec<wgpu::BindGroup>,
-    nearest_mip_views: Vec<wgpu::TextureView>,
-
-    // HiZ sampler (always owned by this pass)
+    /// Always owned by this pass.
     pub hiz_sampler: Arc<wgpu::Sampler>,
-    // Per-mip views created from graph-owned texture; rebuilt on resize
-    mip_views: Vec<wgpu::TextureView>,
     width: u32,
     height: u32,
 }
@@ -146,9 +127,7 @@ pub struct HiZBuildPass {
 impl HiZBuildPass {
     /// A farthest-depth pyramid of the frame's depth AS IT STANDS where the node is placed (a kind that
     /// tests what it draws next against what was drawn so far), written to the column of `output` by a
-    /// pass called `name`. Built every frame; no nearest pyramid, no sampler. On an adapter without
-    /// depth copies nothing is written: a zeroed pyramid is farthest under reversed depth and hides
-    /// nothing.
+    /// pass called `name`. Built every frame; no nearest pyramid, no sampler.
     pub fn mid_frame(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -179,15 +158,14 @@ impl HiZBuildPass {
             ..Default::default()
         }));
 
-        // Phase 2: mip-chain downsampling pipeline
-        let mip_shader = helio_core::shader::module(
+        let module = helio_core::shader::module(
             device,
             "HiZ Build Shader",
             helio_core::include_wgsl!("../shaders/hiz_build.wgsl"),
         );
 
-        let mip_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("HiZ Mip BGL"),
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("HiZ Level BGL"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -222,146 +200,90 @@ impl HiZBuildPass {
             ],
         });
 
-        let mip_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("HiZ Mip PL"),
-            bind_group_layouts: &[Some(&mip_bgl)],
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("HiZ Level PL"),
+            bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-
-        let mip_pipeline = helio_core::shader::create_compute_pipeline(
-            &device,
-            wgpu::ComputePipelineDescriptor {
-                label: Some("HiZ Mip Pipeline"),
-                layout: Some(&mip_pl),
-                module: &mip_shader,
-                entry_point: Some("main_farthest"),
-                compilation_options: Default::default(),
-                cache: None,
-            },
-        );
-
-        // Same module and layout as the farthest chain — only the reduction differs.
-        let nearest_mip_pipeline = helio_core::shader::create_compute_pipeline(
-            &device,
-            wgpu::ComputePipelineDescriptor {
-                label: Some("HiZ Nearest Mip Pipeline"),
-                layout: Some(&mip_pl),
-                module: &mip_shader,
-                entry_point: Some("main_nearest"),
-                compilation_options: Default::default(),
-                cache: None,
-            },
-        );
-
-        let (depth_copy_buffer, depth_copy_bytes_per_row) =
-            create_depth_copy_buffer(device, width, height);
-        let depth_copy_supported = depth_texture_buffer_copies_supported(device);
-        if !depth_copy_supported {
-            log::warn!(
-                "HiZ depth copies are unavailable on this downlevel adapter; dynamic occlusion \
-                 culling and SSR use a conservative far-depth fallback"
-            );
-        }
-        let fallback_shader = helio_core::shader::module(
-            device,
-            "HiZ Far Depth Fallback Shader",
-            helio_core::include_wgsl!("../shaders/hiz_far_depth_fallback.wgsl"),
-        );
-        let fallback_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("HiZ Far Depth Fallback BGL"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::R32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
+        let pipeline = |label, entry_point| {
+            helio_core::shader::create_compute_pipeline(
+                device,
+                wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&pipeline_layout),
+                    module: &module,
+                    entry_point: Some(entry_point),
+                    compilation_options: Default::default(),
+                    cache: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::R32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let fallback_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("HiZ Far Depth Fallback PL"),
-            bind_group_layouts: &[Some(&fallback_bgl)],
-            immediate_size: 0,
-        });
-        let fallback_pipeline = helio_core::shader::create_compute_pipeline(
-            &device,
-            wgpu::ComputePipelineDescriptor {
-                label: Some("HiZ Far Depth Fallback Pipeline"),
-                layout: Some(&fallback_layout),
-                module: &fallback_shader,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            },
-        );
+            )
+        };
 
-        // Mip uniforms and bind groups are built lazily from the graph-owned texture.
-        // Mip uniforms and dispatch groups are built once here (width/height-dependent).
-        // Both chains are the same size, so both share these.
-        let (mip_uniforms, mip_dispatch_groups) =
-            build_mip_uniforms(device, queue, width, height, "HiZ Mip Uniform");
-
-        // mip_views and mip_bind_groups need the graph's textures: built in execute().
         let (decls, io) = HiZPorts::declared(Vec::new());
         Self {
             decls,
             io,
             name: "HiZBuild",
-            mip_pipeline,
-            mip_bgl,
-            mip_bind_groups: Vec::new(),
-            mip_uniforms,
-            mip_dispatch_groups,
-            depth_copy_buffer,
-            depth_copy_bytes_per_row,
-            depth_copy_supported,
-            fallback_pipeline,
-            fallback_bgl,
-            fallback_bind_group: None,
-            nearest_mip_pipeline,
-            nearest_mip_bind_groups: Vec::new(),
-            nearest_mip_views: Vec::new(),
+            seed: pipeline("HiZ Depth Pipeline", "main_depth"),
+            farthest: pipeline("HiZ Farthest Pipeline", "main_farthest"),
+            nearest: pipeline("HiZ Nearest Pipeline", "main_nearest"),
+            layout,
+            sizes: level_sizes(device, queue, width, height),
+            built: None,
             hiz_sampler,
-            mip_views: Vec::new(),
             width,
             height,
         }
     }
 
-    /// Builds the nearest-depth pyramid consumed by SsrPass after mip 0 is seeded.
-    ///
-    /// Assumes `nearest_mip_views` / `nearest_mip_bind_groups` are already populated.
-    fn build_nearest_pyramid(&mut self, cmds: &mut CommandRecorder<'_>) {
-        // Levels 1+ via nearest-reduction.
-        {
-            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("HiZ Nearest MipChain"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.nearest_mip_pipeline);
-            for (bg, &(wg_x, wg_y)) in self
-                .nearest_mip_bind_groups
-                .iter()
-                .zip(self.mip_dispatch_groups.iter())
-            {
-                pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-        }
+    /// One pyramid's groups over `texture`, from the frame's depth.
+    fn pyramid(
+        &self,
+        device: &wgpu::Device,
+        depth: &wgpu::Texture,
+        texture: wgpu::Texture,
+    ) -> Pyramid {
+        // XR promotes graph textures to two-layer arrays for multiview attachments. The pyramid is a
+        // 2D compute one, so the left eye's layer is bound as a 2D view.
+        let level_of = |texture: &wgpu::Texture, level| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("HiZ Level"),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                base_array_layer: 0,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        };
+        let mut source = level_of(depth, 0);
+        let levels = (0..)
+            .zip(&self.sizes)
+            .map(|(level, (sizes, _))| {
+                let target = level_of(&texture, level);
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("HiZ Level BG"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: sizes.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&source),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&target),
+                        },
+                    ],
+                });
+                source = target;
+                group
+            })
+            .collect();
+        Pyramid { texture, levels }
     }
 }
 
@@ -370,92 +292,36 @@ fn mip_levels(w: u32, h: u32) -> u32 {
     (u32::BITS - max_dim.leading_zeros()).max(1)
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(target_os = "windows", target_os = "linux", target_os = "android")
-))]
-fn depth_texture_buffer_copies_supported(device: &wgpu::Device) -> bool {
-    // Native Vulkan and DX12 implementations expose the WebGPU depth-copy
-    // contract. WGPU's GL compatibility backend may omit it, and Device does
-    // not retain the Adapter properties needed to query the downlevel flag
-    // directly. Backend identity is therefore the exact capability boundary
-    // available to an externally supplied Device on GLES-capable targets.
-    unsafe { device.as_hal::<wgpu::hal::api::Gles>() }.is_none()
-}
-
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(any(target_os = "windows", target_os = "linux", target_os = "android"))
-))]
-fn depth_texture_buffer_copies_supported(_device: &wgpu::Device) -> bool {
-    // WGPU does not compile its GLES HAL on these native targets. Their native
-    // backends implement depth texture/buffer copies, so the exact copy path is
-    // available without a backend identity probe.
-    true
-}
-
-#[cfg(target_arch = "wasm32")]
-fn depth_texture_buffer_copies_supported(_device: &wgpu::Device) -> bool {
-    true
-}
-
-fn create_depth_copy_buffer(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::Buffer, u32) {
-    let unpadded_bytes_per_row = width
-        .max(1)
-        .saturating_mul(std::mem::size_of::<f32>() as u32);
-    let bytes_per_row = unpadded_bytes_per_row
-        .div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-        .saturating_mul(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let size = u64::from(bytes_per_row).saturating_mul(u64::from(height.max(1)));
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("HiZ Depth Copy Buffer"),
-        size,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    (buffer, bytes_per_row)
-}
-
-/// Per-level src/dst sizes and dispatch extents for a pyramid of `width`x`height`.
-fn build_mip_uniforms(
+/// Per level of a `width`x`height` pyramid, the uniform of its source's size and its own, and its
+/// workgroups. Level 0's source is the depth, of its own size.
+fn level_sizes(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     width: u32,
     height: u32,
-    label: &str,
-) -> (Vec<wgpu::Buffer>, Vec<(u32, u32)>) {
-    let mip_count = mip_levels(width, height).min(MAX_MIP_LEVELS);
-    let levels = mip_count.saturating_sub(1);
-    let mut uniforms = Vec::with_capacity(levels as usize);
-    let mut dispatch_groups = Vec::with_capacity(levels as usize);
-
-    for mip in 0..levels {
-        let src_w = (width >> mip).max(1);
-        let src_h = (height >> mip).max(1);
-        let dst_w = (width >> (mip + 1)).max(1);
-        let dst_h = (height >> (mip + 1)).max(1);
-        let u = HiZUniforms {
-            src_size: [src_w, src_h],
-            dst_size: [dst_w, dst_h],
-        };
-        // `create_buffer_init` uses mappedAtCreation on WebGPU. Dawn can
-        // reject that synchronous mapping under browser resource pressure,
-        // so initialize through the queue instead.
-        let ub = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: std::mem::size_of::<HiZUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&ub, 0, bytemuck::bytes_of(&u));
-        uniforms.push(ub);
-        dispatch_groups.push((
-            dst_w.div_ceil(WORKGROUP_SIZE),
-            dst_h.div_ceil(WORKGROUP_SIZE),
-        ));
-    }
-
-    (uniforms, dispatch_groups)
+) -> Vec<(wgpu::Buffer, (u32, u32))> {
+    let size_of = |level: u32| [(width >> level).max(1), (height >> level).max(1)];
+    (0..mip_levels(width, height).min(MAX_MIP_LEVELS))
+        .map(|level| {
+            let dst_size = size_of(level);
+            let sizes = HiZUniforms {
+                src_size: size_of(level.saturating_sub(1)),
+                dst_size,
+            };
+            // `create_buffer_init` uses mappedAtCreation on WebGPU. Dawn can
+            // reject that synchronous mapping under browser resource pressure,
+            // so initialize through the queue instead.
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("HiZ Level Sizes"),
+                size: std::mem::size_of::<HiZUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buffer, 0, bytemuck::bytes_of(&sizes));
+            let [w, h] = dst_size.map(|n| n.div_ceil(WORKGROUP_SIZE));
+            (buffer, (w, h))
+        })
+        .collect()
 }
 
 impl RenderPass for HiZBuildPass {
@@ -467,264 +333,50 @@ impl RenderPass for HiZBuildPass {
         &self.decls
     }
 
-    fn on_resize(&mut self, _device: &wgpu::Device, _size: helio_core::RenderSize) {
-        // Graph textures are re-allocated by the pool. Clear lazy views/bind groups
-        // so they are rebuilt from the new graph-owned texture in execute().
-        self.mip_views.clear();
-        self.mip_bind_groups.clear();
-        self.nearest_mip_views.clear();
-        self.nearest_mip_bind_groups.clear();
-        self.fallback_bind_group = None;
-    }
-
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         if ctx.resize && (self.width != ctx.width || self.height != ctx.height) {
             self.width = ctx.width.max(1);
             self.height = ctx.height.max(1);
-            (self.depth_copy_buffer, self.depth_copy_bytes_per_row) =
-                create_depth_copy_buffer(ctx.device, self.width, self.height);
-            (self.mip_uniforms, self.mip_dispatch_groups) = build_mip_uniforms(
-                ctx.device,
-                ctx.queue,
-                self.width,
-                self.height,
-                "HiZ Mip Uniform",
-            );
+            self.sizes = level_sizes(ctx.device, ctx.queue, self.width, self.height);
+            self.built = None;
         }
         Ok(())
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        // ── Lazy init: build mip views and bind groups from graph-owned texture ──
-        let mid_frame = self.io.nearest.is_none();
-        if mid_frame && !self.depth_copy_supported {
-            return Ok(());
+        let depth = ctx
+            .texture(self.io.depth)
+            .expect("the frame's depth has a texture");
+        let pyramids = [Some(self.io.farthest), self.io.nearest];
+        let texture = |port| ctx.texture(port).expect("the graph allocates the pyramid");
+        let current = self.built.as_ref().is_some_and(|(from, built)| {
+            *from == depth
+                && (built.iter().zip(pyramids.into_iter().flatten()))
+                    .all(|(pyramid, port)| pyramid.texture == texture(port))
+        });
+        if !current {
+            let built = (pyramids.into_iter().flatten())
+                .map(|port| self.pyramid(ctx.device, &depth, texture(port)))
+                .collect();
+            self.built = Some((depth, built));
         }
-        let hiz_texture = ctx
-            .texture(self.io.farthest)
-            .expect("the graph allocates the pyramid");
-        let hiz_nearest_texture = self
-            .io
-            .nearest
-            .map(|port| ctx.texture(port).expect("the graph allocates the pyramid"));
-        if self.mip_views.is_empty() {
-            let mip_count = mip_levels(self.width, self.height).min(MAX_MIP_LEVELS);
-
-            // Create per-mip single-level views
-            let mut mip_views = Vec::with_capacity(mip_count as usize);
-            for mip in 0..mip_count {
-                mip_views.push(hiz_texture.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("HiZ Mip View"),
-                    // XR promotes graph textures to two-layer arrays for
-                    // multiview attachments. HiZ is a 2D compute pyramid, so
-                    // explicitly bind the left-eye layer as a 2D view.
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    base_mip_level: mip,
-                    mip_level_count: Some(1),
-                    base_array_layer: 0,
-                    array_layer_count: Some(1),
-                    ..Default::default()
-                }));
-            }
-            self.mip_views = mip_views;
-
-            // Build mip bind groups from the existing uniforms + new views
-            let mut mip_bind_groups = Vec::with_capacity((mip_count.saturating_sub(1)) as usize);
-            for mip in 0..(mip_count.saturating_sub(1)) {
-                let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("HiZ Mip BG"),
-                    layout: &self.mip_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.mip_uniforms[mip as usize].as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.mip_views[mip as usize],
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.mip_views[(mip + 1) as usize],
-                            ),
-                        },
-                    ],
-                });
-                mip_bind_groups.push(bg);
-            }
-            self.mip_bind_groups = mip_bind_groups;
-        }
-
-        // ── Lazy init: nearest pyramid views + bind groups ───────────────────
-        if let (Some(tex), true) = (&hiz_nearest_texture, self.nearest_mip_views.is_empty()) {
-            let mip_count = mip_levels(self.width, self.height).min(MAX_MIP_LEVELS);
-
-            let mut views = Vec::with_capacity(mip_count as usize);
-            for mip in 0..mip_count {
-                views.push(tex.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("HiZ Nearest Mip View"),
-                    // See `hiz` above: the HiZ compute pipeline uses 2D
-                    // bindings even when the renderer's graph is multiview.
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    base_mip_level: mip,
-                    mip_level_count: Some(1),
-                    base_array_layer: 0,
-                    array_layer_count: Some(1),
-                    ..Default::default()
-                }));
-            }
-            self.nearest_mip_views = views;
-
-            let mut bgs = Vec::with_capacity((mip_count.saturating_sub(1)) as usize);
-            for mip in 0..(mip_count.saturating_sub(1)) {
-                bgs.push(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("HiZ Nearest Mip BG"),
-                    layout: &self.mip_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            // Same dimensions as the farthest chain, so the same
-                            // per-level src/dst sizes apply.
-                            binding: 0,
-                            resource: self.mip_uniforms[mip as usize].as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.nearest_mip_views[mip as usize],
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.nearest_mip_views[(mip + 1) as usize],
-                            ),
-                        },
-                    ],
-                }));
-            }
-            self.nearest_mip_bind_groups = bgs;
-        }
-
-        let copy_extent = wgpu::Extent3d {
-            width: self.width.max(1),
-            height: self.height.max(1),
-            depth_or_array_layers: 1,
-        };
-        let copy_layout = wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(self.depth_copy_bytes_per_row),
-            rows_per_image: Some(self.height.max(1)),
-        };
         // The nearest pyramid is optional: only SSR and WaterSim's reflections
         // read it, and they declare that before the frame executes.
-        let nearest_wanted = self.io.nearest.is_some_and(|port| ctx.demanded(port));
-        let depth_texture = self.depth_copy_supported.then(|| {
-            ctx.texture(self.io.depth)
-                .expect("the frame's depth has a texture")
-        });
+        let wanted = 1 + usize::from(self.io.nearest.is_some_and(|port| ctx.demanded(port)));
+        let (_, pyramids) = self.built.as_ref().expect("built above");
+        let reductions = [&self.farthest, &self.nearest];
+
         let mut cmds = ctx.graphics_cmds();
-
-        if let Some(depth_texture) = &depth_texture {
-            cmds.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: depth_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::DepthOnly,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &self.depth_copy_buffer,
-                    layout: copy_layout,
-                },
-                copy_extent,
-            );
-            if let Some(hiz_nearest_texture) =
-                hiz_nearest_texture.as_ref().filter(|_| nearest_wanted)
-            {
-                cmds.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &self.depth_copy_buffer,
-                        layout: copy_layout,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: hiz_nearest_texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    copy_extent,
-                );
-            }
-        } else {
-            if self.fallback_bind_group.is_none() {
-                self.fallback_bind_group =
-                    Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("HiZ Far Depth Fallback BG"),
-                        layout: &self.fallback_bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&self.mip_views[0]),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &self.nearest_mip_views[0],
-                                ),
-                            },
-                        ],
-                    }));
-            }
-            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("HiZ Far Depth Fallback"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.fallback_pipeline);
-            pass.set_bind_group(0, self.fallback_bind_group.as_ref().unwrap(), &[]);
-            pass.dispatch_workgroups(
-                self.width.div_ceil(WORKGROUP_SIZE),
-                self.height.div_ceil(WORKGROUP_SIZE),
-                1,
-            );
-        }
-
-        if nearest_wanted {
-            self.build_nearest_pyramid(&mut cmds);
-        }
-
-        if self.depth_copy_supported {
-            cmds.copy_buffer_to_texture(
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &self.depth_copy_buffer,
-                    layout: copy_layout,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &hiz_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                copy_extent,
-            );
-        }
-
-        // Phase 2: build the remaining mip levels via farthest-reduction
-        {
-            let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("HiZ MipChain"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.mip_pipeline);
-            for (bg, &(wg_x, wg_y)) in self
-                .mip_bind_groups
-                .iter()
-                .zip(self.mip_dispatch_groups.iter())
-            {
-                pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+        let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("HiZ Levels"),
+            timestamp_writes: None,
+        });
+        // Level by level: the two pyramids' dispatches of one level wait for the same ones.
+        for (level, &(_, (w, h))) in self.sizes.iter().enumerate() {
+            for (pyramid, reduction) in pyramids.iter().zip(reductions).take(wanted) {
+                pass.set_pipeline(if level == 0 { &self.seed } else { reduction });
+                pass.set_bind_group(0, &pyramid.levels[level], &[]);
+                pass.dispatch_workgroups(w, h, 1);
             }
         }
         Ok(())
