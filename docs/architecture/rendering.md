@@ -12916,8 +12916,9 @@ pixels' rays, the probes' and the cache's alike. A smooth surface's lobe is then
 caustic: one ray in thousands finds it. At first the lobe was no narrower than
 roughness 0.67 at the end of a diffuse ray: path space regularization (Kaplanyan
 and Dachsbacher, 2013), at the width Cycles' "Filter Glossy" gives after a diffuse
-bounce. That is gone since "What was left of the bar's first bounce". The light a
-cell of the cache holds still leaves by the directional albedo.
+bounce. Since "What was left of the bar's first bounce" that holds for the cache's and
+the probes' rays alone. The light a cell of the cache holds still leaves by the
+directional albedo.
 
 | Bistro's bar, first bounce (view 23, no emission met) | over the path tracer's |
 |---|---:|
@@ -12945,9 +12946,11 @@ changed at a time, say what each part gives:
 **The lobe at a hit is the surface's own.** Widened, it keeps its energy and sends it
 where the path never does. It bought no calm: from one picture to the next the bar
 moves by 0.161 of its light without it and by 0.174 with it, because the limit on a
-ray's light (`guide_keeps`) already holds what one ray in thousands finds. A
-reflection's ray keeps a least roughness at its end: it has one light sample there and
-no such limit.
+ray's light (`guide_keeps`) already holds what one ray in thousands finds. The rays of
+the cache's cells and the probes keep the least roughness (`GI_PATH_ROUGHNESS`), and so do
+reflections: they have no such limit. A find would light all that reads the cell for as
+long as its history holds. In a room of metal walls the reflections were then 0.16 to 0.20
+off their light at a pixel in the mean, 0.11 with it (`reflections`, limit 0.12).
 
 **A ray starts where its surface is.** It started a hundredth of its width further off,
 which is nothing for a pixel's ray and centimetres for a bounced one. That is another
