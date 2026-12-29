@@ -37,6 +37,7 @@ the `Deferred` preset runs it (`helio-presets/src/presets.rs`).
 | `Slot::Media`, `Phase::Transparent` | Fog, clouds and other media in depth order; transparent surfaces | `helio-pass-media-composite`, the kinds | |
 | anti-aliasing | The chosen upscaler (TSR unless another is registered and chosen), or FXAA. It takes the frame to the output's resolution | spine | 11, 12 |
 | `Slot::Resolved`, tone map | The lens; bloom, exposure, tone curve | `lens`, spine | |
+| `Slot::Display` | Over the finished image, in order: debug and 2D overlays, world widgets, then the view transition (a fade to a colour, a dissolve from a held image), then screen widgets, so the HUD is never faded | spine for the transition | |
 
 What they share:
 
@@ -3372,7 +3373,7 @@ size. The api crate holds no `static`, `thread_local!` or
   otherwise the cell has none for `p` until its rays have explored that way
   (a reader then finds nothing, or a coarser cell that holds; a mark does
   not go finer for it). Two of a cell's four rays are low, in two opposite
-  ways that turn each frame, so every way is explored within four updates.
+  ways that turn each update, so every way is explored within four updates.
   A cell's point does not move (above). A cell whose light holds everywhere its readers meet it (open
   ground, a room's middle) is read at its footprint's level as before;
   finer cells exist only along the occluders that split coarse ones.
@@ -3467,6 +3468,15 @@ cache's size.
    after the lamp went out and a tenth after 631; now a tenth is left after
    121 to 124. A still scene lights as many cells as before
    (1,490 a frame against 1,485; 1,626 against 1,595 with 64 lamps).
+   *(Added after the lighting review:)* a cell also takes what the lamps light
+   close by, their own glass first, from 128 rays a frame that leave from the
+   lamps (`gi_lamps.wgsl`, the same code as the pixels' gather, rays of the
+   cache's own), one of four of them drawn by what it brings, with one shadow
+   ray, weighed against the cell's four cosine rays by the balance heuristic.
+   Its own rays find such a place a few times in thousands, and the cell that
+   did held it for the light of its whole surroundings: 144 floor cells under a
+   lamp 10 cm from a ceiling held 0.12 to 8.6 times the integral, now 0.87 to
+   1.12; `lamp_room`'s light moved by 15% over 350 still frames, now 4%.
 
 **The probes read the cache** (GI's `gi_light`; *the stand-ins, the hold
 and the projection over the lit hits below are replaced in "GI on the
@@ -3951,7 +3961,7 @@ test checks each derivation):
 |---|---|---|
 | `RETRACE_PERIOD` | 4 | a light switched on or off reaches every texel's confidence within 4 frames (67 ms at 60 Hz), for a quarter more rays |
 | `MORE_RAYS` | 7 | a texel new to the view is worth 8 of the 32 frames the history holds: twice a settled texel's noise, not 5.7 times |
-| `LAMP_RAYS` | 128 | over 32 frames 4096 directions for a lamp alone in the scene, a patch 5 cm across at a metre each; under a thousandth of the view's rays |
+| `LAMP_RAYS` | 128 (and 128 for the radiance cache's cells) | over 32 frames 4096 directions for a lamp alone in the scene, a patch 5 cm across at a metre each; under a thousandth of the view's rays |
 | `LAMPS_WEIGHED` | 4 | one drawn of four by what it brings; one shadow ray |
 | `GI_RAY_SPREAD` | sqrt(2 pi / 32) | a 32-frame history's share of the hemisphere |
 | ray width | the block's footprint | the patch one ray's estimate stands for |
@@ -12001,6 +12011,11 @@ shadow grey on opaque surfaces.
   analytic tier, which knows no emitters) the hit is all there is, and leaving
   it out lost every glowing object's light. The gather's guide leaves it out by
   the same rule.
+  GI's probes hold an emitter's light apart from the rest (their glow), so each
+  reader takes it once: a ray's hit never (its own light sample draws the
+  emitter), a pixel only where nothing samples lights at the pixels, the air,
+  particles and transparent surfaces always. With one sum for all of them, a
+  closed room of glowing metal reflected 2.42 where 2.13 is right.
 - *The traced specular layer names itself.* `traced_specular::TracedSpecular`
   holds the roughness the traced layer reaches, set by its node after it has
   its layer. It was an offer made before anyone knew whether a layer was left:

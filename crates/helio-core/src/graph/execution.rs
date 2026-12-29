@@ -2263,7 +2263,8 @@ impl RenderGraph {
                                 graphics: std::time::Duration::ZERO,
                             });
                         }
-                        graphics_segments.extend(own_commands.into_iter().map(FinishedCommands::from));
+                        graphics_segments
+                            .extend(own_commands.into_iter().map(FinishedCommands::from));
                     }
                 }
 
@@ -3173,6 +3174,8 @@ impl crate::view::ViewRunner for GraphViews<'_> {
         };
         let mut camera = request.camera;
         camera.view_info = [0, description.flags(), description.depth, 0];
+        // A cut of the requesting view is a cut of what it captures.
+        camera = camera.with_cut_count(parent.cut_count);
         let (width, height) = (request.width.max(1), request.height.max(1));
         let seeds: Vec<(&'static str, ColumnType)> = request
             .seeds

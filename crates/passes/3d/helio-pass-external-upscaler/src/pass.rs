@@ -100,7 +100,8 @@ pub struct ExternalUpscalerPass {
     near: f32,
     fov_y: f32,
     /// The view the history is of, once there is one.
-    view_id: Option<u32>,
+    /// The view and camera cut the evaluator's history was written for.
+    history_key: Option<(u32, u32)>,
 }
 
 impl ExternalUpscalerPass {
@@ -220,7 +221,7 @@ impl ExternalUpscalerPass {
             seconds: 0.0,
             near: 0.0,
             fov_y: 0.0,
-            view_id: None,
+            history_key: None,
         }
     }
 
@@ -356,7 +357,7 @@ impl RenderPass for ExternalUpscalerPass {
         std::mem::swap(&mut self.evaluator, &mut previous.evaluator);
         std::mem::swap(&mut self.output, &mut previous.output);
         self.reset = previous.reset;
-        self.view_id = previous.view_id;
+        self.history_key = previous.history_key;
         true
     }
 
@@ -366,16 +367,16 @@ impl RenderPass for ExternalUpscalerPass {
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         // The projection's translation (y up) in render pixels (y down).
-        let [x, y, _, view_id] = ctx.camera_data.jitter_frame;
+        let [x, y, ..] = ctx.camera_data.jitter_frame;
         self.jitter = [x * ctx.width as f32 * 0.5, -y * ctx.height as f32 * 0.5];
         self.seconds = ctx.delta_time;
         self.near = ctx.camera_data.position_near[3];
         self.fov_y = 2.0 * ctx.camera_data.proj[5].recip().atan();
         self.render_scale = ctx.render_scale();
-        let view_id = view_id.to_bits();
+        let key = ctx.camera_data.history_key();
         let resets = self.control.resets();
-        self.reset |= self.view_id != Some(view_id) || self.seen_resets != resets;
-        self.view_id = Some(view_id);
+        self.reset |= self.history_key != Some(key) || self.seen_resets != resets;
+        self.history_key = Some(key);
         self.seen_resets = resets;
         Ok(())
     }

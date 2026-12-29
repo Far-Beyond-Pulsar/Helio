@@ -244,6 +244,7 @@ impl ViewContext<'_> {
             columns: self.columns,
             frame_num: self.frame_num,
             description: self.description,
+            cut_count: self.camera_data.cut_count(),
         };
         self.runner.run(&parent, request)
     }
@@ -258,6 +259,7 @@ pub(crate) struct ViewParent<'a> {
     pub columns: &'a [Column],
     pub frame_num: u64,
     pub description: ViewDescription,
+    pub cut_count: u32,
 }
 
 /// The graph that runs a pass's view requests.

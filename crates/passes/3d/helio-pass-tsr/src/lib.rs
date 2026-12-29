@@ -279,7 +279,8 @@ pub struct TsrPass {
     /// `true` until the first frame (or after `reset_history()`).
     first_frame: bool,
     previous_jitter_uv: [f32; 2],
-    previous_view_id: Option<u32>,
+    /// The view and camera cut the history was written for.
+    history_key: Option<(u32, u32)>,
 }
 
 impl TsrPass {
@@ -514,7 +515,7 @@ impl TsrPass {
             output_height,
             first_frame: true,
             previous_jitter_uv: [0.0; 2],
-            previous_view_id: None,
+            history_key: None,
             seen_resets: control.resets(),
             control,
         }
@@ -921,7 +922,7 @@ impl RenderPass for TsrPass {
         self.write = previous.write;
         self.first_frame = previous.first_frame;
         self.previous_jitter_uv = previous.previous_jitter_uv;
-        self.previous_view_id = previous.previous_view_id;
+        self.history_key = previous.history_key;
         true
     }
 
@@ -990,10 +991,9 @@ impl RenderPass for TsrPass {
             ndc[0] * ctx.width as f32 * 0.5,
             ndc[1] * ctx.height as f32 * 0.5,
         ];
-        let view_id = ndc[3].to_bits();
-        let view_changed = self
-            .previous_view_id
-            .is_some_and(|previous| previous != view_id);
+        // Another view's history, or one from before a camera cut.
+        let key = ctx.camera_data.history_key();
+        let view_changed = self.history_key.is_some_and(|previous| previous != key);
         let resets = self.control.resets();
         let reset_asked = std::mem::replace(&mut self.seen_resets, resets) != resets;
         let reset = u32::from(self.first_frame || view_changed || reset_asked);
@@ -1022,7 +1022,7 @@ impl RenderPass for TsrPass {
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
         self.flags = u.flags;
         self.previous_jitter_uv = [ndc[0] * 0.5, -ndc[1] * 0.5];
-        self.previous_view_id = Some(view_id);
+        self.history_key = Some(key);
         Ok(())
     }
 

@@ -446,8 +446,14 @@ fn run_depth_history_fixture(translated_origin: bool) {
                 if case == 9 {
                     current.jitter_frame[3] = f32::from_bits(1);
                 }
+                // A cut reaches the pass as the host's reset or as the
+                // camera's cut count.
                 if flags & 1 != 0 {
-                    pass.control().reset_history();
+                    if translated_origin {
+                        current = current.with_cut_count(1);
+                    } else {
+                        pass.control().reset_history();
+                    }
                 }
                 let next_origin: glam::DVec3 = current_origin.into();
                 ({
@@ -486,7 +492,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
                     let final_origin: [f64; 3] =
                         std::array::from_fn(|axis| origin[axis] + 2.0 * world_delta[axis]);
                     if flags & 1 != 0 {
-                        pass.control().reset_history();
+                        current = current.with_cut_count(2);
                     }
                     ({
                         let prepare = PrepareContext {
