@@ -140,6 +140,54 @@ fn layer_info(k: u32, p: vec2<i32>) -> vec2<f32> {
     return i * params.layers[k].metres;
 }
 
+// View depth to distance along the ray through `uv` (1 in a parallel view).
+fn metres_per_depth(uv: vec2<f32>) -> f32 {
+    let proj = cameras[0].proj;
+    if proj[3][3] == 1.0 { return 1.0; }
+    let ndc = helio_uv_to_ndc(uv);
+    return length(vec3<f32>(ndc.x / proj[0][0], ndc.y / proj[1][1], 1.0));
+}
+
+fn distance_of(raw: f32, stretch: f32) -> f32 {
+    if helio_is_sky(raw) { return 1e30; }
+    return helio_view_depth(cameras[0].proj, raw) * stretch;
+}
+
+// The nearer of what the scene holds and what is drawn over it.
+fn drawn_depth(p: vec2<i32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(surface_depth));
+    return helio_depth_nearest(textureLoad(scene_depth, p, 0), textureLoad(surface_depth, min(p, size - 1), 0));
+}
+
+// The surface the media end at, about this pixel: its depth, and how that
+// changes over a pixel to the right and one down (a plane's is linear over the
+// screen). A depth of 0: none, or none that says where a layer's texels are.
+struct Ground {
+    raw: f32,
+    slope: vec2<f32>,
+}
+
+var<private> ground: Ground;
+
+// How far a layer's texel at `q_uv` says its medium is, on this pixel's ray at
+// `uv`. The texel is another ray, which can meet the surface much farther or
+// nearer: seen from space the sea sinks away by more than clouds are high.
+// What lies on the surface goes with it, and what is nearer to the eye by as
+// much less.
+fn on_this_ray(distance: f32, q_uv: vec2<f32>, uv: vec2<f32>) -> f32 {
+    if ground.raw <= 0.0 { return distance; }
+    let size = vec2<f32>(textureDimensions(scene_depth));
+    // No farther than twice as far: past a horizon there is no such surface.
+    let plane = max(ground.raw + dot(ground.slope, (q_uv - uv) * size), 0.5 * ground.raw);
+    // A round surface bends away from its plane: what is drawn there, where
+    // it is the same surface.
+    let raster = (q_uv + cameras[0].jitter_frame.xy * vec2<f32>(0.5, -0.5)) * size;
+    let at = clamp(floor(raster), vec2<f32>(0.0), size - 1.0);
+    let met = drawn_depth(vec2<i32>(at)) + dot(ground.slope, raster - at - 0.5);
+    let there = select(plane, met, abs(met - plane) < 0.1 * plane);
+    return distance * distance_of(ground.raw, metres_per_depth(uv)) / distance_of(there, metres_per_depth(q_uv));
+}
+
 struct Placed {
     light: vec3<f32>,
     transmittance: f32,
@@ -169,6 +217,7 @@ fn layer_at(k: u32, uv: vec2<f32>, scene: f32) -> Placed {
         let q = clamp(vec2<i32>(base) + o, vec2<i32>(0), size - 1);
         let c = layer_colour(k, q);
         let info = layer_info(k, q);
+        let stands = on_this_ray(info.x, (vec2<f32>(q) + 0.5) / vec2<f32>(size), uv);
         let off = abs(min(info.y, MEDIA_LAYER_FAR) - here);
         var w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
         if scene > 0.0 {
@@ -179,12 +228,12 @@ fn layer_at(k: u32, uv: vec2<f32>, scene: f32) -> Placed {
         total += w;
         // An empty texel's distance says nothing.
         let presence = w * (c.a + max(c.r, max(c.g, c.b)));
-        distance += info.x * presence;
+        distance += stands * presence;
         distance_weight += presence;
         if off < nearest_off {
             nearest_off = off;
             nearest = c;
-            nearest_distance = info.x;
+            nearest_distance = stands;
         }
     }
     var out: Placed;
@@ -262,19 +311,6 @@ fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
     return out;
 }
 
-// View depth to distance along the ray through `uv` (1 in a parallel view).
-fn metres_per_depth(uv: vec2<f32>) -> f32 {
-    let proj = cameras[0].proj;
-    if proj[3][3] == 1.0 { return 1.0; }
-    let ndc = helio_uv_to_ndc(uv);
-    return length(vec3<f32>(ndc.x / proj[0][0], ndc.y / proj[1][1], 1.0));
-}
-
-fn distance_of(raw: f32, stretch: f32) -> f32 {
-    if helio_is_sky(raw) { return 1e30; }
-    return helio_view_depth(cameras[0].proj, raw) * stretch;
-}
-
 struct Composited {
     // Light to add, and what dims the scene colour.
     @location(0) colour: vec4<f32>,
@@ -289,6 +325,17 @@ struct Composited {
 
 // `helio_frame_api::media::FRONT_EMPTY`.
 const FRONT_EMPTY: f32 = 65504.0;
+
+// The slope of the surface with the depth `raw` at `p` along `step`: of the
+// two sides the one that changes less, as the other can be past its edge.
+fn slope_along(p: vec2<i32>, step: vec2<i32>, raw: f32) -> f32 {
+    let last = vec2<i32>(textureDimensions(scene_depth)) - 1;
+    let before = raw - drawn_depth(max(p - step, vec2<i32>(0)));
+    let after = drawn_depth(min(p + step, last)) - raw;
+    if any(p < step) { return after; }
+    if any(p + step > last) { return before; }
+    return select(after, before, abs(before) < abs(after));
+}
 
 fn composite_media(in: VOut) -> Composited {
     let pixel = vec2<i32>(in.pos.xy);
@@ -306,6 +353,10 @@ fn composite_media(in: VOut) -> Composited {
     // The grid and the layers lie on the unjittered screen; this pixel's ray is
     // the jittered one.
     let uv = in.uv - cameras[0].jitter_frame.xy * vec2<f32>(0.5, -0.5);
+    ground = Ground(0.0, vec2<f32>(0.0));
+    if opening.r == 0u && !helio_is_sky(raw) {
+        ground = Ground(raw, vec2<f32>(slope_along(pixel, vec2<i32>(1, 0), raw), slope_along(pixel, vec2<i32>(0, 1), raw)));
+    }
     place_layers(uv, distance_of(scene_raw, stretch));
     var walk = walk_start();
     // What dims the surface's colour, and the light of the layers it already

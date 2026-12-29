@@ -585,14 +585,14 @@ pub mod sky {
         super::words("sky_frame", "helio.sky_frame", SKY_FRAME_BYTES);
     /// Graph key of the sky-view LUT: the sky's radiance seen from the eye,
     /// by direction (`sky_view_uv`: the full circle of azimuths about the
-    /// first sun, rows concentrated at the horizon).
+    /// first sun, its rows by `sky_zenith_v`).
     pub const SKY_VIEW: Contract<Texture> = Contract::texture(
         "sky_view",
         TextureType::internal(wgpu::TextureFormat::Rgba16Float)
             .extent(Extent::Absolute(SKY_VIEW_SIZE[0], SKY_VIEW_SIZE[1])),
     );
     /// The sky-view LUT's texels (`SKY_VIEW_SIZE` in `frame_sky.wgsl`).
-    pub const SKY_VIEW_SIZE: [u32; 2] = [256, 108];
+    pub const SKY_VIEW_SIZE: [u32; 2] = [256, 216];
     /// Graph key of the aerial-perspective volume: the air between the eye
     /// and a surface, a `texture_3d` (rgba16float, `AERIAL_SLICES` cubed in
     /// `frame_sky.wgsl`) over the main view's screen (uv) and the distance
