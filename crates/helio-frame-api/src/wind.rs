@@ -7,7 +7,10 @@
 //!   and needs to say it again only when it changes, or now and then so that
 //!   the picture keeps to the game's own reckoning.
 //! - The publisher ([`RegisterWind::wind`]) makes [`FRAME`] of it each frame:
-//!   where the gusts are now and how far they went since the frame before.
+//!   where the gusts are now, how far they went since the frame before, and
+//!   how far the wind has taken the air in all. What drifts moves by that way
+//!   and never by the wind times a clock, which would throw it about each time
+//!   the wind changes.
 //! - A reader asks while its graph builds ([`request`]), declares [`FRAME`]
 //!   optional and calls `wind_at` or `wind_air` of [`SNIPPET`] with a place.
 //!   Without a wind it reads zeros: still air.
@@ -49,7 +52,10 @@ pub const FRAME: Contract<Buffer> = Contract::buffer(
     },
 );
 /// Bytes of a `FrameWind`.
-pub const FRAME_BYTES: u64 = 112;
+pub const FRAME_BYTES: u64 = 128;
+/// Where a `FrameWind` has how far the wind has taken the air (m, a `vec3f`),
+/// for a pass that copies it to its own uniforms. The wind (m/s) is at 0.
+pub const BLOWN_AT: u64 = 112;
 
 /// What is said of a wind.
 #[repr(C)]
@@ -69,6 +75,9 @@ pub struct WindRow {
     /// frame's clock carries them on from there. 0: nobody reckons where they
     /// are, and they go by the frame's clock alone.
     pub epoch: u32,
+    /// How far the wind had taken the air when this was said, m.
+    pub blown: [f32; 3],
+    pub _pad: f32,
 }
 
 /// What a frame's wind is made for, for what writes one.
@@ -161,9 +170,10 @@ mod tests {
 
     #[test]
     fn the_rows_have_the_shaders_layout() {
-        assert_eq!(std::mem::size_of::<WindRow>(), 48);
+        assert_eq!(std::mem::size_of::<WindRow>(), 64);
         assert_eq!(std::mem::offset_of!(WindRow, travel), 16);
         assert_eq!(std::mem::offset_of!(WindRow, carried), 32);
+        assert_eq!(std::mem::offset_of!(WindRow, blown), 48);
         assert_eq!(std::mem::size_of::<WindFrame>(), 32);
         assert_eq!(std::mem::offset_of!(WindFrame, origin_part), 16);
     }

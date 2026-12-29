@@ -16,6 +16,8 @@ use helio_pass_wind::WindFeature;
 const PLACES: usize = 256;
 /// `WindAir`.
 type Air = [f32; 8];
+/// The air at the places and, in the last, how far the wind has taken it.
+const OUT: usize = PLACES + 1;
 
 struct Scene {
     device: Arc<wgpu::Device>,
@@ -71,6 +73,7 @@ const BLOWN: &str = r#"
 @compute @workgroup_size(1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     out[id.x] = wind_air(wind, places[id.x].xyz);
+    out[arrayLength(&out) - 1u].velocity = wind.blown;
 }
 "#;
 
@@ -113,6 +116,8 @@ struct Stage {
     out: wgpu::Buffer,
     targets: [wgpu::TextureView; 2],
     time: f32,
+    /// How far the wind has taken the air in the last frame.
+    blown: Vec3,
 }
 
 impl Stage {
@@ -184,7 +189,7 @@ impl Stage {
         assert_eq!(graph.nodes().len(), usize::from(published));
 
         let shader = helio_core::shader::module_with(&device, "blown", BLOWN, &[wind::SNIPPET]);
-        let (places, out) = (buffer(PLACES * 16), buffer(PLACES * size_of::<Air>()));
+        let (places, out) = (buffer(PLACES * 16), buffer(OUT * size_of::<Air>()));
         let mut io = Io::default();
         let port = io.optional(wind::FRAME.name, wind::FRAME);
         graph.add_pass(Box::new(Blown {
@@ -245,6 +250,7 @@ impl Stage {
             out,
             targets,
             time: 0.0,
+            blown: Vec3::ZERO,
         })
     }
 
@@ -291,7 +297,9 @@ impl Stage {
             .map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let bytes = staging.slice(..).get_mapped_range().unwrap();
-        bytemuck::cast_slice::<u8, Air>(&bytes)[..places.len()].to_vec()
+        let out: &[Air] = bytemuck::cast_slice(&bytes);
+        self.blown = Vec3::from_slice(&out[PLACES]);
+        out[..places.len()].to_vec()
     }
 
     /// Frames until the pass knows that the level has a wind.
@@ -438,4 +446,32 @@ fn a_word_puts_the_gusts_where_it_says() {
     let word = stage.frame(DVec3::ZERO, 0.0, &places);
     let off = furthest(&on, &word, |a, b| (a[3] - b[3]).abs());
     assert!(off < 1e-3, "{off}");
+}
+
+#[test]
+fn the_air_goes_on_from_where_it_is_when_the_wind_changes() {
+    let Some(mut stage) = Stage::new(true) else {
+        return;
+    };
+    let places = field(DVec3::ZERO);
+    let wind = Vec3::from_array(row().velocity);
+    stage.say(WindRow { epoch: 1, ..row() });
+    stage.settle();
+    for _ in 0..20 {
+        stage.frame(DVec3::ZERO, 0.1, &places);
+    }
+    let gone = stage.blown;
+    assert!((gone - wind * 2.0).length() < 1e-3, "{gone}");
+    // It turns about. What had drifted so far drifts back from there.
+    stage.say(WindRow {
+        epoch: 2,
+        velocity: (-wind).to_array(),
+        blown: gone.to_array(),
+        ..row()
+    });
+    stage.frame(DVec3::ZERO, 0.0, &places);
+    assert!((stage.blown - gone).length() < 1e-3, "{}", stage.blown);
+    stage.frame(DVec3::ZERO, 0.5, &places);
+    let back = gone - wind * 0.5;
+    assert!((stage.blown - back).length() < 1e-3, "{}", stage.blown);
 }
