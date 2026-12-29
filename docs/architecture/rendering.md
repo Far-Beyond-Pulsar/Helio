@@ -607,6 +607,17 @@ standalone hosts' `StaticObjectComponent` rows (Helio's examples, the plugins'
 GPU tests). They read different data; each gets the culling and the
 statistics; only the engine model has skinned meshes.
 
+**The engine's TLAS is recorded beside the frame.** Writing an instance row
+for each of 10,000 people takes several milliseconds of the processor, and
+nothing the frame records depends on it: the frame looks up the structure and
+its payload tables, which are published first. So `finish_publishing` hands
+the build to `Renderer::record_with_frame`, which records it on a finish
+thread (`helio_core::EncoderFinisher::record`) and submits it ahead of the
+frame's own commands. A structure that is made or grown in the frame is
+recorded in place, because its key is published only then. Where a person
+stands is read once a frame (`meshes_component::mesh_places`), for the skin
+cache and this projection together.
+
 **Statistics**: both projections call `BlasManager::report` and
 `TlasManager::report` once a frame (the engine world into its renderer's
 `frame_stats()`; the standalone one once its host hands them over,
