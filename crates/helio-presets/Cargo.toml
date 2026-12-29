@@ -31,6 +31,7 @@ helio-pass-postprocess = { path = "../passes/3d/helio-pass-postprocess" }
 helio-pass-ssr = { path = "../passes/3d/helio-pass-ssr" }
 helio-pass-gtao = { path = "../passes/3d/helio-pass-gtao" }
 helio-pass-air-light = { path = "../passes/3d/helio-pass-air-light" }
+helio-pass-wind = { path = "../passes/3d/helio-pass-wind" }
 helio-pass-media-composite = { path = "../passes/3d/helio-pass-media-composite" }
 helio-pass-reference = { path = "../passes/3d/helio-pass-reference" }
 helio-pass-denoise = { path = "../passes/3d/helio-pass-denoise" }

@@ -38,6 +38,8 @@ pub(crate) struct Shared {
     pub(crate) bind_group_slots: Mutex<Vec<Weak<Mutex<Option<crate::gpu_cache::HeldGroup>>>>>,
     /// The driver pipeline caches, by device address.
     pub(crate) driver_caches: Mutex<HashMap<usize, DriverCacheRecord>>,
+    /// The pipelines being compiled now, for builds that name the same ones.
+    pub(crate) in_flight: crate::shader::in_flight::InFlight,
     /// Pipeline compile jobs started and not finished.
     pub(crate) compiles_in_flight: AtomicUsize,
     /// Pipeline compile jobs ever started.

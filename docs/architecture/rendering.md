@@ -441,6 +441,13 @@ instance lists. Helio pins the wgpu fork branch `helio/as-refit`: refit
   buffer. A refit or rebuild changes the BLAS's generation, so the next TLAS
   build refits the instances holding it (wgpu rejects a TLAS older than its
   BLASes).
+- **Many builds in a frame** go through `BlasManager::batch(encoder)`: the
+  `BlasBatch` records all it was given as one command when it is dropped.
+  A command for each build costs an allocation of scratch memory, a barrier
+  and a wait for the build before it, every time: 400 refits took the
+  recording thread 3.9 ms that way and 1.6 ms as a batch (a software
+  device; the test is `what_a_batch_saves`). One command's scratch memory
+  stays under 64 MiB, so a batch may record several.
 - **TLAS**: `PREFER_FAST_TRACE | ALLOW_UPDATE`, `PreferUpdate`, always fast
   trace: every ray of the frame starts in it and its build is linear in
   instances, so build-speed flags would trade every ray's cost for a small
@@ -551,9 +558,14 @@ the cache (stride 32) and the mesh's index pool. `positions_revision` is the
 cache's revision of the instance, so a pose refits, the acceleration policy
 rebuilds after `refits_per_rebuild` refits, and an unchanged pose records
 nothing. Refits are budgeted in triangles a frame (`ray_tracing`'s
-`skinned_refit_triangles`, 262,144 by default: about 0.5 ms of refits on an RTX 3060, below), nearest first with each
-frame waited counting as nearer (none waits for ever); one over the budget
-keeps last frame's BLAS, a frame stale. Its rows carry `RAY_INSTANCE_SKINNED`
+`skinned_refit_triangles`, 1,048,576 by default: at most about 2 ms of refits on an RTX 3060, below), nearest first with
+each frame waited counting as nearer (none waits for ever); one over the budget
+keeps the BLAS of an earlier pose, and shadows itself where it moved since.
+With 10,000 people in a street, 262,144 triangles left late people from 5.5 m
+on, and 20 of 40 pictures showed dark patches on heads and chests; with
+1,048,576 the nearest late person was 16 m away, 2 of 40 pictures showed one,
+and the graphics card's frame took 21.0 ms instead of 22.6 (one run each, so
+no measurable cost). Its rows carry `RAY_INSTANCE_SKINNED`
 and the cache's first vertex (`RayInstance::skinned_vertex`, where the
 transmission's fourth float was): the meshes' tracer reads a skinned triangle's
 corners and normals from the cache (`RAY_SKINNED_VERTICES`, published beside
@@ -595,6 +607,17 @@ standalone hosts' `StaticObjectComponent` rows (Helio's examples, the plugins'
 GPU tests). They read different data; each gets the culling and the
 statistics; only the engine model has skinned meshes.
 
+**The engine's TLAS is recorded beside the frame.** Writing an instance row
+for each of 10,000 people takes several milliseconds of the processor, and
+nothing the frame records depends on it: the frame looks up the structure and
+its payload tables, which are published first. So `finish_publishing` hands
+the build to `Renderer::record_with_frame`, which records it on a finish
+thread (`helio_core::EncoderFinisher::record`) and submits it ahead of the
+frame's own commands. A structure that is made or grown in the frame is
+recorded in place, because its key is published only then. Where a person
+stands is read once a frame (`meshes_component::mesh_places`), for the skin
+cache and this projection together.
+
 **Statistics**: both projections call `BlasManager::report` and
 `TlasManager::report` once a frame (the engine world into its renderer's
 `frame_stats()`; the standalone one once its host hands them over,
@@ -628,7 +651,8 @@ bandwidth. What goes faster next is the input, not the kernel: skin weights
 as four 8-bit joints and four 16-bit weights (12 bytes a vertex for the
 current 32) once the importer writes them (open). The refits dominate
 (about 2 ns a triangle), which is why they are budgeted: the default budget
-of 262,144 triangles is about 0.5 ms of them on this GPU.
+of 1,048,576 triangles is about 2 ms of them on this GPU, which only a
+crowd reaches.
 
 Frames (`installed_plugins`' `skinned_frames`: the engine path, a two-joint
 skinned tube, a tree, ground, a sun, GI, ray-traced shadows, TSR at native
@@ -924,7 +948,7 @@ WGSL, and a GPU round trip of both surface encodings, `tests/surface_gpu.rs`):
 
 | Row | Bytes | Fields |
 |---|---|---|
-| `SceneRay` | 32 | `origin: vec3<f32>`, `t_max: f32`, `dir: vec3<f32>`, `cone: u32`: bits 0..11 the spread (a half float's top 11 bits), 11..15 the caster mask (`RAY_MASK_STATIC` 1, `RAY_MASK_MOVABLE` 2, `RAY_MASK_SURFACES` both, `RAY_MASK_VOLUMES` 4, `RAY_MASK_ALL` 0xf), 15..24 the space (`SCENE_SPACE_ANY` 0, or slot + 1), 24..32 the width (0 none, else `2^((bits - 160) / 8)` m) |
+| `SceneRay` | 32 | `origin: vec3<f32>`, `t_max: f32`, `dir: vec3<f32>`, `cone: u32`: bits 0..11 the spread (a half float's top 11 bits), 11..15 the caster mask (`RAY_MASK_STATIC` 1, `RAY_MASK_MOVABLE` 2, `RAY_MASK_SURFACES` both, `RAY_MASK_PARTIAL` 4, `RAY_MASK_ALL` 0xf), 15..24 the space (`SCENE_SPACE_ANY` 0, or slot + 1), 24..32 the width (0 none, else `2^((bits - 160) / 8)` m) |
 | `SceneHit` | 16 | unchanged |
 | `SceneSurface` | 36 | `normal` (shading, `scene_pack_unit`), `face` (same), `base_color` (RGBA8: albedo, metallic), `params` (RGBA8: roughness, ao, subsurface radius as r / (1 + r), flags), `emissive` (RGB9E5), `specular` (F0 10:10:10 unorm), `subsurface` (RGB9E5: subsurface colour, or the share let through from behind with `SURFACE_FLAG_TWO_SIDED`), `anisotropy` (aniso x 8 bits, y 8, rotation 16 as a fraction of a turn), `way` (what the glass before the hit stopped of the light coming back, 10 bits a channel; section 4, "Glass on a ray's way"); unpacks with alpha 1 |
 | `LightQuery` | 32 | `position: vec3<f32>`, `width: f32` (footprint), `normal: u32` (packed), `random: u32` (two 16-bit uniforms: where on a light), `pick: u32` (uniform: the choices), `space: u32` (bits 0..16 the ray encoding, bit 31 `LIGHT_QUERY_ANY_SIDE`) |
@@ -1202,7 +1226,7 @@ maps included). Only the standalone hosts trace proxies: their VG objects
 carry placeholder classic geometry. The engine projection traces a VG mesh's
 full geometry, which its `StaticMeshComponent` holds and mirrors anyway. A
 proxy there only added memory and error, and the error showed as wrong
-shadows and GI (Pulsar-Native `.agents/plans/virtual-geometry.md`, "Rays trace
+shadows and GI (Pulsar-Native `docs/public/docs/engine-dev/geometry/virtual-geometry.md`, "Rays trace
 the full mesh").
 
 **The leaf's back.** What leaves the back of a thin two-sided surface lit
@@ -5955,6 +5979,18 @@ history's length is more than a lobe: its place is a flat reflector's, wrong on
 a curved one, and nine samples of a narrow lobe do show what it sees. The two
 thresholds in pixels are gone.
 
+**A surface that moves by itself** takes the image along (`image_was`): the image's
+place on the last frame is moved in that frame's clip space by what the surface's
+own motion adds to the camera's. What stands close to such a surface mostly moves
+with it (a ship's cabin, a car's seats), and what is far away shifts by next to
+nothing for it. By the camera's motion alone the image of a cabin's wall flew past the
+wall as fast as the ship, and no history was kept: with the wall and the camera a
+metre further each frame, a dot of one sample in 64 was 3.64 times the light, and is
+1.23 now, as with both at rest. Not exact: a near object at rest that a moving surface
+passes is taken to move along (its reflection's history is up to a history's length too
+long), and a surface that turns is followed by its points' own motion, not by its
+rotation at the image's depth. A hit's own motion would tell; no tracer reports one.
+
 The outlier rule (`denoise_outlier_share`) no longer waits for a settled
 history either: a young one, and those around it, tell as well what scale of
 light there is.
@@ -6905,7 +6941,7 @@ fixed in the phase, or an intended change: then `just render-regress bless
 plugin's `regression/refs/` diff (`expect.toml`, the PNGs) goes into the same
 pull request with the reason in its description. A tolerance is never
 widened by hand. A phase that adds a technique adds the case that would catch
-its fault (Pulsar `.agents/RENDER_REGRESSION.md`, "Add a case").
+its fault (Pulsar `docs/public/docs/engine-dev/rendering/render-regression.md`, "Add a case").
 
 ## 8. r6: direct light and shadows
 
@@ -8207,7 +8243,7 @@ bless and gate run held the build slot). No renderer behaviour changed.
   bounced.
 - The regression tool's `path_traced` metric measures regions of the image
   (`regions`): masks another case stores, by a channel's level or excess
-  (Pulsar `.agents/RENDER_REGRESSION.md`).
+  (Pulsar `docs/public/docs/engine-dev/rendering/render-regression.md`).
 - The lights' `light_benchmark`, rewritten: a city 2 km across at night,
   `HELIO_LIGHT_COUNT` street lights (half point, half spot, a fixed seed), the
   lights' total power fixed (each fainter as there are more), the city's
@@ -11935,8 +11971,13 @@ the settings are gone; what they did that the direct pass did not is in it now:
   boxes dim light for a crowd of crowns; each is a cell's bounds, so on a slope
   it holds air, and the direct pass had brought back the straight-edged dark
   bands the sun ray pass had been cured of. Only the light at a bounce's hit
-  asks for them (`RAY_MASK_VOLUMES`). The meshes test it on the candidate: the
-  acceleration structure's own mask is full.
+  asks for them. *Since then:* the boxes are gone from the ray scene. A stored
+  plant is three masked triangles over pictures from its impostor atlas
+  (`RayPlants`, helio-mesh-api), a *partial* caster: its instances carry a mask
+  bit of their own (`stream::INSTANCE_PARTIAL`), and a ray whose caster mask
+  has `RAY_MASK_PARTIAL` meets them. A shadow ray does not (the plants' sun
+  shadows are traced through their atlases), nor does SSR's ray fallback, which
+  takes a hit as it is.
 - *The canopy cover grid* (`shadows.sun_far_cover`, `sun_far_cover_from`) dims
   the sun past the traced crowns again, in the pack stage: exact at every pixel
   and nothing to denoise. `CANOPY_COVER_SNIPPET` (helio-mesh-api) reads it.
@@ -12393,7 +12434,7 @@ radiance cache's. A lobe that wide gathers nearly the same, so it starts from th
 the probes say only how the light changes from the normal to the lobe's direction
 (`gi_irradiance_turned`, one read of each probe for both). Where they hold more light
 than the surface has, the change is scaled down with it, so probes a hundred times too
-bright change nothing much (`reflect_probes`; test: `reflect_probes_gpu`). Their light
+bright change nothing much (`reflect_probes`; test: `shader_functions_gpu`). Their light
 itself remains only for a hit the cache does not know yet.
 
 **Neighbours that cannot see a sample leave its share.** The gather's spatial step
@@ -12849,6 +12890,33 @@ into the drawn face. The reflection ray met the floor it had left and showed
 its light along every bump (0.19 of what the floor sends out, in the test).
 It goes on as the face mirrors it, as Cycles bends such a normal
 (`ensure_valid_specular_reflection`), and leaves along the face's normal.
+
+## As built: A lamp's light leaves a hit where its surface throws it
+
+A ray's hit lit by a light sample reflected it by the BSDF's directional albedo,
+diffuse and specular alike sent out evenly (r6, step 5). That is right for light
+from all round, which is what a cache cell holds. A lamp is one direction, and
+what it lights most is what holds it, straight on: a metal shade or a varnished
+panel throws that light back at the lamp. Sent out evenly it reached every
+corner. In Bistro's bar it was 36% of the first bounce, and the first bounce was
+1.5 times the path tracer's, 7 times on the wall under the lamps' panelling.
+
+A light sample at a hit now goes through the BSDF (`gi_hit_direct`), for the
+pixels' rays, the probes' and the cache's alike. A smooth surface's lobe is then a
+caustic: one ray in thousands finds it. So the lobe is no narrower than roughness
+0.67 at the end of a diffuse ray (`GI_PATH_ROUGHNESS`): path space regularization
+(Kaplanyan and Dachsbacher, 2013), at the width Cycles' "Filter Glossy" gives
+after a diffuse bounce. It keeps the lobe's energy. The light a cell of the cache
+holds still leaves by the directional albedo.
+
+| Bistro's bar, first bounce (view 23, no emission met) | over the path tracer's |
+|---|---:|
+| before | 1.41 |
+| after | 1.03 |
+
+(The path tracer at 3,000 samples a pixel; the real-time picture at 320 x 180 on a
+software driver. A reference of 100 samples a pixel reads 40% dark here: what
+lamps light close by is found by one path in a hundred thousand.)
 
 ## A sun the roof keeps out does not take the lamps' samples
 

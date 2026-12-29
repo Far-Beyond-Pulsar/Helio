@@ -687,14 +687,6 @@ pub static RENDERER: Group = Group {
              finish on another thread; 0 cuts at every pass. The image does not depend on it",
         )),
         live(toggle(
-            "fold_host_submits",
-            "Fold Host Submits",
-            "CPU Frame",
-            false,
-            "Send the GPU work the scene's content records before a frame (skinning, \
-             acceleration structures) with the frame's own submission instead of one of its own",
-        )),
-        live(toggle(
             "skip_unchanged_work",
             "Skip Unchanged Work",
             "CPU Frame",

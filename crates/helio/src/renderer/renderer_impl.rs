@@ -50,8 +50,6 @@ pub struct CpuOptions {
     pub encode_workers: usize,
     /// Pass recording time after which the graphics encoder is cut.
     pub finish_segment_budget: std::time::Duration,
-    /// Host work goes out with the frame's submission.
-    pub fold_host_submits: bool,
     /// The frame goes to the GPU as one submission a pass
     /// ([`helio_core::RenderGraph::set_split_submissions`]).
     pub split_submissions: bool,
@@ -62,7 +60,6 @@ impl Default for CpuOptions {
         Self {
             encode_workers: 8,
             finish_segment_budget: std::time::Duration::from_micros(100),
-            fold_host_submits: false,
             split_submissions: false,
         }
     }
@@ -163,7 +160,9 @@ pub struct Renderer {
     /// Coordinate-space transforms supplied by the frontend (rigid frames,
     /// placed sublevels, what its features project). Kept on Renderer so
     /// graph rebuilds cannot reset the G-buffer's table back to identity.
-    pub(crate) coordinate_spaces: Vec<glam::Mat4>,
+    pub(crate) coordinate_spaces: Vec<super::CoordinateSpace>,
+    /// Their matrices, as [`RenderFrameInputs`] hands them to the passes.
+    pub(crate) coordinate_space_matrices: Vec<glam::Mat4>,
     /// The table on the GPU, uploaded each frame (`super::coordinate_spaces`).
     pub(crate) coordinate_space_table: super::coordinate_spaces::CoordinateSpaceTable,
     /// Whether the current renderer output is an XR eye view.
@@ -234,7 +233,7 @@ pub struct Renderer {
     /// [`Self::set_upscale_options`].
     pub(crate) upscale_options: UpscaleOptions,
     /// Host work waiting for the next frame's submission
-    /// ([`Self::submit_with_frame`]). Held here, not in the graph: the graph
+    /// ([`Self::record_with_frame`]). Held here, not in the graph: the graph
     /// may be replaced before the frame draws.
     pub(crate) host_work: Vec<helio_core::FinishedCommands>,
     /// The threads that finish the frame's encoders, the host's and the
@@ -750,18 +749,17 @@ impl Renderer {
             .unwrap_or_default()
     }
 
-    /// Submit `work` the host recorded for the next frame: with the frame's own
-    /// submission, ahead of everything it records, or at once when
-    /// [`CpuOptions::fold_host_submits`] is off. With the frame it is finished
-    /// on another thread while the frame records. A host that may not draw the
-    /// frame calls [`Self::flush_host_work`] before recording the next one.
-    pub fn submit_with_frame(&mut self, work: wgpu::CommandEncoder) {
-        if self.cpu_options.fold_host_submits {
-            let work = self.finisher().finish(work);
-            self.host_work.push(work);
-        } else {
-            self.queue.submit(std::iter::once(work.finish()));
-        }
+    /// Record the host's work for the next frame with `record`, on another
+    /// thread while the frame records. It goes with the frame's own
+    /// submission, ahead of everything the frame records, and `record` has
+    /// returned by then: it may not wait for the caller. A host that may not
+    /// draw the frame calls [`Self::flush_host_work`] before the next one's.
+    pub fn record_with_frame(
+        &mut self,
+        record: impl FnOnce() -> wgpu::CommandEncoder + Send + 'static,
+    ) {
+        let work = self.finisher().record(record);
+        self.host_work.push(work);
     }
 
     /// The frame's finish threads, as many as the options ask for now.
@@ -773,7 +771,7 @@ impl Renderer {
             .get_or_insert_with(|| Arc::new(helio_core::EncoderFinisher::new(workers)))
     }
 
-    /// Submit what [`Self::submit_with_frame`] queued and no frame took.
+    /// Submit what [`Self::record_with_frame`] recorded and no frame took.
     pub fn flush_host_work(&mut self) {
         if !self.host_work.is_empty() {
             self.queue.submit(
@@ -911,16 +909,20 @@ impl Renderer {
     /// the one table: every producer of spaces (rigid frames, sublevel
     /// placements, a feature's projections) takes its slots from the host's
     /// [`helio_core::CoordinateSpaceAllocator`], and the host hands the result
-    /// here. The owning pass uploads its GPU table during prepare.
-    pub fn set_coordinate_spaces(&mut self, spaces: &[glam::Mat4]) {
+    /// here, with whose space each slot is: motion vectors need to know when a
+    /// slot has another one than last frame. They stay set until the next call.
+    pub fn set_coordinate_spaces(&mut self, spaces: &[super::CoordinateSpace]) {
         self.coordinate_spaces.clear();
         self.coordinate_spaces.extend_from_slice(spaces);
+        self.coordinate_space_matrices.clear();
+        self.coordinate_space_matrices
+            .extend(spaces.iter().map(|space| space.matrix));
         self.apply_coordinate_spaces();
     }
 
     pub(crate) fn apply_coordinate_spaces(&mut self) {
         let inputs = RenderFrameInputs {
-            coordinate_spaces: &self.coordinate_spaces,
+            coordinate_spaces: &self.coordinate_space_matrices,
             xr_mode: self.xr_mode,
         };
         self.graph.set_frame_inputs(&inputs);

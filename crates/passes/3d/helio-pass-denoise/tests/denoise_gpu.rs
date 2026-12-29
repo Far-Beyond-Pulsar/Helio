@@ -2401,13 +2401,16 @@ fn edge_width(out: &[[f32; 4]]) -> f64 {
 /// one for a quarter of it: the light keeps its mean at both, and no pixel
 /// shows one sample as a dot. (A history held to a frame's nine samples, which
 /// mostly all miss, lost most of the light and showed the next hit in full.)
+///
+/// And a wall that rides along with the camera, a metre a frame (a ship's
+/// cabin): both stand still to each other, and so does what the wall reflects, so it
+/// is as even as at no pace.
 #[test]
 fn a_rough_reflection_keeps_rare_light_through_a_walk() {
     let Some(gpu) = support::gpu() else { return };
-    let scene = wall_scene();
     const ONE_IN: f64 = 64.0;
     for block in [TraceBlock::One, TraceBlock::Four] {
-        for step in [0.0, 0.015, 0.06] {
+        for (step, rides) in [(0.0, false), (0.015, false), (0.06, false), (1.0, true)] {
             let signal = Signal::radiance("test_walk_reflection", block);
             let mut f = fixture(gpu, signal);
             f.roughness = 0.4;
@@ -2421,6 +2424,14 @@ fn a_rough_reflection_keeps_rare_light_through_a_walk() {
                 // A pixel of a 1080p view.
                 view.fov = 0.001 * f64::from(SIZE[1]);
                 view.eye.x = step * f64::from(n) - 4.0;
+                let scene = if rides {
+                    Scene::new(vec![Quad {
+                        moved: DVec3::new(step, 0.0, 0.0),
+                        ..Quad::wall(DVec3::new(view.eye.x, 0.0, -4.0), DVec2::new(20.0, 20.0))
+                    }])
+                } else {
+                    wall_scene()
+                };
                 f.draw(&scene, &view, DVec3::ZERO);
                 let (mut s0, mut s1) = (Vec::new(), Vec::new());
                 for i in 0..traced[0] * traced[1] {
@@ -2460,7 +2471,7 @@ fn a_rough_reflection_keeps_rare_light_through_a_walk() {
                 "{block:?}, {step} m a frame: {mean} of the light"
             );
             assert!(
-                brightest < 3.5,
+                brightest < if rides { 1.5 } else { 3.5 },
                 "{block:?}, {step} m a frame: a dot of {brightest} times the light"
             );
         }

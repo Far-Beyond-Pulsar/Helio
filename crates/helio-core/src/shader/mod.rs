@@ -210,6 +210,7 @@ pub mod deferred;
 pub mod directives;
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
 pub mod hot;
+pub(crate) mod in_flight;
 pub mod progress;
 pub mod reflection;
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
@@ -220,10 +221,10 @@ pub use deferred::{
     report_build_nodes, set_build_cancel, set_build_counts, Deferred, DeferredCompute,
     DeferredRender,
 };
-pub use progress::{BuildCounts, BuildMonitor, BuildSnapshot, BuildTicket};
 pub use directives::{parse as parse_directives, PipelineDirectives};
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
 pub use hot::ShaderFile;
+pub use progress::{BuildCounts, BuildMonitor, BuildSnapshot, BuildTicket};
 pub use reflection::{
     create_bind_group_layouts, create_pipeline_layout, layout_entries, reflect, reflect_entry,
     verify_entry_layout, BindingKind, CachedBindGroup, ReflectedBinding, ReflectedLayout,
@@ -668,15 +669,31 @@ pub fn module_with<'a>(
     }
 }
 
+/// What wgpu adds to the engine's shaders so that a bad one stays defined: every
+/// check but the counter it puts in each loop. The counter ends a loop after
+/// 2^64 turns, which no driver waits for, and every turn of every loop pays for
+/// it. The audit of the loops is Pulsar-Native's `.agents/SHADER_LOOP_AUDIT.md`.
+const RUNTIME_CHECKS: wgpu::ShaderRuntimeChecks = wgpu::ShaderRuntimeChecks {
+    force_loop_bounding: false,
+    ..wgpu::ShaderRuntimeChecks::checked()
+};
+
 fn compile_module(device: &wgpu::Device, label: &str, text: &str) -> wgpu::ShaderModule {
     // The one sanctioned call: every other site goes through here so the
     // shader is hot reloadable (see clippy.toml).
     let started = std::time::Instant::now();
-    #[allow(clippy::disallowed_methods)]
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(text)),
-    });
+    // SAFETY: only `force_loop_bounding` is off, which asks that no loop is
+    // endless. Every loop of the engine's shaders has an exit its data reaches.
+    let module = unsafe {
+        device.create_shader_module_trusted(
+            wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(text)),
+            },
+            RUNTIME_CHECKS,
+        )
+    };
+    in_flight::note_module(&module, text);
     let took = started.elapsed();
     note_compile("shader module", Some(label), took, |cost| {
         cost.modules += 1;
