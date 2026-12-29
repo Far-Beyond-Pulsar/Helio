@@ -29,6 +29,31 @@ pub struct SelectedRow {
     pub row: u32,
 }
 
+/// What the frame does to its finished world image, before what is drawn on
+/// the screen over the world (HUD, subtitles, screen widgets): a dissolve from
+/// an image shown before, then a fade to a colour. A host publishes it for a
+/// frame under [`VIEW_TRANSITION`]; without one, or with both weights 0, the
+/// frame pays nothing. It does not need the tone map.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ViewTransition {
+    /// The colour faded to, linear RGB.
+    pub fade_color: [f32; 3],
+    /// The fade's weight: 0 none, 1 only the colour.
+    pub fade: f32,
+    /// The weight of the held image over this frame's: 0 none, 1 only the
+    /// held image.
+    pub dissolve: f32,
+    /// Which image a dissolve mixes from. The first frame published with
+    /// `dissolve` above 0 and a new `hold` is held as it is drawn (the host
+    /// draws the outgoing view in it); later frames with the same `hold` mix
+    /// that image over their own. A dissolve of weight 0 releases it.
+    pub hold: u64,
+}
+
+/// The frame's [`ViewTransition`].
+pub const VIEW_TRANSITION: helio_core::PayloadContract<ViewTransition> =
+    helio_core::PayloadContract::new("view_transition");
+
 /// The view the graph being built renders: the primary view unless its
 /// builder says otherwise.
 pub fn view_of(env: &BuildEnv<'_>) -> ViewDescription {

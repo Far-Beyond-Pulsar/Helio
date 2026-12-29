@@ -34,6 +34,7 @@ mod background;
 mod gbuffer_clear;
 pub mod sampling;
 mod unlit;
+pub mod view_transition;
 pub use background::{BackgroundPass, BackgroundPorts};
 pub use gbuffer_clear::{GBufferClearPass, GBufferClearPorts};
 pub use unlit::{UnlitPass, UnlitPorts};
@@ -75,12 +76,14 @@ impl Feature for SpineFeature {
         registrar.swappable::<UnlitPass>();
         registrar.swappable::<TsrPass>();
         registrar.swappable::<PostProcessPass>();
+        registrar.swappable::<view_transition::ViewTransitionPass>();
         registrar.history(helio_pass_history::publisher());
         registrar.sampling(sampling::publisher());
         registrar.upscaler(helio_pass_tsr::upscaler());
         register_scene_prep(registrar);
         register_lighting(registrar);
         register_post(registrar);
+        view_transition::register(registrar);
     }
 }
 

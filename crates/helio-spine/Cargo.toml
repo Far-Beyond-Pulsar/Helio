@@ -11,14 +11,14 @@ helio-frame-api = { path = "../helio-frame-api" }
 helio-core = { workspace = true }
 helio-feature-api = { path = "../helio-feature-api" }
 wgpu = { workspace = true }
+bytemuck = { workspace = true }
 helio-pass-hiz = { path = "../passes/3d/helio-pass-hiz" }
 helio-pass-history = { path = "../passes/3d/helio-pass-history" }
 helio-pass-tsr = { workspace = true }
 helio-pass-postprocess = { path = "../passes/3d/helio-pass-postprocess" }
 
 [dev-dependencies]
-# The masks' GPU reads (`tests/sampling_gpu.rs`).
-bytemuck = { workspace = true }
+# The GPU tests (`tests/sampling_gpu.rs`, `tests/view_transition_gpu.rs`).
 pollster = { workspace = true }
 # The masks' spectral measures and their generator.
 helio-sampling-gen = { path = "../helio-sampling-gen" }
