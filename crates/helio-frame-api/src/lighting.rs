@@ -585,7 +585,7 @@ pub mod sky {
         super::words("sky_frame", "helio.sky_frame", SKY_FRAME_BYTES);
     /// Graph key of the sky-view LUT: the sky's radiance seen from the eye,
     /// by direction (`sky_view_uv`: the full circle of azimuths about the
-    /// first sun, its rows by `sky_zenith_v`).
+    /// first sun, its rows by `sky_view_zenith_v`).
     pub const SKY_VIEW: Contract<Texture> = Contract::texture(
         "sky_view",
         TextureType::internal(wgpu::TextureFormat::Rgba16Float)
