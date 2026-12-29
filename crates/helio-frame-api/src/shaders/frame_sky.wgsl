@@ -184,6 +184,8 @@ fn sky_radiance_direction(p: SkyMedium, r: f32, uv: vec2<f32>) -> vec3<f32> {
 
 const SKY_PI: f32 = 3.14159265358979;
 const TRANSMITTANCE_SIZE: vec2<f32> = vec2<f32>(256.0, 64.0);
+// The multiple scattering LUT's columns, by sun cosine, and its rows, by the
+// square root of the height. One more row holds the light on the ground.
 const MULTI_SCATTERING_SIZE: f32 = 32.0;
 const SKY_VIEW_SIZE: vec2<f32> = vec2<f32>(256.0, 108.0);
 const AERIAL_SLICES: f32 = 32.0;
@@ -453,19 +455,58 @@ fn sky_sun_transmittance_lut(p: SkyMedium, lut: texture_2d<f32>, s: sampler, r: 
     return textureSampleLevel(lut, s, transmittance_uv(p, r, mu_s), 0.0).rgb;
 }
 
+// The sun's light at radius `r` that nothing has turned: x what reaches there
+// unscattered, y with what haze sent on. Haze scatters forwards: a share
+// `mie_g` of what it scatters goes on as if it had met nothing, and the rest
+// turns any way (the similarity relation).
+fn sky_sun_onwards_lut(p: SkyMedium, lut: texture_2d<f32>, s: sampler, r: f32, mu_s: f32) -> mat2x3<f32> {
+    if hits_ground(p, r, mu_s) { return mat2x3<f32>(vec3<f32>(0.0), vec3<f32>(0.0)); }
+    let seen = textureSampleLevel(lut, s, transmittance_uv(p, r, mu_s), 0.0);
+    // Along the ground of a hazy giant the exponent is in the hundreds.
+    let sent_on = exp(min(p.mie_scattering * (p.mie_g * seen.a), vec3<f32>(60.0)));
+    return mat2x3<f32>(seen.rgb, min(seen.rgb * sent_on, vec3<f32>(1.0)));
+}
+
 fn sky_multi_scattering_lut(p: SkyMedium, lut: texture_2d<f32>, s: sampler, r: f32, mu_s: f32) -> vec3<f32> {
-    let uv = vec2<f32>(mu_s * 0.5 + 0.5, (r - p.bottom_radius) / (p.top_radius - p.bottom_radius));
-    return textureSampleLevel(lut, s, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+    let height = clamp((r - p.bottom_radius) / (p.top_radius - p.bottom_radius), 0.0, 1.0);
+    let row = sqrt(height) * MULTI_SCATTERING_SIZE;
+    let v = clamp(row, 0.5, MULTI_SCATTERING_SIZE - 0.5) / (MULTI_SCATTERING_SIZE + 1.0);
+    return textureSampleLevel(lut, s, vec2<f32>(clamp(mu_s * 0.5 + 0.5, 0.0, 1.0), v), 0.0).rgb;
+}
+
+// The light the air turns onto the planet's ground under a unit sun at sun
+// cosine `mu_s`, as irradiance / pi: the multiple scattering LUT's last row.
+fn sky_ground_diffuse_lut(lut: texture_2d<f32>, s: sampler, mu_s: f32) -> vec3<f32> {
+    let v = (MULTI_SCATTERING_SIZE + 0.5) / (MULTI_SCATTERING_SIZE + 1.0);
+    return textureSampleLevel(lut, s, vec2<f32>(clamp(mu_s * 0.5 + 0.5, 0.0, 1.0), v), 0.0).rgb;
+}
+
+// All the light on the planet's analytic ground under a unit sun, as
+// irradiance / pi: the sun's through the air and the air's own. A Lambertian
+// ground of albedo a has the radiance a * this.
+fn sky_ground_light(p: SkyMedium, transmittance_lut: texture_2d<f32>,
+    multi_scattering_lut: texture_2d<f32>, s: sampler, mu_s: f32) -> vec3<f32> {
+    return sky_sun_onwards_lut(p, transmittance_lut, s, p.bottom_radius, mu_s)[1] * max(mu_s, 0.0) / SKY_PI
+        + sky_ground_diffuse_lut(multi_scattering_lut, s, mu_s);
 }
 
 // In-scattered radiance (unit sun) and transmittance along `d` from `o`
-// over [t0, t1]: single scattering towards `sun` plus Hillaire's multiple
-// scattering. Steps are spaced quadratically from t0 (rays leaving the
-// ground, where the air is densest) or evenly (rays through the shell from
-// space, densest at their middle).
+// over [t0, t1]: single scattering towards `sun`, what haze sent on and then
+// turned here, and the multiple scattering LUT's light. Steps are spaced
+// quadratically from t0 (rays leaving the ground, where the air is densest) or
+// evenly (rays through the shell from space, densest at their middle).
 struct Scattering {
     radiance: vec3<f32>,
     transmittance: vec3<f32>,
+}
+
+// How far into a step of `dt` km through air of `extinction` per km the light
+// that leaves it comes from, on average: its middle in thin air, and one mean
+// free path where the air is so thick that the step is many.
+fn sky_step_depth(extinction: vec3<f32>, dt: f32) -> f32 {
+    let depth = clamp(extinction * dt, vec3<f32>(1e-2), vec3<f32>(60.0));
+    let share = vec3<f32>(1.0) / depth - vec3<f32>(1.0) / (exp(depth) - vec3<f32>(1.0));
+    return dt * min(dot(share, vec3<f32>(1.0 / 3.0)), 0.5);
 }
 
 fn sky_integrate(p: SkyMedium, sun: vec3<f32>, transmittance_lut: texture_2d<f32>,
@@ -474,6 +515,8 @@ fn sky_integrate(p: SkyMedium, sun: vec3<f32>, transmittance_lut: texture_2d<f32
     let cos_theta = dot(d, sun);
     let rayleigh_phase = phase_rayleigh(cos_theta);
     let mie_phase = phase_mie(cos_theta, p.mie_g);
+    // Haze that turns light it has sent on: twice over, so that much wider.
+    let onwards_phase = phase_mie(cos_theta, p.mie_g * p.mie_g);
     var out: Scattering;
     out.radiance = vec3<f32>(0.0);
     out.transmittance = vec3<f32>(1.0);
@@ -483,13 +526,15 @@ fn sky_integrate(p: SkyMedium, sun: vec3<f32>, transmittance_lut: texture_2d<f32
         if quadratic { f = f * f; }
         let t = t0 + (t1 - t0) * f;
         let dt = t - t_prev;
-        let x = o + d * (t_prev + 0.5 * dt);
+        let m = medium_at(p, length(o + d * (t_prev + 0.5 * dt)) - p.bottom_radius);
+        // Where the light the step gives comes from.
+        let x = o + d * (t_prev + sky_step_depth(m.extinction, dt));
         t_prev = t;
         let rx = length(x);
-        let m = medium_at(p, rx - p.bottom_radius);
         let mu_s = dot(x / rx, sun);
-        let lit = sky_sun_transmittance_lut(p, transmittance_lut, s, rx, mu_s);
-        let source = (m.rayleigh * rayleigh_phase + m.mie * mie_phase) * lit
+        let lit = sky_sun_onwards_lut(p, transmittance_lut, s, rx, mu_s);
+        let source = m.rayleigh * rayleigh_phase * lit[1]
+            + m.mie * (mie_phase * lit[0] + onwards_phase * (lit[1] - lit[0]))
             + m.scattering * sky_multi_scattering_lut(p, multi_scattering_lut, s, rx, mu_s);
         let step_t = exp(-m.extinction * dt);
         let integral = (vec3<f32>(1.0) - step_t) / max(m.extinction, vec3<f32>(1e-7));
