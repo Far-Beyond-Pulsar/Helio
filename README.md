@@ -132,7 +132,7 @@ Each seam is a place in the frame or a contract in `helio-frame-api`:
 | Post effects | A node on the scene colour chain at `Slot::Resolved`: it reads one link and writes the next (`helio_frame_api::color::SCENE_COLOR`, or `SCENE_COLOR_OUTPUT` after the upscaler) |
 | Denoisers and upscalers | `helio_frame_api::denoise` and `helio_frame_api::upscale`: a feature registers one, and consumers and hosts name none |
 | Surface queries | No frame seam: a kind that offers its surface implements the reader's api (foliage's ground, `helio-foliage-api`, which voxel terrain and meshes implement) |
-| History & reprojection | Frame pixel history (`helio_frame_api::history`: `HistoryReprojection`, `HistoryPixels`) plus the upscaler's own (`helio_frame_api::upscale`, `UpscaleControl::reset_history`) and the reactive mask (`color::REACTIVE_MASK`) |
+| History & reprojection | Frame pixel history (`helio_frame_api::history`: `HistoryReprojection`, `HistoryPixels`) plus the upscaler's own (`helio_frame_api::upscale`, `UpscaleControl::reset_history`) and the reactive mask (`color::REACTIVE_MASK`). A camera cut is one signal, the camera's cut count (`GpuCameraUniforms::cut_count`, raised by `Renderer::cut` or a change of `Camera::identity`): a temporal pass keeps its history under `history_key()` |
 
 Slots (`helio_frame_api::Slot`): `Prepare`, `Visibility`, `Geometry`, `Feedback`, `LightingInputs`, `Lighting`, `Media`, `Resolved`, `Canvas` (2D presets only), `Display`, `Output`. A node joins one with `FrameNode::in_slot(slot, order)`. What a host supplies every frame is a port too, declared by the pass that reads it (`Io::host`, `Io::host_maybe`).
 

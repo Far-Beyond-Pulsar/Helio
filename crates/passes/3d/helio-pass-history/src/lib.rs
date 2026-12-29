@@ -11,7 +11,10 @@
 //! of a sequential XR frame; a capture is a graph of its own. The renderer
 //! keeps each view's previous view-projection the same way
 //! (`prev_view_proj`); this keeps its previous view matrix, its origin and
-//! its guides. A view unseen for [`MAX_VIEWS`] others is dropped.
+//! its guides. A view unseen for [`MAX_VIEWS`] others is dropped. A camera
+//! cut (`GpuCameraUniforms::cut_count`) starts a view over: no previous
+//! frame for any reader, so the denoiser and the lighting's filters drop
+//! theirs.
 //!
 //! **Cost.** The reprojection is a 128-byte upload a frame. The pixels pass
 //! is one dispatch over the internal pixels: a depth, normal, roughness (and
@@ -53,8 +56,10 @@ struct View {
     previous_view: [f32; 16],
     previous_origin: glam::DVec3,
     previous_jitter: [f32; 2],
-    /// Frames it has rendered (saturating).
+    /// Frames it has rendered (saturating) since its last camera cut.
     frames: u32,
+    /// The camera-cut count it last rendered with.
+    cuts: u32,
     guides: Option<Guides>,
     lit: Option<lit::Lit>,
 }
@@ -157,6 +162,7 @@ impl Views {
             previous_origin: glam::DVec3::ZERO,
             previous_jitter: [0.0; 2],
             frames: 0,
+            cuts: 0,
             guides: None,
             lit: None,
         });
@@ -338,6 +344,15 @@ impl RenderPass for HistoryReprojectionPass {
         let index = views.view(ctx.device, id, ctx.frame_num);
         views.active = Some(index);
         let view = &mut views.views[index];
+        // A camera cut: the view starts over, as on its first frame.
+        if view.cuts != camera.cut_count() {
+            view.cuts = camera.cut_count();
+            view.frames = 0;
+            if let Some(guides) = &mut view.guides {
+                guides.written_at = None;
+            }
+            view.lit = None;
+        }
         let has_previous = view.frames > 0;
         // The previous view in this frame's coordinates; a view's first
         // frame has none (its previous matrices are this frame's).
