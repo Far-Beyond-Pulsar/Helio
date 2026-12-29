@@ -5979,6 +5979,18 @@ history's length is more than a lobe: its place is a flat reflector's, wrong on
 a curved one, and nine samples of a narrow lobe do show what it sees. The two
 thresholds in pixels are gone.
 
+**A surface that moves by itself** takes the image along (`image_was`): the image's
+place on the last frame is moved in that frame's clip space by what the surface's
+own motion adds to the camera's. What stands close to such a surface mostly moves
+with it (a ship's cabin, a car's seats), and what is far away shifts by next to
+nothing for it. By the camera's motion alone the image of a cabin's wall flew past the
+wall as fast as the ship, and no history was kept: with the wall and the camera a
+metre further each frame, a dot of one sample in 64 was 3.64 times the light, and is
+1.23 now, as with both at rest. Not exact: a near object at rest that a moving surface
+passes is taken to move along (its reflection's history is up to a history's length too
+long), and a surface that turns is followed by its points' own motion, not by its
+rotation at the image's depth. A hit's own motion would tell; no tracer reports one.
+
 The outlier rule (`denoise_outlier_share`) no longer waits for a settled
 history either: a young one, and those around it, tell as well what scale of
 light there is.
