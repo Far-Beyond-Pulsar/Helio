@@ -96,7 +96,7 @@ fn pair_add(a_hi: vec3<f32>, a_lo: vec3<f32>, b_hi: vec3<f32>, b_lo: vec3<f32>) 
     let error = a_dropped + b_dropped;
     let lo = error + a_lo + b_lo;
     let hi = rounded(s + lo, u.one);
-    return array<vec3<f32>, 2>(hi, lo - (hi - s));
+    return array<vec3<f32>, 2>(hi, lo - rounded(hi - s, u.one));
 }
 
 /// The nearest shear-free `ObjectTransform` to `lin` placed at `hi + lo`,
