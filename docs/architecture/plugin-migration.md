@@ -3886,10 +3886,16 @@ the frame knew what is over a place.
 - **A reader asks** while its graph builds (`request`, or `request_while` for one
   that needs it in some frames only). Without a reader in the frame, or without
   a tracer, there is no pass, and all lies open.
-- **Read by** the particles' rain, snow and splashes, and by the fog for the haze
-  of what falls.
-- **Not yet**: the ground does not stay dry by it, rain at a slant is judged
-  straight down, and glass lets rays through and so the rain.
+- **Two maps** (`shelter::Level`). The near one ends 32 m away, which is enough
+  for drops but not for the ground: a dry floor under a bridge 50 m off is seen.
+  The far one has columns 2 m apart and goes on to 256 m, for as many rays. Each
+  is asked for on its own, and `shelter_open_far` reads the near one where it
+  reaches. A slope is higher in its next column, so a surface says how much it
+  rises and gets that much slack; else each hillside sheltered itself.
+- **Read by** the particles' rain, snow and splashes, by the fog for the haze
+  of what falls, and by loose ground for what gets wet (both maps).
+- **Not yet**: rain at a slant is judged straight down, and glass lets rays
+  through and so the rain.
 
 ## As built: the shadows of the media in the scene
 
