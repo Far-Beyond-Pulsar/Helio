@@ -2,7 +2,8 @@
 //! ray straight down each column of a map, a part of them in every frame.
 //!
 //! A map is made in [`shelter::PARTS`] frames and shown when it is whole, so
-//! what is shown is of one place and up to twice that many frames old. The
+//! what is shown is of one place and up to twice that many frames old. Until
+//! the first one of a place is whole, all of it is sheltered. The
 //! first reader's request adds the passes; they run in the frames that hold a
 //! reader, and there are none where nothing answers the rays.
 
@@ -50,6 +51,13 @@ struct Ask {
     cone: u32,
 }
 
+/// Metres that the eye may go while a map is made. The map is shown for as
+/// long again, and the eye is still in it then.
+const GOES: f64 = shelter::REACH * 0.2;
+/// Maps begun one after the other, none of them whole, after which the eye is
+/// too fast for any: then all is open, as it mostly is where one goes so fast.
+const TOO_FAST: u32 = 2;
+
 /// Which map is shown and which is being made.
 struct Maps {
     views: [wgpu::TextureView; 2],
@@ -58,6 +66,8 @@ struct Maps {
     parts: u32,
     place: Option<Place>,
     shown: Option<Place>,
+    /// Maps left before they were whole, since the last that was.
+    left: u32,
 }
 
 impl Maps {
@@ -68,11 +78,12 @@ impl Maps {
             .place
             .filter(|place| place.up.distance(up) < LEAST_TURN);
         let here = Place::round(eye, held.map_or(up, |place| place.up));
-        let near = |place: &Place| place.middle.distance(here.middle) < shelter::REACH * 0.25;
+        let near = |place: &Place| place.middle.distance(here.middle) < GOES;
         if self.parts > 0 {
             if let Some(place) = held.filter(near) {
                 return place;
             }
+            self.left += 1;
         }
         self.parts = 0;
         self.place = Some(here);
@@ -86,6 +97,18 @@ impl Maps {
             self.shown = self.place;
             self.making = 1 - self.making;
             self.parts = 0;
+            self.left = 0;
+        }
+    }
+
+    /// What an eye at `eye` is told in a frame at `origin`, while the map of
+    /// `place` is being made.
+    fn told(&self, eye: DVec3, place: Place, origin: DVec3) -> ShelterFrame {
+        let is_in = |shown: &Place| shown.middle.distance(eye) < shelter::REACH * 0.5;
+        match self.shown.filter(is_in) {
+            Some(shown) => shown.frame(origin),
+            None if self.left < TOO_FAST => place.frame_to_come(origin),
+            None => ShelterFrame::default(),
         }
     }
 }
@@ -238,7 +261,8 @@ impl RenderPass for ShelterRaysPass {
     fn on_leave(&mut self, _device: &wgpu::Device) {
         // What was open then may not be when it is asked again.
         let mut maps = held(&self.maps);
-        (maps.parts, maps.place, maps.shown) = (0, None, None);
+        (maps.parts, maps.left) = (0, 0);
+        (maps.place, maps.shown) = (None, None);
         self.shown = None;
         self.buffers = None;
         self.cache = GpuCache::new();
@@ -248,7 +272,8 @@ impl RenderPass for ShelterRaysPass {
         let eye = glam::Vec4::from(ctx.camera_data.position_near).truncate();
         let up = ctx.try_value(self.up).map_or(DVec3::Y, |up| *up);
         let mut maps = held(&self.maps);
-        let place = maps.place(ctx.world_origin + eye.as_dvec3(), up);
+        let eye = ctx.world_origin + eye.as_dvec3();
+        let place = maps.place(eye, up);
         let (first, [along, across]) = place.columns(ctx.world_origin);
         // As wide as a column, so a tree stops its share of them.
         let cone = SceneRay::cone(shelter::STEP as f32, 0.0, stream::MASK_ALL);
@@ -268,13 +293,9 @@ impl RenderPass for ShelterRaysPass {
             helio_core::upload::write_buffer(ctx.queue, buffer, 0, bytes);
         };
         write(&self.ask, bytemuck::bytes_of(&ask));
-        self.shown = maps.shown.map(|shown| {
-            write(
-                &self.frame,
-                bytemuck::bytes_of(&shown.frame(ctx.world_origin)),
-            );
-            maps.views[1 - maps.making].clone()
-        });
+        let told = maps.told(eye, place, ctx.world_origin);
+        write(&self.frame, bytemuck::bytes_of(&told));
+        self.shown = Some(maps.views[1 - maps.making].clone());
         stream::set_count(ctx.queue, &self.header, RAYS);
         Ok(())
     }
@@ -401,6 +422,7 @@ impl Feature for ShelterFeature {
                 parts: 0,
                 place: None,
                 shown: None,
+                left: 0,
             }));
             let kernels = Arc::new(Kernels::new(&device));
             let ask = uniform::<Ask>(&device, "Shelter Ask");

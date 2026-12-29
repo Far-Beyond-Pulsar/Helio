@@ -12,7 +12,9 @@ struct FrameShelter {
     up: vec4<f32>,
     // 0 while there is no map.
     known: f32,
-    pad0: f32,
+    // 1 while there is none and one is being made: what is in it counts as
+    // sheltered until then.
+    waits: f32,
     pad1: f32,
     pad2: f32,
 }
@@ -24,22 +26,28 @@ fn shelter_place(s: FrameShelter, p: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(dot(s.ways[0], at), dot(s.ways[1], at), dot(s.up, at));
 }
 
+const SHELTER_OPEN: f32 = -1.0e6;
+const SHELTER_UNKNOWN: f32 = 1.0e6;
+
+// How high the first thing in a column is, over the map's middle.
+fn shelter_height(s: FrameShelter, map: texture_2d<f32>, column: vec2<i32>) -> f32 {
+    if any(column < vec2<i32>(0)) || any(column >= vec2<i32>(SHELTER_SIDE)) { return SHELTER_OPEN; }
+    if s.known == 0.0 { return select(SHELTER_OPEN, SHELTER_UNKNOWN, s.waits > 0.0); }
+    return textureLoad(map, column, 0).x;
+}
+
 // Metres that `p` is under the first thing over it, which something falling
 // would have met. 0 or less: it lies open. Open too outside of the map.
 fn shelter_over(s: FrameShelter, map: texture_2d<f32>, p: vec3<f32>) -> f32 {
     let at = shelter_place(s, p);
-    let column = vec2<i32>(floor(at.xy));
-    if s.known == 0.0 || any(column < vec2<i32>(0)) || any(column >= vec2<i32>(SHELTER_SIDE)) {
-        return 0.0;
-    }
-    return textureLoad(map, column, 0).x - at.z;
+    return max(shelter_height(s, map, vec2<i32>(floor(at.xy))) - at.z, SHELTER_OPEN);
 }
 
 // How much of the sky over `p` is open, 0 to 1, between the columns round it: a
 // medium that comes from above is so thick there. What is less than `slack`
 // metres under the first thing still counts as open.
 fn shelter_open(s: FrameShelter, map: texture_2d<f32>, p: vec3<f32>, slack: f32) -> f32 {
-    if s.known == 0.0 { return 1.0; }
+    if s.known == 0.0 && s.waits == 0.0 { return 1.0; }
     let at = shelter_place(s, p);
     let from_middle = at.xy - 0.5;
     let first = vec2<i32>(floor(from_middle));
@@ -47,11 +55,9 @@ fn shelter_open(s: FrameShelter, map: texture_2d<f32>, p: vec3<f32>, slack: f32)
     var open = 0.0;
     for (var i = 0; i < 4; i++) {
         let corner = vec2<i32>(i & 1, i >> 1);
-        let column = first + corner;
         let share = mix(1.0 - part, part, vec2<f32>(corner));
-        let is_inside = all(column >= vec2<i32>(0)) && all(column < vec2<i32>(SHELTER_SIDE));
-        let height = textureLoad(map, clamp(column, vec2<i32>(0), vec2<i32>(SHELTER_SIDE - 1)), 0).x;
-        open += share.x * share.y * select(0.0, 1.0, !is_inside || at.z > height - slack);
+        let height = shelter_height(s, map, first + corner);
+        open += share.x * share.y * select(0.0, 1.0, at.z > height - slack);
     }
     return open;
 }

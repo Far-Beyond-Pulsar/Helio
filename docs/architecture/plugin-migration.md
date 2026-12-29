@@ -3878,6 +3878,11 @@ the frame knew what is over a place.
   Here a sixteenth of the columns is asked in each frame (4,096 rays), whatever
   is in the scene, and every kind that answers rays counts without knowing of
   it. A map shows when it is whole, so an edge never shows half of a change.
+- **Until the first map of a place is whole**, sixteen frames, all in it counts
+  as sheltered (`ShelterFrame::waits`): when rain begins, and when the eye is put
+  elsewhere. Open instead, it rained in houses for those frames, and the
+  temporal resolve's running mean kept a trace of the drops for some sixty more.
+  An eye that is too fast for any map to get whole has all open.
 - **A reader asks** while its graph builds (`request`, or `request_while` for one
   that needs it in some frames only). Without a reader in the frame, or without
   a tracer, there is no pass, and all lies open.

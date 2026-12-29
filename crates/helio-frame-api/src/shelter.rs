@@ -10,7 +10,9 @@
 //! - A reader asks while its graph builds ([`request`], or [`request_while`] when
 //!   it needs the map in some frames only), declares [`FRAME`]
 //!   and [`MAP`] optional and calls `shelter_over` or `shelter_open` of
-//!   [`SNIPPET`] with a place. Without a map, and outside of it, all is open.
+//!   [`SNIPPET`] with a place. Outside of the map, and where nobody makes one,
+//!   all is open. While the first one of a place is being made, all of it is
+//!   sheltered: rain begins a moment late, and never in a house.
 //! - [`UP`] says which way is up at the eye, for a level that is not flat.
 //!
 //! The rays are the same few in every frame ([`PARTS`] frames make a map), so
@@ -76,7 +78,9 @@ pub struct ShelterFrame {
     pub up: [f32; 4],
     /// 1 where there is a map.
     pub known: f32,
-    pub _pad: [f32; 3],
+    /// 1 where there is none yet and one is being made.
+    pub waits: f32,
+    pub _pad: [f32; 2],
 }
 
 /// Where a map is in the world.
@@ -118,7 +122,17 @@ impl Place {
             ways: self.ways.map(|way| row(way, 1.0 / STEP, half)),
             up: row(self.up, 1.0, 0.0),
             known: 1.0,
-            _pad: [0.0; 3],
+            waits: 0.0,
+            _pad: [0.0; 2],
+        }
+    }
+
+    /// The same while the map is being made.
+    pub fn frame_to_come(&self, origin: DVec3) -> ShelterFrame {
+        ShelterFrame {
+            known: 0.0,
+            waits: 1.0,
+            ..self.frame(origin)
         }
     }
 
@@ -195,6 +209,10 @@ pub fn request(build: &mut NodeBuild<'_, '_>) -> Result<bool, String> {
 
 /// [`request`], for a reader that needs the map only in some frames: those in
 /// which it set `asks`. In the others nothing is asked for it.
+///
+/// A reader that sets it as it joins a frame can be too late for that one:
+/// where this said that there will be a map and [`FRAME`] is not written, the
+/// next frame has it.
 pub fn request_while(build: &mut NodeBuild<'_, '_>, asks: Arc<AtomicBool>) -> Result<bool, String> {
     let outer = build.graph.member_gate();
     let within = outer.clone();

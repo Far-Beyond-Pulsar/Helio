@@ -413,7 +413,14 @@ impl Stage {
     }
 }
 
-const OPEN: [f32; 2] = [0.0, 1.0];
+/// Whether nothing is over any of the places, as far as anyone knows.
+fn is_open(said: &[[f32; 2]]) -> bool {
+    said.iter().all(|[over, open]| *over < 0.0 && *open == 1.0)
+}
+
+fn is_sheltered(said: &[[f32; 2]]) -> bool {
+    said.iter().all(|[over, open]| *over > 0.0 && *open == 0.0)
+}
 
 /// Along a line from the roof's middle outward, 1 m over the ground.
 fn line(roof: DVec3) -> Vec<DVec3> {
@@ -443,17 +450,43 @@ fn is_under_the_roof(said: &[[f32; 2]]) -> Result<(), String> {
 }
 
 #[test]
-fn all_lies_open_where_nothing_answers_or_the_map_is_not_whole() {
+fn all_lies_open_where_nothing_answers() {
     let Some(mut stage) = Stage::new(false) else {
         return;
     };
     let said = stage.frame(DVec3::ZERO, DVec3::ZERO, &line(DVec3::ZERO));
-    assert!(said.iter().all(|s| *s == OPEN), "nothing answers");
+    assert!(is_open(&said));
+}
 
-    let mut stage = Stage::new(true).unwrap();
-    for _ in 0..PARTS {
-        let said = stage.frame(DVec3::ZERO, DVec3::ZERO, &line(DVec3::ZERO));
-        assert!(said.iter().all(|s| *s == OPEN), "the map is not whole");
+/// When it begins to rain and when the eye is put elsewhere: not a drop falls
+/// under the roof while nobody knows of it.
+#[test]
+fn nothing_falls_round_the_eye_until_the_map_is_whole() {
+    let Some(mut stage) = Stage::new(true) else {
+        return;
+    };
+    for roof in [DVec3::ZERO, DVec3::new(500.0, 0.0, 80.0)] {
+        let mut places = line(roof);
+        places[0] = roof + DVec3::X * shelter::REACH;
+        for frame in 0..PARTS {
+            let said = stage.frame(roof, roof, &places);
+            assert!(is_open(&said[..1]), "past the map in frame {frame}");
+            assert!(is_sheltered(&said[1..]), "frame {frame}");
+        }
+        is_under_the_roof(&stage.frame(roof, roof, &line(roof))).unwrap();
+    }
+}
+
+/// It rains round an eye that no map keeps up with.
+#[test]
+fn all_lies_open_round_an_eye_that_is_too_fast() {
+    let Some(mut stage) = Stage::new(true) else {
+        return;
+    };
+    let eye = |frame: u32| DVec3::new(f64::from(frame) * 5.0, 100.0, 0.0);
+    for frame in 0..4 * PARTS {
+        let said = stage.frame(eye(frame), DVec3::ZERO, &[eye(frame)]);
+        assert!(is_open(&said) || frame < PARTS, "frame {frame}");
     }
 }
 
@@ -472,7 +505,7 @@ fn a_roof_shelters_what_is_under_it_and_nothing_else() {
         let far = roof + DVec3::X * shelter::REACH;
         let said = stage.frame(eye, roof, &[on, far]);
         assert!(said[0][0] < 0.0 && said[0][1] == 1.0, "{:?}", said[0]);
-        assert_eq!(said[1], OPEN);
+        assert!(is_open(&said[1..]));
     }
 }
 
