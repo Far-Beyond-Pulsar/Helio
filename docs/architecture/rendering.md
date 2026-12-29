@@ -2445,9 +2445,9 @@ atmosphere pass and rebuilt only when its rows change:
   (the deferred lighting's ambient, the clouds' sky light).
 - `sky_radiance_eval(from_camera, d)` (`//!use sky_radiance`, bindings
   `sky_frame`, `sky_radiance`, `sky_radiance_sampler`): the four entries
-  about the point's altitude and each sun's cosine, each read at the
-  coordinate of `d` at the point's actual radius (each row's map is laid
-  out about its own horizon, so the horizon lines up between rows), mixed
+  about the point's altitude and each sun's cosine, each read where its row
+  looks at the same part of the sky as `d` does (`sky_zenith_from`: each row's
+  map is laid out about its own horizon and level, so both line up), mixed
   geometrically (the sky falls exponentially with altitude and with the
   sun's depth below the horizon; a linear mix was 25% high at 80 km and
   10% in twilight), summed over the frame's suns by their radiance. From
@@ -2458,7 +2458,7 @@ atmosphere pass and rebuilt only when its rows change:
 - **The sky-view LUT was symmetric about the first sun**: its azimuth was
   `|atan2|`, so with two suns (a sun and a moon) the second one's glow was
   mirrored across the first one's vertical plane. It now covers the full
-  circle (256 x 108, columns concentrated on both sides of the first
+  circle (256 x 216, columns concentrated on both sides of the first
   sun); `sky_view_uv` and `sky_view_direction_angles` changed for every
   reader (the composite, water, the eye's irradiance).
 
@@ -12644,6 +12644,33 @@ temporal anti-aliasing dithers what it stores in its history too, against
 banding (UE-21858). The other history targets
 (weights, detectors, depths) still store as the card rounds: they are compared
 with tolerances far wider than a half's step.
+
+**A still view under water keeps its history.** The reactive mask marks what is
+drawn with motion TSR isn't told: water writes 0.8, a transparent mesh its
+coverage. TSR dropped that share of the history every frame, whether it was wrong
+or not. A pixel under water then held little more than the frame's own jittered
+samples: thin light patterns on the ground shimmered (on an RTX 4090 the view of
+`voxel_islands` changed by 0.69 to 0.86 of 255 a frame, by 0.21 without TSR), and at half
+resolution, where most frames have no sample near a pixel, they broke into dots.
+What is marked now drops history only as far as it disagrees with the input, in
+the spreads the clip already uses, and by how much of a sample the frame has of
+the pixel. A pixel marked 1 still shows the frame alone.
+
+A picture that drifts while its depth and motion say it is still, marked 0.8,
+stands for a wave. Mean difference from the truth, in tonemapped luma (at 1 pixel
+a frame; `a_wave_leaves_less_behind_than_unmarked_motion`), and the change per
+frame of the same picture at rest (`a_still_view_under_water_does_not_shimmer`):
+
+| | At rest, before | At rest | Wave, before | Wave | Wave, unmarked |
+|---|---:|---:|---:|---:|---:|
+| Performance (50 %) | 0.0288 | 0.0016 | 0.0421 | 0.0425 | 0.0439 |
+| Quality (75 %) | 0.0273 | 0.0035 | 0.0338 | 0.0388 | 0.0420 |
+
+So a wave leaves more behind than before at Quality, up to 0.007 at a quarter of a
+pixel a frame, and always less than if it weren't marked. FSR 2 caps the
+accumulation under its mask every frame, as TSR did. Motion vectors for the water's
+surface would serve both, and need a second motion a pixel: the ground seen
+through it moves by another.
 
 ## 11. r9: dynamic resolution
 

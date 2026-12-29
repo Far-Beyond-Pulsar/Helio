@@ -164,12 +164,12 @@ fn sky_table_frame(up: vec3<f32>, sun: vec3<f32>) -> mat3x3<f32> {
 }
 
 // The radiance table's texture coordinate (xy in the entry's map, z the
-// slice's centre) of local direction `l` (y up, x towards the sun) at radius
-// `r` in entry `entry` (`ir * SKY_TABLE_MU`, plus a fractional column).
-fn sky_radiance_uvw(p: SkyMedium, r: f32, l: vec3<f32>, entry: f32) -> vec3<f32> {
+// slice's centre) of local direction `l` (y up, x towards the sun), on the row
+// `v` (`sky_zenith_v` at the entry's radius), in entry `entry`
+// (`ir * SKY_TABLE_MU`, plus a fractional column).
+fn sky_radiance_uvw(v: f32, l: vec3<f32>, entry: f32) -> vec3<f32> {
     let u = sqrt(clamp(abs(atan2(l.z, l.x)) / SKY_PI, 0.0, 1.0));
-    return vec3<f32>(u, sky_zenith_v(p, r, acos(clamp(l.y, -1.0, 1.0))),
-        (entry + 0.5) / f32(SKY_TABLE_R * SKY_TABLE_MU));
+    return vec3<f32>(u, v, (entry + 0.5) / f32(SKY_TABLE_R * SKY_TABLE_MU));
 }
 
 // The direction (y up, x towards the sun) of texel coordinate `uv` of a
@@ -187,7 +187,7 @@ const TRANSMITTANCE_SIZE: vec2<f32> = vec2<f32>(256.0, 64.0);
 // The multiple scattering LUT's columns, by sun cosine, and its rows, by the
 // square root of the height. One more row holds the light on the ground.
 const MULTI_SCATTERING_SIZE: f32 = 32.0;
-const SKY_VIEW_SIZE: vec2<f32> = vec2<f32>(256.0, 108.0);
+const SKY_VIEW_SIZE: vec2<f32> = vec2<f32>(256.0, 216.0);
 const AERIAL_SLICES: f32 = 32.0;
 
 struct Medium {
@@ -290,27 +290,58 @@ fn horizon_zenith(p: SkyMedium, r: f32) -> f32 {
     return SKY_PI - acos(clamp(s, -1.0, 1.0));
 }
 
-// The sky maps' rows: concentrated at the horizon (seen from radius `r`),
-// above it from v 0 (the zenith) to 0.5, below it to 1 (the nadir).
+// The sky maps' rows between the horizon and the eye's own level, evenly
+// spread: from high up nearly all of the air's light fades there, over the
+// thickness of the air and not over the sky. x: their share of the rows above
+// the horizon, none on the ground, where the horizon is level. y: the angle
+// they would cover from level to the zenith; the rows part towards it.
+fn sky_rows_at_level(horizon: f32) -> vec2<f32> {
+    let dip = max(horizon - 0.5 * SKY_PI, 1e-6);
+    let under = min(2.0 * sqrt(dip / horizon), 0.7);
+    return vec2<f32>(under, dip * (1.0 - under) / under);
+}
+
+// The sky maps' rows, seen from radius `r`: above the horizon from v 0 (the
+// zenith) to 0.5, below it to 1 (the nadir), concentrated at the horizon.
 fn sky_zenith_v(p: SkyMedium, r: f32, zenith: f32) -> f32 {
     let horizon = horizon_zenith(p, r);
-    if zenith < horizon {
-        return 0.5 * (1.0 - sqrt(max(1.0 - zenith / horizon, 0.0)));
+    if zenith >= horizon {
+        return 0.5 + 0.5 * sqrt(clamp((zenith - horizon) / max(SKY_PI - horizon, 1e-5), 0.0, 1.0));
     }
-    return 0.5 + 0.5 * sqrt(clamp((zenith - horizon) / max(SKY_PI - horizon, 1e-5), 0.0, 1.0));
+    let rows = sky_rows_at_level(horizon);
+    // Up from level: rows.y * t + (SKY_PI / 2 - rows.y) * t^2.
+    let up = 0.5 * SKY_PI - zenith;
+    if up < 0.0 {
+        return 0.5 * (1.0 - rows.x) * (1.0 - up / rows.y);
+    }
+    let t = 2.0 * up / (rows.y + sqrt(rows.y * rows.y + 4.0 * (0.5 * SKY_PI - rows.y) * up));
+    return 0.5 * (1.0 - rows.x) * (1.0 - t);
 }
 
 fn sky_v_zenith(p: SkyMedium, r: f32, v: f32) -> f32 {
     let horizon = horizon_zenith(p, r);
-    if v < 0.5 {
-        let c = 1.0 - 2.0 * v;
-        return horizon * (1.0 - c * c);
+    if v >= 0.5 {
+        let c = 2.0 * v - 1.0;
+        return horizon + c * c * (SKY_PI - horizon);
     }
-    let c = 2.0 * v - 1.0;
-    return horizon + c * c * (SKY_PI - horizon);
+    let rows = sky_rows_at_level(horizon);
+    let t = 1.0 - 2.0 * v / (1.0 - rows.x);
+    return 0.5 * SKY_PI - rows.y * t - (0.5 * SKY_PI - rows.y) * max(t, 0.0) * t;
 }
 
-// Sky-view LUT: rows concentrate at the horizon, columns near the first
+// The zenith angle seen from radius `to` that looks at what `zenith` does from
+// radius `r`: the same above level, and as far on the way from level to the
+// horizon, or from the horizon to the nadir.
+fn sky_zenith_from(p: SkyMedium, r: f32, to: f32, zenith: f32) -> f32 {
+    let level = 0.5 * SKY_PI;
+    if zenith <= level { return zenith; }
+    let here = horizon_zenith(p, r);
+    let there = horizon_zenith(p, to);
+    if zenith < here { return level + (zenith - level) * (there - level) / (here - level); }
+    return SKY_PI - (SKY_PI - zenith) * (SKY_PI - there) / (SKY_PI - here);
+}
+
+// Sky-view LUT: the sky maps' rows, and columns that concentrate near the first
 // sun's azimuth, on both sides of it (u 0.5): with more than one sun the sky
 // is not symmetric about the first one's vertical plane.
 fn sky_view_uv(p: SkyMedium, r: f32, zenith: f32, azimuth: f32) -> vec2<f32> {

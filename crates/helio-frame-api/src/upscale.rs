@@ -125,8 +125,9 @@ impl UpscaleControl {
         self.0.resets.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The fraction of history confidence dropped every frame, `0` (full
-    /// history, the default) to `1` (the current frame alone).
+    /// The fraction of history that a frame's sample drops where history
+    /// disagrees with it, `0` (none, the default) to `1` (the current frame
+    /// alone, whether it disagrees or not).
     pub fn set_reactivity(&self, factor: f32) {
         self.0
             .reactivity

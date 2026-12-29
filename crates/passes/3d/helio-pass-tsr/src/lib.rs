@@ -14,14 +14,14 @@
 //!
 //! A host holds the pass's [`UpscaleControl`] (`graph.offered(CONTROL)`):
 //! `reset_history` discards the temporal history (camera cuts, level loads,
-//! teleports), `set_reactivity` drops a fraction of the history's confidence
-//! every frame, `set_tuning` sets the history lengths, filter and sharpening.
+//! teleports), `set_reactivity` drops a fraction of the history that the frame
+//! disagrees with, `set_tuning` sets the history lengths, filter and sharpening.
 //!
 //! ## Producer masks
 //!
 //! Like FSR 2's reactive mask, passes can tell the resolve about their
 //! shading: the frame's reactive mask (`helio_frame_api::color::REACTIVE_MASK`:
-//! coverage that must not accumulate) is read in the frames a pass wrote it.
+//! how much of the history there may be wrong) is read in the frames a pass wrote it.
 //! The G-buffer's motion vectors
 //! (`helio_frame_api::gbuffer::VELOCITY`) give each texel's motion, so moving objects reproject with themselves
 //! ([`TsrPass::with_motion_vectors`]); without them the camera's motion is
@@ -87,7 +87,7 @@ pub fn upscaler() -> Upscaler {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct TsrUniform {
     jitter_offset: [f32; 2], // this frame's jitter in input pixels
-    reactivity: f32,         // fraction of history confidence dropped per frame
+    reactivity: f32,         // fraction of history a sample that disagrees drops
     flags: u32,              // bit 0: reset, bit 1: transparency coverage, bit 2: motion vectors
     previous_jitter_uv: [f32; 2],
     history_frames: f32,
