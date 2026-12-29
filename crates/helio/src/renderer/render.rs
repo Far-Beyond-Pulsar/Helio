@@ -269,7 +269,7 @@ impl Renderer {
         // places content by space through it). Content without a space of its
         // own uses slot 0 (identity).
         self.coordinate_space_table
-            .upload(&self.queue, &self.coordinate_spaces);
+            .upload(&self.queue, &self.coordinate_spaces, self.world_origin);
         self.set_frame_columns(editor_guides, rays.as_deref());
 
         // What the host recorded for this frame runs first

@@ -160,7 +160,9 @@ pub struct Renderer {
     /// Coordinate-space transforms supplied by the frontend (rigid frames,
     /// placed sublevels, what its features project). Kept on Renderer so
     /// graph rebuilds cannot reset the G-buffer's table back to identity.
-    pub(crate) coordinate_spaces: Vec<glam::Mat4>,
+    pub(crate) coordinate_spaces: Vec<super::CoordinateSpace>,
+    /// Their matrices, as [`RenderFrameInputs`] hands them to the passes.
+    pub(crate) coordinate_space_matrices: Vec<glam::Mat4>,
     /// The table on the GPU, uploaded each frame (`super::coordinate_spaces`).
     pub(crate) coordinate_space_table: super::coordinate_spaces::CoordinateSpaceTable,
     /// Whether the current renderer output is an XR eye view.
@@ -907,16 +909,20 @@ impl Renderer {
     /// the one table: every producer of spaces (rigid frames, sublevel
     /// placements, a feature's projections) takes its slots from the host's
     /// [`helio_core::CoordinateSpaceAllocator`], and the host hands the result
-    /// here. The owning pass uploads its GPU table during prepare.
-    pub fn set_coordinate_spaces(&mut self, spaces: &[glam::Mat4]) {
+    /// here, with whose space each slot is: motion vectors need to know when a
+    /// slot has another one than last frame. They stay set until the next call.
+    pub fn set_coordinate_spaces(&mut self, spaces: &[super::CoordinateSpace]) {
         self.coordinate_spaces.clear();
         self.coordinate_spaces.extend_from_slice(spaces);
+        self.coordinate_space_matrices.clear();
+        self.coordinate_space_matrices
+            .extend(spaces.iter().map(|space| space.matrix));
         self.apply_coordinate_spaces();
     }
 
     pub(crate) fn apply_coordinate_spaces(&mut self) {
         let inputs = RenderFrameInputs {
-            coordinate_spaces: &self.coordinate_spaces,
+            coordinate_spaces: &self.coordinate_space_matrices,
             xr_mode: self.xr_mode,
         };
         self.graph.set_frame_inputs(&inputs);
