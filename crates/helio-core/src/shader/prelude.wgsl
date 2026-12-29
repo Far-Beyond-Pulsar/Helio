@@ -168,17 +168,61 @@ fn helio_view_depth(proj: mat4x4<f32>, depth: f32) -> f32 {
     return (proj[3][2] - d * proj[3][3]) / (proj[2][2] - d * proj[2][3]);
 }
 
+// ── Packings ────────────────────────────────────────────────────────────────
+// The frame's 32-bit encodings of a direction and of a radiance, shared by the
+// G-buffer's targets and the ray streams' rows.
+
+// A unit vector in 32 bits (octahedral, 16 bits an axis). A vector along an
+// axis keeps its zeros, so two square faces stay square to each other; no
+// vector packs to zero, which a target nothing drew holds.
+fn scene_pack_unit(n: vec3<f32>) -> u32 {
+    var p = n.xy / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-20);
+    if n.z < 0.0 {
+        p = (1.0 - abs(p.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
+    }
+    return pack2x16snorm(p) ^ 0x80008000u;
+}
+
+fn scene_unpack_unit(p: u32) -> vec3<f32> {
+    let e = unpack2x16snorm(p ^ 0x80008000u);
+    var n = vec3<f32>(e, 1.0 - abs(e.x) - abs(e.y));
+    let fold = max(-n.z, 0.0);
+    n.x += select(fold, -fold, n.x >= 0.0);
+    n.y += select(fold, -fold, n.y >= 0.0);
+    return normalize(n);
+}
+
+// Linear radiance in 32 bits (RGB9E5: 9 bits a channel, a shared 5-bit
+// exponent), up to 65408.
+fn scene_pack_radiance(c: vec3<f32>) -> u32 {
+    let v = clamp(c, vec3<f32>(0.0), vec3<f32>(65408.0));
+    let most = max(v.r, max(v.g, v.b));
+    var e = clamp(floor(log2(max(most, 1e-10))) + 1.0, -15.0, 16.0);
+    // The largest channel rounding up to 512 takes the next exponent.
+    if floor(most * exp2(9.0 - e) + 0.5) >= 512.0 {
+        e += 1.0;
+    }
+    let q = vec3<u32>(floor(v * exp2(9.0 - e) + 0.5));
+    return q.r | (q.g << 9u) | (q.b << 18u) | (u32(e + 15.0) << 27u);
+}
+
+fn scene_unpack_radiance(p: u32) -> vec3<f32> {
+    let scale = exp2(f32(p >> 27u) - 24.0);
+    return vec3<f32>(f32(p & 511u), f32((p >> 9u) & 511u), f32((p >> 18u) & 511u)) * scale;
+}
+
 // ── G-buffer ────────────────────────────────────────────────────────────────
 
-/// Decode a G-buffer normal.
-///
-/// There is nothing to decode: the G-buffer normal target is Rgba16Float and
-/// gbuffer.wgsl writes `surface.normal` into it directly, in world space, already
-/// signed. A `* 2 - 1` here is undoing an encoding that never happened — it turns
-/// a floor's (0,1,0) into a normalized (-1,1,-1). This function exists so that
-/// intent is stated in one place instead of guessed at per pass.
-fn helio_gbuffer_normal(raw: vec3<f32>) -> vec3<f32> {
-    return normalize(raw);
+/// The shading normal a texel of the G-buffer's normal target (R32Uint) holds:
+/// `scene_pack_unit`'s, in the frame's space. Every reader decodes it here.
+fn helio_gbuffer_normal(texel: vec4<u32>) -> vec3<f32> {
+    return scene_unpack_unit(texel.x);
+}
+
+/// Whether a normal texel was drawn (the target clears to zero, which no
+/// normal packs to).
+fn helio_gbuffer_has_normal(texel: vec4<u32>) -> bool {
+    return texel.x != 0u;
 }
 
 // Surface tags (`helio_frame_api::gbuffer::SURFACE`). The surface channel

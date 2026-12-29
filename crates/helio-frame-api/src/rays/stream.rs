@@ -507,13 +507,13 @@ pub fn pack_unit(n: [f32; 3]) -> u32 {
             (1.0 - p[0].abs()) * sign(p[1]),
         ];
     }
-    let q = p.map(|v| ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 65535.0 + 0.5) as u32);
+    let q = p.map(|v| ((v.clamp(-1.0, 1.0) * 32767.0 + 0.5).floor() + 32768.0) as u32);
     q[0] | (q[1] << 16)
 }
 
 /// `scene_unpack_unit`.
 pub fn unpack_unit(p: u32) -> [f32; 3] {
-    let e = [p & 0xffff, p >> 16].map(|v| v as f32 / 65535.0 * 2.0 - 1.0);
+    let e = [p & 0xffff, p >> 16].map(|v| ((v as f32 - 32768.0) / 32767.0).max(-1.0));
     let mut n = [e[0], e[1], 1.0 - e[0].abs() - e[1].abs()];
     let fold = (-n[2]).max(0.0);
     n[0] += if n[0] >= 0.0 { -fold } else { fold };
@@ -1374,10 +1374,14 @@ mod tests {
         }
         // Under a hundredth of a degree (16 bits an axis).
         assert!(worst < 1e-4, "{worst} rad");
-        for axis in [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]] {
-            let back = unpack_unit(pack_unit(axis));
-            for (a, b) in axis.iter().zip(back) {
-                assert!((a - b).abs() < 1e-4, "{axis:?} -> {back:?}");
+        // An axis exactly: a wall's normal stays square to its floor's. Zero is
+        // what a target nothing drew holds.
+        for axis in 0..3 {
+            for sign in [1.0, -1.0] {
+                let mut n = [0.0; 3];
+                n[axis] = sign;
+                assert_eq!(unpack_unit(pack_unit(n)), n);
+                assert_ne!(pack_unit(n), 0);
             }
         }
     }

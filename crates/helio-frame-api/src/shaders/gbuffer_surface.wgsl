@@ -1,3 +1,4 @@
+//!use helio_prelude
 // The surface at a lit point (`helio_frame_api::gbuffer::SURFACE_SNIPPET`,
 // `//!use frame_surface`): what a material makes of a point, what a G-buffer
 // texel holds, what a ray stream's hit holds, and what a lighting model
@@ -171,61 +172,137 @@ fn surface_transmission(s: SurfaceData) -> vec3<f32> {
     return select(vec3<f32>(0.0), s.subsurface_color, (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u);
 }
 
+// ── The surface's packings ──────────────────────────────────────────────────
+// The words both encodings hold.
+
+// The reflectance at normal incidence, 10 bits a channel (unorm); the two high
+// bits are zero.
+fn surface_pack_f0(f0: vec3<f32>) -> u32 {
+    let q = vec3<u32>(clamp(f0, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0 + 0.5);
+    return q.x | (q.y << 10u) | (q.z << 20u);
+}
+
+fn surface_unpack_f0(word: u32) -> vec3<f32> {
+    return vec3<f32>(f32(word & 1023u), f32((word >> 10u) & 1023u), f32((word >> 20u) & 1023u)) / 1023.0;
+}
+
+const SURFACE_HALF_TURN: f32 = 3.14159265359;
+
+// What `SURFACE_FLAG_*` give a surface past its base:
+//   x  RGB9E5: the subsurface colour, the share let through, the sheen or the
+//      coat's strength
+//   y  8 bits each: aniso x and y as square roots (a brushed metal's is a
+//      hundredth), the rotation as a fraction of half a turn (the lobe is the
+//      same turned by half), the radius as r / (1 + r)
+fn surface_pack_lobes(s: SurfaceData) -> vec2<u32> {
+    let radius = max(s.subsurface_radius, 0.0);
+    // A whole half turn is none.
+    let turn = u32(fract(s.aniso_rotation / SURFACE_HALF_TURN) * 256.0 + 0.5) & 0xffu;
+    let rest = pack4x8unorm(vec4<f32>(
+        sqrt(clamp(s.roughness_aniso_x, 0.0, 1.0)),
+        sqrt(clamp(s.roughness_aniso_y, 0.0, 1.0)),
+        0.0,
+        radius / (1.0 + radius),
+    ));
+    return vec2<u32>(scene_pack_radiance(s.subsurface_color), rest | (turn << 16u));
+}
+
+struct SurfaceLobes {
+    subsurface_color:    vec3<f32>,
+    subsurface_radius:   f32,
+    roughness_aniso_x:   f32,
+    roughness_aniso_y:   f32,
+    aniso_rotation:      f32,
+}
+
+fn surface_unpack_lobes(words: vec2<u32>) -> SurfaceLobes {
+    let rest = unpack4x8unorm(words.y);
+    return SurfaceLobes(
+        scene_unpack_radiance(words.x),
+        rest.w / max(1.0 - rest.w, 1.0 / 255.0),
+        rest.x * rest.x,
+        rest.y * rest.y,
+        f32((words.y >> 16u) & 0xffu) / 256.0 * SURFACE_HALF_TURN,
+    );
+}
+
 // ── The G-buffer's encoding ─────────────────────────────────────────────────
 // Targets 0-3, 5 and 6 of `helio_frame_api::gbuffer::TARGETS` (the surface
 // tag, 4, and the motion, 7, are the drawer's own):
 //   albedo   (Rgba8Unorm)  rgb albedo, a alpha
-//   normal   (Rgba16Float) xyz shading normal, w F0.r
-//   orm      (Rgba8Unorm)  ao, roughness, metallic, F0.g
-//   emissive (Rgba16Float) rgb emissive, a F0.b
-//   sss      (Rgba16Float) rgb subsurface colour, a subsurface radius
-//   extra    (Rgba16Float) aniso x (a thin surface's directional share),
-//            aniso y, aniso rotation, flags
-// (flags as a float: Rgba16Float holds small integers exactly).
+//   normal   (R32Uint)     the shading normal (`scene_pack_unit`)
+//   orm      (Rgba8Unorm)  ao, roughness, metallic, the flags' low byte
+//   emissive (R32Uint)     RGB9E5 (`scene_pack_radiance`)
+//   lobes    (Rg32Uint)    `surface_pack_lobes`; zero where no flag gives any
+//                          of it a meaning (`gbuffer_has_lobes`)
+//   specular (R32Uint)     F0 (`surface_pack_f0`), and in bit 30
+//                          `SURFACE_FLAG_NO_OVERLAYS`
+// A plain surface is the first 16 bytes and its emission: a light reads
+// neither its lobes (the flags say so) nor its emission.
 struct GBufferSurfaceTexels {
     albedo:   vec4<f32>,
-    normal:   vec4<f32>,
+    normal:   u32,
     orm:      vec4<f32>,
-    emissive: vec4<f32>,
-    sss:      vec4<f32>,
-    extra:    vec4<f32>,
+    emissive: u32,
+    lobes:    vec2<u32>,
+    specular: u32,
 }
 
+const GBUFFER_SPECULAR_NO_OVERLAYS: u32 = 0x40000000u;
+
 fn gbuffer_surface_texels(s: SurfaceData) -> GBufferSurfaceTexels {
+    let flags = s.flags & 0xffu;
+    var lobes = vec2<u32>(0u);
+    if flags != 0u { lobes = surface_pack_lobes(s); }
     return GBufferSurfaceTexels(
         vec4<f32>(s.albedo.rgb, s.alpha),
-        vec4<f32>(s.normal, s.specular_f0.r),
-        vec4<f32>(s.ao, s.roughness, s.metallic, s.specular_f0.g),
-        vec4<f32>(s.emissive, s.specular_f0.b),
-        vec4<f32>(s.subsurface_color, s.subsurface_radius),
-        vec4<f32>(s.roughness_aniso_x, s.roughness_aniso_y, s.aniso_rotation, f32(s.flags)),
+        scene_pack_unit(s.normal),
+        vec4<f32>(s.ao, s.roughness, s.metallic, f32(flags) / 255.0),
+        scene_pack_radiance(s.emissive),
+        lobes,
+        surface_pack_f0(s.specular_f0)
+            | select(0u, GBUFFER_SPECULAR_NO_OVERLAYS, (s.flags & SURFACE_FLAG_NO_OVERLAYS) != 0u),
     );
 }
 
-// The surface a G-buffer texel holds (its six surface targets, loaded).
+// The surface's flags, from its ORM texel (all but `SURFACE_FLAG_NO_OVERLAYS`).
+fn gbuffer_flags(orm: vec4<f32>) -> u32 {
+    return u32(round(orm.a * 255.0));
+}
+
+// Whether the lobes' texel says anything: a reader loads it only then.
+fn gbuffer_has_lobes(orm: vec4<f32>) -> bool {
+    return orm.a > 0.0;
+}
+
+// The surface a G-buffer texel holds (its six surface targets, loaded; zero
+// for the lobes where `gbuffer_has_lobes` is false, and for the emission where
+// it is not read).
 fn gbuffer_surface_at(t: GBufferSurfaceTexels) -> SurfaceData {
+    let lobes = surface_unpack_lobes(t.lobes);
     return SurfaceData(
         t.albedo,
-        normalize(t.normal.xyz),
+        scene_unpack_unit(t.normal),
         t.orm.r,
         t.orm.g,
         t.orm.b,
-        vec3<f32>(t.normal.w, t.orm.a, t.emissive.a),
-        t.emissive.rgb,
+        surface_unpack_f0(t.specular),
+        scene_unpack_radiance(t.emissive),
         t.albedo.a,
-        u32(round(max(t.extra.a, 0.0))),
-        t.sss.rgb,
-        t.sss.a,
-        t.extra.r,
-        t.extra.g,
-        t.extra.b,
+        gbuffer_flags(t.orm) | select(0u, SURFACE_FLAG_NO_OVERLAYS, (t.specular & GBUFFER_SPECULAR_NO_OVERLAYS) != 0u),
+        lobes.subsurface_color,
+        lobes.subsurface_radius,
+        lobes.roughness_aniso_x,
+        lobes.roughness_aniso_y,
+        lobes.aniso_rotation,
     );
 }
 
 // The roughness of a surface's sharpest lobe, from its G-buffer texels: a clear
 // coat's own where one lies over the base. What a filter of reflected light
 // (the denoiser) must keep apart, however rough the base.
-fn gbuffer_sharpest_roughness(roughness: f32, sss: vec4<f32>, extra: vec4<f32>) -> f32 {
-    let coated = (u32(round(max(extra.a, 0.0))) & SURFACE_FLAG_CLEARCOAT) != 0u && sss.x > 0.0;
-    return select(roughness, min(roughness, sss.a), coated);
+fn gbuffer_sharpest_roughness(orm: vec4<f32>, lobes: vec2<u32>) -> f32 {
+    if (gbuffer_flags(orm) & SURFACE_FLAG_CLEARCOAT) == 0u { return orm.g; }
+    let coat = surface_unpack_lobes(lobes);
+    return select(orm.g, min(orm.g, coat.subsurface_radius), coat.subsurface_color.x > 0.0);
 }

@@ -13,7 +13,7 @@ struct View {
 }
 
 @group(0) @binding(0) var scene_depth: texture_2d<f32>;
-@group(0) @binding(1) var gbuf_normal: texture_2d<f32>;
+@group(0) @binding(1) var gbuf_normal: texture_2d<u32>;
 @group(0) @binding(2) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(3) var<uniform> view: View;
 
@@ -42,10 +42,11 @@ fn texel(tex: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
 @fragment
 fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     if view.normals != 0u {
-        let n = texel(gbuf_normal, in.uv).xyz;
-        if dot(n, n) < 1.0e-6 { return vec4(0.0, 0.0, 0.0, 1.0); }
+        let size = vec2<i32>(textureDimensions(gbuf_normal));
+        let n = textureLoad(gbuf_normal, clamp(vec2<i32>(in.uv * vec2<f32>(size)), vec2(0), size - 1), 0);
+        if !helio_gbuffer_has_normal(n) { return vec4(0.0, 0.0, 0.0, 1.0); }
         // World space, remapped: R = +X, G = +Y, B = +Z.
-        return vec4(normalize(n) * 0.5 + 0.5, 1.0);
+        return vec4(helio_gbuffer_normal(n) * 0.5 + 0.5, 1.0);
     }
     let d = texel(scene_depth, in.uv).r;
     // Sky (nothing written) is black.
