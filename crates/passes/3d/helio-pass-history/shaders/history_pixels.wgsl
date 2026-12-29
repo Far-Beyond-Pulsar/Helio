@@ -153,43 +153,79 @@ struct Taps {
 // rounding of a position that lies on a texel's centre, in pixels.
 const WHOLE: f32 = 0.001;
 
-// The taps around `at`, for a surface that was at `seen` (view depth
-// `expected`, normal `n`): a tap's offset from `seen` in current pixel steps
-// (`inverse`) bounds how far its depth may be from it, by the change over a
+// What a texel of the previous frame is asked about: the surface that was at
+// `seen` (view depth `expected`, normal `n`), or the sky.
+struct Sought {
+    seen: vec2<f32>,
+    sky: bool,
+    expected: f32,
+    n: vec3<f32>,
+    // The depth test's floor; the previous raster in steps of the current
+    // pixels; the depth's change over a step (`Axis`).
+    floor_tolerance: f32,
+    inverse: mat2x2<f32>,
+    change: vec2<f32>,
+}
+
+// Whether texel `t` of the previous guides held what is `sought`, its normal
+// within `facing` (a cosine): its offset from `seen` in current pixel steps
+// bounds how far its depth may be from it, by the change over a
 // step in proportion, and past one step (the jitter's step moves a tap up to
 // 1.75 away) as a plane's does: its inverse depth is linear on screen, so with
 // a change c over one step from depth d it has lost q = o c / (d + c) of its
 // inverse depth o steps away and lies d q / (1 - q) deeper (held to d: this close
 // to a horizon a pixel spans more than its own distance).
-fn taps_at(at: vec2<f32>, seen: vec2<f32>, size: vec2<i32>, n: vec3<f32>, sky: bool, expected: f32,
-           floor_tolerance: f32, inverse: mat2x2<f32>, change: vec2<f32>) -> Taps {
+fn held(t: vec2<i32>, size: vec2<i32>, sought: Sought, facing: f32) -> bool {
+    if any(t < vec2<i32>(0)) || any(t >= size) { return false; }
+    let d = textureLoad(previous_depth, t, 0).r;
+    // Sky continues where the previous frame saw sky.
+    if sought.sky { return d <= 0.0; }
+    let o = abs(sought.inverse * (vec2<f32>(t) + 0.5 - sought.seen));
+    let q = min(dot(o, sought.change / max(sought.expected + sought.change, vec2<f32>(1e-6))), 0.5);
+    let tolerance = sought.floor_tolerance + max(dot(o, sought.change), sought.expected * q / (1.0 - q));
+    return d > 0.0 && abs(d - sought.expected) <= tolerance
+        && dot(sought.n, textureLoad(previous_normal, t, 0).xyz) > facing;
+}
+
+// The taps around `at` that held what is `sought`.
+fn taps_at(at: vec2<f32>, size: vec2<i32>, sought: Sought) -> Taps {
     let base = floor(at - 0.5);
     let f = at - 0.5 - base;
     var out = Taps(0u, 0.0);
     for (var i = 0u; i < 4u; i++) {
         let corner = vec2<i32>(i32(i & 1u), i32(i >> 1u));
-        let t = vec2<i32>(base) + corner;
-        if any(t < vec2<i32>(0)) || any(t >= size) {
-            continue;
-        }
-        let d = textureLoad(previous_depth, t, 0).r;
-        let o = inverse * (vec2<f32>(t) + 0.5 - seen);
-        let q = min(dot(abs(o), change / max(expected + change, vec2<f32>(1e-6))), 0.5);
-        let tolerance = floor_tolerance + max(dot(abs(o), change), expected * q / (1.0 - q));
-        var same = false;
-        if sky {
-            // Sky continues where the previous frame saw sky.
-            same = d <= 0.0;
-        } else if d > 0.0 && abs(d - expected) <= tolerance {
-            same = dot(n, textureLoad(previous_normal, t, 0).xyz) > 0.0;
-        }
-        if same {
+        if held(vec2<i32>(base) + corner, size, sought, 0.0) {
             let w = select(1.0 - f, f, corner == vec2<i32>(1));
             out.bits |= 1u << i;
             out.weight += w.x * w.y;
         }
     }
     return out;
+}
+
+// The centre of the texel of the 4x4 around `at` whose surface was nearest to
+// what is `sought` (z 0: none held it), a pixel being `width` wide there. A
+// surface about as thin as a pixel (the side of a groove, a cable, a leaf's
+// edge) is under a texel one frame and beside it the next, as the jitter moves,
+// so a position's own taps often hold none of it while the next texel along it
+// does: its history, a pixel or two off, is of the same light, and without it
+// the surface starts over every other frame and never settles. The same face
+// only (`CREASE`): this far there may be another.
+fn beside(at: vec2<f32>, size: vec2<i32>, sought: Sought, width: f32) -> vec3<f32> {
+    let base = vec2<i32>(floor(at - 0.5));
+    var nearest = vec3<f32>(0.0);
+    var least = 1e30;
+    for (var i = 0; i < 16; i++) {
+        let t = base + vec2<i32>(i % 4, i / 4) - 1;
+        if !held(t, size, sought, CREASE) { continue; }
+        let centre = vec2<f32>(t) + 0.5;
+        let away = vec3<f32>((centre - at) * width, textureLoad(previous_depth, t, 0).r - sought.expected);
+        if dot(away, away) < least {
+            nearest = vec3<f32>(centre, 1.0);
+            least = dot(away, away);
+        }
+    }
+    return nearest;
 }
 
 // The view-space point of a pixel `q` of an image of `size` at view depth `d`.
@@ -322,14 +358,24 @@ fn history_pixels(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgro
         // the other surface).
         let seen = previous;
         let still = history_unjittered(history, seen / vec2<f32>(size)) * vec2<f32>(size);
-        let own = taps_at(still, seen, size, n, sky, expected, floor_tolerance, inverse, vec2<f32>(ax.change, ay.change));
+        let sought = Sought(seen, sky, expected, n, floor_tolerance, inverse, vec2<f32>(ax.change, ay.change));
+        let own = taps_at(still, size, sought);
         previous = still;
         taps = own.bits;
+        var weight = own.weight;
         if own.weight < 1.0 - WHOLE {
-            let there = taps_at(seen, seen, size, n, sky, expected, floor_tolerance, inverse, vec2<f32>(ax.change, ay.change));
+            let there = taps_at(seen, size, sought);
             if there.weight > own.weight {
                 previous = seen;
                 taps = there.bits;
+                weight = there.weight;
+            }
+        }
+        if weight < WHOLE && !sky {
+            let next = beside(still, size, sought, expected * 2.0 / (abs(cameras[0].proj[1][1]) * f32(size.y)));
+            if next.z > 0.0 {
+                previous = next.xy;
+                taps = 1u;
             }
         }
     }

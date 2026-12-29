@@ -974,6 +974,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "helio-network-fit"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "naga",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "helio-pass-air-light"
 version = "0.1.0"
 dependencies = [
@@ -2480,7 +2490,7 @@ dependencies = [
 [[package]]
 name = "pulsar_scenedb_derive"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=1416950d2c723d1d4b28f675a5b5f052634455a6#1416950d2c723d1d4b28f675a5b5f052634455a6"
+source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=f57ebf1a2f709e1292be4b1a76faef11f35798c9#f57ebf1a2f709e1292be4b1a76faef11f35798c9"
 dependencies = [
  "proc-macro2",
  "pulsar_reflection_codegen",
@@ -2725,7 +2735,7 @@ dependencies = [
 [[package]]
 name = "scenedb_api"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=1416950d2c723d1d4b28f675a5b5f052634455a6#1416950d2c723d1d4b28f675a5b5f052634455a6"
+source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=f57ebf1a2f709e1292be4b1a76faef11f35798c9#f57ebf1a2f709e1292be4b1a76faef11f35798c9"
 dependencies = [
  "ahash",
  "inventory",
@@ -2744,7 +2754,7 @@ dependencies = [
 [[package]]
 name = "scenedb_impl"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=1416950d2c723d1d4b28f675a5b5f052634455a6#1416950d2c723d1d4b28f675a5b5f052634455a6"
+source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=f57ebf1a2f709e1292be4b1a76faef11f35798c9#f57ebf1a2f709e1292be4b1a76faef11f35798c9"
 dependencies = [
  "ahash",
  "inventory",

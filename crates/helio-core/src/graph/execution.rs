@@ -960,6 +960,20 @@ impl RenderGraph {
         self.view_builds.retain(|key, _| wanted(key));
     }
 
+    /// Takes `buffer`, which the frame's pool dropped, out of every column it
+    /// was last given to, a view's copies of them included. A column no pass
+    /// writes any more would keep its memory.
+    fn forget_buffer(&mut self, buffer: &wgpu::Buffer) {
+        for slot in &mut self.slots {
+            if slot.buffer.as_ref() == Some(buffer) {
+                slot.buffer = None;
+            }
+        }
+        for view in self.views.values_mut() {
+            view.graph.forget_buffer(buffer);
+        }
+    }
+
     /// Every pass's diagnostics line ([`RenderPass::diagnostics`]).
     pub fn diagnostics(&self) -> Vec<String> {
         let views = self.all_passes().flat_map(|(_, pass)| {
@@ -1543,7 +1557,9 @@ impl RenderGraph {
         #[cfg(not(target_arch = "wasm32"))]
         profiling::profile_scope!("RenderGraph::execute");
         self.frame_storage.reset();
-        self.transient_buffers.begin_frame();
+        for buffer in self.transient_buffers.begin_frame() {
+            self.forget_buffer(&buffer);
+        }
         assert!(
             self.locked,
             "RenderGraph::execute() requires lock() to be called first"
@@ -1913,7 +1929,7 @@ impl RenderGraph {
                         });
                         Self::mark_written(&mut self.slots, &self.port_maps[pass_index]);
                     }
-                    self.transient_buffers.end_pass(pass_index, |_| {});
+                    self.transient_buffers.end_pass(pass_index);
                     let recorded = execute_start.elapsed();
                     segment_recording += recorded;
                     self.profiler
@@ -2274,7 +2290,7 @@ impl RenderGraph {
                     });
                     Self::mark_written(&mut self.slots, &self.port_maps[pass_index]);
                 }
-                self.transient_buffers.end_pass(pass_index, |_| {});
+                self.transient_buffers.end_pass(pass_index);
                 let recorded = execute_start.elapsed();
                 segment_recording += recorded;
                 self.profiler

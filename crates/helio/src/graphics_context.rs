@@ -203,7 +203,10 @@ impl<'window> HelioGraphicsContext<'window> {
             }
         }
 
-        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            flags: crate::recommended_instance_flags(),
+            ..helio_core::wgpu_instance_descriptor().with_env()
+        });
         let surface = instance.create_surface(target).map_err(|error| {
             helio_core::Error::InvalidPassConfig(format!("create window surface: {error}"))
         })?;

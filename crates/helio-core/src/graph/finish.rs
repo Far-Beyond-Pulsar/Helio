@@ -5,8 +5,10 @@
 //! (Pulsar-Native#813). Whoever records for a frame (the graph's segments, the
 //! scene derivations, a host's uploads and acceleration structures) hands its
 //! encoder to the frame's one [`EncoderFinisher`] as soon as it is recorded and
-//! goes on; the graph waits for the buffers where it submits them. The other
-//! end of a command buffer's life runs here too ([`EncoderFinisher::retire`]).
+//! goes on; the graph waits for the buffers where it submits them. Work that
+//! nothing of the frame reads the result of can be recorded there as well
+//! ([`EncoderFinisher::record`]). The other end of a command buffer's life runs
+//! here too ([`EncoderFinisher::retire`]).
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::work_queue::WorkQueue;
@@ -70,31 +72,45 @@ impl FinishedCommands {
 enum Job {
     Finish {
         encoder: wgpu::CommandEncoder,
-        /// The buffer's own channel: a frame that ends early (a pass error)
-        /// drops its receivers, so its late results reach nobody.
-        reply: mpsc::Sender<std::thread::Result<wgpu::CommandBuffer>>,
+        reply: Reply,
+    },
+    /// See [`EncoderFinisher::record`]. It may take long, so a thread that
+    /// waits for another buffer leaves it to the finish threads.
+    Record {
+        record: Box<dyn FnOnce() -> wgpu::CommandEncoder + Send>,
+        reply: Reply,
     },
     /// See [`EncoderFinisher::retire`].
     Retire(wgpu::Device),
 }
 
+/// A buffer's own channel: a frame that ends early (a pass error) drops its
+/// receivers, so its late results reach nobody.
+#[cfg(not(target_arch = "wasm32"))]
+type Reply = mpsc::Sender<std::thread::Result<wgpu::CommandBuffer>>;
+
 #[cfg(not(target_arch = "wasm32"))]
 impl Job {
     fn run(self) {
         match self {
-            Self::Finish { encoder, reply } => {
-                let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    profiling::profile_scope!("RenderGraph: encoder.finish (segment)");
-                    encoder.finish()
-                }));
-                let _ = reply.send(finished);
-            }
+            Self::Finish { encoder, reply } => finish(move || encoder, &reply),
+            Self::Record { record, reply } => finish(record, &reply),
             Self::Retire(device) => {
                 profiling::profile_scope!("RenderGraph: retire finished frames");
                 let _ = device.poll(wgpu::PollType::Poll);
             }
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish(record: impl FnOnce() -> wgpu::CommandEncoder, reply: &Reply) {
+    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let encoder = record();
+        profiling::profile_scope!("RenderGraph: encoder.finish (segment)");
+        encoder.finish()
+    }));
+    let _ = reply.send(finished);
 }
 
 /// Resident threads that finish command encoders while the render thread keeps
@@ -159,8 +175,24 @@ impl EncoderFinisher {
     /// Finishes `encoder` on the next free thread.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn finish(&self, encoder: wgpu::CommandEncoder) -> FinishedCommands {
+        self.push(|reply| Job::Finish { encoder, reply })
+    }
+
+    /// Records an encoder with `record` on the next free thread, and finishes
+    /// it there.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn record(
+        &self,
+        record: impl FnOnce() -> wgpu::CommandEncoder + Send + 'static,
+    ) -> FinishedCommands {
+        let record = Box::new(record);
+        self.push(|reply| Job::Record { record, reply })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn push(&self, job: impl FnOnce(Reply) -> Job) -> FinishedCommands {
         let (reply, finished) = mpsc::channel();
-        self.jobs.push(Job::Finish { encoder, reply });
+        self.jobs.push(job(reply));
         FinishedCommands(State::Finishing {
             reply: finished,
             jobs: Arc::clone(&self.jobs),
@@ -181,6 +213,14 @@ impl EncoderFinisher {
     #[cfg(target_arch = "wasm32")]
     pub fn finish(&self, encoder: wgpu::CommandEncoder) -> FinishedCommands {
         encoder.finish().into()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn record(
+        &self,
+        record: impl FnOnce() -> wgpu::CommandEncoder + 'static,
+    ) -> FinishedCommands {
+        record().finish().into()
     }
 }
 

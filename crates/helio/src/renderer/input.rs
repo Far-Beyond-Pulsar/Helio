@@ -38,6 +38,7 @@ impl<'a> SceneInputAdapter<'a> {
             frame_count,
             buffers: {
                 let mut buffers = SceneBufferProjection::from_store_all(mirror.store());
+                buffers.set_authored(helio_core::AuthoredColumns::of(mirror));
                 buffers.insert(
                     helio_core::CAMERA_BUFFER_KEY,
                     helio_core::BufferHandle {

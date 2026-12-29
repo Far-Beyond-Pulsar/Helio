@@ -128,7 +128,7 @@ const DENOISE_SETTLED_SAMPLES: f32 = 16.0;
 // pixels it is spread over, for a history's length. Four settled estimates.
 const DENOISE_OUTLIER: f32 = 4.0 * DENOISE_SETTLED_SAMPLES;
 
-// The share of a sample of luminance `y` kept against a settled history of
+// The share of a sample of luminance `y` kept against histories of mean
 // luminance `held`. A black history is no measure of one: all of it. A pixel's
 // own history is no measure of rare light either: light found once in 16
 // frames has faded from half of them when it is found again. A sample past its

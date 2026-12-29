@@ -34,7 +34,8 @@
 // (16 bits each, low first); `pick`: a uniform number for the choices among
 // lights (`light_query_uniform`). `space`: bits 0..16 the coordinate space
 // the point is in (`SceneRay::space`'s encoding: only lights that space sees
-// are chosen, `light_query_space`), bit 31 `LIGHT_QUERY_ANY_SIDE`, bit 30
+// are chosen, `light_query_space`), bits 16..24 what is known of the light
+// that arrives there (`light_query_known`), bit 31 `LIGHT_QUERY_ANY_SIDE`, bit 30
 // `LIGHT_QUERY_AT`: an "at" query, whose `pick` is the light id asked about
 // and `random` its point (`light_query_at`). 32 bytes.
 struct LightQuery {
@@ -52,6 +53,39 @@ const LIGHT_QUERY_ANY_SIDE: u32 = 0x80000000u;
 const LIGHT_QUERY_AT: u32 = 0x40000000u;
 // `LightQuery::space` bit: skip infinite records flagged `LIGHT_RECORD_DIRECT_INFINITE`.
 const LIGHT_QUERY_NO_DIRECT_INFINITE: u32 = 0x20000000u;
+
+// `LightQuery::space` bits 16..21 and 21..24: `light_query_known`'s light (its
+// exponent from LIGHT_KNOWN_LEAST) and samples (1 none, 2 one, 3 three, 4 seven or
+// more; 0: not said).
+const LIGHT_QUERY_KNOWN: u32 = 0x00ff0000u;
+const LIGHT_KNOWN_LEAST: i32 = -14;
+
+// Query `q`, whose asker knows that `irradiance` (a luminance) of the lights'
+// light arrives round the point, the mean of `samples` samples of it (a
+// radiance cache cell's direct light; 0: nothing yet). The tree cannot see that a
+// roof keeps the sun out of a room: by what the lights would bring it unhindered
+// it chooses the sun nearly always, for nothing, and a lamp of the room so seldom
+// that it counts a thousand times over when it does.
+fn light_query_known(q: LightQuery, irradiance: f32, samples: u32) -> LightQuery {
+    let light = u32(clamp(i32(ceil(log2(max(irradiance, 1e-9)))) - LIGHT_KNOWN_LEAST, 0, 31));
+    var known = q;
+    known.space |= (light << 16u) | ((min(firstLeadingBit(samples + 1u), 3u) + 1u) << 21u);
+    return known;
+}
+
+// How much of the irradiance `unhindered`, what an infinite light brings a point
+// nothing keeps it from, query `q` holds to arrive, `finite` what the finite
+// lights would bring unhindered: no more than what is known to arrive from all
+// lights; but as much as the finite lights' while nothing is known, and an eighth
+// of it always, so a sun that comes in is found. (Infinite lights alone: they
+// shine on all a cell covers alike, where a lamp close by lights one end of it
+// many times brighter than the mean.)
+fn light_query_holds(q: LightQuery, unhindered: f32, finite: f32) -> f32 {
+    let samples = (q.space >> 21u) & 7u;
+    if samples == 0u || finite <= 0.0 { return unhindered; }
+    let known = select(exp2(f32(i32((q.space >> 16u) & 31u) + LIGHT_KNOWN_LEAST)), 0.0, samples == 1u);
+    return min(unhindered, max(known, finite * exp2(1.0 - f32(samples))));
+}
 
 // The query's coordinate space (`SceneRay::space`'s encoding).
 fn light_query_space(q: LightQuery) -> u32 {
@@ -229,16 +263,20 @@ const LIGHT_RAY_SHORT: f32 = 5e-4;
 // for an emitting surface seen at a slant is behind that surface (over 1 / cos
 // of the offset along the ray), and every light would shadow itself where its
 // cosine is under a half. It stops short of the point, so that the light's own
-// surface is not in the way: by two offsets, and by what the rounding of a
+// surface is not in the way: by twice what positions there are known to (the
+// offset of a ray without width), and by what the rounding of a
 // row's direction (`scene_pack_unit`, 3e-5 of the distance at most) comes to
-// along the ray at a surface seen 3.5 degrees from its plane.
+// along the ray at a surface seen 3.5 degrees from its plane. How wide the ray
+// is has no say in it: that is the patch it leaves, and a light's shade or
+// fitting stands a few centimetres from it whoever asks.
 fn light_occlusion_ray(x: vec3<f32>, side: vec3<f32>, width: f32, dir: vec3<f32>, distance: f32, far: f32, cone: u32) -> SceneRay {
     let off = scene_surface_offset(x, width);
     let origin = x + side * off;
     if distance >= LIGHT_SAMPLE_FAR { return SceneRay(origin, far, dir, cone); }
     let toward = dir * distance - side * off;
     let reach = length(toward);
-    return SceneRay(origin, max(reach - 2.0 * off - LIGHT_RAY_SHORT * distance, 1e-4), toward / max(reach, 1e-30), cone);
+    let short_of = 2.0 * scene_surface_offset(x + dir * distance, 0.0) + LIGHT_RAY_SHORT * distance;
+    return SceneRay(origin, max(reach - short_of, 1e-4), toward / max(reach, 1e-30), cone);
 }
 
 // The incident radiance over the probability of the whole choice: what the
