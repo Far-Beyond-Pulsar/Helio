@@ -48,6 +48,8 @@
 //!   (`frame_hash`) and the spatiotemporal blue-noise masks the spine
 //!   publishes for every view (`frame_sample1`, `frame_sample2`).
 //! - [`air_light`]: the light that reaches the air from all sides, for media.
+//! - [`shelter`]: what lies open to the sky round the eye, for all that comes
+//!   from above (rain, snow, their haze), asked of the scene's own rays.
 //! - [`wind`]: the wind near the ground with its travelling gusts, for all that
 //!   is blown.
 //!
@@ -74,6 +76,7 @@ pub mod rays;
 pub mod reservoir;
 pub mod sampling;
 pub mod selection;
+pub mod shelter;
 pub mod upscale;
 pub mod view;
 pub mod wind;
