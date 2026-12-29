@@ -210,6 +210,7 @@ pub mod deferred;
 pub mod directives;
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
 pub mod hot;
+pub(crate) mod in_flight;
 pub mod progress;
 pub mod reflection;
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
@@ -220,10 +221,10 @@ pub use deferred::{
     report_build_nodes, set_build_cancel, set_build_counts, Deferred, DeferredCompute,
     DeferredRender,
 };
-pub use progress::{BuildCounts, BuildMonitor, BuildSnapshot, BuildTicket};
 pub use directives::{parse as parse_directives, PipelineDirectives};
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
 pub use hot::ShaderFile;
+pub use progress::{BuildCounts, BuildMonitor, BuildSnapshot, BuildTicket};
 pub use reflection::{
     create_bind_group_layouts, create_pipeline_layout, layout_entries, reflect, reflect_entry,
     verify_entry_layout, BindingKind, CachedBindGroup, ReflectedBinding, ReflectedLayout,
@@ -692,6 +693,7 @@ fn compile_module(device: &wgpu::Device, label: &str, text: &str) -> wgpu::Shade
             RUNTIME_CHECKS,
         )
     };
+    in_flight::note_module(&module, text);
     let took = started.elapsed();
     note_compile("shader module", Some(label), took, |cost| {
         cost.modules += 1;
