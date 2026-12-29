@@ -42,10 +42,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if dot(side, dir) < 0.0 { side = -side; }
     var light = unit(r + 8u);
     if dot(light, dir) > 0.0 { light = -light; }
-    // From a pixel's width to a bounced ray's.
-    let width = 0.001 * pow(5000.0, h(r + 10u));
     // As a sample's row holds the direction.
-    let ray = light_occlusion_ray(x, side, width, scene_unpack_unit(scene_pack_unit(dir)), distance, 1e6, 0u);
+    let ray = light_occlusion_ray(x, side, scene_unpack_unit(scene_pack_unit(dir)), distance, 1e6, 0u);
     // From the surface point: what is left of f32 at 20 m is not the question.
     let start = ray.origin - x;
     let end = start + ray.dir * ray.t_max;
@@ -56,7 +54,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     out[at + 2u] = length(short_of);
     out[at + 3u] = dot(start, side);
     out[at + 4u] = dot(end, side) - min(dot(dir * distance, side), 0.0);
-    out[at + 5u] = scene_surface_offset(x, width);
+    out[at + 5u] = scene_surface_offset(x, 0.0);
     out[at + 6u] = scene_surface_offset(x + dir * distance, 0.0);
 }
 "#;

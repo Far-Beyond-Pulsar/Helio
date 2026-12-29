@@ -37,9 +37,10 @@
 //    result is the signal's output. The history the next frame reads is the
 //    temporal result: geometry does not show an edge of the light (a lamp's
 //    range, a shadow's), and a filter fed back carries light past one by its
-//    footprint every frame. Where the light has none
-//    (`Signal::filtered_history`) it is the output, and the filter's work
-//    accumulates. The output reports the samples' worth behind each estimate
+//    footprint every frame. For a signal that needs more samples than its own
+//    (`Signal::filtered_history`) it is the output, the filter's work
+//    accumulates, and the light's edges stop it (`light_stop`). The output
+//    reports the samples' worth behind each estimate
 //    (`denoise_irradiance_samples`), what a reader leans its own prior on
 //    where that is short of DENOISE_SETTLED_SAMPLES.
 //
@@ -69,7 +70,11 @@
 //                                                result's is the next
 //                                                frame's history's. Only
 //                                                where A does not say it
-//                                                (`DENOISE_LENGTHS`)
+//                                                (`DENOISE_LENGTHS`). Of a
+//                                                filtered history two half
+//                                                floats in its bits: the
+//                                                luminance it held and the
+//                                                length (`held_pack`)
 //   N Rg32Float (length, samples)                 a visibility's records
 //                                                only: the history length
 //                                                that sets the disc, and how
@@ -166,6 +171,8 @@ override DENOISE_TILES: bool = false;
 @group(1) @binding(19) var out_n: texture_storage_2d<rg32float, write>;
 // x: the iteration.
 @group(1) @binding(20) var<uniform> iteration: vec4<u32>;
+// The temporal result's M, a pixel each.
+@group(1) @binding(31) var temp_m: texture_2d<f32>;
 // reconstruct
 @group(1) @binding(21) var own_a: texture_2d<f32>;
 @group(1) @binding(22) var own_b: texture_2d<f32>;
@@ -265,6 +272,50 @@ fn guide(p: vec2<i32>) -> Guide {
     g.n = normalize(textureLoad(guide_normal, q, 0).xyz);
     g.nv = (params.view_rotation * vec4<f32>(g.n, 0.0)).xyz;
     return g;
+}
+
+// ── The light's edges ──
+//
+// A filter whose result is the next frame's history (`fed_back`) reaches a
+// block further every frame: over a history of 32 frames five blocks, across
+// every edge the light has that no guide shows (what a small bright spot
+// beside a lamp throws of a pillar's shadow). So what passes between two places
+// also goes by how far apart the light is that their histories held before this
+// frame's samples came: further than that many samples leave it uncertain, and
+// it is an edge. No sample has a say in where its own light goes, so rare bright
+// ones spread as before. The weight is the same from either side, and what it
+// stops stays where it was: light is moved less, never made or lost.
+
+// Whether the filter's result is the next frame's history.
+fn fed_back() -> bool {
+    return DENOISE_LENGTHS && !DENOISE_VISIBILITY;
+}
+
+// M of such a history: the luminance it held before this frame's sample (on the
+// drawn face, whatever a normal map does; below 0: none) and its length now, in
+// half floats. The length's bits are the upper ones: up to DENOISE_LONGEST and
+// from DENOISE_SHORTEST they make no NaN, infinity or denormal of the whole, which
+// the texture keeps as it is.
+const DENOISE_LONGEST: f32 = 1024.0;
+const DENOISE_SHORTEST: f32 = 1.0 / 1024.0;
+fn held_pack(was: f32, length: f32) -> f32 {
+    if length <= 0.0 { return 0.0; }
+    return bitcast<f32>(pack2x16float(vec2<f32>(min(was, 65504.0), clamp(length, DENOISE_SHORTEST, DENOISE_LONGEST))));
+}
+
+fn held_unpack(m: f32) -> vec2<f32> {
+    return unpack2x16float(bitcast<u32>(m));
+}
+
+// The share of what would pass between two places that does, by the light their
+// histories held (`held_unpack`): all where they held the same, half where they
+// differ by the noise (DENOISE_SAMPLE_NOISE) of the two means.
+fn light_stop(p: vec2<f32>, q: vec2<f32>) -> f32 {
+    if !fed_back() || p.x < 0.0 || q.x < 0.0 || p.y <= 0.0 || q.y <= 0.0 { return 1.0; }
+    let apart = p.x - q.x;
+    let mean = 0.5 * (p.x + q.x);
+    let noise = DENOISE_SAMPLE_NOISE * DENOISE_SAMPLE_NOISE * (1.0 / p.y + 1.0 / q.y) * mean * mean;
+    return select(1.0, noise / (noise + apart * apart), apart != 0.0);
 }
 
 // The representative pixel of block `b` (its centre, inside the image).
@@ -443,7 +494,8 @@ fn load_history(t: vec2<i32>, n: vec3<f32>) -> State {
 // The frames the history at pixel `t` holds.
 fn history_length(t: vec2<i32>) -> f32 {
     if DENOISE_LENGTHS {
-        return textureLoad(hist_m_in, t, 0).x;
+        let m = textureLoad(hist_m_in, t, 0).x;
+        return select(m, held_unpack(m).y, fed_back());
     }
     return max(finite4(textureLoad(hist_a_in, t, 0)).w, 0.0);
 }
@@ -456,7 +508,7 @@ fn worth(length: f32) -> f32 {
 
 var<private> tile_holds: u32;
 
-fn store_temp(p: vec2<i32>, s: State, length: f32, n: vec3<f32>) {
+fn store_temp(p: vec2<i32>, s: State, length: f32, was: f32, n: vec3<f32>) {
     if DENOISE_VISIBILITY {
         if length > 0.0 {
             tile_holds = select(0u, TILE_LIT, any(s.a.rgb > vec3<f32>(VISIBILITY_STEP)))
@@ -470,7 +522,7 @@ fn store_temp(p: vec2<i32>, s: State, length: f32, n: vec3<f32>) {
     textureStore(temp_a_out, p, half4(vec4<f32>(s.a.x, chroma, worth(length)), p, 0u));
     textureStore(temp_b_out, p, half4(vec4<f32>(s.b, s.a.w), p, 1u));
     if DENOISE_LENGTHS {
-        textureStore(temp_m_out, p, vec4<f32>(length, 0.0, 0.0, 0.0));
+        textureStore(temp_m_out, p, vec4<f32>(held_pack(was, length), 0.0, 0.0, 0.0));
     }
 }
 
@@ -610,7 +662,7 @@ fn temporal_pixel(id: vec2<u32>) {
     var empty: State;
     let g = guide(p);
     if g.sky {
-        store_temp(p, empty, 0.0, vec3<f32>(0.0));
+        store_temp(p, empty, 0.0, -1.0, vec3<f32>(0.0));
         return;
     }
     let face = face_at(p);
@@ -822,13 +874,17 @@ fn temporal_pixel(id: vec2<u32>) {
             fresh = State(vec4<f32>(fresh.a.xyz * share, fresh.a.w), fresh.b * share);
         }
     }
+    var was = -1.0;
+    if fed_back() && length > 0.0 {
+        was = luma_at(history.a.x, history.b, history_face(textureLoad(guide_face, p, 0).r));
+    }
     let total = min(length + weight, params.max_history);
     if total <= 0.0 {
-        store_temp(p, empty, 0.0, g.n);
+        store_temp(p, empty, 0.0, -1.0, g.n);
         return;
     }
     let alpha = select(0.0, weight / total, weight > 0.0);
-    store_temp(p, State(mix(history.a, fresh.a, alpha), mix(history.b, fresh.b, alpha)), total, g.n);
+    store_temp(p, State(mix(history.a, fresh.a, alpha), mix(history.b, fresh.b, alpha)), total, was, g.n);
 }
 
 // What each pixel of the group holds: written by its own invocation, as the
@@ -1007,7 +1063,15 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     var sum_blocked = 0.0;
     var sum_spread = 0.0;
     var total = 0.0;
-    for (var j = 0; j < select(9, DISC_TAPS + 1, disc); j++) {
+    // What the light's edges stop of the taps stays with the record itself.
+    var held_here = vec2<f32>(-1.0);
+    var stopped = 0.0;
+    if fed_back() { held_here = held_unpack(textureLoad(temp_m, rb, 0).x); }
+    let taps = select(9, DISC_TAPS + 1, disc);
+    let centre = select(4, 0, disc);
+    for (var k = 0; k < taps; k++) {
+        // The record itself last.
+        let j = select(select(k, k + 1, k >= centre), centre, k == taps - 1);
         var o = vec2<i32>(j % 3 - 1, j / 3 - 1);
         var w = b1(abs(o.x)) * b1(abs(o.y));
         if disc {
@@ -1040,6 +1104,13 @@ fn spatial(@builtin(global_invocation_id) id: vec3<u32>) {
             if w <= 0.0 || !seen(rb, rq, g, gq) {
                 continue;
             }
+            if fed_back() {
+                let passes = w * light_stop(held_here, held_unpack(textureLoad(temp_m, rq, 0).x));
+                stopped += w - passes;
+                w = passes;
+            }
+        } else {
+            w += stopped;
         }
         // The samples behind the neighbour's estimate: its history's length
         // before the first iteration, what that iteration left after.
@@ -1097,6 +1168,8 @@ struct Record {
     g: Guide,
     a: vec4<f32>,
     b: vec4<f32>,
+    // The light its history held (`held_unpack`).
+    held: vec2<f32>,
 }
 
 var<workgroup> group_records: array<Record, BLOCKS_WIDE * BLOCKS_WIDE>;
@@ -1126,6 +1199,7 @@ fn load_record(q: vec2<i32>, p: vec2<i32>, own: Guide, far: bool, every: bool) -
     if !DENOISE_VISIBILITY {
         r.b = textureLoad(rec_b, q, 0);
     }
+    if fed_back() { r.held = held_unpack(textureLoad(own_m, r.at, 0).x); }
     return r;
 }
 
@@ -1154,8 +1228,8 @@ struct Gathered {
 }
 
 // Adds block `q`'s record to `sum`, as pixel `p` (guides `g`, drawn face
-// `face`) sees it.
-fn gather_record(sum: ptr<function, Gathered>, q: vec2<i32>, p: vec2<i32>, g: Guide, face: vec3<f32>, far: bool) {
+// `face`, its history's light `held`) sees it.
+fn gather_record(sum: ptr<function, Gathered>, q: vec2<i32>, p: vec2<i32>, g: Guide, face: vec3<f32>, held: vec2<f32>, far: bool) {
     let record = record_at(q, p, g, far);
     if record.g.sky {
         return;
@@ -1165,7 +1239,7 @@ fn gather_record(sum: ptr<function, Gathered>, q: vec2<i32>, p: vec2<i32>, g: Gu
         return;
     }
     let inv_hit = select(record.b.w, record.a.w, DENOISE_VISIBILITY);
-    w *= geometry_weight(g, face, record.g, record_radius(record.g, inv_hit));
+    w *= geometry_weight(g, face, record.g, record_radius(record.g, inv_hit)) * light_stop(held, record.held);
     if w <= 0.0 || !seen(p, record.at, g, record.g) {
         return;
     }
@@ -1272,6 +1346,8 @@ fn reconstruct_pixel(p: vec2<i32>) {
         return;
     }
     let face = face_at(p);
+    var held = vec2<f32>(-1.0);
+    if fed_back() { held = held_unpack(textureLoad(own_m, p, 0).x); }
     var ob = vec4<f32>(0.0);
     if !DENOISE_VISIBILITY {
         ob = textureLoad(own_b, p, 0);
@@ -1280,13 +1356,13 @@ fn reconstruct_pixel(p: vec2<i32>) {
     // none of them holds this surface: a feature narrower than a block).
     var near: Gathered;
     for (var i = 0; i < near_count(); i++) {
-        gather_record(&near, first + vec2<i32>(i & 1, i >> 1u), p, g, face, false);
+        gather_record(&near, first + vec2<i32>(i & 1, i >> 1u), p, g, face, held, false);
     }
     if near.total <= 0.0 {
         for (var i = 0; i < 16; i++) {
             let o = vec2<i32>(i % 4, i / 4) - 1;
             if any(o < vec2<i32>(0)) || any(o > vec2<i32>(1)) {
-                gather_record(&near, first + o, p, g, face, true);
+                gather_record(&near, first + o, p, g, face, held, true);
             }
         }
     }

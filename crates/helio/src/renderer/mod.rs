@@ -17,6 +17,7 @@ mod setup;
 mod shader_reload;
 mod status_screen;
 mod stereo_mirror;
+mod view_history;
 
 pub use builder::{PassBuildContext, PassGraphBuilderFn, RendererBuilder, SceneDbHandle};
 pub use config::{

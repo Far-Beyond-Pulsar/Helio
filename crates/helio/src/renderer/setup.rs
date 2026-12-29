@@ -155,7 +155,7 @@ impl Renderer {
             camera_generation: 0,
             camera_identity: None,
             frame_count: 0,
-            prev_view_proj_by_view: Default::default(),
+            view_history: Default::default(),
             scene_derivations: Vec::new(),
             feature_derivations: Vec::new(),
             world_origin: glam::DVec3::ZERO,

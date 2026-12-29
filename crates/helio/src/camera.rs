@@ -24,6 +24,12 @@ pub struct Camera {
     /// Stable view identity. Pass-owned SceneDB components use this to select
     /// their settings without teaching the camera about any rendering effect.
     pub view_id: u32,
+    /// Which camera this view looks through, in the host's own terms (its
+    /// scene object and component); `None` for the host's own camera. When it
+    /// changes, the renderer raises a camera cut
+    /// ([`helio_core::GpuCameraUniforms::cut_count`]); the camera moving does
+    /// not.
+    pub identity: Option<[u64; 2]>,
     /// Restrict direct drawing to this authored coordinate space, when set.
     pub coordinate_space: Option<u32>,
 }
@@ -48,6 +54,7 @@ impl Camera {
             far,
             jitter: [0.0, 0.0],
             view_id: 0,
+            identity: None,
             coordinate_space: None,
         }
     }
