@@ -18,6 +18,17 @@ pub use helio_core::view::{
     ViewBudget, ViewContext, ViewDescription, ViewKind, ViewRequest, VIEW_CLIPPED, VIEW_MIRRORED,
 };
 
+/// The scene row a host picked for one view (the lens or camera post-process
+/// of the object the view's camera is on), published to the pass that reads
+/// those rows as a payload. The pass applies it only to that view, and only
+/// while the row is enabled; without one, or otherwise, it matches rows by
+/// view id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectedRow {
+    pub view_id: u32,
+    pub row: u32,
+}
+
 /// The view the graph being built renders: the primary view unless its
 /// builder says otherwise.
 pub fn view_of(env: &BuildEnv<'_>) -> ViewDescription {

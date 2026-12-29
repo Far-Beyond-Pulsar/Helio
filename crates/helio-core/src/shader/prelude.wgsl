@@ -38,7 +38,8 @@ struct Camera {
     /// The view's clip plane (xyz normal, w offset, frame space): nothing on
     /// its negative side is drawn. Zero for none. See `helio_view_clipped`.
     clip_plane:     vec4<f32>,
-    /// x: unused (0), y: flags (`HELIO_VIEW_MIRRORED`, `HELIO_VIEW_CLIPPED`),
+    /// x: unused (0), y: flags (`HELIO_VIEW_MIRRORED`, `HELIO_VIEW_CLIPPED`;
+    /// the bits from 16 up count camera cuts, so test flags with `&`),
     /// z: depth in views, w: authored space slot plus one (0: unrestricted).
     view_info:      vec4<u32>,
 }

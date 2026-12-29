@@ -556,6 +556,7 @@ impl Renderer {
             // Each eye its own view (`upload_stereo_camera` keeps each eye's
             // history).
             eye_camera.view_id = eye as u32 + 1;
+            eye_camera.identity = self.xr_camera.as_ref().and_then(|c| c.identity);
             let origin = self.world_origin;
             let mut eye_uniform = helio_core::GpuCameraUniforms::new(
                 eye_camera.view_in(origin),

@@ -420,6 +420,8 @@ pub struct PostProcessPass {
     /// Adapted exposure in `avg_luminance_buf[1]` is valid history. Cleared on
     /// construction and resize so the first metered frame snaps.
     exposure_history: bool,
+    /// The camera-cut count of the last frame prepared.
+    cut_count: u32,
 
     // ── Bloom gating ───────────────────────────────────────────────────────
     bloom_active: bool,
@@ -1028,6 +1030,7 @@ impl PostProcessPass {
             height,
             format,
             exposure_history: false,
+            cut_count: 0,
             bloom_active: true,
             noise_view,
             noise_sampler,
@@ -1521,6 +1524,12 @@ impl PostProcessPass {
     }
 
     fn prepare_frame(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        // After a camera cut the eye has not adapted to anything yet: the new
+        // shot's first metering is taken as it is.
+        let cuts = ctx.camera_data.cut_count();
+        if std::mem::replace(&mut self.cut_count, cuts) != cuts {
+            self.exposure_history = false;
+        }
         // Adaptation inputs for cs_exposure_adapt: frame time and whether the
         // adapted value is valid history (otherwise the first meter snaps).
         let adaptation = [
