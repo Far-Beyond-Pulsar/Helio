@@ -2444,9 +2444,9 @@ atmosphere pass and rebuilt only when its rows change:
   (the deferred lighting's ambient, the clouds' sky light).
 - `sky_radiance_eval(from_camera, d)` (`//!use sky_radiance`, bindings
   `sky_frame`, `sky_radiance`, `sky_radiance_sampler`): the four entries
-  about the point's altitude and each sun's cosine, each read at the
-  coordinate of `d` at the point's actual radius (each row's map is laid
-  out about its own horizon, so the horizon lines up between rows), mixed
+  about the point's altitude and each sun's cosine, each read where its row
+  looks at the same part of the sky as `d` does (`sky_zenith_from`: each row's
+  map is laid out about its own horizon and level, so both line up), mixed
   geometrically (the sky falls exponentially with altitude and with the
   sun's depth below the horizon; a linear mix was 25% high at 80 km and
   10% in twilight), summed over the frame's suns by their radiance. From

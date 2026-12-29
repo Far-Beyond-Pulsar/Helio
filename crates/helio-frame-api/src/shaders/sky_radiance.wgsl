@@ -45,6 +45,14 @@ fn sky_radiance_eval(from_camera: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
     let fr = sky_table_row(p, r);
     let r0 = min(u32(fr), SKY_TABLE_R - 2u);
     let wr = fr - f32(r0);
+    // Each row's map is laid out about its own horizon: `d` is read where that
+    // row looks at the same part of the sky, so the horizon lines up.
+    let zenith = acos(clamp(dot(up, d), -1.0, 1.0));
+    var v: vec2<f32>;
+    for (var k = 0u; k < 2u; k++) {
+        let row_radius = sky_table_row_radius(p, r0 + k);
+        v[k] = sky_zenith_v(p, row_radius, sky_zenith_from(p, r, row_radius, zenith));
+    }
     var result = vec3<f32>(0.0);
     for (var i = 0u; i < sky_frame.directional_light_count.x; i++) {
         let base = i * 3u;
@@ -54,16 +62,13 @@ fn sky_radiance_eval(from_camera: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
         let fm = sky_table_column(dot(up, sun));
         let m0 = min(u32(fm), SKY_TABLE_MU - 2u);
         let wm = fm - f32(m0);
-        // The four entries about (r, mu_s), each read at the coordinate of
-        // `d` at the actual radius (each row's map is laid out about its own
-        // horizon, so the horizon lines up between rows).
-        let uvw = sky_radiance_uvw(p, r, l, f32(r0 * SKY_TABLE_MU + m0));
-        let slice = 1.0 / f32(SKY_TABLE_R * SKY_TABLE_MU);
-        let row = f32(SKY_TABLE_MU) * slice;
-        let a = sky_radiance_read(uvw);
-        let b = sky_radiance_read(uvw + vec3<f32>(0.0, 0.0, slice));
-        let c = sky_radiance_read(uvw + vec3<f32>(0.0, 0.0, row));
-        let e = sky_radiance_read(uvw + vec3<f32>(0.0, 0.0, row + slice));
+        // The four entries about (r, mu_s).
+        let entry = f32(r0 * SKY_TABLE_MU + m0);
+        let above = entry + f32(SKY_TABLE_MU);
+        let a = sky_radiance_read(sky_radiance_uvw(v.x, l, entry));
+        let b = sky_radiance_read(sky_radiance_uvw(v.x, l, entry + 1.0));
+        let c = sky_radiance_read(sky_radiance_uvw(v.y, l, above));
+        let e = sky_radiance_read(sky_radiance_uvw(v.y, l, above + 1.0));
         // Between entries geometrically: the sky falls exponentially with
         // altitude (the air's scale heights) and with the sun's path through
         // the air (towards and below the horizon), which a linear blend
