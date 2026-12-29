@@ -3863,6 +3863,29 @@ gust.
   place), and only plants read the gusts. The sky, water and ray fog still join
   the wind's source rows for its mean.
 
+## As built: what lies open to the sky
+
+Rain fell through roofs, and its haze filled the rooms under them: nothing in
+the frame knew what is over a place.
+
+- **Contract** (`helio_frame_api::shelter`). A square map round the eye (256
+  columns a side, 25 cm apart): how high the first thing is that something
+  falling straight down meets. Up is the host's (`UP`), so it holds on the side
+  of a planet too. Columns stand still in the world as the eye goes.
+- **Made of the scene's rays** (`helio-pass-shelter`), not of a depth picture
+  from above. Unreal's and Unity's rain take such a picture, which each kind of
+  geometry must draw itself into, and which costs as much as there is geometry.
+  Here a sixteenth of the columns is asked in each frame (4,096 rays), whatever
+  is in the scene, and every kind that answers rays counts without knowing of
+  it. A map shows when it is whole, so an edge never shows half of a change.
+- **A reader asks** while its graph builds (`request`, or `request_while` for one
+  that needs it in some frames only). Without a reader in the frame, or without
+  a tracer, there is no pass, and all lies open.
+- **Read by** the particles' rain, snow and splashes, and by the fog for the haze
+  of what falls.
+- **Not yet**: the ground does not stay dry by it, rain at a slant is judged
+  straight down, and glass lets rays through and so the rain.
+
 ## As built: the shadows of the media in the scene
 
 The clouds took the sun from surfaces, glass, fog and GI, but not from smoke,
