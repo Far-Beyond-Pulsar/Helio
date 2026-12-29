@@ -25,8 +25,8 @@
 
 mod accumulate;
 pub use accumulate::{
-    AccumulateFeature, AccumulatePass, AccumulatePorts, AccumulatedImage, Accumulation, ACCUMULATED,
-    ACCUMULATION,
+    AccumulateFeature, AccumulatePass, AccumulatePorts, AccumulatedImage, Accumulation,
+    ACCUMULATED, ACCUMULATION,
 };
 
 use bytemuck;
@@ -49,6 +49,8 @@ pub use lut_builder::LutBuilder;
 
 #[cfg(test)]
 mod abi_tests;
+#[cfg(test)]
+mod dither_tests;
 #[cfg(test)]
 mod exposure_tests;
 #[cfg(test)]
@@ -457,6 +459,29 @@ pub struct PostProcessPass {
     motion_blur: MotionBlurQuality,
 }
 
+/// How many steps `format` has from 0 to 1, for the dither: none for a float
+/// format, whose steps nobody sees.
+fn output_steps(format: wgpu::TextureFormat) -> f64 {
+    use wgpu::TextureFormat as Format;
+    match format {
+        Format::Rgba8Unorm
+        | Format::Rgba8UnormSrgb
+        | Format::Bgra8Unorm
+        | Format::Bgra8UnormSrgb => 255.0,
+        Format::Rgb10a2Unorm => 1023.0,
+        _ => 0.0,
+    }
+}
+
+/// What the tone map's pipeline is told of the format it writes.
+fn output_constants(format: wgpu::TextureFormat) -> [(&'static str, f64); 2] {
+    let is_srgb = format.remove_srgb_suffix() != format;
+    [
+        ("OUTPUT_STEPS", output_steps(format)),
+        ("OUTPUT_IS_SRGB", f64::from(u8::from(is_srgb))),
+    ]
+}
+
 /// The uber pipeline for `format`, and its debug-view variant: a renderer
 /// debug view (buffers, GI, voxel levels) shows the scene colour as the
 /// view wrote it, without the camera's exposure, grade or tone curve.
@@ -467,6 +492,7 @@ fn uber_pipelines(
     format: wgpu::TextureFormat,
     motion_blur: MotionBlurQuality,
 ) -> [wgpu::RenderPipeline; 2] {
+    let [steps, is_srgb] = output_constants(format);
     [false, true].map(|debug_view| {
         helio_core::shader::create_render_pipeline(
             device,
@@ -493,6 +519,8 @@ fn uber_pipelines(
                                 "MOTION_BLUR_MAX_SAMPLES",
                                 f64::from(motion_blur.max_samples),
                             ),
+                            steps,
+                            is_srgb,
                         ],
                         ..Default::default()
                     },
