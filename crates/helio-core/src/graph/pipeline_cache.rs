@@ -25,6 +25,10 @@
 //! ([`PipelineFormatCache::save_all`]) and when a graph is dropped. It is written only when
 //! it changed, is never larger than [`MAX_CACHE_FILE_BYTES`], and leaves no
 //! staging files behind.
+//!
+//! All graphs of a device share its driver cache, and it stays loaded while one
+//! of them lives. A host that makes pipelines before its first graph holds it
+//! itself ([`DriverCacheHold`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -278,6 +282,23 @@ pub(crate) fn driver_cache_for_device(device: &wgpu::Device) -> Option<Arc<wgpu:
     shared_driver_cache(device, path).0
 }
 
+/// Keeps a device's driver cache loaded. A graph does while it lives; a host
+/// that makes pipelines before its first graph (a renderer's scene derivations)
+/// holds one meanwhile. With neither, the registry's weak entry dies after each
+/// pipeline: the next reads the whole file again, and what was compiled is lost.
+#[must_use = "the cache is let go when this is dropped"]
+pub struct DriverCacheHold {
+    _cache: Option<Arc<wgpu::PipelineCache>>,
+}
+
+impl DriverCacheHold {
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self {
+            _cache: driver_cache_for_device(device),
+        }
+    }
+}
+
 #[cfg(test)]
 mod binding_tests {
     use super::PipelineFormatCache;
@@ -331,8 +352,9 @@ mod cache_file_tests {
 
 #[cfg(test)]
 mod driver_cache_tests {
-    use super::{create_driver_cache, driver_cache_file};
+    use super::{create_driver_cache, driver_cache_file, driver_cache_for_device, DriverCacheHold};
     use std::path::Path;
+    use std::sync::Arc;
 
     #[test]
     fn each_graphics_api_has_a_cache_file_of_its_own() {
@@ -383,6 +405,27 @@ mod driver_cache_tests {
             compilation_options: Default::default(),
             cache: Some(cache),
         });
+    }
+
+    /// Pipelines made one by one before any graph share one cache while a host
+    /// holds it, so its file is read once.
+    #[test]
+    fn a_held_cache_is_the_one_every_pipeline_gets() {
+        let Some(device) = device() else {
+            eprintln!("skipped: no adapter with PIPELINE_CACHE");
+            return;
+        };
+        let let_go = Arc::downgrade(&driver_cache_for_device(&device).expect("a cache"));
+        assert!(let_go.upgrade().is_none(), "nobody holds it");
+
+        let hold = DriverCacheHold::new(&device);
+        let first = Arc::downgrade(&driver_cache_for_device(&device).expect("a cache"));
+        let second = driver_cache_for_device(&device).expect("a cache");
+        assert!(first
+            .upgrade()
+            .is_some_and(|first| Arc::ptr_eq(&first, &second)));
+        drop((hold, second));
+        assert!(first.upgrade().is_none(), "the hold ends with its owner");
     }
 
     /// The cache file outlives a change of card or graphics API. Neither may
