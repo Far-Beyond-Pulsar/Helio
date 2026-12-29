@@ -32,6 +32,8 @@ use std::path::{Path, PathBuf};
 const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_pass_hiz::HIZ_SNIPPET,
     helio_frame_api::air_light::SNIPPET,
+    helio_frame_api::wind::SNIPPET,
+    helio_frame_api::wind::RESOLVE_SNIPPET,
     helio_frame_api::diagnostics::HEATMAP_SNIPPET,
     helio_frame_api::denoise::IRRADIANCE_SNIPPET,
     helio_frame_api::denoise::VISIBILITY_SNIPPET,

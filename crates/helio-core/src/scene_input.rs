@@ -1,7 +1,7 @@
 //! Generic scene input boundary used by graph execution.
 
 use crate::GpuCameraUniforms;
-use pulsar_scenedb::gpu::SceneGpuStore;
+use pulsar_scenedb::gpu::{GpuMirrorHandle, SceneGpuStore};
 pub use pulsar_scenedb::gpu::{BufferHandle, BufferKey, FlushedRows};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -229,6 +229,42 @@ const fn str_eq(a: &str, b: &str) -> bool {
     true
 }
 
+/// The frontend's dirty-tracked columns from the CPU: what each holds and
+/// which rows its last flush wrote, whatever a derivation has since published
+/// under the column's key. For deciding on the CPU whether anything an input
+/// depends on changed; what the rows mean is the reader's business, as with
+/// the buffers.
+#[derive(Clone)]
+pub struct AuthoredColumns(Arc<SceneGpuStore>);
+
+impl AuthoredColumns {
+    pub fn of(mirror: &GpuMirrorHandle) -> Self {
+        Self(mirror.store.clone())
+    }
+
+    /// The rows `key`'s column received in its last flush; `None` when it is
+    /// no dirty-tracked column or has not flushed.
+    pub fn flushed_rows(&self, key: BufferKey) -> Option<FlushedRows> {
+        self.0.flushed_rows(key)
+    }
+
+    /// Gives `visit` the values of `rows` of `key`'s column, in order, up to
+    /// its last row. False when it is no dirty-tracked column.
+    pub fn visit_rows(
+        &self,
+        key: BufferKey,
+        rows: std::ops::Range<u32>,
+        visit: &mut dyn FnMut(u32, &[u8]),
+    ) -> bool {
+        self.0.visit_rows(key, rows, visit)
+    }
+
+    /// Whether these are the columns `other` reads.
+    pub fn same_scene(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Type-agnostic, read-only GPU buffers supplied by the frontend SceneDB,
 /// and the CPU payloads it published ([`PayloadContract`]). Contents are
 /// interpreted by the pass that declared the key; core never needs to know
@@ -239,6 +275,7 @@ pub struct SceneBufferProjection {
     /// The rows each dirty-tracked buffer received in its last mirror flush.
     flushed: Vec<(BufferKey, FlushedRows)>,
     payloads: ScenePayloads,
+    authored: Option<AuthoredColumns>,
 }
 
 impl SceneBufferProjection {
@@ -249,6 +286,7 @@ impl SceneBufferProjection {
             entries: entries.into_iter().collect(),
             flushed: Vec::new(),
             payloads: ScenePayloads::default(),
+            authored: None,
         }
     }
 
@@ -270,7 +308,17 @@ impl SceneBufferProjection {
             entries,
             flushed,
             payloads: ScenePayloads::default(),
+            authored: None,
         }
+    }
+
+    /// The columns these buffers mirror, when the scene has them on the CPU.
+    pub fn authored(&self) -> Option<&AuthoredColumns> {
+        self.authored.as_ref()
+    }
+
+    pub fn set_authored(&mut self, columns: AuthoredColumns) {
+        self.authored = Some(columns);
     }
 
     /// The payload published under `contract` this frame.

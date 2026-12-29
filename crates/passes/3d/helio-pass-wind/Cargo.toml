@@ -1,0 +1,17 @@
+[package]
+name = "helio-pass-wind"
+version = "0.1.0"
+edition = "2021"
+description = "Helio render pass: where the gusts of the level's wind are in a frame"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+helio-frame-api = { path = "../../../helio-frame-api" }
+helio-feature-api = { path = "../../../helio-feature-api" }
+helio-core = { workspace = true }
+wgpu = { workspace = true }
+bytemuck = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+glam = { workspace = true }
+pollster = { workspace = true }

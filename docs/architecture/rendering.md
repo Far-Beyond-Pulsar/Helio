@@ -441,6 +441,13 @@ instance lists. Helio pins the wgpu fork branch `helio/as-refit`: refit
   buffer. A refit or rebuild changes the BLAS's generation, so the next TLAS
   build refits the instances holding it (wgpu rejects a TLAS older than its
   BLASes).
+- **Many builds in a frame** go through `BlasManager::batch(encoder)`: the
+  `BlasBatch` records all it was given as one command when it is dropped.
+  A command for each build costs an allocation of scratch memory, a barrier
+  and a wait for the build before it, every time: 400 refits took the
+  recording thread 3.9 ms that way and 1.6 ms as a batch (a software
+  device; the test is `what_a_batch_saves`). One command's scratch memory
+  stays under 64 MiB, so a batch may record several.
 - **TLAS**: `PREFER_FAST_TRACE | ALLOW_UPDATE`, `PreferUpdate`, always fast
   trace: every ray of the frame starts in it and its build is linear in
   instances, so build-speed flags would trade every ray's cost for a small
@@ -551,9 +558,14 @@ the cache (stride 32) and the mesh's index pool. `positions_revision` is the
 cache's revision of the instance, so a pose refits, the acceleration policy
 rebuilds after `refits_per_rebuild` refits, and an unchanged pose records
 nothing. Refits are budgeted in triangles a frame (`ray_tracing`'s
-`skinned_refit_triangles`, 262,144 by default: about 0.5 ms of refits on an RTX 3060, below), nearest first with each
-frame waited counting as nearer (none waits for ever); one over the budget
-keeps last frame's BLAS, a frame stale. Its rows carry `RAY_INSTANCE_SKINNED`
+`skinned_refit_triangles`, 1,048,576 by default: at most about 2 ms of refits on an RTX 3060, below), nearest first with
+each frame waited counting as nearer (none waits for ever); one over the budget
+keeps the BLAS of an earlier pose, and shadows itself where it moved since.
+With 10,000 people in a street, 262,144 triangles left late people from 5.5 m
+on, and 20 of 40 pictures showed dark patches on heads and chests; with
+1,048,576 the nearest late person was 16 m away, 2 of 40 pictures showed one,
+and the graphics card's frame took 21.0 ms instead of 22.6 (one run each, so
+no measurable cost). Its rows carry `RAY_INSTANCE_SKINNED`
 and the cache's first vertex (`RayInstance::skinned_vertex`, where the
 transmission's fourth float was): the meshes' tracer reads a skinned triangle's
 corners and normals from the cache (`RAY_SKINNED_VERTICES`, published beside
@@ -595,6 +607,17 @@ standalone hosts' `StaticObjectComponent` rows (Helio's examples, the plugins'
 GPU tests). They read different data; each gets the culling and the
 statistics; only the engine model has skinned meshes.
 
+**The engine's TLAS is recorded beside the frame.** Writing an instance row
+for each of 10,000 people takes several milliseconds of the processor, and
+nothing the frame records depends on it: the frame looks up the structure and
+its payload tables, which are published first. So `finish_publishing` hands
+the build to `Renderer::record_with_frame`, which records it on a finish
+thread (`helio_core::EncoderFinisher::record`) and submits it ahead of the
+frame's own commands. A structure that is made or grown in the frame is
+recorded in place, because its key is published only then. Where a person
+stands is read once a frame (`meshes_component::mesh_places`), for the skin
+cache and this projection together.
+
 **Statistics**: both projections call `BlasManager::report` and
 `TlasManager::report` once a frame (the engine world into its renderer's
 `frame_stats()`; the standalone one once its host hands them over,
@@ -628,7 +651,8 @@ bandwidth. What goes faster next is the input, not the kernel: skin weights
 as four 8-bit joints and four 16-bit weights (12 bytes a vertex for the
 current 32) once the importer writes them (open). The refits dominate
 (about 2 ns a triangle), which is why they are budgeted: the default budget
-of 262,144 triangles is about 0.5 ms of them on this GPU.
+of 1,048,576 triangles is about 2 ms of them on this GPU, which only a
+crowd reaches.
 
 Frames (`installed_plugins`' `skinned_frames`: the engine path, a two-joint
 skinned tube, a tree, ground, a sun, GI, ray-traced shadows, TSR at native
@@ -924,7 +948,7 @@ WGSL, and a GPU round trip of both surface encodings, `tests/surface_gpu.rs`):
 
 | Row | Bytes | Fields |
 |---|---|---|
-| `SceneRay` | 32 | `origin: vec3<f32>`, `t_max: f32`, `dir: vec3<f32>`, `cone: u32`: bits 0..11 the spread (a half float's top 11 bits), 11..15 the caster mask (`RAY_MASK_STATIC` 1, `RAY_MASK_MOVABLE` 2, `RAY_MASK_SURFACES` both, `RAY_MASK_VOLUMES` 4, `RAY_MASK_ALL` 0xf), 15..24 the space (`SCENE_SPACE_ANY` 0, or slot + 1), 24..32 the width (0 none, else `2^((bits - 160) / 8)` m) |
+| `SceneRay` | 32 | `origin: vec3<f32>`, `t_max: f32`, `dir: vec3<f32>`, `cone: u32`: bits 0..11 the spread (a half float's top 11 bits), 11..15 the caster mask (`RAY_MASK_STATIC` 1, `RAY_MASK_MOVABLE` 2, `RAY_MASK_SURFACES` both, `RAY_MASK_PARTIAL` 4, `RAY_MASK_ALL` 0xf), 15..24 the space (`SCENE_SPACE_ANY` 0, or slot + 1), 24..32 the width (0 none, else `2^((bits - 160) / 8)` m) |
 | `SceneHit` | 16 | unchanged |
 | `SceneSurface` | 36 | `normal` (shading, `scene_pack_unit`), `face` (same), `base_color` (RGBA8: albedo, metallic), `params` (RGBA8: roughness, ao, subsurface radius as r / (1 + r), flags), `emissive` (RGB9E5), `specular` (F0 10:10:10 unorm), `subsurface` (RGB9E5: subsurface colour, or the share let through from behind with `SURFACE_FLAG_TWO_SIDED`), `anisotropy` (aniso x 8 bits, y 8, rotation 16 as a fraction of a turn), `way` (what the glass before the hit stopped of the light coming back, 10 bits a channel; section 4, "Glass on a ray's way"); unpacks with alpha 1 |
 | `LightQuery` | 32 | `position: vec3<f32>`, `width: f32` (footprint), `normal: u32` (packed), `random: u32` (two 16-bit uniforms: where on a light), `pick: u32` (uniform: the choices), `space: u32` (bits 0..16 the ray encoding, bit 31 `LIGHT_QUERY_ANY_SIDE`) |
@@ -1202,7 +1226,7 @@ maps included). Only the standalone hosts trace proxies: their VG objects
 carry placeholder classic geometry. The engine projection traces a VG mesh's
 full geometry, which its `StaticMeshComponent` holds and mirrors anyway. A
 proxy there only added memory and error, and the error showed as wrong
-shadows and GI (Pulsar-Native `.agents/plans/virtual-geometry.md`, "Rays trace
+shadows and GI (Pulsar-Native `docs/public/docs/engine-dev/geometry/virtual-geometry.md`, "Rays trace
 the full mesh").
 
 **The leaf's back.** What leaves the back of a thin two-sided surface lit
@@ -5938,6 +5962,121 @@ editor; a real-frames check of r4/r5 clients (none exists yet).
   built: the gate passes without it, and it changes what a hit means for
   every reader of a stream.
 
+#### A rough reflection through a walk
+
+**The fault.** Small white dots on Bistro's painted walls right after the
+camera stopped (`interior_walk`, `HELIO_WALK_SCENE` Bistro, inside the bar):
+walls of roughness 0.3 to 0.5 that reflect a bright window few of their rays
+find. A radiance history that had moved three pixels on the screen was held to
+the spread of the frame's nine samples around it, less the rougher the surface
+but still by a quarter at 0.4. Nine samples that all miss the window have no
+spread, so within a few frames of a walk the history was black and short, and
+the next ray that found the window was shown nearly in full.
+
+**What moves.** That a surface moves on the screen says nothing of what it
+reflects: a view that turns moves all of it and changes none of its light.
+What a step of the eye changes is where on the surface the reflected image
+lies: the image, `hit` metres behind, moves by its own depth's parallax and the
+surface by its own. The lobe's light is the same light for as long as that
+difference is less than the lobe's width on the screen.
+
+**The design** (`radiance.wgsl`, `temporal_pixel`). A frame's difference over
+the lobe's width is `apart`. A history found by the surface's motion keeps at
+most `1 / apart` frames, and is not held to the samples. A narrow lobe's image,
+followed to its virtual point, is held to them as before where `apart` over a
+history's length is more than a lobe: its place is a flat reflector's, wrong on
+a curved one, and nine samples of a narrow lobe do show what it sees. The two
+thresholds in pixels are gone.
+
+**A surface that moves by itself** takes the image along (`image_was`): the image's
+place on the last frame is moved in that frame's clip space by what the surface's
+own motion adds to the camera's. What stands close to such a surface mostly moves
+with it (a ship's cabin, a car's seats), and what is far away shifts by next to
+nothing for it. By the camera's motion alone the image of a cabin's wall flew past the
+wall as fast as the ship, and no history was kept: with the wall and the camera a
+metre further each frame, a dot of one sample in 64 was 3.64 times the light, and is
+1.23 now, as with both at rest. Not exact: a near object at rest that a moving surface
+passes is taken to move along (its reflection's history is up to a history's length too
+long), and a surface that turns is followed by its points' own motion, not by its
+rotation at the image's depth. A hit's own motion would tell; no tracer reports one.
+
+The outlier rule (`denoise_outlier_share`) no longer waits for a settled
+history either: a young one, and those around it, tell as well what scale of
+light there is.
+
+**As others do it.** ReBLUR (`REBLUR_TemporalAccumulation.cs.hlsl`, NRD's
+master) scales the frames its surface-motion history may keep by the eye's
+parallax angle against the lobe's half angle over the history's length,
+relaxed where the reflection is near the surface (`surfaceHistoryConfidence`):
+the same bound, in angles. It tells a wrong virtual-motion history by the hit
+distance kept there, the normals along the way and the reflector's curvature;
+we have the samples' spread in their place, for narrow lobes only.
+
+**Measured** (`a_rough_reflection_keeps_rare_light_through_a_walk`: roughness
+0.4, one sample in 64 finds the light, a 1080p pixel; the share of the light
+kept, and the brightest pixel in the mean's units):
+
+| eye, a frame | block | before | | after | |
+|---|---|---|---|---|---|
+| stands | 1 | 0.99 | 1.23 | 0.99 | 1.23 |
+| 1.5 cm | 1 | 0.51 | 2.46 | 1.00 | 1.31 |
+| 6 cm | 1 | 0.51 | 2.51 | 1.00 | 1.94 |
+| stands | 4 | 1.01 | 1.29 | 1.01 | 1.29 |
+| 1.5 cm | 4 | 0.51 | 4.02 | 1.02 | 1.74 |
+| 6 cm | 4 | 0.51 | 4.08 | 1.01 | 2.71 |
+
+#### A surface thinner than a pixel
+
+**The fault.** The gold lines and dots along the joints of the cathedral's
+paving (`interior_walk`, `HELIO_STAND_AT=60`, 480x270, settled for 180
+frames): blocks with 16 mm grooves 3 cm deep between them. The side of a
+groove is thinner than a pixel, so the camera's jitter takes it in and out of
+the image. Two things went wrong with it, neither at the rays (what they
+gathered there was dark, as it should be):
+
+- *It had no history.* A pixel's previous position was read at its 2x2 texels
+  only, and a frame later the groove lay beside them.
+- *What it lacked was guessed.* With one or two samples it leant on its
+  reader's prior, the probes, which stand far apart and light the side of a
+  groove as an open wall: 0.41 to 0.49 where the gathered light was a
+  quarter of that.
+
+**As others do it.** ReBLUR and SVGF give a pixel without history a wider
+spatial filter over its own surface (we do: the records' disc). Neither
+helps a surface no neighbouring pixel shows. Temporal anti-aliasing has long
+known the same trouble with thin features and searches around the pixel for
+the surface to follow (the nearest depth of its 3x3); this does so in the
+previous frame, and by the surface sought rather than the nearest one.
+
+**The design.**
+
+- *Where it was* (`history_pixels.wgsl`, `beside`). When the taps weigh less
+  than a whole one, the 4x4 texels around the position are tested the same
+  way, and the one whose surface was nearest in space is where the pixel was.
+  It is one texel, not a blend, so nothing blurs.
+- *What it borrows* (`irradiance.wgsl`, `gather_beside`). A pixel the records
+  leave short of a settled estimate takes what it misses, up to that, from
+  the records right beside it on other surfaces, turned to its own normal.
+  They count by the share of its hemisphere they saw, `(1 + cos) / 2`, by
+  their distance from its plane within a block's footprint, and only where
+  the screen shows nothing between. The reader's prior comes after.
+
+**Measured** (joint pixels brighter than their surroundings, lighting's set of
+25 December, the tone-mapped irradiance view):
+
+| | above 1.3x | above 1.6x |
+|---|---|---|
+| before | 609 | 223 |
+| history | 399 | 125 |
+| history and borrowed light | 27 | 0 |
+
+The joints now read 0.86 of the paving beside them; our path tracer reads
+about 0.92. Tests: `a_surface_thinner_than_a_pixel_keeps_its_history`
+(`pixels_gpu`) and `a_surface_thinner_than_a_pixel_takes_the_light_beside_it`
+(`denoise_gpu`). Cost: only pixels short of samples or of whole taps read
+more (4 records; 16 texels of the previous guides), so a settled pixel
+pays two comparisons.
+
 #### Bright discs in the editor: a reservoir's receiver at the frame's precision
 
 **The fault.** The editor on the example planet (`voxel_planet`, an Earth
@@ -6239,9 +6378,11 @@ radiance cache.
   image's previous position for smooth surfaces, the surface's for rough
   ones; two a-trous steps that give a settled reflection its lobe's width on
   screen at the hit's distance once, each frame its share over the history's
-  length (under a pixel: lighter taps); `max_history` frames. Only where history moved on screen (more
-  than a pixel, full from three) is it held to the samples' spread (tighter
-  the narrower the lobe) and a smooth surface's kept to 8 frames. The clamp
+  length (under a pixel: lighter taps); `max_history` frames, of them those in
+  which the reflected image stays within the lobe ("A rough reflection through
+  a walk"). Only a narrow lobe's image, where it moves on its surface, is held
+  to the samples' spread (tighter the narrower the lobe) and kept to 8 frames.
+  The clamp
   is the one step that depends on radiance. Applied to still pixels too, as
   first built, a lamp-lit room's reflections moved by 16.4% of their mean a
   frame at roughness 0.1 and came out about 6% darker, a frame's few samples
@@ -6809,7 +6950,7 @@ fixed in the phase, or an intended change: then `just render-regress bless
 plugin's `regression/refs/` diff (`expect.toml`, the PNGs) goes into the same
 pull request with the reason in its description. A tolerance is never
 widened by hand. A phase that adds a technique adds the case that would catch
-its fault (Pulsar `.agents/RENDER_REGRESSION.md`, "Add a case").
+its fault (Pulsar `docs/public/docs/engine-dev/rendering/render-regression.md`, "Add a case").
 
 ## 8. r6: direct light and shadows
 
@@ -8111,7 +8252,7 @@ bless and gate run held the build slot). No renderer behaviour changed.
   bounced.
 - The regression tool's `path_traced` metric measures regions of the image
   (`regions`): masks another case stores, by a channel's level or excess
-  (Pulsar `.agents/RENDER_REGRESSION.md`).
+  (Pulsar `docs/public/docs/engine-dev/rendering/render-regression.md`).
 - The lights' `light_benchmark`, rewritten: a city 2 km across at night,
   `HELIO_LIGHT_COUNT` street lights (half point, half spot, a fixed seed), the
   lights' total power fixed (each fainter as there are more), the city's
@@ -11111,7 +11252,9 @@ ceiling panels lost every panel further than 1.7 heights away.
 `light_occlusion_ray` (`light_samples.wgsl`) aims from where the ray starts at the
 light's point, and is the one place such a ray is made (the reference, the direct
 pass, GI's `gi_shadow_ray`); `tests/light_ray_gpu.rs` holds it to ending in front
-of the light's surface at any slant.
+of the light's surface at any slant. How far before the light it stops is the
+rounding of positions there, whatever its width: a bounced ray's hit is metres
+wide, and its shadow ray stopped up to 10 cm before a lamp, inside its shade.
 
 *Not built yet (the next agent's):* all of fault 2 above (the frame's
 composition and its test against the batch form for every shape and an
@@ -11837,8 +11980,13 @@ the settings are gone; what they did that the direct pass did not is in it now:
   boxes dim light for a crowd of crowns; each is a cell's bounds, so on a slope
   it holds air, and the direct pass had brought back the straight-edged dark
   bands the sun ray pass had been cured of. Only the light at a bounce's hit
-  asks for them (`RAY_MASK_VOLUMES`). The meshes test it on the candidate: the
-  acceleration structure's own mask is full.
+  asks for them. *Since then:* the boxes are gone from the ray scene. A stored
+  plant is three masked triangles over pictures from its impostor atlas
+  (`RayPlants`, helio-mesh-api), a *partial* caster: its instances carry a mask
+  bit of their own (`stream::INSTANCE_PARTIAL`), and a ray whose caster mask
+  has `RAY_MASK_PARTIAL` meets them. A shadow ray does not (the plants' sun
+  shadows are traced through their atlases), nor does SSR's ray fallback, which
+  takes a hit as it is.
 - *The canopy cover grid* (`shadows.sun_far_cover`, `sun_far_cover_from`) dims
   the sun past the traced crowns again, in the pack stage: exact at every pixel
   and nothing to denoise. `CANOPY_COVER_SNIPPET` (helio-mesh-api) reads it.
@@ -12232,7 +12380,9 @@ answer now, for the opaque and the transparent surfaces and for the clear coat:
   A mirror's is `sky_radiance_eval` itself and the widest is `sky_table_eval`.
 - The sky it can see is the bounced light's to say, which knows it: the share of
   the open sky's ambient that arrives at the surface, never more than all
-  (`surface_sky_share`). It is asked first, and the deferred pass asks for the
+  (`surface_sky_share`). The surfaces around give only what the bounced light
+  holds past that, so the lobe finds as much light as arrives: with both whole
+  a room's lobes were up to twice as bright as the room. It is asked first, and the deferred pass asks for the
   environment only where its traced reflections leave some of it: a pixel whose
   lobe is as wide as the cosine's, or that a reflection covers, works out no sky.
 
@@ -12293,7 +12443,7 @@ radiance cache's. A lobe that wide gathers nearly the same, so it starts from th
 the probes say only how the light changes from the normal to the lobe's direction
 (`gi_irradiance_turned`, one read of each probe for both). Where they hold more light
 than the surface has, the change is scaled down with it, so probes a hundred times too
-bright change nothing much (`reflect_probes`; test: `reflect_probes_gpu`). Their light
+bright change nothing much (`reflect_probes`; test: `shader_functions_gpu`). Their light
 itself remains only for a hit the cache does not know yet.
 
 **Neighbours that cannot see a sample leave its share.** The gather's spatial step
@@ -12359,6 +12509,22 @@ where the input agrees with it: the pixel and all that history blends there lie 
 one surface by the stored depths, and the means over the same 3x3 differ by no more
 than they have been seen to.
 
+**TSR shows a soft spot of light soft.** History that the input agrees with was
+kept whole up to one spread of their difference and given up whole at two. On a
+plain wall, whose variance box is nearly nothing, light a little past that was so
+taken at once and light a little under it hardly at all: a soft spot that a bounced
+ray left on a red wall came out as a patch with an edge, and as thin rings where it
+faded. The clip yields now by 1 / (1 + x^2), x the difference over two of those
+spreads (four a pixel a frame of motion on, where each read of history between its
+texels is off by about as much again), so what it takes of a difference rises at most
+9/8 as fast as the difference does. In `a_soft_spot_of_light_stays_soft` (four spots
+of 7% to 60% that come at once, stay 4 to 12 frames and fade over 4) the steepest
+slope shown is 1.06 to 1.08 times the spot's own at Native, from 1.68 to 1.80, and
+1.36 to 1.43 times at Quality, from 2.20 to 2.34. The drift, switch, dot, flicker and
+trail tests measure as they did. In motion a brick wall at Performance keeps 0.77 to
+0.82 of its contrast (0.79 to 0.83 before), and what a pillar uncovers is up to 8%
+further from the truth.
+
 **A moving history is short, and read sharply.** History read between texels is
 blurred, and again every frame it is held. The cap on it fell with speed, to four
 native frames at a pixel a frame: at Performance, where a frame gives a pixel a
@@ -12374,6 +12540,17 @@ through Sponza at Performance keeps 0.61 of the settled picture's fine detail
 trails about as it did (`moving_edges_leave_no_trails`,
 `emissive_object_over_foliage_leaves_no_trail`: 0.9 pixels a frame at most in the
 second, from 0.4). Outlines are clipped as before.
+
+**A tile reads history for its input texels once.** The change detector compares the
+input with what history showed over the same 3x3 samples, and every output pixel read
+those nine from history itself: at Performance the four pixels over an input texel read
+the same nine places. The tile reads one for each of its input texels now, where that
+texel's own surface was (before, all nine went by the pixel's nearest surface), beside
+the colour and depth it loads there already. The cubic takes 8 reads for 12 of its 16
+texels (its corners weigh 1% at most), and one in a still view, which reads texel
+centres. History costs a pixel about 9 reads in motion and 2 at rest, from 25. The suite
+measures as before: contrast in motion within 0.002, what is uncovered within 0.0003,
+the pixels a light leaves too bright or too dark within 0.03%.
 
 **A tile's samples are spread evenly over its lights, down to a mesh's
 triangle.** `DirectCandidates` walked an emitting mesh's own tree for every
@@ -12461,6 +12638,12 @@ render pixels are read by their old size.
   budget, straight to the scale predicted to fit; up one step after 256
   frames, when the next step is predicted to fit in 90 % of the budget. The
   prediction takes all time to be per pixel, which errs toward staying.
+- **Under the ladder: "Ultra Performance", 33 %** (`TsrQuality::UltraPerformance`),
+  a choice of its own that nothing picks by itself. A still picture keeps its
+  contrast (0.88 of a brick wall's, as at 50 %), a moving one 0.74 to 0.82 of it.
+  What a move uncovers is up to 0.45 of its contrast off (0.33 at 50 %), and
+  after a lamp dims up to 1.3 % of the pixels are too bright for a moment
+  (0.35 % at 50 %): each pixel has a sample of its own every ninth frame.
 - **A step is the next frame's.** The graph resizes in place, as when a window
   does (`settle_render_scale`), and keeps its passes and pipelines. Targets,
   graph and camera change together, before the frame starts. Only turning the
@@ -12689,6 +12872,76 @@ into the drawn face. The reflection ray met the floor it had left and showed
 its light along every bump (0.19 of what the floor sends out, in the test).
 It goes on as the face mirrors it, as Cycles bends such a normal
 (`ensure_valid_specular_reflection`), and leaves along the face's normal.
+
+## As built: A lamp's light leaves a hit where its surface throws it
+
+A ray's hit lit by a light sample reflected it by the BSDF's directional albedo,
+diffuse and specular alike sent out evenly (r6, step 5). That is right for light
+from all round, which is what a cache cell holds. A lamp is one direction, and
+what it lights most is what holds it, straight on: a metal shade or a varnished
+panel throws that light back at the lamp. Sent out evenly it reached every
+corner. In Bistro's bar it was 36% of the first bounce, and the first bounce was
+1.5 times the path tracer's, 7 times on the wall under the lamps' panelling.
+
+A light sample at a hit now goes through the BSDF (`gi_hit_direct`), for the
+pixels' rays, the probes' and the cache's alike. A smooth surface's lobe is then a
+caustic: one ray in thousands finds it. So the lobe is no narrower than roughness
+0.67 at the end of a diffuse ray (`GI_PATH_ROUGHNESS`): path space regularization
+(Kaplanyan and Dachsbacher, 2013), at the width Cycles' "Filter Glossy" gives
+after a diffuse bounce. It keeps the lobe's energy. The light a cell of the cache
+holds still leaves by the directional albedo.
+
+| Bistro's bar, first bounce (view 23, no emission met) | over the path tracer's |
+|---|---:|
+| before | 1.41 |
+| after | 1.03 |
+
+(The path tracer at 3,000 samples a pixel; the real-time picture at 320 x 180 on a
+software driver. A reference of 100 samples a pixel reads 40% dark here: what
+lamps light close by is found by one path in a hundred thousand.)
+
+## A sun the roof keeps out does not take the lamps' samples
+
+The frame's light tree chooses a light by what it would bring the point with
+nothing in the way. Under a roof on a sunny day that is the sun, a thousand times
+over the room's lamps: nearly every light sample was a shadow ray to a hidden
+sun, and one in a thousand a lamp, weighed a thousand times over. The radiance
+cache's cells took those finds into their means, the gather's hits were dots, and
+the path tracer needed a thousand times the paths.
+
+### How others do it
+
+A light tree has no visibility (pbrt-v4, Estevez and Kulla 2018). MegaLights
+(Unreal 5.5) guides its light samples by which lights were visible last frame; a
+renderer with a world-space cache (Kaplanyan's and NVIDIA's hash grids) learns
+visibility a cell. Helio's radiance cache already holds the one number that
+settles it for an infinite light, which shines on all a cell covers alike: the
+direct light that arrives there.
+
+### As built
+
+- **The query says what is known** (`light_query_known`, `frame_light_samples`):
+  how much of the lights' irradiance arrives round the point, and from how many
+  samples, in eight free bits of `LightQuery::space`. A query that says nothing
+  is answered as before.
+- **The tree holds no infinite light to bring more** (`light_query_holds`): as
+  much as the finite lights while nothing is sampled, an eighth of them at the
+  least always, so a door that opens is found. The probability a density
+  question gets is the same one, so the mean is the integral's whatever is said.
+- **Who says it**: GI's cells about themselves and every hit of the probes', the
+  gather's and the reflections' rays about its cell; the gather's choice among
+  its samples before their shadow ray (`light_tree_holds`); the path tracer, that
+  it knows nothing.
+- A closed room under a sun a thousand times its lamp's light: 1.16 times the
+  room's light and 1.74 times its noise before, 1.00 and 1.13 now
+  (`a_sun_kept_out_by_the_roof_brings_a_room_no_noise`, Plugin_GI). The tree's
+  own numbers: `helio-pass-light-tree`'s `light_tree_gpu`.
+
+### What is open
+
+- Lamps behind walls are still chosen by what they would bring unhindered. A cell
+  knows the sum, not whose light it is; a lamp's light differs within a cell by
+  more than its share of the sum says.
 
 ## 12. r9: one contract for upscalers
 

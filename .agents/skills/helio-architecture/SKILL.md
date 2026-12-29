@@ -23,7 +23,7 @@ Never design from memory, from a summary, or from what the code "probably" does.
   - `typed-bindings.md`: ports and columns, how a pass gets what it reads. The guide with a whole pass is `docs/custom-render-pass.md`.
   - `rendering.md`: how the frame is lit. Start with "The frame today", then the section of what you touch.
 - **Layer gate:** `architecture/layers.toml`, plus `architecture/layer-violations.txt` (this list only shrinks).
-- **Pulsar agent docs:** `AGENTS.md` and the relevant `.agents/*.md` (SceneDB, ECS, render graph, plugin system, frames, lens, LOD, memory, and so on).
+- **Pulsar docs:** `AGENTS.md` and the relevant pages of the docs repository, which Pulsar-Native mounts at `docs/public/docs/engine-dev/` (SceneDB, ECS, render graph, plugin system, frames, lens, LOD, memory, and so on).
 - **The code itself:**
   - The owning plugin's crates.
   - The api crate of each concept you will touch.
@@ -46,6 +46,7 @@ Write down, for yourself, what owns the thing you are changing and how data flow
 | Kind-agnostic pieces: views and their budget, cameras, jitter, motion vectors, coordinate spaces, draw phases, G-buffer layout, scene colour chain, lighting-input contracts, uploads, the graph | The frame and spine in Helio core |
 | Host settings: every setting a host can change | `helio-settings`; Pulsar's schema, editor UI and game config are generated from it |
 | Threads and pipeline compiles in Helio-layer code | `helio-tasks` (run by the host's task system) and `helio_core::compile` |
+| Small networks that stand in for a costly function in a shader: training, scoring, the WGSL they ship as | `helio-network-fit`; the function's owner has the inputs, the examples and the generated file |
 | CPU profiling scopes | The `profiling` crate in the public Pulsar-Profiling repository |
 | Creating, drawing and presenting renderers in Pulsar | Pulsar's engine-owned `render_runtimes` service; plugins get handles and outputs and never build Helio themselves |
 
@@ -165,7 +166,7 @@ The full rules are in the plan docs; a change must keep all of these:
 - Make the smallest change that puts the logic in the right place with the right design. A big change is fine when the right place needs it.
 - **Delete what you replace in the same change:** old paths, dead code, stale tests, env switches, and docs that describe the old way. Keep a copied baseline exe for A/B instead of old code.
 - **Fix what you find in your scope** (stale tests you touch, copies, wrong owners). Don't leave "follow-up" lists for things you could fix now. Hand off only another phase's design decision, with the reason.
-- **Update the docs that describe what you changed:** the plan doc's "As built" sections and the relevant `.agents/*.md`. Do it in the same change.
+- **Update the docs that describe what you changed:** the plan doc's "As built" sections, and the relevant pages of the docs repository (`Far-Beyond-Pulsar/docs`, shown on the website). Do it in the same change. A page there is its own pull request, merged with the change it describes.
 
 ## 6. Verify before you claim it works
 

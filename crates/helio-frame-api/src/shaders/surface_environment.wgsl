@@ -40,23 +40,30 @@ fn surface_sky(from_camera: vec3<f32>, r: vec3<f32>, bands: vec3<f32>, ambient: 
     return surface_ambient(from_camera, r, ambient, under_sky);
 }
 
-// How much of the sky that lobe gathers at a surface of normal `n` where
-// nothing traced it: the light is `mix(bounced.rgb, sky, share)`, and at 0 no
-// one need work the sky out.
-//
+// The light that lobe gathers at a surface of normal `n` where nothing traced
+// it, as `bounced.rgb * around + sky * share`; at a `share` of 0 no one need
+// work the sky out.
+struct SurfaceSkyShare {
+    share: f32,
+    around: f32,
+}
+
 // `bounced` is the frame's indirect irradiance / pi there (`w` how much it
-// holds the pixel): what arrives about `n` with everything in the way. Its
-// share of the open sky's ambient is how much of the sky reaches; the rest of
-// the lobe meets surfaces, whose mean radiance about `n` it is. A lobe as wide
-// as the cosine's gathers `bounced` itself. Without it the sky is open: an
-// interior then mirrors a sky it cannot see.
-fn surface_sky_share(from_camera: vec3<f32>, n: vec3<f32>, bands: vec3<f32>, ambient: vec3<f32>, under_sky: bool, bounced: vec4<f32>) -> f32 {
+// holds the pixel): what arrives about `n` with everything in the way, the sky
+// and the surfaces around. As much of the open sky's ambient reaches as
+// `bounced` can hold, and the surfaces give what it holds past that, so what a
+// lobe finds is as bright as `bounced` says wherever its light comes from. A
+// lobe as wide as the cosine's gathers `bounced` itself. Without it the sky is
+// open: an interior then mirrors a sky it cannot see.
+fn surface_sky_share(from_camera: vec3<f32>, n: vec3<f32>, bands: vec3<f32>, ambient: vec3<f32>, under_sky: bool, bounced: vec4<f32>) -> SurfaceSkyShare {
     // 1 for a mirror, 0 for a lobe as wide as the cosine's.
     let narrow = saturate(3.0 * bands.x - 2.0);
-    if bounced.w <= 0.0 { return 1.0; }
-    if narrow <= 0.0 { return 1.0 - bounced.w; }
+    if bounced.w <= 0.0 { return SurfaceSkyShare(1.0, 0.0); }
+    if narrow <= 0.0 { return SurfaceSkyShare(1.0 - bounced.w, bounced.w); }
     let y = vec3<f32>(0.2126, 0.7152, 0.0722);
     let open = max(dot(surface_ambient(from_camera, n, ambient, under_sky), y), 1e-6);
-    let reaches = saturate(dot(bounced.rgb, y) / open);
-    return mix(1.0, narrow * reaches, bounced.w);
+    let arrives = max(dot(bounced.rgb, y), 0.0);
+    let reaches = min(arrives / open, 1.0);
+    let of_sky = min(open / max(arrives, 1e-6), 1.0);
+    return SurfaceSkyShare(mix(1.0, narrow * reaches, bounced.w), bounced.w * (1.0 - narrow * of_sky));
 }

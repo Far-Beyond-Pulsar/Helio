@@ -468,7 +468,7 @@ pub const fn replaces(key: &'static str, unit: WasUnit, mut setting: Setting) ->
 }
 
 /// The choices of `tsr_quality` under which the upscaler runs.
-const UPSCALING: &str = "auto|dynamic|performance|balanced|quality|native";
+const UPSCALING: &str = "auto|dynamic|ultra_performance|performance|balanced|quality|native";
 
 /// The renderer: its graph (`helio::RendererConfig`) and its quality.
 pub static RENDERER: Group = Group {
@@ -484,6 +484,7 @@ pub static RENDERER: Group = Group {
                 choice("auto", "Automatic"),
                 choice("off", "Off"),
                 choice("dynamic", "Dynamic (50 to 100 %)"),
+                choice("ultra_performance", "Ultra Performance (33 %)"),
                 choice("performance", "Performance (50 %)"),
                 choice("balanced", "Balanced (67 %)"),
                 choice("quality", "Quality (75 %)"),
@@ -684,14 +685,6 @@ pub static RENDERER: Group = Group {
             100,
             "Pass recording time after which the graphics encoder is cut into a new segment to \
              finish on another thread; 0 cuts at every pass. The image does not depend on it",
-        )),
-        live(toggle(
-            "fold_host_submits",
-            "Fold Host Submits",
-            "CPU Frame",
-            false,
-            "Send the GPU work the scene's content records before a frame (skinning, \
-             acceleration structures) with the frame's own submission instead of one of its own",
         )),
         live(toggle(
             "skip_unchanged_work",

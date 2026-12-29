@@ -48,6 +48,8 @@
 //!   (`frame_hash`) and the spatiotemporal blue-noise masks the spine
 //!   publishes for every view (`frame_sample1`, `frame_sample2`).
 //! - [`air_light`]: the light that reaches the air from all sides, for media.
+//! - [`wind`]: the wind near the ground with its travelling gusts, for all that
+//!   is blown.
 //!
 //! What a host supplies every frame is a port (`Io::host`) of the pass that
 //! reads it.
@@ -74,6 +76,7 @@ pub mod sampling;
 pub mod selection;
 pub mod upscale;
 pub mod view;
+pub mod wind;
 
 /// The scene buffers the frame defines, by key: any feature may read them,
 /// whoever produces them (the renderer's entity generations and camera, a
@@ -89,6 +92,7 @@ pub const FRAME_BUFFERS: &[&str] = &[
     canvas::MASK_USERS.name(),
     canvas::LAYER_USERS[0].name(),
     canvas::LAYER_USERS[1].name(),
+    wind::LEVEL.name(),
 ];
 pub use phase::{phase_settings, Attachment, FrameNode, Phase, PhaseList, PhaseViews, Slot};
 

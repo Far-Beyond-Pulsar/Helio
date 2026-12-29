@@ -13,12 +13,12 @@ These override anything below that says otherwise.
 1. Types match on format and size, plus meaning tags only for **depth, velocity, surface IDs and history**
    (`Tag`). Buffers and values stay nominal (4.1).
 2. A required input whose producer is inactive or off that frame gets a **blank stand-in**; the pass is **not
-   skipped**. A warning is filed in the Problems panel (`pulsar_findings`, `.agents/PROBLEMS.md`), deduplicated:
+   skipped**. A warning is filed in the Problems panel (`pulsar_findings`, `docs/public/docs/engine-dev/foundations/problems.md`), deduplicated:
    published only when the set of missing inputs changes. Replaces 5.4's third rule and trade-off 3.
    (Today the warning goes to the log and `RenderGraph::stand_ins()`; nothing files the finding yet.)
 3. Open drafts by others that overlap: build on local branches, push nothing.
 4. Old `.rendergraph` files are converted **and rewritten on load**. The original is kept in
-   `.pulsar/trash/rendergraph-v1/` under a declared limit (`.agents/DISK_USAGE.md`). Graphs served from plugin
+   `.pulsar/trash/rendergraph-v1/` under a declared limit (`docs/public/docs/engine-dev/foundations/disk-usage.md`). Graphs served from plugin
    folders are read-only and never rewritten. Replaces 9.3's "written on the next save" and trade-off 9.
 5. Wiring by name happens only when bindings are **written** (adding a node, presets, code-built graphs,
    migration). Build and execute never match by name.
@@ -114,7 +114,7 @@ pub enum ColumnType {
   (`helio.decals.row`, 112 B). Two rows of equal size are different types. Built from today's
   `BufferContract<R>`, which already owns key and stride.
 - Ids are plain strings and sizes, never `TypeId`, and there are no statics: the model must survive plugins built
-  as separate DLLs (`.agents/BUILD_LESSONS.md`).
+  as separate DLLs (`docs/public/docs/engine-dev/building/build-lessons.md`).
 
 Usage flags are **not** identity: an allocation's usage is the union of what its bound ports need.
 
@@ -312,7 +312,7 @@ the consumer reads, the editor shows the pin, and a missing producer is an unbou
 
 ### 5.6 Build-time services that add hidden passes
 
-History reprojection, the denoiser, air light and sampling are added by their first reader
+History reprojection, the denoiser, air light, wind and sampling are added by their first reader
 (`history::request`, `denoise::filter`). They keep that shape and return **handles** to internal columns, which
 the requesting pass stores. Internal columns are not user-bindable and are shown read-only.
 

@@ -1666,6 +1666,12 @@ impl RenderGraph {
             self.finisher
                 .get_or_insert_with(|| Arc::new(EncoderFinisher::new(DEFAULT_FINISH_WORKERS))),
         );
+        // A device the graph owns is polled on this thread instead, so its
+        // readbacks arrive in the frame that polls for them.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.owns_device {
+            finisher.retire(&self.device);
+        }
         let FrameScratch {
             compute: mut compute_segments,
             graphics: mut graphics_segments,

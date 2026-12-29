@@ -1,0 +1,16 @@
+[package]
+name = "helio-network-fit"
+version = "0.1.0"
+edition = "2021"
+workspace = "../../"
+description = "Small networks fitted to what a shader approximates: trains one on the examples its owner makes, scores it on examples held out, and writes it as a WGSL function"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }
+# A GPU gives what the CPU gives.
+wgpu = { workspace = true }
+pollster = { workspace = true }
+bytemuck = { workspace = true }

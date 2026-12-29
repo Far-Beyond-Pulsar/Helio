@@ -1096,6 +1096,99 @@ fn churn_never_traces_stale_geometry_and_memory_adds_up() {
     assert!(latest.get(stat::SCRATCH_BYTES).is_some());
 }
 
+/// A batch builds what its parts would: every structure is its own, a second
+/// build of one is recorded after the first, and one that is refused takes
+/// nothing else with it.
+#[test]
+#[ignore = "requires Vulkan hardware ray queries"]
+fn a_batch_builds_every_structure_it_was_given() {
+    let gpu = Gpu::new();
+    let mut blas = BlasManager::new(gpu.device.clone());
+    let mut tlas = TlasManager::new(gpu.device.clone(), 4);
+    let near = gpu.buffer(&triangle(0.0));
+    let far = gpu.buffer(&triangle(2.0));
+    let one = |vertices, revision| {
+        vec![BlasSegment {
+            geometry: geometry(vertices, revision),
+            opaque: true,
+        }]
+    };
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut batch = blas.batch(&mut encoder);
+        let dynamic = Movability::Dynamic;
+        assert_eq!(batch.build(1, one(&near, 0), dynamic), Ok(BlasWork::Built));
+        assert_eq!(batch.build(2, one(&near, 0), dynamic), Ok(BlasWork::Built));
+        assert!(batch.build(3, Vec::new(), dynamic).is_err());
+        // The second again, elsewhere: the last one counts.
+        assert_eq!(batch.build(2, one(&far, 1), dynamic), Ok(BlasWork::Refit));
+    }
+    let shown = [instance(1, 0.0), instance(2, 0.0)];
+    tlas.build(&mut encoder, &shown, &blas).unwrap();
+    let readback = gpu.trace(&mut encoder, tlas.tlas().unwrap());
+    assert_eq!(gpu.read(encoder, &readback), [1, 1, 0, 0]);
+}
+
+/// Measured, not asserted: what a crowd's refits take the thread that
+/// records and submits them, one command each and as a batch.
+#[test]
+#[ignore = "requires Vulkan hardware ray queries"]
+fn what_a_batch_saves() {
+    const PEOPLE: u64 = 400;
+    let gpu = Gpu::new();
+    let mut blas = BlasManager::new(gpu.device.clone());
+    let (positions, triangles) = grid(84, 0.0);
+    let vertices = gpu.buffer(&positions);
+    let indices = gpu.indices(&triangles);
+    let counts = (positions.len() as u32 / 3, triangles.len() as u32);
+    let mut took = [Vec::new(), Vec::new()];
+    for revision in 0..40 {
+        let batched = revision % 2 == 1;
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let start = std::time::Instant::now();
+        let person = || {
+            vec![BlasSegment {
+                geometry: indexed(&vertices, &indices, counts.0, counts.1, revision),
+                opaque: true,
+            }]
+        };
+        if batched {
+            let mut batch = blas.batch(&mut encoder);
+            for id in 0..PEOPLE {
+                batch.build(id, person(), Movability::Dynamic).unwrap();
+            }
+        } else {
+            for id in 0..PEOPLE {
+                blas.build(id, &mut encoder, person(), Movability::Dynamic)
+                    .unwrap();
+            }
+        }
+        let recorded = start.elapsed();
+        let commands = encoder.finish();
+        let finished = start.elapsed();
+        gpu.queue.submit([commands]);
+        let submitted = start.elapsed();
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        if revision >= 4 {
+            let times = [recorded, finished, submitted, start.elapsed()];
+            took[usize::from(batched)].push(times.map(|time| time.as_secs_f64() * 1e3));
+        }
+    }
+    for (what, took) in ["one by one", "a batch"].iter().zip(&took) {
+        let median = |at: usize| {
+            let mut times: Vec<f64> = took.iter().map(|times| times[at]).collect();
+            times.sort_by(f64::total_cmp);
+            times[times.len() / 2]
+        };
+        eprintln!(
+            "{PEOPLE} refits of {} triangles, {what}: recorded {:.2} ms, encoder finished {:.2}, submitted {:.2}, GPU done {:.2}",
+            counts.1 / 3, median(0), median(1), median(2), median(3)
+        );
+    }
+}
+
 /// Measured, not asserted: a full build against a refit of a large
 /// deforming mesh (submit to idle, so dominated by the GPU work), and what
 /// compaction saves on its static twin.

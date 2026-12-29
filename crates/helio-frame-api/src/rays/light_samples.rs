@@ -26,6 +26,15 @@
 //! frame's choice would have given that direction, which a consumer weighs
 //! its BSDF sample against (multiple importance sampling).
 //!
+//! **What the tree cannot see.** It weighs lights by what they would bring
+//! unhindered: under a roof it chooses the sun nearly always, for nothing, and a
+//! lamp of the room so seldom that the lamp counts a thousand times over when it
+//! does. A consumer that knows how much of the lights' light arrives round the
+//! point (a cache's mean over its own samples, or that it has none yet) says so
+//! (`light_query_known`); no infinite light is then held to bring more. The
+//! choice's probability holds it too, so the estimate stays unbiased whatever is
+//! said, and a density question about the same point has to say the same.
+//!
 //! The consumer then turns each sample into an occlusion-stream ray toward
 //! the light (`light_sample_dir`, `light_sample_distance`, from the point in
 //! its space) and weights what gets through by its own BSDF:
@@ -84,11 +93,12 @@
 //! when a light appears where the tree has no place for it (refitted where
 //! lights moved, went out or came back, shifted on a frame-origin move).
 
-use helio_core::graph::ports::{Access, Buffer, Contract, Io, Layout, Opt, Port};
+use helio_core::graph::ports::{Access, Buffer, Contract, Io, Layout, Opt, Port, PortDecl};
 use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::shader::ShaderSnippet;
+use helio_core::{PassContext, PortReads, RenderPass};
 use helio_feature_api::{BuildEnv, FeatureRegistrar, NodeBuild};
 
 use super::stream::{header_buffer, Stream};
@@ -512,13 +522,12 @@ impl LightBatch {
 }
 
 /// A batch's buffers, made by its consumer, which writes the header and the
-/// queries, clears the samples each frame ([`Self::clear`]) and publishes them
-/// ([`Self::publish`]): the frame's rows ([`Self::of_frame`]) or its own
+/// queries and publishes them ([`Self::publish`]). The samples hold what an
+/// earlier frame, or another batch, left: what answers the batch ([`sample`])
+/// writes every row the header counts, and a consumer reads no other: the frame's rows ([`Self::of_frame`]) or its own
 /// ([`Self::new`]), as a ray stream's
 /// ([`StreamBuffers`](super::stream::StreamBuffers)).
 pub struct LightBatchBuffers {
-    /// The points the rows are for: the buffers may be larger.
-    rows: u64,
     pub header: wgpu::Buffer,
     pub queries: wgpu::Buffer,
     pub samples: wgpu::Buffer,
@@ -537,7 +546,6 @@ impl LightBatchBuffers {
         let rows = u64::from(batch.capacity.max(1));
         let lease = |port, label, bytes| ctx.lease_buffer(port, label, rows * bytes);
         Self {
-            rows,
             header: header.clone(),
             queries: lease(ports.queries, "Light queries", LightQuery::BYTES),
             samples: lease(ports.samples, "Light samples", LightSample::BYTES),
@@ -555,7 +563,6 @@ impl LightBatchBuffers {
             })
         };
         Self {
-            rows,
             header: header_buffer(device, &format!("{} light header", batch.name)),
             queries: buffer(
                 "light queries",
@@ -568,12 +575,6 @@ impl LightBatchBuffers {
                 wgpu::BufferUsages::COPY_SRC,
             ),
         }
-    }
-
-    /// Clears the samples: no point has one. Recorded before the tree
-    /// chooses.
-    pub fn clear(&self, cmds: &mut helio_core::CommandRecorder<'_>) {
-        cmds.clear_buffer(&self.samples, 0, Some(self.rows * LightSample::BYTES));
     }
 
     /// Publishes the buffers on the ports that declared them.
@@ -1938,10 +1939,12 @@ fn add_tree(build: &mut NodeBuild<'_, '_>) -> Result<bool, String> {
 }
 
 /// Adds what answers `batch`, after the consumer's pass that wrote its
-/// queries (and cleared its samples) and before whatever reads the samples:
+/// queries and before whatever reads the samples:
 /// the frame's tree ([`tree`], the first time), the frame's batch evaluation
 /// pass ([`LightTree::batch`]), and every sampler's optional [`LightSampler::resolve`]
-/// post-pass. Returns how many samplers answer (0: nothing added).
+/// post-pass. Every row the batch's header counts holds its answer then, no
+/// light where there is none: where no sampler answers, one pass that writes
+/// that. Returns how many samplers answer.
 ///
 /// # Errors
 ///
@@ -1951,10 +1954,44 @@ pub fn sample(build: &mut NodeBuild<'_, '_>, batch: &LightBatch) -> Result<usize
     build.hidden(|build| add_sample(build, batch))
 }
 
+/// The answer to a batch in a graph without lights: none.
+struct NoSamples {
+    decls: Vec<PortDecl>,
+    samples: Port<Buffer>,
+}
+
+impl NoSamples {
+    fn new(batch: &LightBatch) -> Self {
+        let mut io = Io::default();
+        let samples = batch.declare_answerer(&mut io).samples;
+        Self {
+            decls: io.into_ports(),
+            samples,
+        }
+    }
+}
+
+impl RenderPass for NoSamples {
+    fn name(&self) -> &'static str {
+        "LightSamplesNone"
+    }
+
+    fn ports(&self) -> &[PortDecl] {
+        &self.decls
+    }
+
+    fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
+        let samples = ctx.buffer(self.samples);
+        ctx.graphics_cmds().clear_buffer(&samples, 0, None);
+        Ok(())
+    }
+}
+
 /// [`sample`]'s passes: the requesting node's pins are not theirs.
 fn add_sample(build: &mut NodeBuild<'_, '_>, batch: &LightBatch) -> Result<usize, String> {
     let samplers = supported(build.env);
     if samplers.is_empty() {
+        build.graph.add_pass(Box::new(NoSamples::new(batch)));
         return Ok(0);
     }
     tree(build).map_err(|error| format!("`{}` asks for light samples: {error}", batch.name))?;
