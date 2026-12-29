@@ -9405,7 +9405,8 @@ double counted, and its test against exact walks of the steps measured the
 two double counts against each other (with recognition fixed, the surface
 rays were 0.03-0.08 darker on the desert under a 15-degree sun).
 
-The askers today, read from their sources:
+The askers then, read from their sources (every ray starts at the offset of no width
+since "What was left of the bar's first bounce"):
 
 - *Pixels* (step 0's measurement now, step 6's direct pass): started
   `scene_surface_offset(p, w)` off with the width they are sent with: the
@@ -11800,7 +11801,8 @@ the light itself, which no guide (depth, normal, hit distance) shows.
   holds no sample yet is skipped: the filter used to have filled it from its
   neighbours. Memory: 56 bytes a pixel a signal, 40 before.
 - *Indirect light keeps the feedback* (`Signal::filtered_history`, set by the
-  pixels' gather). It has no edges of its own that the stops miss, and rests
+  pixels' gather; it has edges of its own, which stop it since "Bounced light
+  stops at its own edges"). It rests
   on the filter's accumulated work: without it `emitter_box` had 31% more
   noise between frames (1.6 times at the 99th percentile) and voxel_craft
   more speckles, with no smaller error.
@@ -12911,11 +12913,11 @@ corner. In Bistro's bar it was 36% of the first bounce, and the first bounce was
 
 A light sample at a hit now goes through the BSDF (`gi_hit_direct`), for the
 pixels' rays, the probes' and the cache's alike. A smooth surface's lobe is then a
-caustic: one ray in thousands finds it. So the lobe is no narrower than roughness
-0.67 at the end of a diffuse ray (`GI_PATH_ROUGHNESS`): path space regularization
-(Kaplanyan and Dachsbacher, 2013), at the width Cycles' "Filter Glossy" gives
-after a diffuse bounce. It keeps the lobe's energy. The light a cell of the cache
-holds still leaves by the directional albedo.
+caustic: one ray in thousands finds it. At first the lobe was no narrower than
+roughness 0.67 at the end of a diffuse ray: path space regularization (Kaplanyan
+and Dachsbacher, 2013), at the width Cycles' "Filter Glossy" gives after a diffuse
+bounce. That is gone since "What was left of the bar's first bounce". The light a
+cell of the cache holds still leaves by the directional albedo.
 
 | Bistro's bar, first bounce (view 23, no emission met) | over the path tracer's |
 |---|---:|
@@ -12925,6 +12927,62 @@ holds still leaves by the directional albedo.
 (The path tracer at 3,000 samples a pixel; the real-time picture at 320 x 180 on a
 software driver. A reference of 100 samples a pixel reads 40% dark here: what
 lamps light close by is found by one path in a hundred thousand.)
+
+## As built: What was left of the bar's first bounce
+
+Against a path tracer of 4,096 samples a pixel (1920x1080, values cut at 1, view
+23), the first bounce of Bistro's bar was 11% too bright, and more than twice as bright in
+the narrow dark strips beside its pillars. Averages of 600 frames, with one part
+changed at a time, say what each part gives:
+
+| | the first bounce over the path tracer's |
+|---|---:|
+| as it was | 1.11 |
+| the lobe at a ray's hit not widened | 1.04 |
+| rays start 2 mm off, whatever their width | 1.07 |
+| both | 1.01 |
+
+**The lobe at a hit is the surface's own.** Widened, it keeps its energy and sends it
+where the path never does. It bought no calm: from one picture to the next the bar
+moves by 0.161 of its light without it and by 0.174 with it, because the limit on a
+ray's light (`guide_keeps`) already holds what one ray in thousands finds. A
+reflection's ray keeps a least roughness at its end: it has one light sample there and
+no such limit.
+
+**A ray starts where its surface is.** It started a hundredth of its width further off,
+which is nothing for a pixel's ray and centimetres for a bounced one. That is another
+point: nearer to what lights the surface, and past the edge that shades it. The path
+tracer had this fault once ("The reference's offsets", step 5b). A ray now starts
+`scene_surface_offset(p, 0.0)` off, however wide it is, and `light_occlusion_ray` takes
+no width. The width stays in how far off its own surface a tracer looks for a ray's
+origin: a terrain holds the surface as coarsely as the ray is wide. The voxel tracer's
+tests with rays 0.2 and 1 m wide pass with starts of 2 mm.
+
+**Bounced light stops at its own edges.** The filter's result is the next frame's
+history for bounced light, so the filter reaches a block further every frame: over 32
+frames a Gaussian of 21 pixels (measured on the strips). The stops (depth, normal, hit
+distance) do not see the shadow of a pillar in the light that the bright wall round a lamp
+sends. What passes between two places is now also weighed by
+
+    noise / (noise + d^2),    noise = s^2 m^2 (1 / n_p + 1 / n_q)
+
+with `d` how far apart the light is that the two histories held before the frame's
+samples came, `m` its mean, `n` their lengths and `s` one sample's deviation over its
+mean (`DENOISE_SAMPLE_NOISE`). It is Perona and Malik's diffusion (1990), with the
+estimate's own noise for its tolerance. Three choices make it hold:
+
+- *The frame's samples have no say.* With them, a rare bright one is far from its
+  neighbours, walls itself in and stays: a dot.
+- *The weight is the same from either side, and what is stopped stays where it was.* So
+  no light is made or lost: a signal of rare bright samples keeps its mean within 0.8%.
+- *The history's luminance shares the 32 bits of its length* (two half floats). No new
+  texture, no new read.
+
+An edge fainter than the noise of as many samples as the history holds still softens. In
+`light_fed_back_stops_at_its_own_edge` the dark side of an edge has 1.06 of its own light
+beside it, 2.3 without the stop, and a third of the noise of a history of single samples.
+SVGF stops at the light's own edges too, by the variance of the noisy signal; there the
+sample itself decides, and ReBLUR leaves it to the hit distance.
 
 ## A sun the roof keeps out does not take the lamps' samples
 

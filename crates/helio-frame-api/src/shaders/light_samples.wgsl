@@ -256,9 +256,9 @@ fn light_sample_distance(s: LightSample) -> f32 {
 const LIGHT_RAY_SHORT: f32 = 5e-4;
 
 // The occlusion ray toward a light's point that lies `distance` from the surface
-// point `x` along unit `dir` (a sample's or a draw's): off the surface by its
-// offset on the side of unit `side`, as wide as `width`, `far` long toward a light
-// without a place. It aims at the point itself from where it starts: kept
+// point `x` along unit `dir` (a sample's or a draw's): off the surface by a
+// ray's offset on the side of unit `side`, `far` long toward a light without a
+// place. It aims at the point itself from where it starts: kept
 // parallel to `dir` it would end the offset's length beside the point, which
 // for an emitting surface seen at a slant is behind that surface (over 1 / cos
 // of the offset along the ray), and every light would shadow itself where its
@@ -267,10 +267,10 @@ const LIGHT_RAY_SHORT: f32 = 5e-4;
 // offset of a ray without width), and by what the rounding of a
 // row's direction (`scene_pack_unit`, 3e-5 of the distance at most) comes to
 // along the ray at a surface seen 3.5 degrees from its plane. How wide the ray
-// is has no say in it: that is the patch it leaves, and a light's shade or
-// fitting stands a few centimetres from it whoever asks.
-fn light_occlusion_ray(x: vec3<f32>, side: vec3<f32>, width: f32, dir: vec3<f32>, distance: f32, far: f32, cone: u32) -> SceneRay {
-    let off = scene_surface_offset(x, width);
+// is (`cone`) has no say at either end: that is the patch it leaves, and a
+// light's shade or fitting stands a few centimetres from it whoever asks.
+fn light_occlusion_ray(x: vec3<f32>, side: vec3<f32>, dir: vec3<f32>, distance: f32, far: f32, cone: u32) -> SceneRay {
+    let off = scene_surface_offset(x, 0.0);
     let origin = x + side * off;
     if distance >= LIGHT_SAMPLE_FAR { return SceneRay(origin, far, dir, cone); }
     let toward = dir * distance - side * off;
