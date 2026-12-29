@@ -90,7 +90,7 @@
 //! | output | format | x | y | z | w |
 //! |---|---|---|---|---|---|
 //! | 0 | `Rgba16Float` | radiance r | g | b | the samples' worth behind it (below 0: no light yet) |
-//! | 1 | `Rgba16Float` | hit distance (m) | 0 | 0 | 0 |
+//! | 1 | `R32Float` | hit distance (m) | | | |
 //!
 //! A pass-through signal's radiance is input 0 at the pixel's block.
 //!
@@ -405,7 +405,8 @@ impl Signal {
         [size[0].div_ceil(side), size[1].div_ceil(side)]
     }
 
-    /// The format of input `i` and output `i`.
+    /// The format of input `i`, and of output `i` but a radiance's hit distance
+    /// ([`Self::output`]).
     pub fn format(&self, _i: usize) -> wgpu::TextureFormat {
         match self.kind {
             SignalKind::Irradiance | SignalKind::Radiance(_) | SignalKind::Visibility { .. } => {
@@ -422,7 +423,11 @@ impl Signal {
 
     /// What a denoiser resolves: one value a pixel.
     pub fn output(&self, i: usize) -> Contract<Texture> {
-        Contract::texture(self.outputs[i], TextureType::internal(self.format(i)))
+        let format = match (self.kind, i) {
+            (SignalKind::Radiance(_), 1) => wgpu::TextureFormat::R32Float,
+            _ => self.format(i),
+        };
+        Contract::texture(self.outputs[i], TextureType::internal(format))
     }
 }
 

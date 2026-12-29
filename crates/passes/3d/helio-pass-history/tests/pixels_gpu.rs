@@ -269,6 +269,79 @@ fn a_still_camera_s_pixels_read_themselves() {
     assert!(worst < BOUND, "{worst}");
 }
 
+/// A bar thinner than a pixel, aslant: the jitter puts it under a texel one
+/// frame and beside it the next. Its pixels read the nearest texel that held
+/// it, not nothing (a denoiser would start over there every other frame), and
+/// never the ground behind it.
+#[test]
+fn a_surface_thinner_than_a_pixel_keeps_its_history() {
+    let Some(gpu) = support::gpu() else { return };
+    let mut f = fixture(gpu);
+    let bar = 0;
+    let scene = Scene::new(vec![
+        Quad::wall(DVec3::new(0.0, 0.0, -8.0), DVec2::new(20.0, 0.03)),
+        Quad::ground(DVec3::new(0.0, -0.5, -10.0), DVec2::new(50.0, 50.0)),
+    ]);
+    let view = |jitter| {
+        let mut view = View::looking(DVec3::new(0.3, 3.0, 2.0), DVec3::new(0.0, -0.3, -1.0))
+            .with_jitter(jitter);
+        view.up = DVec3::new(0.3, 1.0, 0.0).normalize();
+        view
+    };
+    let previous = view(DVec2::new(0.25, -0.125));
+    f.draw(&scene, &previous, DVec3::ZERO);
+    f.run(&[]);
+    f.draw(&scene, &view(DVec2::new(-0.375, 0.3125)), DVec3::ZERO);
+    f.run(&[]);
+    let held = |t: DVec2| {
+        let size = DVec2::new(f64::from(SIZE[0]), f64::from(SIZE[1]));
+        t.min_element() >= 0.0
+            && t.cmplt(size).all()
+            && scene
+                .cast(
+                    previous.eye,
+                    support::ray(&previous, SIZE, [t.x as u32, t.y as u32]),
+                )
+                .is_some_and(|h| h.quad == bar)
+    };
+    let texels = pixels(&f);
+    let mut found = 0;
+    for y in 0..SIZE[1] {
+        // (The image's first and last columns lack a neighbour to tell a
+        // surface's slope by.)
+        for x in 1..SIZE[0] - 1 {
+            let i = (y * SIZE[0] + x) as usize;
+            if f.texels[i].hit.is_none_or(|h| h.quad != bar) {
+                continue;
+            }
+            let own = DVec2::new(f64::from(x), f64::from(y));
+            let near =
+                (0..16).any(|k| held(own + DVec2::new(f64::from(k % 4 - 1), f64::from(k / 4 - 1))));
+            let t = texels[i];
+            let at = own + DVec2::new(f64::from(t[0]), f64::from(t[1]));
+            let (base, f) = (at.floor(), at - at.floor());
+            let mut weight = 0.0;
+            for k in 0..4u32 {
+                let corner = DVec2::new(f64::from(k & 1), f64::from(k >> 1));
+                let w = DVec2::ONE - (corner - f).abs();
+                if t[2] as u32 >> k & 1 != 0 && w.x * w.y > 1e-3 {
+                    assert!(
+                        held(base + corner),
+                        "pixel {x},{y}: tap {k} at {at} is the ground's"
+                    );
+                    weight += w.x * w.y;
+                }
+            }
+            assert!(
+                !near || weight > 1e-3,
+                "pixel {x},{y}: no history, one was near"
+            );
+            found += usize::from(near);
+        }
+    }
+    assert!(found > 20, "only {found} pixels of the bar had it near");
+}
+
 #[test]
 fn a_moving_camera_finds_each_pixel_by_its_depth() {
     let Some(gpu) = support::gpu() else { return };
@@ -319,7 +392,7 @@ fn an_object_that_moves_by_itself_is_found_by_its_motion_and_uncovers_what_it_hi
     f.run(&[]);
     f.draw(&after, &view, DVec3::ZERO);
     f.run(&[]);
-    let mut uncovered = 0;
+    let (mut uncovered, mut beside) = (0, 0);
     let worst = check(
         &f,
         |_, hit, got| match hit.previous {
@@ -329,6 +402,22 @@ fn an_object_that_moves_by_itself_is_found_by_its_motion_and_uncovers_what_it_hi
             }
             None => {
                 let (q, _) = support::project(&view, SIZE, hit.point);
+                // Uncovered beside wall that was seen: read there, a texel or
+                // two over.
+                if got.distance(q) > BOUND {
+                    let t = got - 0.5;
+                    assert!(
+                        (t - q).abs().max_element() <= 2.0 + BOUND && t == t.floor(),
+                        "{q}: read at {got}"
+                    );
+                    let dir = support::ray(&view, SIZE, [t.x as u32, t.y as u32]);
+                    let held = before
+                        .cast(eye, dir)
+                        .is_some_and(|h| (h.point.z + 6.0).abs() < 1e-6);
+                    assert!(held, "{q}: read at {got}, the box");
+                    beside += 1;
+                    return (got, Some(true), false);
+                }
                 // Wall the box covered last frame (all four taps on it).
                 let covered = (0..4u32).all(|i| {
                     let t = (got - 0.5).floor() + DVec2::new(f64::from(i & 1), f64::from(i >> 1));
@@ -363,7 +452,10 @@ fn an_object_that_moves_by_itself_is_found_by_its_motion_and_uncovers_what_it_hi
         |px, got| explain(&f, &view, &before, px, got),
     );
     println!("moving object: worst {worst} px, {uncovered} pixels uncovered");
-    assert!(uncovered > 50, "{uncovered}");
+    assert!(
+        uncovered > 20 && beside > 20,
+        "{uncovered}, {beside} beside the wall seen"
+    );
     assert!(worst < BOUND, "{worst}");
 }
 

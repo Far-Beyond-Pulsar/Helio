@@ -468,7 +468,7 @@ pub const fn replaces(key: &'static str, unit: WasUnit, mut setting: Setting) ->
 }
 
 /// The choices of `tsr_quality` under which the upscaler runs.
-const UPSCALING: &str = "auto|dynamic|performance|balanced|quality|native";
+const UPSCALING: &str = "auto|dynamic|ultra_performance|performance|balanced|quality|native";
 
 /// The renderer: its graph (`helio::RendererConfig`) and its quality.
 pub static RENDERER: Group = Group {
@@ -484,6 +484,7 @@ pub static RENDERER: Group = Group {
                 choice("auto", "Automatic"),
                 choice("off", "Off"),
                 choice("dynamic", "Dynamic (50 to 100 %)"),
+                choice("ultra_performance", "Ultra Performance (33 %)"),
                 choice("performance", "Performance (50 %)"),
                 choice("balanced", "Balanced (67 %)"),
                 choice("quality", "Quality (75 %)"),
