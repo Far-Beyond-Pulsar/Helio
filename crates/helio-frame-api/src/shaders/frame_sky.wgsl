@@ -498,6 +498,9 @@ fn sky_ground_light(p: SkyMedium, transmittance_lut: texture_2d<f32>,
 struct Scattering {
     radiance: vec3<f32>,
     transmittance: vec3<f32>,
+    // Of the radiance, the light that came to the air from all around: the
+    // multiple scattering LUT's.
+    diffuse: vec3<f32>,
 }
 
 // How far into a step of `dt` km through air of `extinction` per km the light
@@ -520,6 +523,7 @@ fn sky_integrate(p: SkyMedium, sun: vec3<f32>, transmittance_lut: texture_2d<f32
     var out: Scattering;
     out.radiance = vec3<f32>(0.0);
     out.transmittance = vec3<f32>(1.0);
+    out.diffuse = vec3<f32>(0.0);
     var t_prev = t0;
     for (var i = 0.0; i < steps; i += 1.0) {
         var f = (i + 1.0) / steps;
@@ -534,11 +538,12 @@ fn sky_integrate(p: SkyMedium, sun: vec3<f32>, transmittance_lut: texture_2d<f32
         let mu_s = dot(x / rx, sun);
         let lit = sky_sun_onwards_lut(p, transmittance_lut, s, rx, mu_s);
         let source = m.rayleigh * rayleigh_phase * lit[1]
-            + m.mie * (mie_phase * lit[0] + onwards_phase * (lit[1] - lit[0]))
-            + m.scattering * sky_multi_scattering_lut(p, multi_scattering_lut, s, rx, mu_s);
+            + m.mie * (mie_phase * lit[0] + onwards_phase * (lit[1] - lit[0]));
+        let diffuse = m.scattering * sky_multi_scattering_lut(p, multi_scattering_lut, s, rx, mu_s);
         let step_t = exp(-m.extinction * dt);
         let integral = (vec3<f32>(1.0) - step_t) / max(m.extinction, vec3<f32>(1e-7));
-        out.radiance += out.transmittance * source * integral;
+        out.radiance += out.transmittance * (source + diffuse) * integral;
+        out.diffuse += out.transmittance * diffuse * integral;
         out.transmittance *= step_t;
     }
     return out;
