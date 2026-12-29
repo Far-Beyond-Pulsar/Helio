@@ -146,6 +146,12 @@ impl HiZBuildPass {
         }
     }
 
+    /// Declares the ports of [`Self::mid_frame`] into `output`, for the node that adds the pass
+    /// beside others of its own.
+    pub fn declare_mid_frame(io: &mut Io, output: Contract<Texture>) {
+        pyramid_ports(io, output, output.name);
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Self {
         let hiz_sampler = Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("HiZ Sampler"),
