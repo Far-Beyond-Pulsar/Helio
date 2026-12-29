@@ -12783,6 +12783,16 @@ shade's light. In `pixel_gather`'s lamp test the floor behind the screen gets
 0.70 to 0.81 of its integral, which is 0.2 to 0.3% of the light on the open
 floor beside it; that floor gets 0.99 to 1.00.
 
+**The shade keeps none of it.** By the mean of what a texel got of late, a texel in the
+shade that once had some of the taken light went on having it: the mean counted what
+it had been given. And what a cell's texels could not carry went to all of them alike.
+In Bistro's bar that light lay under the tables and on the shaded side of the pillars.
+Now a texel's part goes by what its own rays kept over 32 frames, without what it was
+given. It goes to all alike only where a cell's rays keep less than an eighth of what
+is taken: which of them kept it is chance there. A cell gives back no more in a frame
+than its texels can carry. A shade that should be black gets 7% of the open floor's
+light in `what_many_sunlit_spots_bring_stays_out_of_the_shade`, 19% before.
+
 **What is a change of light.** The denoiser forgets by the gather's confidence, and
 fast: a change of 3% leaves 4 of its 32 frames. A ray sent again was taken for a
 change where it met something else than before, or where its cache cell had fewer
@@ -12857,6 +12867,31 @@ converging ones leave of the budget, instead of once in 21 frames. The verdict i
 
 A settled scene costs what it did; one that settles, up to the budget it had
 for new cells. (lavapipe; not timed on a GPU yet.)
+
+**A hit without a cell counts.** The cache holds light where the screen's rays go. A
+cell's own rays go on from there, behind and under things, and where a hit had no cell
+its ray was left out of the bounced part's mean. So it counted as bright as the hits
+that have one, and it is darker more often than not. In Bistro's bar 4 of 10 hits are
+such, and the third and later bounces were 2 to 2.5 times the path tracer's in the
+bar's corners. Four stand-ins were tried:
+
+| a hit without a cell reflects | dark end of a corridor, of its radiosity solution | |
+|---|---:|---|
+| nothing, its ray left out (before) | 2.8 to 4.8 | |
+| the light of the cell that sent the ray | 0.33 to 0.66 | the shade under a thin card 60% too bright |
+| the probes' irradiance | 0.92 to 0.96 | a lamp's light stayed for over 240 frames after it went out, and the glow of a lit surface counted twice |
+| that cell's light, as many times as bright as the probes hold the hit beside the cell | 0.75 to 1.05 | a cell raises itself: a cluttered room climbed from 4.5 to 16 and never settled |
+| the probes' irradiance, less as far as they hold more at the cell than the cell does (now) | 0.84 to 0.95 | a lamp's light is gone after 56 frames (121 before) |
+
+The rule to keep: a stand-in may be lowered by what a cell holds, never raised by it.
+The bar's corner at a 1920x1080 picture's detail, all bounces (view 23, 120 frames):
+
+| | path tracer | before | now |
+|---|---:|---:|---:|
+| the wall beside the pillar | 0.031 | 0.048 | 0.032 |
+| the pillar's shaded side | 0.056 | 0.083 | 0.061 |
+| under a table | 0.012 | 0.019 | 0.014 |
+| the whole piece | 0.139 | 0.157 | 0.145 |
 
 **A bumpy floor does not reflect itself.** A normal map can mirror the view
 into the drawn face. The reflection ray met the floor it had left and showed
