@@ -28,6 +28,9 @@ struct FrameWind {
     gusts: f32,
     /// The gusts, then their patches.
     scales: array<WindScale, 2>,
+    /// How far the wind has taken the air, m: what drifts is so far on.
+    blown: vec3<f32>,
+    _pad: f32,
 }
 
 /// The wind at a place, now and in the frame before.
