@@ -236,6 +236,16 @@ impl<'a> RenderCmds<'a> {
         render!(self, |p| p.execute_bundles(bundles))
     }
 
+    /// Whether any pixel of the draws until [`Self::end_occlusion_query`]
+    /// passes the depth test, into the pass's `occlusion_query_set`.
+    pub fn begin_occlusion_query(&mut self, query_index: u32) {
+        render!(self, |p| p.begin_occlusion_query(query_index))
+    }
+
+    pub fn end_occlusion_query(&mut self) {
+        render!(self, |p| p.end_occlusion_query())
+    }
+
     pub fn write_timestamp(&mut self, query_set: &wgpu::QuerySet, query_index: u32) {
         render!(self, |p| p.write_timestamp(query_set, query_index))
     }
