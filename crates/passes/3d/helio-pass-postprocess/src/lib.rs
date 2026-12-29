@@ -23,6 +23,12 @@
 //!   INJECTION_POINT_0 (pre-blend), INJECTION_POINT_1 (post-tonemap),
 //!   INJECTION_POINT_2 (post-grain), INJECTION_POINT_3 (final)
 
+mod accumulate;
+pub use accumulate::{
+    AccumulateFeature, AccumulatePass, AccumulatePorts, AccumulatedImage, Accumulation, ACCUMULATED,
+    ACCUMULATION,
+};
+
 use bytemuck;
 use helio_core::graph::host;
 use helio_core::graph::ports::{
