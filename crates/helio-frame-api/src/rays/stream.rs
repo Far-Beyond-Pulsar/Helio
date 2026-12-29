@@ -381,10 +381,10 @@ impl SceneHit {
     /// `SCENE_ORIGIN_SURFACE`: the origin word of a ray leaving a surface its
     /// consumer cannot name by a tracer (a G-buffer pixel's). Tracer 0 with
     /// payload 1: no tracer's. A ray that names its surface (this word or a
-    /// hit's [`Self::origin`]) is started [`surface_offset`]`(p, w)` off it
-    /// along the surface's normal, `w` the width it is sent with, so a
-    /// tracer takes an origin within twice that offset of its own surface as
-    /// on it; a surface the tracer lights by a filtered normal (a slope
+    /// hit's [`Self::origin`]) is started [`surface_offset`]`(p, 0.0)` off it
+    /// along the surface's normal, however wide it is, and a tracer takes an
+    /// origin within twice [`surface_offset`]`(p, w)` of its own surface as
+    /// on it, `w` the ray's width; a surface the tracer lights by a filtered normal (a slope
     /// standing for steps) has that geometry's self-shadowing in its normal,
     /// so the tracer answers the ray for everything but that geometry,
     /// judged at the footprint the ray carries (the one the surface was
@@ -405,9 +405,10 @@ impl SceneHit {
     }
 }
 
-/// `scene_surface_offset`: how far off the surface it leaves, at frame point
-/// `p`, a ray as wide as `width` starts (2 mm, f32's ulps at the point, a
-/// hundredth of the footprint).
+/// `scene_surface_offset`: how far off its surface, at frame point `p`, a
+/// ray's origin is: where a ray starts with `width` 0 (2 mm and f32's ulps at
+/// the point), and how far off a tracer looks for it with the ray's width (a
+/// hundredth of the footprint more).
 pub fn surface_offset(p: [f32; 3], width: f32) -> f32 {
     0.002 + 4e-6 * p[0].abs().max(p[1].abs()).max(p[2].abs()) + 0.01 * width
 }

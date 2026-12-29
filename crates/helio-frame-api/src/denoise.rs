@@ -300,11 +300,12 @@ pub struct Signal {
     pub change: bool,
     /// An irradiance signal's next history is the filter's result, not the
     /// pixel's own samples: the filter's work accumulates over frames, so
-    /// fewer samples settle, and so does its reach. For light without edges
-    /// of its own (indirect light: what changes it quickly is the surface,
-    /// which the filter's stops see). Not for direct light: no guide shows
-    /// a lamp's range or cone, and light would move past it by the filter's
-    /// footprint every frame.
+    /// fewer samples settle, and so does its reach. The light's own edges
+    /// stop it, as far as the history has found them: an edge fainter than
+    /// the noise of as many samples as the history holds still softens. For
+    /// light few of whose samples find it (indirect light), not for direct
+    /// light, whose edges (a lamp's range, its cone) are sharp and whose own
+    /// samples settle it.
     pub filtered_history: bool,
     /// The columns' names: [`Signal::input`] and [`Signal::output`] are
     /// their contracts.
