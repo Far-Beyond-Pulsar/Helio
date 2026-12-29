@@ -72,6 +72,8 @@ struct Setup {
     surface: Option<f32>,
     /// How much nearer the surface comes with each pixel to the right, as a share.
     slope: f32,
+    /// And by `bend` times the pixels to the right squared.
+    bend: f32,
     opening: Option<f32>,
     fog: bool,
     layers: Vec<Layer>,
@@ -84,6 +86,7 @@ impl Default for Setup {
             scene: SKY,
             surface: None,
             slope: 0.0,
+            bend: 0.0,
             opening: None,
             fog: false,
             layers: Vec::new(),
@@ -242,8 +245,12 @@ fn filled<T: bytemuck::Pod>(
 }
 
 /// A depth image of a plane at `distance` along the test pixel's ray, nearer by
-/// `slope` of that with each pixel to the right.
-fn depth_view((device, queue): &Gpu, distance: Option<f32>, slope: f32) -> wgpu::TextureView {
+/// `slope` of that with each pixel to the right, and by `bend` with their square.
+fn depth_view(
+    (device, queue): &Gpu,
+    distance: Option<f32>,
+    [slope, bend]: [f32; 2],
+) -> wgpu::TextureView {
     let view = texture(
         device,
         [SIDE, SIDE, 1],
@@ -253,17 +260,19 @@ fn depth_view((device, queue): &Gpu, distance: Option<f32>, slope: f32) -> wgpu:
     .create_view(&Default::default());
     let raw = distance.map_or(0.0, |d| NEAR / (d / stretch()));
     // A plane's depth is linear over the screen.
-    let at = |pixel: f32| raw * (1.0 + slope * (pixel - PIXEL as f32 - 0.5));
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(
             format!(
                 "@vertex fn plane(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
                     let x = f32((i << 1u) & 2u);
-                    return vec4<f32>(2.0 * x - 1.0, 1.0 - 2.0 * f32(i & 2u), {:?} + x * {:?}, 1.0);
+                    return vec4<f32>(2.0 * x - 1.0, 1.0 - 2.0 * f32(i & 2u), 0.0, 1.0);
+                }}
+                @fragment fn depth(@builtin(position) at: vec4<f32>) -> @builtin(frag_depth) f32 {{
+                    let right = at.x - {:?};
+                    return {raw:?} * (1.0 + right * ({slope:?} + right * {bend:?}));
                 }}",
-                at(0.0),
-                at(SIDE as f32) - at(0.0),
+                PIXEL as f32 + 0.5,
             )
             .into(),
         ),
@@ -286,7 +295,12 @@ fn depth_view((device, queue): &Gpu, distance: Option<f32>, slope: f32) -> wgpu:
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        fragment: None,
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("depth"),
+            compilation_options: Default::default(),
+            targets: &[],
+        }),
         multiview_mask: None,
         cache: None,
     });
@@ -597,7 +611,8 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
             let texels = 0..side * side;
             let info = texels.clone().map(|i| {
                 let at = [i % side, i / side].map(|t| 2.0 * t as f32 + 1.0);
-                let nearer = 1.0 + setup.slope * (at[0] - PIXEL as f32 - 0.5);
+                let right = at[0] - PIXEL as f32 - 0.5;
+                let nearer = 1.0 + right * (setup.slope + right * setup.bend);
                 let met = end / stretch() / nearer * stretch_at(at);
                 [(met - before) / layer.metres, surface, 0.0, 0.0]
             });
@@ -637,7 +652,9 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
             .collect();
         filled(gpu, [SIDE, SIDE, SLICES], FORMAT, &texels)
     });
-    let surface = setup.surface.map(|d| depth_view(gpu, Some(d), setup.slope));
+    let surface = setup
+        .surface
+        .map(|d| depth_view(gpu, Some(d), [setup.slope, setup.bend]));
     let opening = setup.opening.map(|opening| {
         let raw = (NEAR / (opening / stretch())).to_bits();
         let texels = vec![[1, raw]; (SIDE * SIDE) as usize];
@@ -760,7 +777,7 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
     }));
     graph.lock(SIDE, SIDE);
     graph.validate_dependencies().expect("wired");
-    let depth = depth_view(gpu, (setup.scene != SKY).then_some(setup.scene), 0.0);
+    let depth = depth_view(gpu, (setup.scene != SKY).then_some(setup.scene), [0.0; 2]);
     let target = texture(
         device,
         [SIDE, SIDE, 1],
@@ -905,8 +922,6 @@ fn media_end_at_a_surface_drawn_over_the_scene() {
     }
 }
 
-/// Through an opening the picture is another space's: this space's media end
-/// at the opening.
 /// Clouds over a sea seen from space: a texel is wider than they are high, and
 /// the sea sinks away under it by more than that.
 #[test]
@@ -918,23 +933,41 @@ fn a_layer_over_a_slope_is_not_behind_it() {
     let share = 0.25 * fades(1) + 0.75 * fades(2);
     let cover = CLOUD.map(|c| c * share);
     let over: [f32; 3] = std::array::from_fn(|c| cover[c] + SCENE[c] * (1.0 - cover[3]));
-    for slope in [-0.1, 0.0, 0.1] {
+    // The planet's edge bends away as well.
+    for (slope, bend) in [
+        (-0.1, 0.0),
+        (0.0, 0.0),
+        (0.1, 0.0),
+        (0.1, -4e-4),
+        (-0.1, -4e-4),
+    ] {
         let mut setup = Setup {
             scene: 30.0,
             surface: Some(20.0),
             slope,
+            bend,
             layers: vec![cloud],
             ..Default::default()
         };
         let seen = run(&gpu, &setup).pixel;
-        close(&seen[..3], &over, &format!("over a slope of {slope}"));
+        close(
+            &seen[..3],
+            &over,
+            &format!("over a slope of {slope}, {bend}"),
+        );
         // As far under it, it is hidden.
         setup.layers[0].before_surface = Some(-0.02);
         let seen = run(&gpu, &setup).pixel;
-        close(&seen[..3], &SCENE, &format!("under a slope of {slope}"));
+        close(
+            &seen[..3],
+            &SCENE,
+            &format!("under a slope of {slope}, {bend}"),
+        );
     }
 }
 
+/// Through an opening the picture is another space's: this space's media end
+/// at the opening.
 #[test]
 fn media_end_at_an_opening() {
     let gpu = gpu_or_skip!();

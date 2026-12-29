@@ -153,6 +153,12 @@ fn distance_of(raw: f32, stretch: f32) -> f32 {
     return helio_view_depth(cameras[0].proj, raw) * stretch;
 }
 
+// The nearer of what the scene holds and what is drawn over it.
+fn drawn_depth(p: vec2<i32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(surface_depth));
+    return helio_depth_nearest(textureLoad(scene_depth, p, 0), textureLoad(surface_depth, min(p, size - 1), 0));
+}
+
 // The surface the media end at, about this pixel: its depth, and how that
 // changes over a pixel to the right and one down (a plane's is linear over the
 // screen). A depth of 0: none, or none that says where a layer's texels are.
@@ -170,9 +176,15 @@ var<private> ground: Ground;
 // much less.
 fn on_this_ray(distance: f32, q_uv: vec2<f32>, uv: vec2<f32>) -> f32 {
     if ground.raw <= 0.0 { return distance; }
-    let away = (q_uv - uv) * vec2<f32>(textureDimensions(scene_depth));
+    let size = vec2<f32>(textureDimensions(scene_depth));
     // No farther than twice as far: past a horizon there is no such surface.
-    let there = max(ground.raw + dot(ground.slope, away), 0.5 * ground.raw);
+    let plane = max(ground.raw + dot(ground.slope, (q_uv - uv) * size), 0.5 * ground.raw);
+    // A round surface bends away from its plane: what is drawn there, where
+    // it is the same surface.
+    let raster = (q_uv + cameras[0].jitter_frame.xy * vec2<f32>(0.5, -0.5)) * size;
+    let at = clamp(floor(raster), vec2<f32>(0.0), size - 1.0);
+    let met = drawn_depth(vec2<i32>(at)) + dot(ground.slope, raster - at - 0.5);
+    let there = select(plane, met, abs(met - plane) < 0.1 * plane);
     return distance * distance_of(ground.raw, metres_per_depth(uv)) / distance_of(there, metres_per_depth(q_uv));
 }
 
@@ -313,12 +325,6 @@ struct Composited {
 
 // `helio_frame_api::media::FRONT_EMPTY`.
 const FRONT_EMPTY: f32 = 65504.0;
-
-// The nearer of what the scene holds and what is drawn over it.
-fn drawn_depth(p: vec2<i32>) -> f32 {
-    let size = vec2<i32>(textureDimensions(surface_depth));
-    return helio_depth_nearest(textureLoad(scene_depth, p, 0), textureLoad(surface_depth, min(p, size - 1), 0));
-}
 
 // The slope of the surface with the depth `raw` at `p` along `step`: of the
 // two sides the one that changes less, as the other can be past its edge.
