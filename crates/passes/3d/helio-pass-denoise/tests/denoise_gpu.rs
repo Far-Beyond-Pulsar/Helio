@@ -294,12 +294,11 @@ fn radiance(f: &Fixture) -> std::sync::Arc<RadianceProbe> {
 
 /// The history's length at each pixel.
 fn lengths(f: &Fixture) -> Vec<f32> {
-    let (history, _) = pass(f).textures().expect("a frame ran");
-    // M: (length), or the temporal result's A, whose w it is (-1: no light).
-    let in_a = history[2].format() == wgpu::TextureFormat::Rgba16Float;
+    let probe = pass(f);
+    let (history, _) = probe.textures().expect("a frame ran");
     support::read(f.gpu, &history[2])
         .iter()
-        .map(|t| if in_a { t[3].max(0.0) } else { t[0] })
+        .map(|t| probe.length(history[2].format(), *t))
         .collect()
 }
 
@@ -887,8 +886,8 @@ fn a_heavy_tailed_signal_keeps_its_mean() {
         .into_iter()
         .chain([(Noise::OneIn(16), true)]);
     for (noise, short_bright) in cases {
-        for block in [TraceBlock::One, TraceBlock::Four, TraceBlock::Sixteen] {
-            let signal = Signal::irradiance("test_mean", block);
+        for signal in both_histories("test_mean") {
+            let block = case(&signal);
             let mut f = fixture(gpu, signal);
             let mut p = Producer::with_noise(gpu, signal, noise);
             if short_bright {
@@ -928,9 +927,11 @@ fn a_heavy_tailed_signal_keeps_its_mean() {
                 sum += image_mean(&out) / f64::from(frames);
                 chroma = chroma.max(c);
             }
-            println!("{noise} {block:?}: output mean over input mean {sum:.4}, chroma off by {chroma:.4}");
+            println!(
+                "{noise} {block}: output mean over input mean {sum:.4}, chroma off by {chroma:.4}"
+            );
             if (sum - 1.0).abs() >= 0.02 || chroma >= 0.01 {
-                failures.push(format!("{noise} {block:?}: {sum:.4} (chroma {chroma:.4})"));
+                failures.push(format!("{noise} {block}: {sum:.4} (chroma {chroma:.4})"));
             }
         }
     }
@@ -1302,6 +1303,65 @@ fn light_does_not_creep_past_its_own_edge() {
         println!("{block:?}: most light past the edge {dark:.6}, least before it {lit:.4}");
         assert!(dark < 1e-6, "{block:?}: {dark} past the light's edge");
         assert!((lit - 1.0).abs() < 2e-3, "{block:?}: {lit} before the edge");
+    }
+}
+
+/// A wall with a tenth of the light on its right half, traced at rare bright
+/// samples (one in 16 brings all of it), its history the filter's result
+/// (`Signal::filtered_history`), whose reach adds up over the history. The
+/// light's edge stops it: from four blocks past the edge, where a settled
+/// output's own reach ends, the wall is within a quarter of its own light after
+/// eight histories, and the lit side keeps its light. (By the surface alone it
+/// was 2.3 times its own light there, traced at every pixel.) The noise is still the filter's: away
+/// from the edge under half of what a signal that keeps its own samples has.
+#[test]
+fn light_fed_back_stops_at_its_own_edge() {
+    let Some(gpu) = support::gpu() else { return };
+    let field = |hit: &support::Hit| Field::flat(if hit.point.x < 0.0 { 1.0 } else { 0.1 });
+    let (scene, view) = (wall_scene(), front_view());
+    for block in [TraceBlock::One, TraceBlock::Four, TraceBlock::Sixteen] {
+        let own = Signal::irradiance("test_edge_fed_back", block);
+        let [(near, lit, noise), (_, _, own_noise)] = [own.with_filtered_history(), own].map(|signal| {
+            let mut f = fixture(gpu, signal);
+            let p = Producer::with_noise(gpu, signal, Noise::OneIn(16));
+            for _ in 0..8 * MAX_HISTORY as usize {
+                frame(&mut f, &p, &scene, &view, DVec3::ZERO, field, 1.0);
+            }
+            let side = block.side() as usize;
+            let middle = SIZE[0] as usize / 2;
+            let mean = |out: &[Option<f64>], columns: std::ops::Range<usize>| {
+                let v: Vec<f64> = (0..out.len())
+                    .filter(|i| columns.contains(&(i % SIZE[0] as usize)))
+                    .filter_map(|i| out[i])
+                    .collect();
+                let m = v.iter().sum::<f64>() / v.len() as f64;
+                let s = v.iter().map(|y| (y - m).powi(2)).sum::<f64>() / v.len() as f64;
+                (m, s.sqrt() / m)
+            };
+            let (mut near, mut lit, mut noise) = (0.0, 0.0, 0.0);
+            let frames = 32;
+            for _ in 0..frames {
+                frame(&mut f, &p, &scene, &view, DVec3::ZERO, field, 1.0);
+                let out = denoised(&f);
+                near += mean(&out, middle + 4 * side..middle + 6 * side).0 / 0.1 / f64::from(frames);
+                lit += mean(&out, middle - 6 * side..middle - 4 * side).0 / f64::from(frames);
+                noise += mean(&out, 0..middle - 8 * side).1 / f64::from(frames);
+            }
+            println!("{}: {near:.3} of its own light past the edge, {lit:.3} before it, noise {noise:.4}", case(&signal));
+            (near, lit, noise)
+        });
+        assert!(
+            (near - 1.0).abs() < 0.25,
+            "{block:?}: {near} of its light past the edge"
+        );
+        assert!(
+            (lit - 1.0).abs() < 0.05,
+            "{block:?}: {lit} of its light before the edge"
+        );
+        assert!(
+            noise < 0.5 * own_noise,
+            "{block:?}: noise {noise}, {own_noise} without the filter's history"
+        );
     }
 }
 
