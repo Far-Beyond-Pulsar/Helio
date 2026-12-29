@@ -27,13 +27,18 @@
 //! abandoned (its token set) does not fail on the pipelines that never
 //! started: they are dropped with the build, and [`batched`] returns its
 //! result quietly (Pulsar-Native#2351).
+//!
+//! Builds under way together share what they compile ([`in_flight`](super::in_flight)):
+//! a batch leaves a pipeline another one is compiling for later, when the
+//! driver cache has it.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
+use super::in_flight::{self, Claim, Key};
 use super::progress::BuildCounts;
 
 /// Names a pipeline a build used before it was built: that use waited for the
@@ -86,6 +91,8 @@ struct Cell<T> {
     /// The build's abandon flag: a pipeline not started when it is set never is.
     cancel: Option<Arc<AtomicBool>>,
     label: String,
+    /// What it is compiled from, where another build may be compiling the same.
+    key: Option<u64>,
 }
 
 trait Queued: Send + Sync {
@@ -94,6 +101,7 @@ trait Queued: Send + Sync {
     fn failure(&self) -> Option<String>;
     /// Whether the compile ended (built or failed).
     fn finished(&self) -> bool;
+    fn key(&self) -> Option<u64>;
 }
 
 impl<T: Send + Sync> Queued for Cell<T> {
@@ -128,6 +136,10 @@ impl<T: Send + Sync> Queued for Cell<T> {
 
     fn finished(&self) -> bool {
         self.value.get().is_some()
+    }
+
+    fn key(&self) -> Option<u64> {
+        self.key
     }
 }
 
@@ -201,6 +213,7 @@ impl<T: Send + Sync> Deferred<T> {
             batch: Weak::new(),
             cancel: None,
             label: String::new(),
+            key: None,
         };
         let _ = cell.value.set(Ok(pipeline));
         Self {
@@ -220,18 +233,52 @@ struct Batch {
 }
 
 impl Batch {
-    fn next(&self) -> Option<Arc<dyn Queued>> {
-        self.queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
+    fn queue(&self) -> MutexGuard<'_, VecDeque<Arc<dyn Queued>>> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn is_queue_empty(&self) -> bool {
-        self.queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+    fn is_abandoned(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|token| token.load(Ordering::Acquire))
+    }
+
+    /// What `item` shares with other builds. Nothing once this one is
+    /// abandoned: its pipelines end without a compile, so none is waited for.
+    fn shared_key(&self, item: &dyn Queued) -> Option<u64> {
+        item.key().filter(|_| !self.is_abandoned())
+    }
+
+    /// Compiles the first queued pipeline that no other build is compiling.
+    /// `false` when there is none.
+    fn run_next(&self) -> bool {
+        let taken: Option<(Arc<dyn Queued>, Option<Claim>)> = {
+            let mut queue = self.queue();
+            let free = queue.iter().enumerate().find_map(|(at, item)| {
+                match self.shared_key(item.as_ref()) {
+                    None => Some((at, None)),
+                    Some(key) => in_flight::claim(key).map(|claim| (at, Some(claim))),
+                }
+            });
+            free.and_then(|(at, claim)| Some((queue.remove(at)?, claim)))
+        };
+        let Some((item, _claim)) = taken else {
+            return false;
+        };
+        item.run();
+        true
+    }
+
+    /// How many queued pipelines no other build is compiling.
+    fn free(&self) -> usize {
+        self.queue()
+            .iter()
+            .filter(|item| {
+                !self
+                    .shared_key(item.as_ref())
+                    .is_some_and(in_flight::is_claimed)
+            })
+            .count()
     }
 
     /// Takes one of the places for a compile job, if one is free.
@@ -245,8 +292,8 @@ impl Batch {
     }
 
     /// Starts one more compile job when there is a place for it. A job ends
-    /// when the queue is empty, so none ever waits on a compute thread for
-    /// the build to name more.
+    /// when it finds nothing to compile, so none ever waits on a compute
+    /// thread for the build to name more, or for another build's compile.
     fn start_job(self: &Arc<Self>) {
         if !self.take_place() {
             return;
@@ -254,35 +301,33 @@ impl Batch {
         let batch = Arc::clone(self);
         helio_tasks::compute(move || {
             loop {
-                while let Some(item) = batch.next() {
-                    item.run();
-                }
+                while batch.run_next() {}
                 batch.active.fetch_sub(1, Ordering::SeqCst);
                 // One queued after the last look, by a caller that found every
                 // place taken, is still this job's.
-                if batch.is_queue_empty() || !batch.take_place() {
+                if batch.free() == 0 || !batch.take_place() {
                     return;
                 }
             }
         });
     }
 
-    /// Compiles what is queued side by side, the caller one of the lanes.
+    /// Compiles what is queued side by side, the caller one of the lanes. Only
+    /// the caller waits for what another build is compiling.
     fn flush(&self) {
-        let waiting = self.queue.lock().unwrap_or_else(|e| e.into_inner()).len();
-        if waiting == 0 {
-            return;
-        }
-        let lanes = lanes().min(waiting);
-        let work = |_lane: usize| {
-            while let Some(item) = self.next() {
-                item.run();
+        loop {
+            let ended = in_flight::ended();
+            let lanes = lanes().min(self.free());
+            let work = |_lane: usize| while self.run_next() {};
+            if lanes <= 1 {
+                work(0);
+            } else {
+                helio_tasks::parallel(lanes, &work);
             }
-        };
-        if lanes <= 1 {
-            work(0);
-        } else {
-            helio_tasks::parallel(lanes, &work);
+            if self.queue().is_empty() {
+                return;
+            }
+            in_flight::wait_past(ended);
         }
     }
 }
@@ -372,7 +417,7 @@ pub fn batched<R>(build: impl FnOnce() -> R) -> R {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .len();
-    let left = batch.queue.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let left = batch.queue().len();
     batch.flush();
     let everything =
         std::mem::take(&mut *batch.everything.lock().unwrap_or_else(|e| e.into_inner()));
@@ -401,11 +446,7 @@ pub fn batched<R>(build: impl FnOnce() -> R) -> R {
         // nobody reads: the build was replaced and its graph is dropped with
         // it, so the abandonment is news at debug level, not a failure. Only
         // a build that was not abandoned fails on its pipelines (Pulsar-Native#2351).
-        let abandoned = batch
-            .cancel
-            .as_ref()
-            .is_some_and(|token| token.load(Ordering::Acquire));
-        if abandoned {
+        if batch.is_abandoned() {
             log::debug!(
                 target: "helio::pipeline",
                 "the build was abandoned; its pipelines compiled no further (first: {reason})"
@@ -417,7 +458,9 @@ pub fn batched<R>(build: impl FnOnce() -> R) -> R {
     result
 }
 
-fn defer<T: Send + Sync + 'static>(label: String, job: Job<T>) -> Deferred<T> {
+/// Queues `job` in this thread's batch. `key`: what it compiles, where another
+/// build may be compiling the same.
+fn defer<T: Send + Sync + 'static>(label: String, key: Option<u64>, job: Job<T>) -> Deferred<T> {
     let batch = CURRENT.with(|current| current.borrow().clone());
     let Some(batch) = batch else {
         // Not in a build: compile now, as the immediate helpers do.
@@ -445,12 +488,9 @@ fn defer<T: Send + Sync + 'static>(label: String, job: Job<T>) -> Deferred<T> {
         batch: Arc::downgrade(&batch),
         cancel: batch.cancel.clone(),
         label,
+        key,
     });
-    batch
-        .queue
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(cell.clone());
+    batch.queue().push_back(cell.clone());
     batch
         .everything
         .lock()
@@ -501,9 +541,17 @@ fn queue_compute(
 ) -> DeferredCompute {
     let label = descriptor.label.unwrap_or("compute pipeline").to_owned();
     let owned = OwnedCompute::capture(&descriptor);
+    let key = Key::new(device, format_args!("compute"))
+        .stage(
+            descriptor.module,
+            descriptor.entry_point,
+            &descriptor.compilation_options,
+        )
+        .finish();
     let device = device.clone();
     defer(
         label,
+        key,
         Box::new(move || {
             let started = std::time::Instant::now();
             let pipeline = checked(&device, || {
@@ -539,9 +587,11 @@ fn queue_render(
 ) -> DeferredRender {
     let label = descriptor.label.unwrap_or("render pipeline").to_owned();
     let owned = OwnedRender::capture(&descriptor);
+    let key = render_key(device, &descriptor);
     let device = device.clone();
     defer(
         label,
+        key,
         Box::new(move || {
             let started = std::time::Instant::now();
             let pipeline = checked(&device, || {
@@ -553,6 +603,39 @@ fn queue_render(
             pipeline
         }),
     )
+}
+
+fn render_key(
+    device: &wgpu::Device,
+    descriptor: &wgpu::RenderPipelineDescriptor<'_>,
+) -> Option<u64> {
+    let vertex = &descriptor.vertex;
+    let fragment = descriptor.fragment.as_ref();
+    let mut key = Key::new(
+        device,
+        format_args!(
+            "render {:?} {:?} {:?} {:?} {:?} {:?}",
+            descriptor.primitive,
+            descriptor.depth_stencil,
+            descriptor.multisample,
+            descriptor.multiview_mask,
+            vertex.buffers,
+            fragment.map(|fragment| fragment.targets),
+        ),
+    )
+    .stage(
+        vertex.module,
+        vertex.entry_point,
+        &vertex.compilation_options,
+    );
+    if let Some(fragment) = fragment {
+        key = key.stage(
+            fragment.module,
+            fragment.entry_point,
+            &fragment.compilation_options,
+        );
+    }
+    key.finish()
 }
 
 fn note(label: Option<&str>, took: std::time::Duration) {
@@ -756,12 +839,18 @@ impl OwnedRender {
 mod tests {
     use super::*;
 
-    fn device() -> Option<wgpu::Device> {
+    fn device_with(required_features: wgpu::Features) -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(crate::wgpu_instance_descriptor());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default()))
-            .ok()
-            .map(|(device, _)| device)
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features,
+            ..Default::default()
+        }))
+        .ok()
+    }
+
+    fn device() -> Option<wgpu::Device> {
+        device_with(wgpu::Features::empty()).map(|(device, _)| device)
     }
 
     fn module(device: &wgpu::Device, source: &str) -> wgpu::ShaderModule {
@@ -809,6 +898,7 @@ mod tests {
                     let started = Arc::clone(&started);
                     defer(
                         "meets the others".to_owned(),
+                        None,
                         Box::new(move || {
                             started.fetch_add(1, Ordering::SeqCst);
                             let asked = std::time::Instant::now();
@@ -830,6 +920,77 @@ mod tests {
             made.iter().all(|met| **met)
         });
         assert!(met, "{jobs} compiles at once");
+    }
+
+    /// Two builds under way together that name one pipeline compile it one
+    /// after the other (the second finds it in the driver cache), and the second
+    /// goes on with what is its own meanwhile.
+    #[test]
+    fn two_builds_do_not_compile_one_pipeline_side_by_side() {
+        const SHARED: u64 = 0x5ead_0001;
+        let (started, first_runs) = std::sync::mpsc::channel();
+        let (own_done, wait_for_own) = std::sync::mpsc::channel();
+        let first_ended = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&first_ended);
+        let first = std::thread::spawn(move || {
+            batched(|| {
+                defer(
+                    "shared".to_owned(),
+                    Some(SHARED),
+                    Box::new(move || {
+                        started.send(()).map_err(|e| e.to_string())?;
+                        // The second build's own pipeline is built while this one is not.
+                        let own = wait_for_own.recv_timeout(std::time::Duration::from_secs(30));
+                        ended.store(true, Ordering::SeqCst);
+                        own.map_err(|e| e.to_string())
+                    }),
+                )
+            })
+        });
+        first_runs.recv().expect("the first build compiles");
+        let second = batched(|| {
+            let shared = defer(
+                "shared".to_owned(),
+                Some(SHARED),
+                Box::new(move || Ok(first_ended.load(Ordering::SeqCst))),
+            );
+            let _own = defer(
+                "its own".to_owned(),
+                Some(SHARED + 1),
+                Box::new(move || own_done.send(()).map_err(|e| e.to_string())),
+            );
+            shared
+        });
+        assert!(*second, "the second compile began after the first ended");
+        first.join().expect("the first build ends");
+    }
+
+    /// A pipeline has the same key in every build that makes it, and another
+    /// one as soon as its text or a constant differs.
+    #[test]
+    fn a_key_is_what_the_pipeline_is_compiled_from() {
+        let Some((device, _)) = device_with(wgpu::Features::PIPELINE_CACHE) else {
+            return;
+        };
+        let make = |text: &str| crate::shader::module(&device, "key test", text);
+        let key = |module: &wgpu::ShaderModule, constants: &[(&str, f64)]| {
+            Key::new(&device, format_args!("compute"))
+                .stage(
+                    module,
+                    Some("main"),
+                    &wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
+                )
+                .finish()
+        };
+        let one = key(&make(KERNEL), &[]);
+        assert!(one.is_some());
+        assert_eq!(one, key(&make(KERNEL), &[]));
+        assert_ne!(one, key(&make(KERNEL), &[("steps", 2.0)]));
+        let other = make("@compute @workgroup_size(2) fn main() {}");
+        assert_ne!(one, key(&other, &[]));
     }
 
     /// Every queued pipeline is built when `batched` returns.

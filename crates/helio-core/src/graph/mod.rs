@@ -31,7 +31,9 @@ pub use executor::{
 pub use finish::{EncoderFinisher, FinishedCommands};
 pub(crate) use membership::SceneRows;
 pub use membership::{DisplayPixels, MemberGate, RenderSize, SceneContent, SharedGate};
-pub use pipeline_cache::{driver_cache_file, PipelineFormatCache, PipelineFormatKey};
+pub use pipeline_cache::{
+    driver_cache_file, DriverCacheHold, PipelineFormatCache, PipelineFormatKey,
+};
 pub(crate) use pipeline_cache::{driver_cache_for_device, DriverCacheRecord};
 pub use resource::{GraphTexture, GraphTexturePool, ResSize, TextureDescriptor};
 pub(crate) use slots::lease;
