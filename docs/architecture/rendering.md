@@ -11455,7 +11455,7 @@ WGSL constant in the attribute).
   - Skipped dead `light_tree_probability` walks on delta-light `"at"` queries (`d.density <= 0.0`) in `light_evaluate_sample` (`light_samples.rs`), preserving bit-exact `LightSample::pdf == 0.0`.
 - **Screen-tile presampling in `DirectPass` (`plugins/vendor/lights/feature/direct`):**
   - Split `Stage::Candidates` into two compute dispatches inside the existing `DirectCandidates` pass (no new graph pass or topology change): `direct_tile_presample` over `8x8` traced-texel tiles (`16x16` screen pixels at default `block = 4`; `TILE_SIDE = 8`, `TILE_STRIDE = 65` = `520 B/tile`, `~1.8 MB` at 720p `block = 4`) and `direct_candidates` loading its tile's presampled set into `var<workgroup>` shared memory.
-  - Across depth discontinuities (`max_z > 1.5 * min_z` with `min_z > 1e-4`), splits the tile at `z_split = sqrt(min_z * max_z)` into tight near/far AABBs (`32` presampled lights on warp 0 + `32` on warp 1); unsplit tiles presample `32` lights on warp 0 only. Each pixel draws `C` distinct entries, keeping exact `q = p_tile * p_shape` (the entries are evenly spread and carry an emitter's triangle since "A tile's samples are spread evenly over its lights", below).
+  - Across depth discontinuities (`max_z > 1.5 * min_z` with `min_z > 1e-4`), splits the tile at `z_split = sqrt(min_z * max_z)` into tight near/far AABBs (`32` presampled lights on warp 0 + `32` on warp 1); unsplit tiles presample `32` lights on warp 0 only. Each pixel draws `C` distinct entries, keeping exact `q = p_tile * p_shape` (the entries are evenly spread and carry an emitter's triangle since "A tile's samples are spread evenly over its lights", below). A pixel no longer reads its own tile's set alone: see "A set is shared over the tiles round it", below.
 - **Area-light basis deduplication (`plugins/vendor/lights/api/src/shaders/light_shapes.wgsl`):**
   - Added `axis` to `LightRectFrame` and shared single-basis encode/decode helpers (`light_{rect,disk,tube,sphere}_{word,point}_of`, `light_tube_draw_with`) across `light_shape_word`, `light_shape_point`, `light_shape_at_width`, `light_shape_draw`, and `light_sample_evaluate_width`.
   - `light_sample_evaluate_width` checks flat-facing and range radiance upfront and constructs each shape's frame/view/spherical-rectangle (`light_rect_spherical`, `light_tube_view`, `light_sphere_basis`) once instead of 2–4x while preserving exact lattice-quantized parity with `light_shape_at_width`.
@@ -12577,6 +12577,36 @@ probability the tile says: the mean is unchanged
 and the test above, which holds a mesh against the same triangles as meshes of
 their own). What it saves on the laptop is not timed yet.
 
+**A set is shared over the tiles round it.** Spreading a set's samples evenly
+left one fault: a tile's 64 texels still read the same 32. A set that drew a
+rare bright sample, or missed a lamp, lit all of them together. In a hangar of
+31 lamps this read as square clumps of bright dots on lit floors and walls,
+which temporal and spatial reuse then held. Turning reuse, shadows or the
+denoiser's history up or down did not remove them, and choosing lights for each
+texel did, at many times the cost.
+
+Now `direct_tile_bounds` notes what each tile's surfaces span, and
+`direct_tile_presample` draws a tile's set over boxes that hold every surface
+of the tiles up to `DIRECT_SHARE_TILES` (6) away, split by depth as before.
+Each candidate a texel takes comes from the set of a tile picked at random in
+that reach. The pick does not look at what a set holds, and every set in reach
+was drawn for the texel's point, so each light that reaches the point has a
+chance and the estimate stays unbiased. The noise a set carries is then a
+scatter of single texels, which the denoiser averages. This follows ReSTIR's
+light presampling, where a pixel draws from sets it shares with pixels far from
+it.
+
+The boxes must hold the point. A first form that widened each tile's own box
+and fell back to the texel's own set where the point lay outside it kept the
+clumps, because floors seen at a slant fell back most of the time.
+
+A tile's entries grow from 65 to 70. The price is a looser box: a set chooses
+among lights for an area 13 tiles across, so each texel's candidates fit it
+less closely than a set drawn for its own tile.
+`a_tile_s_texels_do_not_share_their_noise` holds the error of a tile's mean
+against what independent texels would leave: 1.10 times it, from 2.25 times
+with a tile reading its own set.
+
 ## As built: A still view keeps its light
 
 **TSR stores its colour without a rounding bias.** Its history is a running
@@ -13084,3 +13114,11 @@ that no pipeline is built does not depend on the device. The measurement is
    with a stand-in for the library in the tests. DLSS on Vulkan is its first
    user, a plugin in its own repository (Plugin_DLSS).
 4. FSR, the second.
+
+## As built: Analytic direct light is the default
+
+`direct.quality` now defaults to `analytic` on every tier: local lights are
+computed in closed form and shadowed by the atlas, so a lit surface carries no
+sampling noise. `resampled` (ReSTIR DI) remains a choice for scenes with more
+lamps than the closed form affords. Where an earlier section calls the
+resampled pass the default, it describes the state before this change.
