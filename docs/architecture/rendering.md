@@ -12987,6 +12987,22 @@ beside it, 2.3 without the stop, and a third of the noise of a history of single
 SVGF stops at the light's own edges too, by the variance of the noisy signal; there the
 sample itself decides, and ReBLUR leaves it to the hit distance.
 
+**All of it together.** The same view with every change in, on an RTX 4090 (averages of
+16 pictures, ours over the path tracer's):
+
+| | first bounce, before | after | all bounces, before | after |
+|---|---:|---:|---:|---:|
+| the bar | 1.13 | 1.04 | 1.07 | 1.03 |
+| the wall at the right | 1.76 | 1.09 | 1.60 | 1.38 |
+| the pillar's left side | 2.0 | 1.23 | 1.65 | 1.38 |
+| under a table | | | 2.28 | 1.87 |
+| the open wall beside the large painting | | | 1.00 | 0.95 |
+| the bar's right end, among glasses | | | 1.39 | 1.64 |
+
+What is open: the later bounces still bring the corners a third too much, the open wall
+has a twentieth too little (the limit on a ray's light takes it there and gives it back
+elsewhere), and nothing explains the bar's right end yet.
+
 ## A sun the roof keeps out does not take the lamps' samples
 
 The frame's light tree chooses a light by what it would bring the point with
