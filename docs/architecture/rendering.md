@@ -12008,6 +12008,11 @@ shadow grey on opaque surfaces.
   analytic tier, which knows no emitters) the hit is all there is, and leaving
   it out lost every glowing object's light. The gather's guide leaves it out by
   the same rule.
+  GI's probes hold an emitter's light apart from the rest (their glow), so each
+  reader takes it once: a ray's hit never (its own light sample draws the
+  emitter), a pixel only where nothing samples lights at the pixels, the air,
+  particles and transparent surfaces always. With one sum for all of them, a
+  closed room of glowing metal reflected 2.42 where 2.13 is right.
 - *The traced specular layer names itself.* `traced_specular::TracedSpecular`
   holds the roughness the traced layer reaches, set by its node after it has
   its layer. It was an offer made before anyone knew whether a layer was left:
