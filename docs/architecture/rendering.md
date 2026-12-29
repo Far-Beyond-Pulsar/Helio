@@ -2457,7 +2457,7 @@ atmosphere pass and rebuilt only when its rows change:
 - **The sky-view LUT was symmetric about the first sun**: its azimuth was
   `|atan2|`, so with two suns (a sun and a moon) the second one's glow was
   mirrored across the first one's vertical plane. It now covers the full
-  circle (256 x 108, columns concentrated on both sides of the first
+  circle (256 x 216, columns concentrated on both sides of the first
   sun); `sky_view_uv` and `sky_view_direction_angles` changed for every
   reader (the composite, water, the eye's irradiance).
 

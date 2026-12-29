@@ -187,7 +187,7 @@ const TRANSMITTANCE_SIZE: vec2<f32> = vec2<f32>(256.0, 64.0);
 // The multiple scattering LUT's columns, by sun cosine, and its rows, by the
 // square root of the height. One more row holds the light on the ground.
 const MULTI_SCATTERING_SIZE: f32 = 32.0;
-const SKY_VIEW_SIZE: vec2<f32> = vec2<f32>(256.0, 108.0);
+const SKY_VIEW_SIZE: vec2<f32> = vec2<f32>(256.0, 216.0);
 const AERIAL_SLICES: f32 = 32.0;
 
 struct Medium {
@@ -290,27 +290,45 @@ fn horizon_zenith(p: SkyMedium, r: f32) -> f32 {
     return SKY_PI - acos(clamp(s, -1.0, 1.0));
 }
 
-// The sky maps' rows: concentrated at the horizon (seen from radius `r`),
-// above it from v 0 (the zenith) to 0.5, below it to 1 (the nadir).
+// The sky maps' rows above the horizon, an even share of them for the angles under the eye's own
+// level: from high up nearly all of the air's light fades there, over the thickness of the air and
+// not over the sky. x: that share, none on the ground, where the horizon is level. y: the angle a
+// step up from level would take if the rows went on as evenly; they part towards the zenith.
+fn sky_rows_at_level(horizon: f32) -> vec2<f32> {
+    let dip = max(horizon - 0.5 * SKY_PI, 1e-6);
+    let under = min(2.0 * sqrt(dip / horizon), 0.7);
+    return vec2<f32>(under, dip * (1.0 - under) / under);
+}
+
+// The sky maps' rows, seen from radius `r`: above the horizon from v 0 (the
+// zenith) to 0.5, below it to 1 (the nadir), concentrated at the horizon.
 fn sky_zenith_v(p: SkyMedium, r: f32, zenith: f32) -> f32 {
     let horizon = horizon_zenith(p, r);
-    if zenith < horizon {
-        return 0.5 * (1.0 - sqrt(max(1.0 - zenith / horizon, 0.0)));
+    if zenith >= horizon {
+        return 0.5 + 0.5 * sqrt(clamp((zenith - horizon) / max(SKY_PI - horizon, 1e-5), 0.0, 1.0));
     }
-    return 0.5 + 0.5 * sqrt(clamp((zenith - horizon) / max(SKY_PI - horizon, 1e-5), 0.0, 1.0));
+    let rows = sky_rows_at_level(horizon);
+    // Up from level: rows.y * t + (SKY_PI / 2 - rows.y) * t^2.
+    let up = 0.5 * SKY_PI - zenith;
+    if up < 0.0 {
+        return 0.5 * (1.0 - rows.x) - 0.5 * up * (1.0 - rows.x) / rows.y;
+    }
+    let t = 2.0 * up / (rows.y + sqrt(rows.y * rows.y + 4.0 * (0.5 * SKY_PI - rows.y) * up));
+    return 0.5 * (1.0 - rows.x) * (1.0 - t);
 }
 
 fn sky_v_zenith(p: SkyMedium, r: f32, v: f32) -> f32 {
     let horizon = horizon_zenith(p, r);
-    if v < 0.5 {
-        let c = 1.0 - 2.0 * v;
-        return horizon * (1.0 - c * c);
+    if v >= 0.5 {
+        let c = 2.0 * v - 1.0;
+        return horizon + c * c * (SKY_PI - horizon);
     }
-    let c = 2.0 * v - 1.0;
-    return horizon + c * c * (SKY_PI - horizon);
+    let rows = sky_rows_at_level(horizon);
+    let t = 1.0 - 2.0 * v / (1.0 - rows.x);
+    return 0.5 * SKY_PI - rows.y * t - (0.5 * SKY_PI - rows.y) * max(t, 0.0) * t;
 }
 
-// Sky-view LUT: rows concentrate at the horizon, columns near the first
+// Sky-view LUT: the sky maps' rows, and columns that concentrate near the first
 // sun's azimuth, on both sides of it (u 0.5): with more than one sun the sky
 // is not symmetric about the first one's vertical plane.
 fn sky_view_uv(p: SkyMedium, r: f32, zenith: f32, azimuth: f32) -> vec2<f32> {
