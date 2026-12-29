@@ -13003,8 +13003,9 @@ What is open: the later bounces still bring the corners a third too much, the op
 has a twentieth too little (the limit on a ray's light takes it there and gives it back
 elsewhere). At the bar's right end what is too bright is the wall between a jar and a pint
 glass, by 1.9; the wall and the wood a hand's breadth beside them have 1.01 and 0.92 of
-their light. The path tracer sees through that glass, and the real-time picture draws it
-as a white body: the wall's rays that end behind it count since hits without a cell do.
+their light. The path tracer sees through that glass, and view 23 of the real-time frame
+has it as a white body. That is the likely reason, not a tested one: the wall's rays that end on
+the back of it count since hits without a cell do.
 
 With no limit on a ray's light at all, the wall at the right has 1.17 of its light and the
 pillar's left side 1.15, but a picture differs from the next by five times as much. What
