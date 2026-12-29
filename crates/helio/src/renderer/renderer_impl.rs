@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -39,9 +38,6 @@ pub type GraphRebuildHook = Arc<dyn Fn(&mut RenderGraph, &wgpu::Device) + Send +
 use crate::camera::Camera;
 
 use super::debug::DebugDrawState;
-
-/// Mono, stereo, and a few application-owned auxiliary views.
-const MAX_VIEW_HISTORY: usize = 16;
 
 /// How the graph spends CPU time on a frame. None of these changes the image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +106,7 @@ pub struct Renderer {
     /// it is expressed in. Stereo callers submit eyes sequentially, so a
     /// single matrix would make each eye reproject from the other eye's
     /// camera.
-    pub(crate) prev_view_proj_by_view: HashMap<u32, (glam::Mat4, glam::DVec3, u64)>,
+    pub(crate) view_history: super::view_history::ViewHistory,
     /// GPU work deriving drawable scene buffers from the frontend's authored
     /// ones, run each frame between the SceneDB snapshot and the graph. See
     /// `helio_core::scene_derivation`.
@@ -304,9 +300,10 @@ impl Renderer {
 
     pub(crate) fn upload_camera(&mut self, camera: &Camera) {
         // This view's last projection, rebased from the origin it was in; a
-        // view's first frame has none (no motion).
-        let previous_projection = match self.prev_view_proj_by_view.get(&camera.view_id) {
-            Some(&(previous, origin, _)) => helio_core::temporal::rebase_previous_projection(
+        // view's first frame, and the first after a cut, has none (no motion).
+        self.view_history.follow(&[camera.view_id], camera.identity);
+        let previous_projection = match self.view_history.previous(camera.view_id) {
+            Some((previous, origin)) => helio_core::temporal::rebase_previous_projection(
                 previous,
                 self.world_origin - origin,
             ),
@@ -323,19 +320,18 @@ impl Renderer {
             previous_projection,
         )
         .with_view_id(camera.view_id)
+        .with_cut_count(self.view_history.cuts())
         .with_coordinate_space(camera.coordinate_space);
         uniforms.view_info[0] = self.texture_lod_bias_bits();
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniforms));
-        self.prev_view_proj_by_view.insert(
+        self.view_history.record(
             camera.view_id,
-            (
-                glam::Mat4::from_cols_array(&uniforms.view_proj),
-                self.world_origin,
-                self.frame_count,
-            ),
+            glam::Mat4::from_cols_array(&uniforms.view_proj),
+            self.world_origin,
+            camera.identity,
+            self.frame_count,
         );
-        self.trim_view_history();
         self.camera_data = uniforms;
     }
 
@@ -385,23 +381,34 @@ impl Renderer {
         // cut and leave stale history behind during head motion.
         let mut left = *left;
         let mut right = *right;
+        let identity = self.xr_camera.as_ref().and_then(|camera| camera.identity);
+        let view_ids = [&left, &right].map(|camera| camera.jitter_frame[3].to_bits());
+        self.view_history.follow(&view_ids, identity);
         for camera in [&mut left, &mut right] {
             let view_id = camera.jitter_frame[3].to_bits();
             let current = glam::Mat4::from_cols_array(&camera.view_proj);
-            let previous = self.prev_view_proj_by_view.get(&view_id).map_or(
-                current,
-                |&(previous, origin, _)| {
-                    helio_core::temporal::rebase_previous_projection(
-                        previous,
-                        self.world_origin - origin,
-                    )
-                },
-            );
+            let previous =
+                self.view_history
+                    .previous(view_id)
+                    .map_or(current, |(previous, origin)| {
+                        helio_core::temporal::rebase_previous_projection(
+                            previous,
+                            self.world_origin - origin,
+                        )
+                    });
             camera.prev_view_proj = previous.to_cols_array();
-            self.prev_view_proj_by_view
-                .insert(view_id, (current, self.world_origin, self.frame_count));
+            *camera = camera.with_cut_count(self.view_history.cuts());
         }
-        self.trim_view_history();
+        // Recorded once both eyes have read what the last frame left.
+        for camera in [&left, &right] {
+            self.view_history.record(
+                camera.jitter_frame[3].to_bits(),
+                glam::Mat4::from_cols_array(&camera.view_proj),
+                self.world_origin,
+                identity,
+                self.frame_count,
+            );
+        }
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&[left, right]));
         self.camera_data = left;
@@ -411,19 +418,11 @@ impl Renderer {
         self.camera_generation = self.camera_generation.wrapping_add(1);
     }
 
-    fn trim_view_history(&mut self) {
-        while self.prev_view_proj_by_view.len() > MAX_VIEW_HISTORY {
-            let oldest = self
-                .prev_view_proj_by_view
-                .iter()
-                .min_by_key(|(_, (_, _, used))| used)
-                .map(|(view_id, _)| *view_id);
-            if let Some(oldest) = oldest {
-                self.prev_view_proj_by_view.remove(&oldest);
-            } else {
-                break;
-            }
-        }
+    /// A camera cut the camera's identity does not tell (the host moved its
+    /// own camera to another place): the next frame has no history, in any
+    /// view. A change of [`crate::Camera::identity`] is one by itself.
+    pub fn cut(&mut self) {
+        self.view_history.cut();
     }
 
     /// Sets a feature's settings (one value per settings type, see

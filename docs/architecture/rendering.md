@@ -37,6 +37,7 @@ the `Deferred` preset runs it (`helio-presets/src/presets.rs`).
 | `Slot::Media`, `Phase::Transparent` | Fog, clouds and other media in depth order; transparent surfaces | `helio-pass-media-composite`, the kinds | |
 | anti-aliasing | The chosen upscaler (TSR unless another is registered and chosen), or FXAA. It takes the frame to the output's resolution | spine | 11, 12 |
 | `Slot::Resolved`, tone map | The lens; bloom, exposure, tone curve | `lens`, spine | |
+| `Slot::Display` | Over the finished image, in order: debug and 2D overlays, world widgets, then the view transition (a fade to a colour, a dissolve from a held image), then screen widgets, so the HUD is never faded | spine for the transition | |
 
 What they share:
 
