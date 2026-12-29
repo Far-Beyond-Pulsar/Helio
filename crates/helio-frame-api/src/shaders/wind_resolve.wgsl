@@ -11,8 +11,11 @@ struct WindRow {
     size: f32,
     /// How far they had gone when this was said, m.
     carried: vec3<f32>,
-    /// Which word this is. 0: none, they go by the frame's clock.
+    /// Which word this is. 0: none, there is no wind.
     epoch: u32,
+    /// How far the wind had taken the air, m.
+    blown: vec3<f32>,
+    _pad: f32,
 }
 
 /// The frame, as `helio_frame_api::wind::WindFrame` writes it.
@@ -52,5 +55,6 @@ fn wind_frame(row: WindRow, frame: WindFrame, since: f32) -> FrameWind {
     let size = max(i32(round(row.size)), 1);
     return FrameWind(row.velocity, select(0.0, row.gusts, row.size > 0.0), array<WindScale, 2>(
         wind_scale(row, frame, size, 1.0, since),
-        wind_scale(row, frame, size * WIND_PATCH_SIZE, WIND_PATCH_SPEED, since)));
+        wind_scale(row, frame, size * WIND_PATCH_SIZE, WIND_PATCH_SPEED, since)),
+        row.blown + row.velocity * since, select(0.0, 1.0, row.epoch != 0u));
 }
