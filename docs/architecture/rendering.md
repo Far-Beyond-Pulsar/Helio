@@ -13003,6 +13003,10 @@ What is open: the later bounces still bring the corners a third too much, the op
 has a twentieth too little (the limit on a ray's light takes it there and gives it back
 elsewhere), and nothing explains the bar's right end yet.
 
+**What it costs.** At 2240x1260 on an RTX 4090 with DX12 a frame of the bar takes 7.61 ms
+(7.56 before) and one of a cathedral 5.51 ms (5.43 before). It is the denoiser: all its
+passes together went from 0.82 to 0.88 ms and from 0.83 to 0.90 ms.
+
 ## A sun the roof keeps out does not take the lamps' samples
 
 The frame's light tree chooses a light by what it would bring the point with
