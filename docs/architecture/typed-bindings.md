@@ -312,7 +312,7 @@ the consumer reads, the editor shows the pin, and a missing producer is an unbou
 
 ### 5.6 Build-time services that add hidden passes
 
-History reprojection, the denoiser, air light and sampling are added by their first reader
+History reprojection, the denoiser, air light, wind and sampling are added by their first reader
 (`history::request`, `denoise::filter`). They keep that shape and return **handles** to internal columns, which
 the requesting pass stores. Internal columns are not user-bindable and are shown read-only.
 

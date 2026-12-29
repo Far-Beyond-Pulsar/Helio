@@ -3833,6 +3833,36 @@ a hill was black under a blue sky.
 - Ray fog takes none of it: it is seen only where the sun crosses it. Clouds
   light themselves from the sky's table.
 
+## As built: the frame's wind
+
+A level had one wind, but no gust in it: grass had a noise and a slow breath of
+its own, cables a sine, and the game knew neither. No two things felt the same
+gust.
+
+- **Contract** (`helio_frame_api::wind`). Gusts are a field that stands still in
+  air that moves (Taylor's frozen turbulence): simplex noise with its fronts
+  sharpened downwind, in patches four times as wide that go faster, so the
+  pattern changes as it travels. It is arithmetic (eight lattice corners a
+  place, four more for the frame before), read with one buffer in any stage and
+  repeating nowhere. Ghost of Tsushima and Horizon scroll a tiling texture
+  downwind for this; that costs a binding and a sampler in every shader that
+  sways and repeats every few hundred metres. God of War simulates a grid round
+  the player, which is finer (it goes round things) and ends a few tens of
+  metres out; such a grid would add to this one, not replace it.
+- **What a level's wind is** comes in `LEVEL`, one row, from whatever plugin
+  owns the wind. It is said when it changes and every ten seconds with how far
+  the gusts have gone, so the game and the picture agree without a write a
+  frame. The host's twin is `pulsar_air`, held to this one by the foliage
+  plugin's `the_frames_wind_is_the_games`.
+- **A reader asks** while its graph builds (`request`); the first adds
+  `helio-pass-wind`, one dispatch of one thread that runs while the level has a
+  wind. It writes `FRAME`: whole cells as integers and the rest as `f32`, so the
+  gusts are as fine on a planet as at the world's origin.
+- **Motion vectors**: `wind_air` gives the wind of the frame before too.
+- **Not yet**: the wind has one mean for the level (the weather is to give it by
+  place), and only plants read the gusts. The sky, water and ray fog still join
+  the wind's source rows for its mean.
+
 ## As built: the shadows of the media in the scene
 
 The clouds took the sun from surfaces, glass, fog and GI, but not from smoke,
