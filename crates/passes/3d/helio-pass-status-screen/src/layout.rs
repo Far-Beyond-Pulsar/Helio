@@ -23,6 +23,7 @@ use crate::abi::{
 use crate::content::{Severity, StatusContent, Tone};
 use crate::font;
 use crate::theme;
+use helio_core::shader::BuildSnapshot;
 
 /// What fraction of the frame the dialog may fill, per side.
 pub const MAX_FRACTION: f32 = 0.9;
@@ -46,6 +47,8 @@ pub struct Layout {
     /// Centre x, centre y, size, kind.
     pub icon: [f32; 4],
     pub tone: Tone,
+    /// What the dialog is filled with.
+    pub panel: [f32; 4],
     /// Details drawn, and details left out.
     pub details_shown: usize,
     pub details_hidden: usize,
@@ -81,7 +84,7 @@ impl Layout {
             icon: self.icon,
             void_color: theme::VOID,
             shadow: theme::SHADOW,
-            panel: theme::PANEL,
+            panel: self.panel,
             accent,
             edge: theme::EDGE,
             rim: theme::RIM,
@@ -110,10 +113,47 @@ pub fn background(width: u32, height: u32) -> Layout {
         quads: Vec::new(),
         icon: [OFF_FRAME, OFF_FRAME, 1.0, ICON_IDLE],
         tone: Tone::Progress,
+        panel: theme::PANEL,
         details_shown: 0,
         details_hidden: 0,
         text: Vec::new(),
     }
+}
+
+/// A dark picture with one progress bar near its bottom and no words: a
+/// building pipeline as the player of a game sees it. Sizes are in the units of
+/// a 1080 unit high picture.
+pub fn bar(progress: Option<&BuildSnapshot>, width: u32, height: u32) -> Layout {
+    const WIDTH: f32 = 560.0;
+    const HEIGHT: f32 = 6.0;
+    /// The part of the picture between the bar and the bottom edge.
+    const ABOVE_BOTTOM: f32 = 0.12;
+    /// The most of the picture's width the bar takes.
+    const WIDEST: f32 = 0.7;
+    /// The dialog is the whole picture; its edge and rim stay outside.
+    const MARGIN: f32 = 8.0;
+
+    let mut layout = background(width, height);
+    let [w, h] = layout.screen.map(|side| side as f32);
+    layout.panel = theme::PLAYER_FIELD;
+    layout.dialog = [-MARGIN, -MARGIN, w + 2.0 * MARGIN, h + 2.0 * MARGIN];
+    let scale = h / 1080.0;
+    let bar = [(WIDTH * scale).min(WIDEST * w), (HEIGHT * scale).max(1.0)];
+    let at = [(w - bar[0]) * 0.5, h * (1.0 - ABOVE_BOTTOM) - bar[1]];
+    let mut b = Builder::default();
+    let mut piece = |width: f32, color| {
+        let bounds = [at[0], at[1], width, bar[1]];
+        b.rect(bounds, color, bar[1] * 0.5, RECT_SOLID);
+    };
+    piece(bar[0], theme::PLAYER_TRACK);
+    let [nodes, pipelines] = progress.map_or([0.0; 2], |progress| progress.segments());
+    let filled = bar[0] * (nodes + pipelines) * 0.5;
+    if filled > 0.0 {
+        // Never narrower than its round ends.
+        piece(filled.max(bar[1]), theme::PLAYER_BAR);
+    }
+    layout.rects = b.rects;
+    layout
 }
 
 /// Lays `content` out for a `width` x `height` frame.
@@ -246,6 +286,7 @@ fn place(composed: Composed, tone: Tone, total: usize, frame: [u32; 2], unit: f3
             },
         ],
         tone,
+        panel: theme::PANEL,
         details_shown: composed.details_shown,
         details_hidden: total - composed.details_shown,
         text: composed.text,
@@ -1126,6 +1167,33 @@ mod tests {
         assert_eq!(count(theme::TRACK), 2);
         assert_eq!(count(theme::FILL), 1, "the pipeline segment is empty");
         assert!(background(1280, 720).lines.is_empty());
+    }
+
+    #[test]
+    fn a_player_sees_a_bar_that_fills_and_no_words() {
+        let build = |nodes_done, pipelines_done, pipelines_final| BuildSnapshot {
+            pipeline: "projects/game/post.rendergraph".into(),
+            nodes_done,
+            nodes_total: 4,
+            pipelines_done,
+            pipelines_total: 4,
+            pipelines_final,
+            ..Default::default()
+        };
+        let widths = |progress: Option<BuildSnapshot>| {
+            let layout = bar(progress.as_ref(), 1920, 1080);
+            assert!(layout.text.is_empty() && layout.quads.is_empty());
+            let widths = layout.rects.iter().map(|rect| rect.bounds[2]);
+            widths.collect::<Vec<_>>()
+        };
+        assert_eq!(widths(None), [560.0]);
+        assert_eq!(widths(Some(build(2, 0, false))), [560.0, 140.0]);
+        assert_eq!(widths(Some(build(4, 4, true))), [560.0, 560.0]);
+        // A small or tall picture still has the bar inside it.
+        for (width, height) in [(320, 180), (400, 900), (1, 1)] {
+            let track = bar(None, width, height).rects[0].bounds;
+            assert!(track[0] >= 0.0 && track[0] + track[2] <= width as f32);
+        }
     }
 
     #[test]
