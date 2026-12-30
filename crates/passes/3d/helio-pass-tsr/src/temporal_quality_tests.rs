@@ -18,11 +18,12 @@ use helio_frame_api::{color, gbuffer};
 use std::sync::Arc;
 
 mod followed_objects;
+mod thin_bevels;
 
 const SCENE_WGSL: &str = r#"
 struct Scene {
     inv_view_proj: mat4x4<f32>,
-    // brightness, bar left edge (world x; the plaster's spots: how bright, in log), scene id (0 detail, 1 bar, 2 foliage, 3 bricks, 4 plaster), supersampling
+    // brightness, bar left edge (world x; the plaster's spots: how bright, in log), scene id (0 detail, 1 bar, 2 foliage, 3 bricks, 4 plaster, 5 bevels), supersampling
     params: vec4<f32>,
     // target size in pixels, world units per output pixel, bar width in output pixels
     frame_size: vec4<f32>,
@@ -130,8 +131,21 @@ fn spots(p: vec2<f32>) -> f32 {
     return 0.25 * quarter * exp(-dot(d, d) / (2.0 * 0.15 * 0.15));
 }
 
+// Lit bevels on dark metal: a sheaf of lines a fraction of an output pixel wide,
+// many times as bright as what they lie on, in all directions.
+fn bevels(p: vec2<f32>) -> vec3<f32> {
+    let px = s.frame_size.z;
+    for (var i = 0; i < 12; i++) {
+        let o = vec2<f32>(-0.8 + 0.27 * f32(i % 6), 0.35 - 0.7 * f32(i / 6));
+        let width = select(0.1, 0.25, i % 2 == 1) * px;
+        if wire(p, o, 4.0 + 14.0 * f32(i), width) { return vec3<f32>(6.0); }
+    }
+    return vec3<f32>(0.02);
+}
+
 fn scene(p: vec2<f32>) -> vec3<f32> {
     let px = s.frame_size.z;
+    if s.params.z > 4.5 { return bevels(p) * s.params.x; }
     if s.params.z > 3.5 { return vec3<f32>(0.5 * s.params.x * wall_light(p)); }
     if s.params.z > 2.5 { return wall(p) * s.params.x; }
     var c = vec3<f32>(0.05);
@@ -292,6 +306,8 @@ struct Content {
     /// first of these, ripples by the second and holds spots of the third
     /// (all in log).
     plaster: Option<[f32; 3]>,
+    /// Lit bevels thinner than a pixel on dark metal instead.
+    bevels: bool,
 }
 
 impl Content {
@@ -304,6 +320,7 @@ impl Content {
         wall: false,
         motion_vectors: false,
         plaster: None,
+        bevels: false,
     };
     const FOLIAGE: Self = Self {
         foliage: true,
@@ -772,7 +789,9 @@ impl Fixture {
         samples: f32,
     ) {
         let [slope, ripple, spots] = content.plaster.unwrap_or_default();
-        let scene = if content.plaster.is_some() {
+        let scene = if content.bevels {
+            5.0
+        } else if content.plaster.is_some() {
             4.0
         } else if content.wall {
             3.0
@@ -961,6 +980,8 @@ impl Fixture {
 
     /// Box-filtered ground truth of `content` at output resolution.
     fn reference(&self, content: Content) -> Vec<f32> {
+        // 8 samples a pixel and axis step over a line a tenth of a pixel wide.
+        let samples = if content.bevels { 40.0 } else { 8.0 };
         let proj = helio_core::depth::orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
         let view_proj = proj * Self::view(self.eye(content.pan, 0));
         self.draw_scene(
@@ -972,7 +993,7 @@ impl Fixture {
             0.0,
             content,
             self.output,
-            8.0,
+            samples,
         );
         self.read(&self.reference).iter().map(luma).collect()
     }
