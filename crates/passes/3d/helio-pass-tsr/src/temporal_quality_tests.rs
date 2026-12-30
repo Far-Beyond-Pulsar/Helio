@@ -484,6 +484,9 @@ struct Fixture {
     /// The bar's shift since last frame as its motion vectors say, for the
     /// next frame only (a writer's bad vectors).
     bar_shift_override: Option<f32>,
+    adapter: wgpu::AdapterInfo,
+    /// The pass's timestamps (`TsrPass::enable_timing`), where the adapter has them.
+    timing: Option<wgpu::QuerySet>,
 }
 
 /// One output pixel in world units: the camera spans world [-1, 1].
@@ -503,8 +506,13 @@ impl Fixture {
             eprintln!("SKIP: no GPU adapter for TSR quality metrics");
             return None;
         };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let timed =
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: adapter.features() & timed,
+            ..Default::default()
+        }))
+        .unwrap();
         let device = Arc::new(device);
         let queue = Arc::new(queue);
         let scale = quality.render_scale();
@@ -616,9 +624,10 @@ impl Fixture {
         graph.add_pass(Box::new(
             helio_pass_history::HistoryReprojectionPass::standalone(),
         ));
-        graph.add_pass(Box::new(
-            TsrPass::new(&device, output[0], output[1]).with_motion_vectors(),
-        ));
+        let mut tsr = TsrPass::new(&device, output[0], output[1]).with_motion_vectors();
+        tsr.enable_timing(&device);
+        let timing = tsr.timing_query().cloned();
+        graph.add_pass(Box::new(tsr));
         graph.add_pass(Box::new(Sink::new(output_texture.clone())));
         graph.lock(internal[0], internal[1]);
         graph.set_delta_time(1.0 / 60.0);
@@ -655,6 +664,8 @@ impl Fixture {
             previous_view_proj: None,
             previous_bar: None,
             bar_shift_override: None,
+            adapter: adapter.get_info(),
+            timing,
         })
     }
 
@@ -809,6 +820,12 @@ impl Fixture {
     /// Render one jittered frame of `content` and resolve it; returns the
     /// luminance of the pass's published output.
     fn frame(&mut self, content: Content) -> Vec<f32> {
+        self.step(content);
+        self.output_rgba().iter().map(luma).collect()
+    }
+
+    /// Render one jittered frame of `content` and resolve it.
+    fn step(&mut self, content: Content) {
         let frame = self.input.frame;
         // The renderer's own sequence, starting where its frame cursor does.
         let jitter = helio_core::temporal::r1_r2_jitter(frame + 1);
@@ -865,11 +882,51 @@ impl Fixture {
             .execute(&self.input, &self.target_view, &self.depth_view)
             .unwrap();
         self.input.frame += 1;
-        let output = self.output_texture.lock().unwrap().clone();
-        self.read(&output.expect("a frame ran"))
-            .iter()
-            .map(luma)
-            .collect()
+    }
+
+    /// The median milliseconds of the resolve and of the sharpening over
+    /// `frames` frames, none of which waits for the one before it.
+    fn milliseconds(&mut self, frames: u32, content: impl Fn(u32) -> Content) -> Option<[f32; 2]> {
+        const SLOT: u64 = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
+        let query = self.timing.clone()?;
+        let size = SLOT * u64::from(frames);
+        let buffer = |usage| {
+            self.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("TSR fixture timestamps"),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let resolved = buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+        let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        for frame in 0..frames {
+            self.step(content(frame));
+            let mut encoder = self.device().create_command_encoder(&Default::default());
+            encoder.resolve_query_set(&query, 0..3, &resolved, SLOT * u64::from(frame));
+            self.queue().submit([encoder.finish()]);
+        }
+        let mut encoder = self.device().create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&resolved, 0, &read, 0, size);
+        self.queue().submit([encoder.finish()]);
+        read.slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        self.device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let data = read.slice(..).get_mapped_range().unwrap();
+        let period = self.queue().get_timestamp_period() * 1e-6;
+        let mut spans = [Vec::new(), Vec::new()];
+        for slot in data.chunks_exact(SLOT as usize).skip(frames as usize / 4) {
+            let at: [u64; 3] = bytemuck::pod_read_unaligned(&slot[..24]);
+            for (span, pair) in spans.iter_mut().zip(at.windows(2)) {
+                span.push(pair[1].saturating_sub(pair[0]) as f32 * period);
+            }
+        }
+        Some(spans.map(|mut span| {
+            span.sort_by(f32::total_cmp);
+            span[span.len() / 2]
+        }))
     }
 
     /// Box-filtered ground truth of `content` at output resolution.
@@ -1922,6 +1979,39 @@ fn a_wave_leaves_less_behind_than_unmarked_motion() {
             assert!(
                 marked < 0.99 * unmarked,
                 "{quality:?} at {speed} px a frame: {marked} against {unmarked} unmarked"
+            );
+        }
+    }
+}
+
+/// Prints what the pass costs at 4K output, on foliage: standing still, and
+/// panning at 3.3 pixels a frame. `TSR_COST_FRAMES` frames of each, 128
+/// unless set.
+#[test]
+#[ignore = "a measurement for a graphics card"]
+fn cost_at_4k() {
+    let frames = std::env::var("TSR_COST_FRAMES").map_or(128, |v| v.parse().unwrap());
+    for quality in [
+        TsrQuality::Native,
+        TsrQuality::Quality,
+        TsrQuality::Balanced,
+        TsrQuality::Performance,
+        TsrQuality::UltraPerformance,
+    ] {
+        for speed in [0.0, 3.3] {
+            let Some(mut fixture) = Fixture::new(quality, [3840, 2160]) else {
+                return;
+            };
+            let px = world_per_pixel(fixture.output);
+            let [resolve, sharpen] = fixture
+                .milliseconds(frames, |frame| Content {
+                    pan: frame as f32 * speed * px,
+                    ..Content::FOLIAGE
+                })
+                .expect("timestamps");
+            eprintln!(
+                "TSR {quality:?} to 4K at {speed} px a frame: resolve {resolve:.3} ms, sharpen {sharpen:.3} ms ({}, {:?})",
+                fixture.adapter.name, fixture.adapter.backend
             );
         }
     }
