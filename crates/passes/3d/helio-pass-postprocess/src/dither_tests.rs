@@ -131,8 +131,8 @@ const FORMATS: [Format; 2] = [Format::Rgba8UnormSrgb, Format::Rgba8Unorm];
 const DITHERED: &str = "dither(color, in.pos.xy)";
 
 /// How far from the middle between two steps a card may go over to the next one.
-/// Cards approximate the sRGB curve, each in its own way: Direct3D asks for 0.1
-/// and the software one is up to 0.17 off.
+/// Cards approximate the sRGB curve, each in its own way: Direct3D asks for 0.1,
+/// which an RTX 4090 just keeps, and the software one is up to 0.17 off.
 const FURTHEST: f64 = 0.2;
 
 /// Where this card goes over from each step of `format` to the next, measured
@@ -153,10 +153,16 @@ fn card_steps(format: Format) -> Vec<f64> {
     steps.collect()
 }
 
+/// How far the dither moves `value` at most, of `last` steps: as `dithered` does.
+fn reach(value: f64, last: usize) -> f64 {
+    (value.min(last as f64 - value) + 0.399).min(0.499)
+}
+
 /// The mean of a dithered `value` on a card that goes over at `steps`: how much
 /// of the dither's range lies beyond each of them.
 fn mean_on(steps: &[f64], value: f64) -> f64 {
-    let beyond = |step: &f64| ((value + 0.499 - step) / 0.998).clamp(0.0, 1.0);
+    let reach = reach(value, steps.len());
+    let beyond = |step: &f64| ((value + reach - step) / (2.0 * reach)).clamp(0.0, 1.0);
     steps.iter().map(beyond).sum()
 }
 
@@ -184,10 +190,6 @@ fn a_card_rounds_near_the_middle_between_two_steps() {
                     }
                 },
             );
-        println!("{format:?}: furthest {:.4} at step {}", most.0, most.1);
-        let line: Vec<_> = steps.iter().enumerate().map(off).collect();
-        let line: Vec<_> = line.iter().map(|(off, _)| format!("{off:.3}")).collect();
-        println!("{}", line.join(" "));
         assert!(most.0.abs() < FURTHEST, "{format:?}: {most:?}");
     }
 }
@@ -240,17 +242,37 @@ fn a_colour_of_the_output_stays_what_it_is() {
             let is = x.min(last);
             // How far the card's own steps reach into the dither's range, as
             // exactly as they are known.
-            let reach = |at: &f64| (0.504 - (at - f64::from(is)).abs()).max(0.0);
-            let reach: f64 = steps.iter().map(reach).sum();
+            let far = reach(f64::from(is), steps.len()) + 0.005;
+            let over = |at: &f64| (far - (at - f64::from(is)).abs()).max(0.0);
+            let over: f64 = steps.iter().map(over).sum();
             for channel in 0..3 {
                 let column = (0..ROWS).map(|y| texels[(y * COLUMNS + x) as usize][channel]);
                 let others = column.filter(|step| *step != is).count() as f64 / f64::from(ROWS);
-                let most = if reach > 0.0 { reach + 1.0 / 20.0 } else { 0.0 };
+                let most = if over > 0.0 { over + 1.0 / 20.0 } else { 0.0 };
                 assert!(others <= most, "{format:?} {is}: {others} of {most}");
                 let is_end = is == 0 || is == last;
                 assert!(others == 0.0 || !is_end, "{format:?}: black and white");
             }
         }
+    }
+}
+
+/// Black and white stay what they are on every card that Direct3D allows, also on
+/// one that goes over to the next step a tenth of a step early. A GeForce does so
+/// in sRGB. Here the shader adds that tenth, so that any card shows it.
+#[test]
+fn black_and_white_stay_where_a_card_rounds_early() {
+    if crate::test_gpu::no_adapter("black_and_white_stay_where_a_card_rounds_early") {
+        return;
+    }
+    let texels = drawn(
+        Format::Rgba8Unorm,
+        "select(0.0, 255.0, x >= 256.0)",
+        "dither(color, in.pos.xy) + select(0.1, -0.1, x >= 256.0) / 255.0",
+    );
+    for (at, texel) in texels.iter().enumerate() {
+        let is = if at as u32 % COLUMNS < 256 { 0 } else { 255 };
+        assert_eq!(*texel, [is; 3], "pixel {at}");
     }
 }
 
