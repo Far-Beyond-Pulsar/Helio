@@ -40,10 +40,11 @@ pub const TRACK: [f32; 4] = rgba(0x2e2e2e, 1.0);
 pub const FILL: [f32; 4] = rgba(0x3b82f6, 1.0);
 
 /// What a player sees while the pipeline builds: the field, the bar's track and
-/// the bar.
+/// the bar. Opaque, as this pass blends in display space and an interface
+/// drawn to an sRGB target in linear: 14% and 90% white look like this there.
 pub const PLAYER_FIELD: [f32; 4] = rgba(0x050506, 1.0);
-pub const PLAYER_TRACK: [f32; 4] = rgba(0xffffff, 0.14);
-pub const PLAYER_BAR: [f32; 4] = rgba(0xffffff, 0.9);
+pub const PLAYER_TRACK: [f32; 4] = rgba(0x6a6a6a, 1.0);
+pub const PLAYER_BAR: [f32; 4] = rgba(0xf3f3f3, 1.0);
 
 pub const INK: [f32; 4] = rgba(0xe5e5e5, 1.0);
 pub const INK_SOFT: [f32; 4] = rgba(0xa3a3a3, 1.0);
