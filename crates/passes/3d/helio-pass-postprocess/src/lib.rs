@@ -94,6 +94,16 @@ fn exposure_partial_buffer(device: &wgpu::Device, width: u32, height: u32) -> wg
         mapped_at_creation: false,
     })
 }
+/// The frames after activity in which eye adaptation reaches the new view:
+/// five time constants of the default darkening speed (1 s) at 60 Hz.
+const EXPOSURE_SETTLING_FRAMES: u32 = 300;
+
+/// Whether eye adaptation may be reading the meter: the settings' publisher
+/// says (`maybe`); without one the baseline settings are the settings.
+fn exposure_adapts(maybe: Option<bool>, baseline_mode: u32) -> bool {
+    maybe.unwrap_or(baseline_mode == ExposureMode::Auto as u32)
+}
+
 /// Local exposure's bilateral grid: screen cells per column (rows follow the
 /// aspect ratio, so cells stay square at any resolution), luminance bins (1 EV
 /// each; `LE_BINS` in the shader) and the blur's workgroup size.
@@ -430,6 +440,9 @@ pub struct PostProcessPass {
     exposure_history: bool,
     /// The camera-cut count of the last frame prepared.
     cut_count: u32,
+
+    /// Whether the last frame's exposure could be adapting (`settling_frames`).
+    exposure_adapts: bool,
 
     // ── Bloom gating ───────────────────────────────────────────────────────
     bloom_active: bool,
@@ -1065,6 +1078,7 @@ impl PostProcessPass {
             format,
             exposure_history: false,
             cut_count: 0,
+            exposure_adapts: false,
             bloom_active: true,
             noise_view,
             noise_sampler,
@@ -1508,6 +1522,16 @@ impl RenderPass for PostProcessPass {
         self.debug_view = mode != 0;
     }
 
+    /// Adaptation moves by each drawn frame's time: a view that stops would
+    /// keep the exposure half-way.
+    fn settling_frames(&self) -> u32 {
+        if self.exposure_adapts {
+            EXPOSURE_SETTLING_FRAMES
+        } else {
+            0
+        }
+    }
+
     fn on_resize(&mut self, device: &wgpu::Device, size: helio_core::RenderSize) {
         let [width, height] = size.output;
         self.width = width;
@@ -1710,6 +1734,10 @@ impl PostProcessPass {
         if !metering {
             self.exposure_history = false;
         }
+        self.exposure_adapts = exposure_adapts(
+            ctx.try_value(self.io.exposure_maybe).map(|maybe| *maybe),
+            self.baseline.exposure_mode,
+        );
         ctx.begin_gpu_scope(&mut cmds, SCOPE_EXPOSURE);
         if metering {
             let mut cpass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1891,5 +1919,20 @@ impl BloomSum {
             sampled_view,
             storage_view,
         }
+    }
+}
+
+#[cfg(test)]
+mod settling_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_view_that_can_adapt_asks_for_settling_frames() {
+        let auto = ExposureMode::Auto as u32;
+        let manual = ExposureMode::Manual as u32;
+        assert!(exposure_adapts(Some(true), manual));
+        assert!(!exposure_adapts(Some(false), auto));
+        assert!(exposure_adapts(None, auto));
+        assert!(!exposure_adapts(None, manual));
     }
 }
