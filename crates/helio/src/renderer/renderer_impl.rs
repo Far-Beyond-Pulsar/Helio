@@ -137,7 +137,10 @@ pub struct Renderer {
     pub(crate) host_render_scale: f32,
     pub(crate) full_res_depth_texture: Option<wgpu::Texture>,
     pub(crate) full_res_depth_view: Option<wgpu::TextureView>,
+    /// The output format the host asked for, which graphs are built for.
     pub(crate) surface_format: wgpu::TextureFormat,
+    /// The one the graph in use draws into ([`Renderer::target_format`]).
+    pub(crate) target_format: wgpu::TextureFormat,
     pub(crate) debug_camera_buffer: wgpu::Buffer,
     /// Named frame statistics passes count into (`helio_core::stats`),
     /// cycled at the start of each frame in its first submission.
@@ -456,7 +459,8 @@ impl Renderer {
     /// as [`Self::request_graph_rebuild`] does: off the frame thread with
     /// [`Self::set_blocking_builds`] off, the graph that renders drawing on
     /// until the new one is ready, its passes' persistent state carried over.
-    /// The renderer keeps what has its own setter: output size and format,
+    /// The renderer keeps what has its own setter: output size and format
+    /// ([`Self::set_surface_format`]),
     /// render scale, temporal preset, debug mode and XR.
     pub fn reconfigure(&mut self, config: RendererConfig) {
         self.render_mode = config.render_mode;

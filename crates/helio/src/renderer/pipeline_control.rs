@@ -131,6 +131,8 @@ pub(crate) struct PipelineBuild {
     /// The size the build was made for: a resize while it ran is applied to
     /// its graph when it is installed (a graph resizes in place).
     built_for: (u32, u32, f32),
+    /// The output format its graph draws into.
+    format: wgpu::TextureFormat,
 }
 
 impl PipelineBuild {
@@ -266,7 +268,52 @@ impl Renderer {
     /// pipeline change, and installs a build that has ended. Never waits.
     pub(crate) fn advance_pipeline(&mut self) {
         self.begin_pending_pipeline(true);
-        self.finish_pipeline_build(false);
+        // A graph for another output format waits: the host has made its target
+        // for the graph in use, and asks before its next one
+        // ([`Self::target_format`]).
+        let fits = |build: &PipelineBuild| build.format == self.target_format;
+        if self.pipeline_build.as_ref().is_some_and(fits) {
+            self.finish_pipeline_build(false);
+        }
+    }
+
+    /// Changes the format of the output, as a window does that goes from an SDR
+    /// display to an HDR one. The graph is built again for it as
+    /// [`Self::request_graph_rebuild`] does. Until that is done the renderer
+    /// draws into the old format, so a host that calls this asks
+    /// [`Self::target_format`] before each frame.
+    pub fn set_surface_format(&mut self, format: wgpu::TextureFormat) {
+        if self.surface_format != format {
+            self.surface_format = format;
+            self.request_graph_rebuild();
+        }
+    }
+
+    /// The format the next frame's target must have. This is where a graph
+    /// built for another format takes over.
+    pub fn target_format(&mut self) -> wgpu::TextureFormat {
+        let changes = self.target_format != self.surface_format;
+        // A host without a frame to keep drawing waits for its rebuild.
+        if changes
+            && self.blocking_builds
+            && self.pipeline_status.is_ready()
+            && self.pipeline_build.is_none()
+            && std::mem::take(&mut self.pending_rebuild)
+        {
+            self.begin_rebuild();
+        }
+        // Also one for a format asked for before, that could not be started
+        // again: the rebuild for the newest one follows it.
+        let other = |build: &PipelineBuild| build.format != self.target_format;
+        if self.pipeline_build.as_ref().is_some_and(other) {
+            self.finish_pipeline_build(self.blocking_builds);
+        }
+        // The status screen is made at once.
+        if self.target_format != self.surface_format && !self.pipeline_status.is_ready() {
+            self.target_format = self.surface_format;
+            self.redraw_status_screen();
+        }
+        self.target_format
     }
 
     /// Starts what [`set_pipeline`](Self::set_pipeline) asked for. A clear or
@@ -305,6 +352,7 @@ impl Renderer {
             inputs.config.height,
             inputs.config.render_scale,
         );
+        let format = inputs.config.surface_format;
         let slot = Arc::new(BuildSlot::default());
         let cancel = Arc::new(AtomicBool::new(false));
         let again = pipeline.duplicate();
@@ -358,6 +406,7 @@ impl Renderer {
             again,
             started,
             built_for,
+            format,
         });
     }
 
@@ -386,6 +435,7 @@ impl Renderer {
             inputs.config.height,
             inputs.config.render_scale,
         );
+        let format = inputs.config.surface_format;
         let id = self
             .pipeline_id
             .clone()
@@ -452,6 +502,7 @@ impl Renderer {
             again: None,
             started,
             built_for,
+            format,
         });
     }
 
@@ -559,6 +610,11 @@ impl Renderer {
         );
         // The graph about to draw is built at this scale.
         self.take_render_scale(build.built_for.2);
+        // And draws into this format. In place of one that did not build, the
+        // status screen or the graph from before an edit draws on in the old one.
+        if result.is_ok() {
+            self.target_format = build.format;
+        }
         match (build.kind, result) {
             (BuildKind::Pipeline { inherit }, Ok(graph)) => {
                 self.install_pipeline_graph(graph, inherit && self.pipeline_status.is_ready());
@@ -702,7 +758,7 @@ impl Renderer {
             &self.device,
             &self.queue,
             self.owns_device,
-            self.surface_format,
+            self.target_format,
             self.render_size(),
             content,
             matches!(status, PipelineStatus::Building { .. }).then(|| self.build_monitor.clone()),
@@ -781,9 +837,11 @@ pub(crate) fn guard_build(
                 .map(|s| (*s).to_owned())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "unknown panic".to_owned());
-            Some(Err(
-                PipelineFailure::new(status_screen::REASON_PANIC).with_errors([message])
-            ))
+            // The GPU's first refusal is often why the constructor panicked (an
+            // invalid layout says what is wrong with it only there).
+            let errors = gpu_error.map(|e| e.to_string()).into_iter();
+            Some(Err(PipelineFailure::new(status_screen::REASON_PANIC)
+                .with_errors(errors.chain([message]))))
         }
         Ok(Some(Ok(mut graph))) => match gpu_error {
             None => Some(Ok(graph)),

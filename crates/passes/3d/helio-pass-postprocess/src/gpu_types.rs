@@ -45,21 +45,6 @@ pub enum ExposureMode {
     Auto = 1,
 }
 
-// ── HDR output mode ────────────────────────────────────────────────────────────
-
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HdrOutputMode {
-    /// Tonemap → sRGB (current behaviour)
-    Ldr = 0,
-    /// Tonemap → PQ ST 2084 → BT.2020 → 10-bit
-    Hdr10 = 1,
-    /// Linear float output (scRGB, Windows HDR)
-    ScRgb = 2,
-    /// Raw HDR float, no tonemap (for external grading or recording)
-    Passthrough = 3,
-}
-
 /// How bloom puts its light into the picture.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,11 +168,9 @@ pub struct GpuPostProcessUniforms {
     pub pad_bw0: f32,
     pub pad_bw1: f32,
 
-    // ── HDR Output (16 bytes) ──
-    pub hdr_output_mode: u32,   // 272
-    pub hdr_max_nits: f32,      // 276
-    pub hdr_ui_brightness: f32, // 280
-    pub pad_hdr_end: f32,       // 284
+    // ── Display (16 bytes) ──
+    pub display_headroom: f32, // 272
+    pub pad_display: [f32; 3], // 276
 
     // ── Advanced Color Grading (48 bytes) ──
     pub lift_color: [f32; 3],          // 288 — shadow tint
@@ -306,10 +289,8 @@ impl Default for GpuPostProcessUniforms {
             pad_bw0: 0.0,
             pad_bw1: 0.0,
 
-            hdr_output_mode: HdrOutputMode::Ldr as u32,
-            hdr_max_nits: 1000.0,
-            hdr_ui_brightness: 200.0,
-            pad_hdr_end: 0.0,
+            display_headroom: 1.0,
+            pad_display: [0.0; 3],
 
             lift_color: [0.0; 3],
             pad_lift: 0.0,
@@ -434,10 +415,11 @@ pub struct PostProcessSettings {
     pub blend_weight_grain: f32,
     pub blend_weight_exposure: f32,
 
-    // HDR Output
-    pub hdr_output_mode: HdrOutputMode,
-    pub hdr_max_nits: f32,
-    pub hdr_ui_brightness: f32,
+    /// How far above the white of the user interface the display goes: its peak
+    /// over that white, 1 for an SDR display. The host's alone, as it is the
+    /// display's: no camera and no volume sets it. The target is then a float
+    /// one ([`HDR_TARGET`](crate::HDR_TARGET)).
+    pub display_headroom: f32,
 
     // Advanced Color Grading
     pub lift_color: [f32; 3],
@@ -522,10 +504,8 @@ impl PostProcessSettings {
             pad_bw0: 0.0,
             pad_bw1: 0.0,
 
-            hdr_output_mode: self.hdr_output_mode as u32,
-            hdr_max_nits: self.hdr_max_nits,
-            hdr_ui_brightness: self.hdr_ui_brightness,
-            pad_hdr_end: 0.0,
+            display_headroom: self.display_headroom,
+            pad_display: [0.0; 3],
 
             lift_color: self.lift_color,
             pad_lift: 0.0,
@@ -617,9 +597,7 @@ impl Default for PostProcessSettings {
             motion_blur_max: 64.0,
             motion_blur_enabled: false,
 
-            hdr_output_mode: HdrOutputMode::Ldr,
-            hdr_max_nits: 1000.0,
-            hdr_ui_brightness: 200.0,
+            display_headroom: 1.0,
 
             blend_weight_bloom: 1.0,
             blend_weight_motion_blur: 1.0,
@@ -689,11 +667,10 @@ impl PostProcessProperty {
     pub const BLEND_WEIGHT_GRAIN: usize = 38;
     pub const BLEND_WEIGHT_EXPOSURE: usize = 39;
     // 40..=49 were the fog block's (retired: fog is the fog plugin's media);
-    // the numbers are not reused, so saved masks keep their meaning.
-    pub const RETIRED: [std::ops::RangeInclusive<usize>; 2] = [40..=49, 62..=83];
-    pub const HDR_OUTPUT_MODE: usize = 50;
-    pub const HDR_MAX_NITS: usize = 51;
-    pub const HDR_UI_BRIGHTNESS: usize = 52;
+    // the numbers are not reused, so saved masks keep their meaning. 50..=52
+    // were the HDR output's: what the display shows is the host's to say
+    // (`PostProcessSettings::display_headroom`).
+    pub const RETIRED: [std::ops::RangeInclusive<usize>; 2] = [40..=52, 62..=83];
     pub const LIFT_COLOR: usize = 53;
     pub const GAMMA_COLOR: usize = 54;
     pub const GAIN_COLOR: usize = 55;

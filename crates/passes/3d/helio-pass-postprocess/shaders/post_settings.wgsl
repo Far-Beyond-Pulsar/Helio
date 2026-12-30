@@ -58,11 +58,11 @@ struct GpuPostProcessUniforms {
     blend_weight_exposure:     f32,
     _pad14:                    f32,
     _pad15:                    f32,
-    // ── HDR Output (16 bytes) ──
-    hdr_output_mode:           u32,   // 272
-    hdr_max_nits:              f32,   // 276
-    hdr_ui_brightness:         f32,   // 280
-    _pad_hdr_end:              f32,   // 284
+    // ── Display (16 bytes) ──
+    display_headroom:          f32,   // 272
+    _pad_display0:             f32,   // 276
+    _pad_display1:             f32,   // 280
+    _pad_display2:             f32,   // 284
     // ── Advanced Color Grading (80 bytes) ──
     lift_color:                vec3<f32>, // 288
     _pad_lift:                 f32,   // 300

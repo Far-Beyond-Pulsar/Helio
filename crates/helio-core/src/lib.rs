@@ -61,6 +61,7 @@ pub mod gpu_cache;
 pub mod graph;
 pub mod instance;
 pub mod movability;
+pub mod output;
 pub mod profiling;
 pub mod radix_sort;
 pub mod render_environment;
@@ -126,9 +127,9 @@ pub use view::{
 
 // Re-export managers
 pub use crate::acceleration::{
-    default_static_build, set_default_static_build, AccelerationError, BlasBatch, BlasCounters, BlasGeometry,
-    BlasManager, BlasMemory, BlasPolicy, BlasSegment, BlasWork, OpacityMicromaps, StaticBuild,
-    TlasCounters, TlasInstanceInput, TlasManager, TlasPolicy,
+    default_static_build, set_default_static_build, AccelerationError, BlasBatch, BlasCounters,
+    BlasGeometry, BlasManager, BlasMemory, BlasPolicy, BlasSegment, BlasWork, OpacityMicromaps,
+    StaticBuild, TlasCounters, TlasInstanceInput, TlasManager, TlasPolicy,
 };
 pub use crate::acceleration::{BlasSource, LayeredBlas, SHARED_BLAS_ID};
 // Re-export core types
@@ -189,11 +190,24 @@ pub const TEXTURE_TABLE_LIMIT: usize = 4096;
 ))]
 pub const TEXTURE_TABLE_LIMIT: usize = 16;
 
-/// The most sampled textures (and samplers) per shader stage a host asks a
-/// device for: the size cap of a texture table bound one binding per texture
-/// (no binding arrays). WebGPU's baseline guarantees 16; native Vulkan/D3D12
-/// offer 256. Binding arrays are counted against the device's binding-array
-/// limits instead, which a host takes as the adapter offers them.
+/// The buffers a shader stage of a Metal device takes, uniform and storage
+/// buffers and acceleration structures together, over all its bind groups:
+/// Metal's 31, less the two that wgpu keeps for itself.
+pub const METAL_STAGE_BUFFERS: u32 = 29;
+
+/// The most sampled textures per shader stage a host asks a device for, over
+/// all its bind groups: 256, or the adapter's own where that is less (96 on a
+/// Mac). The browser and Android keep WebGPU's baseline.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub const STAGE_TEXTURES_LIMIT: u32 = 256;
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+pub const STAGE_TEXTURES_LIMIT: u32 = 16;
+
+/// The size cap of a texture table bound one binding per texture (no binding
+/// arrays), and the most samplers per shader stage a host asks a device for.
+/// WebGPU's baseline guarantees 16; native Vulkan/D3D12 offer 256. Binding
+/// arrays are counted against the device's binding-array limits instead, which
+/// a host takes as the adapter offers them.
 #[cfg(not(any(
     target_arch = "wasm32",
     target_os = "macos",
@@ -201,6 +215,7 @@ pub const TEXTURE_TABLE_LIMIT: usize = 16;
     target_os = "android"
 )))]
 pub const TEXTURE_TABLE_BINDINGS_LIMIT: usize = 256;
+
 #[cfg(any(
     target_arch = "wasm32",
     target_os = "macos",
@@ -280,8 +295,8 @@ pub use scene_derivation::{
     SceneDerivationOutput,
 };
 pub use scene_input::{
-    AuthoredColumns, BufferContract, BufferHandle, BufferKey, BuildHints, ContractError, FlushedRows,
-    PayloadContract, PoolContract, SceneBufferProjection, SceneInput, ScenePayloads,
+    AuthoredColumns, BufferContract, BufferHandle, BufferKey, BuildHints, ContractError,
+    FlushedRows, PayloadContract, PoolContract, SceneBufferProjection, SceneInput, ScenePayloads,
     CAMERA_BUFFER_KEY, ENTITY_GENERATIONS_KEY,
 };
 pub use scene_liveness::SceneBufferLiveness;
