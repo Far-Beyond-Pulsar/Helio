@@ -5,32 +5,38 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::Zeroable;
 use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Texture};
+use helio_core::graph::Demands;
 use helio_core::{
-    GpuCameraUniforms, PassContext, PortReads, RenderGraph, RenderPass, SceneBufferProjection,
-    SceneInput,
+    GpuCameraUniforms, PassContext, PortReads, PrepareContext, RenderGraph, RenderPass,
+    SceneBufferProjection, SceneInput,
 };
-use helio_frame_api::{depth::HIZ, gbuffer::DEPTH};
+use helio_frame_api::{
+    depth::{HIZ, HIZ_NEAREST},
+    gbuffer::DEPTH,
+};
 
 const SIZE: u32 = 16;
 
 #[derive(Clone, Copy)]
 struct ProbePorts {
     pyramid: Port<Texture>,
+    nearest: Port<Texture>,
 }
 
 impl Ports for ProbePorts {
     fn declare(io: &mut Io) -> Self {
         Self {
             pyramid: io.read("pyramid", HIZ),
+            nearest: io.read("nearest", HIZ_NEAREST),
         }
     }
 }
 
-/// Takes the pyramid's texture out of the graph.
+/// Asks for both pyramids and takes their textures out of the graph.
 struct Probe {
     decls: Vec<PortDecl>,
     io: ProbePorts,
-    out: Arc<Mutex<Option<wgpu::Texture>>>,
+    out: Arc<Mutex<Vec<wgpu::Texture>>>,
 }
 
 impl RenderPass for Probe {
@@ -40,8 +46,13 @@ impl RenderPass for Probe {
     fn ports(&self) -> &[PortDecl] {
         &self.decls
     }
+    fn declare_frame_demands(&mut self, _ctx: &PrepareContext, demands: &mut Demands<'_>) {
+        demands.demand(self.io.nearest);
+    }
     fn execute(&mut self, ctx: &mut PassContext) -> helio_core::Result<()> {
-        *self.out.lock().unwrap() = ctx.texture(self.io.pyramid);
+        *self.out.lock().unwrap() = [self.io.pyramid, self.io.nearest]
+            .map(|port| ctx.texture(port).expect("a pyramid"))
+            .into();
         Ok(())
     }
 }
@@ -192,7 +203,7 @@ fn texel(device: &wgpu::Device, queue: &wgpu::Queue, pyramid: &wgpu::Texture, le
 
 #[test]
 fn a_still_view_follows_a_depth_that_changes() {
-    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
         eprintln!("skipping: no adapter");
         return;
@@ -212,14 +223,14 @@ fn a_still_view_follows_a_depth_that_changes() {
     let depth = target(
         &device,
         wgpu::TextureFormat::Depth32Float,
-        wgpu::TextureUsages::COPY_SRC,
+        wgpu::TextureUsages::TEXTURE_BINDING,
     );
     let (color_view, depth_view) = (
         color.create_view(&Default::default()),
         depth.create_view(&Default::default()),
     );
 
-    let pyramid = Arc::new(Mutex::new(None));
+    let pyramid = Arc::new(Mutex::new(Vec::new()));
     let mut graph = RenderGraph::new(&device, &queue);
     graph.add_pass(Box::new(helio_pass_hiz::HiZBuildPass::new(
         &device, &queue, SIZE, SIZE,
@@ -259,13 +270,15 @@ fn a_still_view_follows_a_depth_that_changes() {
         graph
             .execute(&scene, &color_view, &depth_view)
             .expect("frame");
-        let texture = pyramid.lock().unwrap().clone().expect("the pyramid");
-        for level in [0, 2] {
-            assert_eq!(
-                texel(&device, &queue, &texture, level),
-                value,
-                "frame {frame}, level {level}"
-            );
+        let pyramids = pyramid.lock().unwrap().clone();
+        for (texture, name) in pyramids.iter().zip(["farthest", "nearest"]) {
+            for level in [0, 2] {
+                assert_eq!(
+                    texel(&device, &queue, texture, level),
+                    value,
+                    "frame {frame}, {name}, level {level}"
+                );
+            }
         }
     }
 }

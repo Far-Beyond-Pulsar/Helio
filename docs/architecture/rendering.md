@@ -12068,6 +12068,14 @@ kept for good: what stood behind a surface that had since gone stayed hidden,
 and a decal pass that took it for the scene's depth left whole cliffs black
 until a setting changed. A camera that moves pays for the build anyway.
 
+**The pyramid's first level is read, not copied.** `HiZBuildPass` used to copy
+the depth texture into a buffer and from there into level 0 of each pyramid. On
+an RTX 4090 under Vulkan the pass then takes 0.55 ms of a 2560x1440 frame, and
+0.07 ms under DX12; virtual geometry's own late pyramid, which reads the depth
+in a compute shader, takes 0.05 to 0.08 ms under both. The first level is now a
+dispatch that reads the depth bound as a texture of floats, which every backend
+allows, GL too. The mid-frame pyramids (grass builds two) are the same pass.
+
 **Layers belong to the surface's BSDF.** A sheen and a clear coat were lobes of
 the deferred lighting alone. The direct pass's signals knew nothing of them, so
 the composite rebuilt both for the local lights from the mean direction of all
