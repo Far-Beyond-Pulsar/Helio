@@ -44,11 +44,16 @@ pub mod gpu_types;
 pub use agx_lut::{agx_lut_f16, create_agx_lut_texture, AGX_LUT_HEIGHT, AGX_LUT_WIDTH};
 pub use gpu_types::*;
 
+mod display;
+pub use display::{DisplayEncoder, DisplayEncoding, DisplayOutput, HDR_TARGET, SCRGB_WHITE_NITS};
+
 mod lut_builder;
 pub use lut_builder::LutBuilder;
 
 #[cfg(test)]
 mod abi_tests;
+#[cfg(test)]
+mod display_tests;
 #[cfg(test)]
 mod dither_tests;
 #[cfg(test)]
@@ -94,6 +99,16 @@ fn exposure_partial_buffer(device: &wgpu::Device, width: u32, height: u32) -> wg
         mapped_at_creation: false,
     })
 }
+/// The frames after activity in which eye adaptation reaches the new view:
+/// five time constants of the default darkening speed (1 s) at 60 Hz.
+const EXPOSURE_SETTLING_FRAMES: u32 = 300;
+
+/// Whether eye adaptation may be reading the meter: the settings' publisher
+/// says (`maybe`); without one the baseline settings are the settings.
+fn exposure_adapts(maybe: Option<bool>, baseline_mode: u32) -> bool {
+    maybe.unwrap_or(baseline_mode == ExposureMode::Auto as u32)
+}
+
 /// Local exposure's bilateral grid: screen cells per column (rows follow the
 /// aspect ratio, so cells stay square at any resolution), luminance bins (1 EV
 /// each; `LE_BINS` in the shader) and the blur's workgroup size.
@@ -291,6 +306,15 @@ fn with_grading(source: &str) -> String {
     )
 }
 
+/// `source` (the tone map) with all it is made of.
+fn with_tone_map_parts(source: &str) -> String {
+    format!(
+        "{}\n{}",
+        with_grading(source),
+        include_str!("../shaders/display.wgsl")
+    )
+}
+
 /// The crate's shaders as compiled, for shader validation without a device:
 /// each file's path and its source with the post settings' declarations (the
 /// tone map without host effects).
@@ -298,7 +322,11 @@ pub fn validation_sources() -> Vec<(String, String)> {
     vec![
         (
             concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/postprocess.wgsl").to_string(),
-            with_grading(include_str!("../shaders/postprocess.wgsl")),
+            with_tone_map_parts(include_str!("../shaders/postprocess.wgsl")),
+        ),
+        (
+            concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/display_encode.wgsl").to_string(),
+            display::source(),
         ),
         (
             concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/lut_build.wgsl").to_string(),
@@ -430,6 +458,12 @@ pub struct PostProcessPass {
     exposure_history: bool,
     /// The camera-cut count of the last frame prepared.
     cut_count: u32,
+    /// The host is drawing a still (`RenderFrameInputs::still`): every
+    /// frame's metering is taken as it is, as after a cut.
+    still: bool,
+
+    /// Whether the last frame's exposure could be adapting (`settling_frames`).
+    exposure_adapts: bool,
 
     // ── Bloom gating ───────────────────────────────────────────────────────
     bloom_active: bool,
@@ -505,7 +539,7 @@ fn uber_pipelines(
                 layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module,
-                    entry_point: Some("vs_fullscreen"),
+                    entry_point: Some("vs_uber"),
                     buffers: &[],
                     compilation_options: Default::default(),
                 },
@@ -697,6 +731,7 @@ impl PostProcessPass {
 
         let cv = wgpu::ShaderStages::COMPUTE;
         let fv = wgpu::ShaderStages::FRAGMENT;
+        let vfv = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let cfv = wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT;
 
         // ── compute_main_bgl: exposure partials and shared postprocess inputs ──
@@ -734,11 +769,12 @@ impl PostProcessPass {
         let render_main_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("PostProcess Render Main BGL"),
             entries: &[
-                uniform_entry(0, fv),
+                // The vertex shader reads the tone curve at middle grey.
+                uniform_entry(0, vfv),
                 storage_ro_entry(1, fv),
                 sampled_tex_entry(2, fv, false),
                 sampled_tex_entry(3, fv, true),
-                sampler_entry(4, fv, true),
+                sampler_entry(4, vfv, true),
                 sampler_entry(5, fv, false),
                 sampled_tex_entry(6, fv, false),
                 sampled_tex_entry(7, fv, false),
@@ -786,7 +822,7 @@ impl PostProcessPass {
                     count: None,
                 },
                 // Baked AgX base / punchy contrast LUT (1024x2 R16Float).
-                sampled_tex_entry(27, fv, false),
+                sampled_tex_entry(27, vfv, false),
             ],
         });
 
@@ -1065,6 +1101,8 @@ impl PostProcessPass {
             format,
             exposure_history: false,
             cut_count: 0,
+            still: false,
+            exposure_adapts: false,
             bloom_active: true,
             noise_view,
             noise_sampler,
@@ -1098,7 +1136,7 @@ impl PostProcessPass {
             "PostProcess Shader",
             helio_core::include_wgsl!("../shaders/postprocess.wgsl"),
         );
-        let mut result = with_grading(&base);
+        let mut result = with_tone_map_parts(&base);
 
         // Collect module-scope definitions and per-position calls.
         let mut defs = String::new();
@@ -1508,6 +1546,25 @@ impl RenderPass for PostProcessPass {
         self.debug_view = mode != 0;
     }
 
+    /// Adaptation moves by each drawn frame's time: a view that stops would
+    /// keep the exposure half-way.
+    fn settling_frames(&self) -> u32 {
+        if self.exposure_adapts {
+            EXPOSURE_SETTLING_FRAMES
+        } else {
+            0
+        }
+    }
+
+    /// A still meters every frame as it is (`set_frame_inputs`).
+    fn capture_settling_frames(&self) -> u32 {
+        0
+    }
+
+    fn set_frame_inputs(&mut self, inputs: &helio_core::RenderFrameInputs<'_>) {
+        self.still = inputs.still;
+    }
+
     fn on_resize(&mut self, device: &wgpu::Device, size: helio_core::RenderSize) {
         let [width, height] = size.output;
         self.width = width;
@@ -1568,7 +1625,11 @@ impl PostProcessPass {
         // adapted value is valid history (otherwise the first meter snaps).
         let adaptation = [
             ctx.delta_time.max(0.0),
-            if self.exposure_history { 1.0 } else { 0.0 },
+            if self.exposure_history && !self.still {
+                1.0
+            } else {
+                0.0
+            },
         ];
         ctx.write_buffer(
             &self.avg_luminance_buf,
@@ -1710,6 +1771,10 @@ impl PostProcessPass {
         if !metering {
             self.exposure_history = false;
         }
+        self.exposure_adapts = exposure_adapts(
+            ctx.try_value(self.io.exposure_maybe).map(|maybe| *maybe),
+            self.baseline.exposure_mode,
+        );
         ctx.begin_gpu_scope(&mut cmds, SCOPE_EXPOSURE);
         if metering {
             let mut cpass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1891,5 +1956,39 @@ impl BloomSum {
             sampled_view,
             storage_view,
         }
+    }
+}
+
+#[cfg(test)]
+mod settling_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_view_that_can_adapt_asks_for_settling_frames() {
+        let auto = ExposureMode::Auto as u32;
+        let manual = ExposureMode::Manual as u32;
+        assert!(exposure_adapts(Some(true), manual));
+        assert!(!exposure_adapts(Some(false), auto));
+        assert!(exposure_adapts(None, auto));
+        assert!(!exposure_adapts(None, manual));
+    }
+
+    /// A still takes each frame's metering as it is, so eye adaptation adds
+    /// no frames to a capture.
+    #[test]
+    fn eye_adaptation_adds_no_frames_to_a_still_capture() {
+        if crate::test_gpu::no_adapter("eye_adaptation_adds_no_frames_to_a_still_capture") {
+            return;
+        }
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
+        let (device, queue) = pollster::block_on(async {
+            let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+            adapter.request_device(&Default::default()).await.unwrap()
+        });
+        let mut pass =
+            PostProcessPass::new(&device, &queue, 64, 64, wgpu::TextureFormat::Rgba8Unorm);
+        pass.exposure_adapts = true;
+        assert_eq!(pass.settling_frames(), EXPOSURE_SETTLING_FRAMES);
+        assert_eq!(pass.capture_settling_frames(), 0);
     }
 }

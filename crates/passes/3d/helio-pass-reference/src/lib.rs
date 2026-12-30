@@ -1430,8 +1430,7 @@ mod tests {
         }
     }
 
-    /// Metal gives a stage 31 buffers, and wgpu keeps two of them: past 29 the
-    /// pipeline layout is invalid and no kernel builds.
+    /// With more, the pipeline layout is invalid on a Mac and no kernel builds.
     #[test]
     fn the_kernels_bind_no_more_buffers_than_metal_gives() {
         let module = wgpu::naga::front::wgsl::parse_str(&helio_core::shader::resolve_with(
@@ -1452,7 +1451,10 @@ mod tests {
             .filter_map(|(_, v)| v.binding.as_ref().map(|b| (b.group, b.binding)))
             .collect::<std::collections::HashSet<_>>()
             .len();
-        assert!(buffers <= 29, "{buffers} buffers");
+        assert!(
+            buffers <= helio_core::METAL_STAGE_BUFFERS as usize,
+            "{buffers} buffers"
+        );
     }
 
     #[test]

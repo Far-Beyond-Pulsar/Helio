@@ -195,6 +195,14 @@ fn surfaces_left(depth: u32) -> u32 {
     return depth + u32(frame.start.w);
 }
 
+// What `path`'s light query at depth `depth` carries. Past the surface a host
+// starts at (a cube's texel has none), the light a path finds is light that
+// bounces on: a light may be authored to give more or less of it.
+fn query_bits(path: Path, depth: u32) -> u32 {
+    let is_seen = depth == 0u && (path.flags & REFERENCE_DIFFUSE_FIRST) == 0u;
+    return frame.casters.y | select(LIGHT_QUERY_BOUNCED, 0u, frame.start.w == 0.0 || is_seen);
+}
+
 // A ray of cone `cone`, for its footprint and spread.
 fn cone_ray(cone: u32) -> SceneRay {
     return SceneRay(vec3<f32>(0.0), 0.0, vec3<f32>(0.0, 0.0, 1.0), cone);
@@ -374,7 +382,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             let pixel = path.pixel;
             let u = vec2<f32>(random(pixel, depth, 2u), random(pixel, depth, 3u));
             query = light_query_point(at, footprint, -ray.dir, true, u, frame_hash(frame_hash(pixel ^ frame.info.y) ^ (depth * 0x9e3779b9u)), scene_ray_space(ray));
-            query.space |= frame.casters.y;
+            query.space |= query_bits(path, depth);
             owner = Owner(path.throughput, p, r, path.cone, 0u, 0u);
             want_query = any(m.albedo > vec3<f32>(0.0));
             prev[p] = light_pdf_query_of(query, 0u);
@@ -433,7 +441,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             // each other's equals, or a room under a sun its roof keeps out would
             // choose one of its lamps once in a thousand paths.
             query = light_query_known(light_query_point(at, footprint, s.normal, two_sided, u, frame_hash(frame_hash(pixel ^ frame.info.y) ^ (depth * 0x9e3779b9u)), scene_ray_space(ray)), 0.0, 0u);
-            query.space |= frame.casters.y;
+            query.space |= query_bits(path, depth);
             owner = Owner(path.throughput, p, r, path.cone, 0u, 0u);
             want_query = true;
             // Where a BSDF ray from here leaves: its hit's density question.
