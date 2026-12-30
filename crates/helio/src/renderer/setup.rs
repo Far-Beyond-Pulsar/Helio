@@ -167,6 +167,7 @@ impl Renderer {
             coordinate_space_matrices: Vec::new(),
             coordinate_space_table,
             xr_mode: false,
+            still_capture: false,
             debug_mode: config.debug_mode,
             editor_mode: false,
             debug_state,

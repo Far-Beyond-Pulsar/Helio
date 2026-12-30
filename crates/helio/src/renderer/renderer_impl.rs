@@ -166,6 +166,8 @@ pub struct Renderer {
     pub(crate) coordinate_space_table: super::coordinate_spaces::CoordinateSpaceTable,
     /// Whether the current renderer output is an XR eye view.
     pub(crate) xr_mode: bool,
+    /// The host is drawing a still ([`Self::set_still_capture`]).
+    pub(crate) still_capture: bool,
     /// TSR quality preset, preserved across graph rebuilds.
     pub(crate) tsr_quality: Option<helio_settings::upscale::TsrQuality>,
     pub(crate) debug_mode: u32,
@@ -483,6 +485,15 @@ impl Renderer {
     pub fn set_camera_jitter_override(&mut self, jitter: Option<[f32; 2]>) {
         assert!(jitter.is_none_or(|v| v.iter().all(|x| x.is_finite())));
         self.camera_jitter_override = jitter;
+    }
+
+    /// Say that the frames from here on draw a still: one moment repeated,
+    /// with only the last frame kept (a screenshot). Passes then take the
+    /// final value of what they would follow over time (eye adaptation).
+    /// Off (the default) for every frame a viewer watches, and for a movie,
+    /// whose frames are different moments.
+    pub fn set_still_capture(&mut self, still: bool) {
+        self.still_capture = still;
     }
 
     /// Fix temporal-filter time for offline captures in the standard, non-XR
@@ -874,6 +885,13 @@ impl Renderer {
         self.graph.settling_frames()
     }
 
+    /// How many frames a still capture draws before the one it keeps
+    /// ([`helio_core::RenderPass::capture_settling_frames`]), with
+    /// [`Self::set_still_capture`] on.
+    pub fn capture_settling_frames(&self) -> u32 {
+        self.graph.capture_settling_frames()
+    }
+
     /// Whether a pass needs more frames to finish what it shows: a host
     /// that renders on demand keeps rendering while this holds.
     pub fn needs_frame(&self) -> bool {
@@ -927,6 +945,7 @@ impl Renderer {
         let inputs = RenderFrameInputs {
             coordinate_spaces: &self.coordinate_space_matrices,
             xr_mode: self.xr_mode,
+            still: self.still_capture,
         };
         self.graph.set_frame_inputs(&inputs);
     }
