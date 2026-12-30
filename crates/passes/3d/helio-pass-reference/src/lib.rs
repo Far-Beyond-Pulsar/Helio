@@ -265,7 +265,7 @@ pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 9] = [
     SKY_RADIANCE_SNIPPET,
 ];
 
-/// `ReferenceFrame` (`reference.wgsl`).
+/// `ReferenceFrame` (`reference.wgsl`) up to its `stage`, written each frame.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuFrame {
@@ -277,6 +277,10 @@ struct GpuFrame {
     ground: [f32; 4],
 }
 
+/// Where a depth's uniform holds its stage's four words, after the frame.
+const STAGE_OFFSET: u64 = std::mem::size_of::<GpuFrame>() as u64;
+/// The uniform of one depth (`ReferenceFrame`).
+const FRAME_BYTES: u64 = STAGE_OFFSET + 16;
 const PATH_BYTES: u64 = 64;
 const OWNER_BYTES: u64 = 32;
 
@@ -339,7 +343,7 @@ struct Buffers {
     paths: wgpu::Buffer,
     /// The two nearest streams the stages alternate, their rows' paths.
     rays: [StreamBuffers; 2],
-    rows: [wgpu::Buffer; 2],
+    rows: wgpu::Buffer,
     lights: LightBatchBuffers,
     /// Each path's last light query, and the density questions about a
     /// stage's hits.
@@ -378,10 +382,7 @@ impl Buffers {
                 StreamBuffers::new(device, &streams.nearest[0]),
                 StreamBuffers::new(device, &streams.nearest[0]),
             ],
-            rows: [
-                storage("Reference rows A", rows * 4, wgpu::BufferUsages::empty()),
-                storage("Reference rows B", rows * 4, wgpu::BufferUsages::empty()),
-            ],
+            rows: storage("Reference rows", rows * 2 * 4, wgpu::BufferUsages::empty()),
             lights: LightBatchBuffers::new(device, &streams.batches[0]),
             prev: storage(
                 "Reference last queries",
@@ -447,9 +448,9 @@ struct Kernels {
     resolve: DeferredCompute,
     accumulate: DeferredCompute,
     ask: DeferredCompute,
-    frame: wgpu::Buffer,
-    /// A uniform a stage holding its depth and the samplers its rays meet.
-    stages: Vec<wgpu::Buffer>,
+    /// A uniform a depth: the frame, then the stage's depth and the samplers
+    /// its rays meet.
+    frames: Vec<wgpu::Buffer>,
     no_sky: wgpu::Buffer,
     sky_radiance_sampler: wgpu::Sampler,
     stats: wgpu::Buffer,
@@ -500,10 +501,10 @@ impl Kernels {
             |b, read_only| layout_entry(b, wgpu::BufferBindingType::Storage { read_only });
         let uniform = |b| layout_entry(b, wgpu::BufferBindingType::Uniform);
         let mut entries = vec![uniform(0)];
-        for b in 1..=20 {
+        for b in (1..=20).filter(|&b| b != 10) {
             entries.push(storage(b, b == 5 || b == 13));
         }
-        entries.extend([uniform(21), storage(23, false), uniform(24)]);
+        entries.extend([uniform(21), storage(23, false)]);
         entries.extend([
             storage(26, false),
             storage(27, false),
@@ -585,9 +586,8 @@ impl Kernels {
             accumulate: pipeline("reference_accumulate"),
             ask: pipeline("reference_ask"),
             layout,
-            frame: uniform_buffer("Reference frame", std::mem::size_of::<GpuFrame>() as u64),
-            stages: (0..settings.max_depth)
-                .map(|_| uniform_buffer("Reference stage", 16))
+            frames: (0..settings.max_depth)
+                .map(|_| uniform_buffer("Reference frame", FRAME_BYTES))
                 .collect(),
             no_sky: uniform_buffer("Reference no sky", SKY_FRAME_BYTES),
             sky_radiance_sampler: sky_radiance_sampler(device),
@@ -621,17 +621,16 @@ impl Shared {
                 label: Some("Reference"),
                 layout: &k.layout,
                 entries: &[
-                    entry(0, &k.frame),
+                    entry(0, &k.frames[d as usize]),
                     entry(1, &b.paths),
                     entry(2, &b.rays[cur].header),
                     entry(3, &b.rays[cur].rays),
                     entry(4, &b.rays[cur].hits),
                     entry(5, surfaces),
-                    entry(6, &b.rows[cur]),
+                    entry(6, &b.rows),
                     entry(7, &b.rays[next].header),
                     entry(8, &b.rays[next].rays),
                     entry(9, &b.rays[next].hits),
-                    entry(10, &b.rows[next]),
                     entry(11, &b.lights.header),
                     entry(12, &b.lights.queries),
                     entry(13, &b.lights.samples),
@@ -648,7 +647,6 @@ impl Shared {
                         resource: wgpu::BindingResource::TextureView(&sky.radiance),
                     },
                     entry(23, &k.stats),
-                    entry(24, &k.stages[d as usize]),
                     wgpu::BindGroupEntry {
                         binding: 25,
                         resource: wgpu::BindingResource::Sampler(&k.sky_radiance_sampler),
@@ -901,7 +899,7 @@ fn build_stages(
             Step::Resolve,
         )));
     }
-    // A stage's uniform: its depth, the samplers its rays meet (its hits'
+    // A stage's words of its depth's uniform: its depth, the samplers its rays meet (its hits'
     // emission is weighed against them), those the next stage's rays meet
     // (its light samples are weighed against the BSDF ray it sends there),
     // and technique bits (bit 0: no light samples, bit 1: no BSDF light hits).
@@ -911,8 +909,8 @@ fn build_stages(
         let next = met[d_usize + 1];
         helio_core::upload::write_buffer(
             build.env.queue,
-            &shared.kernels.stages[d_usize],
-            0,
+            &shared.kernels.frames[d_usize],
+            STAGE_OFFSET,
             bytemuck::cast_slice(&[d, met[d_usize], next, technique]),
         );
     }
@@ -1150,12 +1148,9 @@ impl RenderPass for ReferenceBegin {
             sky: sky.extend(shared.settings.roulette_depth as f32).to_array(),
             ground: (sky * 0.15).extend(shared.media as f32).to_array(),
         };
-        helio_core::upload::write_buffer(
-            ctx.queue,
-            &shared.kernels.frame,
-            0,
-            bytemuck::bytes_of(&gpu),
-        );
+        for frame in &shared.kernels.frames {
+            helio_core::upload::write_buffer(ctx.queue, frame, 0, bytemuck::bytes_of(&gpu));
+        }
         let buffers = state.buffers.as_ref().unwrap();
         buffers.rays[0].set_count(ctx.queue, paths);
         shared
@@ -1242,7 +1237,7 @@ mod tests {
     /// The shader's rows are the sizes the buffers are made for.
     #[test]
     fn rows_have_their_sizes() {
-        assert_eq!(std::mem::size_of::<GpuFrame>(), 144);
+        assert_eq!(STAGE_OFFSET, 144);
         let module = wgpu::naga::front::wgsl::parse_str(&helio_core::shader::resolve_with(
             include_str!("../shaders/reference.wgsl"),
             &SNIPPETS,
@@ -1253,7 +1248,7 @@ mod tests {
         for (name, bytes) in [
             ("Path", PATH_BYTES),
             ("Owner", OWNER_BYTES),
-            ("ReferenceFrame", 144),
+            ("ReferenceFrame", FRAME_BYTES),
         ] {
             let (handle, _) = module
                 .types
@@ -1262,6 +1257,30 @@ mod tests {
                 .unwrap();
             assert_eq!(u64::from(layouter[handle].size), bytes, "{name}");
         }
+    }
+
+    /// Metal gives a stage 31 buffers, and wgpu keeps two of them: past 29 the
+    /// pipeline layout is invalid and no kernel builds.
+    #[test]
+    fn the_kernels_bind_no_more_buffers_than_metal_gives() {
+        let module = wgpu::naga::front::wgsl::parse_str(&helio_core::shader::resolve_with(
+            include_str!("../shaders/reference.wgsl"),
+            &SNIPPETS,
+        ))
+        .unwrap();
+        let buffers = module
+            .global_variables
+            .iter()
+            .filter(|(_, v)| {
+                v.binding.is_some()
+                    && matches!(
+                        v.space,
+                        wgpu::naga::AddressSpace::Uniform
+                            | wgpu::naga::AddressSpace::Storage { .. }
+                    )
+            })
+            .count();
+        assert!(buffers <= 29, "{buffers} buffers");
     }
 
     #[test]
