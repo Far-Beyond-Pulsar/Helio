@@ -245,13 +245,13 @@ fn create_device_through_openxr(
         (None, wanted) => *wanted & hal_adapter.features,
     };
 
-    // Limits: cap a one-binding-per-texture table at helio_core::TEXTURE_TABLE_BINDINGS_LIMIT
+    // Limits: the sampled textures and samplers `helio::required_wgpu_limits` asks for
     // (binding arrays count against the adapter's binding-array limits, kept as they are) and ask for two
     // multiview layers (min'd against what the adapter reports).
     let mut limits = hal_adapter.capabilities.limits.clone();
     limits.max_sampled_textures_per_shader_stage = limits
         .max_sampled_textures_per_shader_stage
-        .min(helio_core::TEXTURE_TABLE_BINDINGS_LIMIT as u32);
+        .min(helio_core::STAGE_TEXTURES_LIMIT);
     limits.max_samplers_per_shader_stage = limits
         .max_samplers_per_shader_stage
         .min(helio_core::TEXTURE_TABLE_BINDINGS_LIMIT as u32);
