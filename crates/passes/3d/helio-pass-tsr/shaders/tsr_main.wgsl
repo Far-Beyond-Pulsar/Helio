@@ -39,6 +39,12 @@
 //      metres): the reconstruction above finds those from the object's
 //      motion vectors. History there keeps no more than a rejection does
 //      (step 6) and no thin-feature lock (step 7).
+//      A motion vector says nothing of depth, so the depth expected of an
+//      object that moves by itself is where the camera's motion alone puts
+//      it. An object the camera follows (a chase camera's vehicle) is as far
+//      away as last frame instead: its present depth is accepted too. A still
+//      thing that stood at that very depth passes with it, so such a history
+//      gets no thin-feature lock either.
 //   4. Sample history with a cubic a little sharper than Catmull-Rom,
 //      de-ringed to its own 2x2.
 //   5. Detect what the per-pixel box cannot tell from noise, two ways, each
@@ -113,6 +119,15 @@
 //      dominate (Karis). The colour is stored as a half float, rounded at
 //      random (`frame_half4`): cards that truncate darkened a still view a
 //      little every frame, the more the longer its history.
+//   9. A pass that draws what the motion does not describe (the reactive mask:
+//      water, transparent meshes) says how much of the history there is not to
+//      be trusted: all of it (1), and this frame is shown alone, or a share,
+//      which each whole sample on the pixel takes where history disagrees with
+//      the input (as in step 7). Taken every frame, 0.8 of it left a still
+//      view under water with hardly more than the frame's own jittered
+//      samples, which shimmered, and at half resolution, where most frames
+//      have no sample near the pixel, showed as dots. FSR 2's mask caps the
+//      accumulation the same way every frame.
 // Sharpen: RCAS on the accumulated history. History itself stays
 // unsharpened (no feedback), and sharpening only the converged image cannot
 // put the jitter back.
@@ -212,7 +227,7 @@ const RCAS_LIMIT: f32 = 0.1875;
 
 struct TsrUniform {
     jitter_offset:  vec2<f32>, // this frame's jitter in input pixels
-    reactivity:     f32,       // fraction of history confidence dropped per frame
+    reactivity:     f32,       // fraction of history a sample that disagrees drops
     flags:          u32,       // bit 0: reset, bit 1: transparency coverage, bit 2: motion vectors
     previous_jitter_uv: vec2<f32>,
     history_frames: f32,
@@ -417,6 +432,12 @@ fn history_uv_of(raster_uv: vec2<f32>, depth: f32, texel: vec2<i32>) -> vec4<f32
 
 fn history_depth_matches(expected: f32, stored: f32, tolerance: f32) -> bool {
     return expected > 0.0 && stored > 0.0 && abs(expected-stored) <= tolerance;
+}
+
+// Either of the two depths history stores: the dilated one, the pixel's own.
+fn either_depth_matches(expected: f32, stored: vec2<f32>, tolerance: f32) -> bool {
+    return history_depth_matches(expected, stored.x, tolerance)
+        || history_depth_matches(expected, stored.y, tolerance);
 }
 
 // Positive view depth of a raw depth sample, 0 for sky (matching history):
@@ -762,14 +783,16 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // there; sky only counts when nothing matched.
     var matched = false;
     var sky_stored = false;
+    // Matched as an object the camera follows, at its present depth.
+    let moves = motion_vector(n.nearest_texel).z != 0.0;
+    var followed = false;
     for (var i = 0; i < 9 && !matched; i++) {
         let offset = vec2<i32>((i + 1) % 3, (i / 3 + 1) % 3) - 1;
         let stored = textureLoad(history_depth_coarse,
             clamp(depth_texel + offset, vec2<i32>(0), out_dims - 1), 0).xy;
-        matched = history_depth_matches(history.w, stored.x, depth_tolerance)
-            || history_depth_matches(history.w, stored.y, depth_tolerance)
-            || history_depth_matches(expected_own, stored.x, depth_tolerance)
-            || history_depth_matches(expected_own, stored.y, depth_tolerance);
+        matched = either_depth_matches(history.w, stored, depth_tolerance)
+            || either_depth_matches(expected_own, stored, depth_tolerance);
+        followed = followed || (moves && either_depth_matches(current_depth.x, stored, depth_tolerance));
         sky_stored = sky_stored || stored.x == 0.0;
     }
     // Inside one surface: the pixel's own is the dilated one (whose motion
@@ -779,7 +802,7 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
         && abs(expected_own - history.w) <= depth_tolerance
         && all(abs(own_before - expected_own) <= vec4<f32>(depth_tolerance));
     let sky_continues = helio_is_sky(n.nearest_depth) && sky_stored;
-    if !sky_continues && !matched {
+    if !sky_continues && !matched && !followed {
         return fresh;
     }
 
@@ -794,8 +817,8 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     let previous = finite4(textureSampleLevel(history_state, linear_sampler, history_uv, 0.0));
     let moments = finite4(textureSampleLevel(history_noise, linear_sampler, history_uv, 0.0));
     let means = finite4(textureSampleLevel(history_depth_coarse, linear_sampler, history_uv, 0.0)).zw;
-    var history_weight = previous.x * (1.0 - reactivity);
-    var lock = previous.y * (1.0 - reactivity);
+    var history_weight = previous.x;
+    var lock = previous.y;
     // Uncovered by a moving object (the reconstruction; only with motion
     // vectors): history shows the object. What the box keeps of it (step 6)
     // is what a rejection keeps, and no lock spares it (step 7).
@@ -885,9 +908,13 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // the clip then takes of a difference d, d x^2 / (1 + x^2), rises at most
     // 9/8 as fast as d: no edge comes from where the clip starts.
     let expected = deviation * sqrt((2.0 - FAST_RATE) / FAST_RATE) + slack;
-    let spreads = length(difference) / (expected * mix(AGREES_SPREADS_MOVING, AGREES_SPREADS, still));
+    let apart = length(difference) / expected;
+    let spreads = apart / mix(AGREES_SPREADS_MOVING, AGREES_SPREADS, still);
     let agrees = (1.0 - shading_changed) * f32(same_surface) / (1.0 + spreads * spreads);
-    let protection = max(saturate(lock * 4.0) * still, agrees);
+    // Matched by its present depth alone, history may show what the object
+    // passes: no lock spares it (step 3).
+    let locked = select(0.0, saturate(lock * 4.0) * still, matched || sky_continues);
+    let protection = max(locked, agrees);
 
     // Rectification (step 6).
     let history_colour = perceptual(sample_history(history_uv)) * relit;
@@ -902,6 +929,11 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // left is clipped into the box, so a couple of samples of it may stay.
     history_weight *= mix(min(1.0, 1.0 / (clip.w * clip.w)), 1.0, protection);
     history_weight = max(history_weight, min(kept_weight, REJECTED_HISTORY_WEIGHT));
+    // Reactivity (step 9): what this frame has seen of the pixel, as far as
+    // history disagrees with it. The motion there isn't known, so a moving
+    // view's wider allowance is not given.
+    let disagrees = 1.0 - 1.0 / (1.0 + apart * apart / (AGREES_SPREADS * AGREES_SPREADS));
+    history_weight *= pow(1.0 - reactivity, min(n.weight, 1.0) * disagrees);
     // Accumulation (step 8).
     // `between`: how far between texels history was read, 1 midway (the
     // variance f (1 - f) of a linear read, over its largest).

@@ -1108,7 +1108,6 @@ dependencies = [
  "glam",
  "helio-core",
  "helio-frame-api",
- "log",
  "pollster",
  "wgpu",
 ]
@@ -1168,6 +1167,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "helio-core",
+ "helio-feature-api",
  "helio-frame-api",
  "pollster",
  "pulsar_reflection",

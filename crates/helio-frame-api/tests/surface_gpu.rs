@@ -1,7 +1,6 @@
-//! The surface at a lit point goes through both of its encodings and back:
-//! a ray stream's `SceneSurface` row within each field's precision, and the
-//! G-buffer's texels exactly (before the targets' formats round them). Runs
-//! on a real device; skipped without one.
+//! The surface at a lit point goes through both of its encodings and back, a
+//! ray stream's `SceneSurface` row and the G-buffer's texels, within each
+//! field's precision. Runs on a real device; skipped without one.
 
 use helio_frame_api::gbuffer::SURFACE_SNIPPET;
 use helio_frame_api::rays::stream::{SNIPPET as STREAM, SURFACE_SNIPPET as ROWS};
@@ -127,71 +126,62 @@ fn a_surface_survives_both_encodings() {
     let values = run(&device, &queue);
     let mut worst_normal = 0.0f64;
     let unorm8 = 0.5 / 255.0 + 1e-6;
+    let near = |what: &str, a: f32, b: f32, within: f32| {
+        assert!((a - b).abs() <= within, "{what}: {a} -> {b}");
+    };
     for i in 0..SURFACES as usize {
         let at = i * 3 * FIELDS;
         let s = &values[at..at + FIELDS];
         let row = &values[at + FIELDS..at + 2 * FIELDS];
         let texels = &values[at + 2 * FIELDS..at + 3 * FIELDS];
-        // The G-buffer's encode and decode are exact (the normal normalized).
-        for k in 0..FIELDS {
-            assert!(
-                (s[k] - texels[k]).abs() <= 1e-5 * s[k].abs().max(1.0),
-                "surface {i} field {k}: {} -> {}",
-                s[k],
-                texels[k]
-            );
-        }
-        // The row: each field within its packing's precision.
-        for k in [0, 1, 2, 7, 8, 9, 22, 23] {
-            assert!(
-                (s[k] - row[k]).abs() <= unorm8,
-                "surface {i} field {k}: {} -> {}",
-                s[k],
-                row[k]
-            );
+        // The row keeps albedo, occlusion, roughness and metalness in 8 bits;
+        // the G-buffer's colour targets round them after the encoding.
+        for k in [0, 1, 2, 7, 8, 9] {
+            near("a unorm of the row", s[k], row[k], unorm8);
+            near("a unorm of the texels", s[k], texels[k], 0.0);
         }
         assert_eq!(row[3], 1.0, "a hit is covered");
         assert_eq!(row[16], 1.0, "a hit is covered");
-        assert_eq!(s[17], row[17], "flags are exact");
-        for k in 10..13 {
-            assert!(
-                (s[k] - row[k]).abs() <= 0.5 / 1023.0 + 1e-6,
-                "F0 {k}: {} -> {}",
-                s[k],
-                row[k]
-            );
-        }
-        for range in [13..16, 18..21] {
-            let most = s[range.clone()].iter().copied().fold(0.0, f32::max);
-            for k in range {
-                assert!(
-                    (s[k] - row[k]).abs() <= most / 256.0 + 1e-6,
-                    "radiance {k}: {} -> {}",
-                    s[k],
-                    row[k]
-                );
+        for back in [row, texels] {
+            assert_eq!(s[17], back[17], "flags are exact");
+            for k in 10..13 {
+                near("F0", s[k], back[k], 0.5 / 1023.0 + 1e-6);
             }
+            // The lobes' fields, which nothing reads without a flag.
+            let lobes = s[17] != 0.0;
+            for range in [13..16, 18..21] {
+                if range.start == 18 && !lobes {
+                    continue;
+                }
+                let most = s[range.clone()].iter().copied().fold(0.0, f32::max);
+                for k in range {
+                    near("radiance", s[k], back[k], most / 256.0 + 1e-6);
+                }
+            }
+            if lobes {
+                // The radius as r / (1 + r), the anisotropic roughnesses as
+                // square roots: within half a step of those.
+                let share = |r: f32| r / (1.0 + r);
+                near("radius", share(s[21]), share(back[21]), unorm8);
+                for k in [22, 23] {
+                    near("anisotropy", s[k].sqrt(), back[k].sqrt(), unorm8);
+                }
+                // The rotation: the same axis (a half turn is none), within half
+                // a step of a half turn in 256.
+                let (a, b) = (s[24], back[24]);
+                let off = (a - b).rem_euclid(std::f32::consts::PI);
+                let off = off.min(std::f32::consts::PI - off);
+                near("rotation", off, 0.0, std::f32::consts::PI / 512.0 + 1e-4);
+            }
+            let n = [s[4], s[5], s[6]].map(f64::from);
+            let m = [back[4], back[5], back[6]].map(f64::from);
+            let cross = [
+                n[1] * m[2] - n[2] * m[1],
+                n[2] * m[0] - n[0] * m[2],
+                n[0] * m[1] - n[1] * m[0],
+            ];
+            worst_normal = worst_normal.max(cross.iter().map(|v| v * v).sum::<f64>().sqrt().asin());
         }
-        // The radius as r / (1 + r) in 8 bits: within half a step of that.
-        let (r, back) = (s[21], row[21]);
-        assert!(
-            (r / (1.0 + r) - back / (1.0 + back)).abs() <= unorm8,
-            "radius {r} -> {back}"
-        );
-        // The rotation: the same direction (a fraction of a turn).
-        let (a, b) = (s[24], row[24]);
-        assert!(
-            (a.cos() - b.cos()).abs() < 2e-4 && (a.sin() - b.sin()).abs() < 2e-4,
-            "rotation {a} -> {b}"
-        );
-        let n = [s[4], s[5], s[6]].map(f64::from);
-        let m = [row[4], row[5], row[6]].map(f64::from);
-        let cross = [
-            n[1] * m[2] - n[2] * m[1],
-            n[2] * m[0] - n[0] * m[2],
-            n[0] * m[1] - n[1] * m[0],
-        ];
-        worst_normal = worst_normal.max(cross.iter().map(|v| v * v).sum::<f64>().sqrt().asin());
     }
     assert!(worst_normal < 1e-4, "{worst_normal} rad");
 }

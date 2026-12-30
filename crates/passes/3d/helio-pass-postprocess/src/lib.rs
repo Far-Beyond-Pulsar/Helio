@@ -23,6 +23,12 @@
 //!   INJECTION_POINT_0 (pre-blend), INJECTION_POINT_1 (post-tonemap),
 //!   INJECTION_POINT_2 (post-grain), INJECTION_POINT_3 (final)
 
+mod accumulate;
+pub use accumulate::{
+    AccumulateFeature, AccumulatePass, AccumulatePorts, AccumulatedImage, Accumulation,
+    ACCUMULATED, ACCUMULATION,
+};
+
 use bytemuck;
 use helio_core::graph::host;
 use helio_core::graph::ports::{
@@ -43,6 +49,8 @@ pub use lut_builder::LutBuilder;
 
 #[cfg(test)]
 mod abi_tests;
+#[cfg(test)]
+mod dither_tests;
 #[cfg(test)]
 mod exposure_tests;
 #[cfg(test)]
@@ -420,6 +428,8 @@ pub struct PostProcessPass {
     /// Adapted exposure in `avg_luminance_buf[1]` is valid history. Cleared on
     /// construction and resize so the first metered frame snaps.
     exposure_history: bool,
+    /// The camera-cut count of the last frame prepared.
+    cut_count: u32,
 
     // ── Bloom gating ───────────────────────────────────────────────────────
     bloom_active: bool,
@@ -449,6 +459,29 @@ pub struct PostProcessPass {
     motion_blur: MotionBlurQuality,
 }
 
+/// How many steps `format` has from 0 to 1, for the dither: none for a float
+/// format, whose steps nobody sees.
+fn output_steps(format: wgpu::TextureFormat) -> f64 {
+    use wgpu::TextureFormat as Format;
+    match format {
+        Format::Rgba8Unorm
+        | Format::Rgba8UnormSrgb
+        | Format::Bgra8Unorm
+        | Format::Bgra8UnormSrgb => 255.0,
+        Format::Rgb10a2Unorm => 1023.0,
+        _ => 0.0,
+    }
+}
+
+/// What the tone map's pipeline is told of the format it writes.
+fn output_constants(format: wgpu::TextureFormat) -> [(&'static str, f64); 2] {
+    let is_srgb = format.remove_srgb_suffix() != format;
+    [
+        ("OUTPUT_STEPS", output_steps(format)),
+        ("OUTPUT_IS_SRGB", f64::from(u8::from(is_srgb))),
+    ]
+}
+
 /// The uber pipeline for `format`, and its debug-view variant: a renderer
 /// debug view (buffers, GI, voxel levels) shows the scene colour as the
 /// view wrote it, without the camera's exposure, grade or tone curve.
@@ -459,6 +492,7 @@ fn uber_pipelines(
     format: wgpu::TextureFormat,
     motion_blur: MotionBlurQuality,
 ) -> [wgpu::RenderPipeline; 2] {
+    let [steps, is_srgb] = output_constants(format);
     [false, true].map(|debug_view| {
         helio_core::shader::create_render_pipeline(
             device,
@@ -485,6 +519,8 @@ fn uber_pipelines(
                                 "MOTION_BLUR_MAX_SAMPLES",
                                 f64::from(motion_blur.max_samples),
                             ),
+                            steps,
+                            is_srgb,
                         ],
                         ..Default::default()
                     },
@@ -1028,6 +1064,7 @@ impl PostProcessPass {
             height,
             format,
             exposure_history: false,
+            cut_count: 0,
             bloom_active: true,
             noise_view,
             noise_sampler,
@@ -1521,6 +1558,12 @@ impl PostProcessPass {
     }
 
     fn prepare_frame(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        // After a camera cut the eye has not adapted to anything yet: the new
+        // shot's first metering is taken as it is.
+        let cuts = ctx.camera_data.cut_count();
+        if std::mem::replace(&mut self.cut_count, cuts) != cuts {
+            self.exposure_history = false;
+        }
         // Adaptation inputs for cs_exposure_adapt: frame time and whether the
         // adapted value is valid history (otherwise the first meter snaps).
         let adaptation = [

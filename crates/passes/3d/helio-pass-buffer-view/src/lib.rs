@@ -65,11 +65,11 @@ impl BufferViewPass {
             "Buffer View Shader",
             helio_core::include_wgsl!("../shaders/buffer_view.wgsl"),
         );
-        let texture = |binding| wgpu::BindGroupLayoutEntry {
+        let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                sample_type,
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
@@ -79,8 +79,8 @@ impl BufferViewPass {
             label: Some("Buffer View BGL"),
             entries: &[
                 // 0: scene depth (read as a float texture), 1: G-buffer normal
-                texture(0),
-                texture(1),
+                texture(0, wgpu::TextureSampleType::Float { filterable: false }),
+                texture(1, wgpu::TextureSampleType::Uint),
                 // 2: cameras
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,

@@ -37,6 +37,7 @@ the `Deferred` preset runs it (`helio-presets/src/presets.rs`).
 | `Slot::Media`, `Phase::Transparent` | Fog, clouds and other media in depth order; transparent surfaces | `helio-pass-media-composite`, the kinds | |
 | anti-aliasing | The chosen upscaler (TSR unless another is registered and chosen), or FXAA. It takes the frame to the output's resolution | spine | 11, 12 |
 | `Slot::Resolved`, tone map | The lens; bloom, exposure, tone curve | `lens`, spine | |
+| `Slot::Display` | Over the finished image, in order: debug and 2D overlays, world widgets, then the view transition (a fade to a colour, a dissolve from a held image), then screen widgets, so the HUD is never faded | spine for the transition | |
 
 What they share:
 
@@ -774,6 +775,25 @@ table (a plain-coloured voxel) writes one: the frame owns it.
 - **The G-buffer's encoding**: `gbuffer_surface_texels` (encode; drawers call
   `gbuffer_output(surface, tag, motion)` or `gbuffer_depth_output`) and
   `gbuffer_surface_at` (decode; the deferred lighting's `fs_main`).
+  Eight targets, 40 bytes a pixel and 4 of depth:
+
+  | Target | Format | Bytes | What it holds |
+  |---|---|---|---|
+  | `gbuffer_albedo` | `Rgba8Unorm` | 4 | Albedo, and the alpha |
+  | `gbuffer_normal` | `R32Uint` | 4 | The shading normal, octahedral, 16 bits an axis (`scene_pack_unit`, the ray streams' own) |
+  | `gbuffer_orm` | `Rgba8Unorm` | 4 | Occlusion, roughness, metallic, and the low byte of the surface's flags |
+  | `gbuffer_emissive` | `R32Uint` | 4 | Emission, RGB9E5 |
+  | `gbuffer_surface` | `Rg16Float` | 4 | The surface's tag |
+  | `gbuffer_lobes` | `Rg32Uint` | 8 | Subsurface, sheen, clear coat or anisotropy (`surface_pack_lobes`, the ray streams' own); zero where the flags are |
+  | `gbuffer_specular` | `R32Uint` | 4 | The reflectance at normal incidence, 10 bits a channel, and the bit that keeps decals off |
+  | `gbuffer_velocity` | `Rgba16Float` | 8 | Motion, the depth's residual and the motion's flags |
+
+  A light reads albedo, normal, ORM and specular, 16 bytes, and the lobes only
+  where `gbuffer_has_lobes(orm)`. No light reads emission. The packed targets
+  are integer formats because a compute shader can write those everywhere
+  (virtual geometry's shade and the decals do), which it cannot do for
+  `Rgb10a2Unorm` or `Rgb9e5Ufloat`. An integer target is read with
+  `textureLoad` and never filtered, and it does not blend.
 - **The ray's encoding**: `SceneSurface`, 36 bytes, `scene_surface_pack`
   (a tracer) and `scene_surface_unpack` (a consumer), every G-buffer field
   plus the face's normal a hit needs to leave its surface.
@@ -959,7 +979,7 @@ lists the snippet):
 
 | Marker | Const | What |
 |---|---|---|
-| `//!use frame_surface` | `gbuffer::SURFACE_SNIPPET` | `SurfaceData`, `SURFACE_FLAG_*` (1 subsurface, 2 anisotropic, 4 low specular, 8 two-sided), `surface_data`, `surface_with_transmission`, `surface_transmission`, `GBufferSurfaceTexels`, `gbuffer_surface_texels`, `gbuffer_surface_at` |
+| `//!use frame_surface` | `gbuffer::SURFACE_SNIPPET` | `SurfaceData`, `SURFACE_FLAG_*` (1 subsurface, 2 anisotropic, 4 low specular, 8 two-sided), `surface_data`, `surface_with_transmission`, `surface_transmission`, `GBufferSurfaceTexels`, `gbuffer_surface_texels`, `gbuffer_surface_at`, `gbuffer_flags(orm)`, `gbuffer_has_lobes(orm)`; asks for the prelude (its packings) |
 | `//!use gbuffer_output` | `gbuffer::OUTPUT_SNIPPET` | adds `gbuffer_output(surface, tag, motion)` and `gbuffer_depth_output(.., depth)` (with `frame_surface`) |
 | `//!use frame_ray_stream` | `rays::stream::SNIPPET` | the rays, hits, packings; `scene_ray_cone(width, spread, mask)` (every space), `scene_cone_in_space(cone, space)`, `scene_ray_space(ray)`, `SCENE_SPACE_ANY`, `scene_space_of_slot`, `scene_ray_sees_space(ray, slot)`; needs nothing else |
 | `//!use frame_ray_surface` | `rays::stream::SURFACE_SNIPPET` | `SceneSurface`, `scene_surface_pack(surface, face)`, `scene_surface_unpack(row)`, `scene_surface_face(row)`, `scene_way_through(hit, surface)` (with `frame_ray_stream` and `frame_surface`) |
@@ -2444,9 +2464,9 @@ atmosphere pass and rebuilt only when its rows change:
   (the deferred lighting's ambient, the clouds' sky light).
 - `sky_radiance_eval(from_camera, d)` (`//!use sky_radiance`, bindings
   `sky_frame`, `sky_radiance`, `sky_radiance_sampler`): the four entries
-  about the point's altitude and each sun's cosine, each read at the
-  coordinate of `d` at the point's actual radius (each row's map is laid
-  out about its own horizon, so the horizon lines up between rows), mixed
+  about the point's altitude and each sun's cosine, each read where its row
+  looks at the same part of the sky as `d` does (`sky_zenith_from`: each row's
+  map is laid out about its own horizon and level, so both line up), mixed
   geometrically (the sky falls exponentially with altitude and with the
   sun's depth below the horizon; a linear mix was 25% high at 80 km and
   10% in twilight), summed over the frame's suns by their radiance. From
@@ -2457,7 +2477,7 @@ atmosphere pass and rebuilt only when its rows change:
 - **The sky-view LUT was symmetric about the first sun**: its azimuth was
   `|atan2|`, so with two suns (a sun and a moon) the second one's glow was
   mirrored across the first one's vertical plane. It now covers the full
-  circle (256 x 108, columns concentrated on both sides of the first
+  circle (256 x 216, columns concentrated on both sides of the first
   sun); `sky_view_uv` and `sky_view_direction_angles` changed for every
   reader (the composite, water, the eye's irradiance).
 
@@ -3372,7 +3392,7 @@ size. The api crate holds no `static`, `thread_local!` or
   otherwise the cell has none for `p` until its rays have explored that way
   (a reader then finds nothing, or a coarser cell that holds; a mark does
   not go finer for it). Two of a cell's four rays are low, in two opposite
-  ways that turn each frame, so every way is explored within four updates.
+  ways that turn each update, so every way is explored within four updates.
   A cell's point does not move (above). A cell whose light holds everywhere its readers meet it (open
   ground, a room's middle) is read at its footprint's level as before;
   finer cells exist only along the occluders that split coarse ones.
@@ -3467,6 +3487,15 @@ cache's size.
    after the lamp went out and a tenth after 631; now a tenth is left after
    121 to 124. A still scene lights as many cells as before
    (1,490 a frame against 1,485; 1,626 against 1,595 with 64 lamps).
+   *(Added after the lighting review:)* a cell also takes what the lamps light
+   close by, their own glass first, from 128 rays a frame that leave from the
+   lamps (`gi_lamps.wgsl`, the same code as the pixels' gather, rays of the
+   cache's own), one of four of them drawn by what it brings, with one shadow
+   ray, weighed against the cell's four cosine rays by the balance heuristic.
+   Its own rays find such a place a few times in thousands, and the cell that
+   did held it for the light of its whole surroundings: 144 floor cells under a
+   lamp 10 cm from a ceiling held 0.12 to 8.6 times the integral, now 0.87 to
+   1.12; `lamp_room`'s light moved by 15% over 350 still frames, now 4%.
 
 **The probes read the cache** (GI's `gi_light`; *the stand-ins, the hold
 and the projection over the lit hits below are replaced in "GI on the
@@ -3951,7 +3980,7 @@ test checks each derivation):
 |---|---|---|
 | `RETRACE_PERIOD` | 4 | a light switched on or off reaches every texel's confidence within 4 frames (67 ms at 60 Hz), for a quarter more rays |
 | `MORE_RAYS` | 7 | a texel new to the view is worth 8 of the 32 frames the history holds: twice a settled texel's noise, not 5.7 times |
-| `LAMP_RAYS` | 128 | over 32 frames 4096 directions for a lamp alone in the scene, a patch 5 cm across at a metre each; under a thousandth of the view's rays |
+| `LAMP_RAYS` | 128 (and 128 for the radiance cache's cells) | over 32 frames 4096 directions for a lamp alone in the scene, a patch 5 cm across at a metre each; under a thousandth of the view's rays |
 | `LAMPS_WEIGHED` | 4 | one drawn of four by what it brings; one shadow ray |
 | `GI_RAY_SPREAD` | sqrt(2 pi / 32) | a 32-frame history's share of the hemisphere |
 | ray width | the block's footprint | the patch one ray's estimate stands for |
@@ -12001,6 +12030,11 @@ shadow grey on opaque surfaces.
   analytic tier, which knows no emitters) the hit is all there is, and leaving
   it out lost every glowing object's light. The gather's guide leaves it out by
   the same rule.
+  GI's probes hold an emitter's light apart from the rest (their glow), so each
+  reader takes it once: a ray's hit never (its own light sample draws the
+  emitter), a pixel only where nothing samples lights at the pixels, the air,
+  particles and transparent surfaces always. With one sum for all of them, a
+  closed room of glowing metal reflected 2.42 where 2.13 is right.
 - *The traced specular layer names itself.* `traced_specular::TracedSpecular`
   holds the roughness the traced layer reaches, set by its node after it has
   its layer. It was an offer made before anyone knew whether a layer was left:
@@ -12033,6 +12067,14 @@ impostor. With the camera at rest the pyramid of whichever frame came last was
 kept for good: what stood behind a surface that had since gone stayed hidden,
 and a decal pass that took it for the scene's depth left whole cliffs black
 until a setting changed. A camera that moves pays for the build anyway.
+
+**The pyramid's first level is read, not copied.** `HiZBuildPass` used to copy
+the depth texture into a buffer and from there into level 0 of each pyramid. On
+an RTX 4090 under Vulkan the pass then takes 0.55 ms of a 2560x1440 frame, and
+0.07 ms under DX12; virtual geometry's own late pyramid, which reads the depth
+in a compute shader, takes 0.05 to 0.08 ms under both. The first level is now a
+dispatch that reads the depth bound as a texture of floats, which every backend
+allows, GL too. The mid-frame pyramids (grass builds two) are the same pass.
 
 **Layers belong to the surface's BSDF.** A sheen and a clear coat were lobes of
 the deferred lighting alone. The direct pass's signals knew nothing of them, so
@@ -12629,6 +12671,33 @@ temporal anti-aliasing dithers what it stores in its history too, against
 banding (UE-21858). The other history targets
 (weights, detectors, depths) still store as the card rounds: they are compared
 with tolerances far wider than a half's step.
+
+**A still view under water keeps its history.** The reactive mask marks what is
+drawn with motion TSR isn't told: water writes 0.8, a transparent mesh its
+coverage. TSR dropped that share of the history every frame, whether it was wrong
+or not. A pixel under water then held little more than the frame's own jittered
+samples: thin light patterns on the ground shimmered (on an RTX 4090 the view of
+`voxel_islands` changed by 0.69 to 0.86 of 255 a frame, by 0.21 without TSR), and at half
+resolution, where most frames have no sample near a pixel, they broke into dots.
+What is marked now drops history only as far as it disagrees with the input, in
+the spreads the clip already uses, and by how much of a sample the frame has of
+the pixel. A pixel marked 1 still shows the frame alone.
+
+A picture that drifts while its depth and motion say it is still, marked 0.8,
+stands for a wave. Mean difference from the truth, in tonemapped luma (at 1 pixel
+a frame; `a_wave_leaves_less_behind_than_unmarked_motion`), and the change per
+frame of the same picture at rest (`a_still_view_under_water_does_not_shimmer`):
+
+| | At rest, before | At rest | Wave, before | Wave | Wave, unmarked |
+|---|---:|---:|---:|---:|---:|
+| Performance (50 %) | 0.0288 | 0.0016 | 0.0421 | 0.0425 | 0.0439 |
+| Quality (75 %) | 0.0273 | 0.0035 | 0.0338 | 0.0388 | 0.0420 |
+
+So a wave leaves more behind than before at Quality, up to 0.007 at a quarter of a
+pixel a frame, and always less than if it weren't marked. FSR 2 caps the
+accumulation under its mask every frame, as TSR did. Motion vectors for the water's
+surface would serve both, and need a second motion a pixel: the ground seen
+through it moves by another.
 
 ## 11. r9: dynamic resolution
 

@@ -266,8 +266,11 @@ fn run_depth_history_fixture(translated_origin: bool) {
                 (10.0, 2, 0.0, 1.0 / 60.0, 128, 0), // partial coverage
                 (10.0, 3, 0.0, 1.0 / 60.0, 128, 0), // reset still stores coverage
                 (10.0, 0, 0.0, 1.0 / 60.0, 255, 0x3c00), // disabled ignores coverage
+                (10.0, 2, 0.0, 1.0 / 60.0, 0, 0), // history that is too bright
+                (10.0, 2, 0.0, 1.0 / 60.0, 128, 0), // the same under partial coverage
             ]
         };
+        let too_bright = 13..;
         for (case, (stored_depth, flags, reactivity, time_delta, coverage, previous_coverage)) in
             cases.into_iter().enumerate()
         {
@@ -282,7 +285,14 @@ fn run_depth_history_fixture(translated_origin: bool) {
                 extent,
             );
             let history: Vec<u16> = (0..512)
-                .flat_map(|_| [0x3800, 0x3800, 0x3800, previous_coverage])
+                .flat_map(|_| {
+                    let shown = if too_bright.contains(&case) {
+                        half::f16::from_f32(2.0).to_bits()
+                    } else {
+                        0x3800
+                    };
+                    [shown, shown, shown, previous_coverage]
+                })
                 .collect();
             queue.write_texture(
                 pass.histories[1].color.as_image_copy(),
@@ -446,8 +456,14 @@ fn run_depth_history_fixture(translated_origin: bool) {
                 if case == 9 {
                     current.jitter_frame[3] = f32::from_bits(1);
                 }
+                // A cut reaches the pass as the host's reset or as the
+                // camera's cut count.
                 if flags & 1 != 0 {
-                    pass.control().reset_history();
+                    if translated_origin {
+                        current = current.with_cut_count(1);
+                    } else {
+                        pass.control().reset_history();
+                    }
                 }
                 let next_origin: glam::DVec3 = current_origin.into();
                 ({
@@ -486,7 +502,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
                     let final_origin: [f64; 3] =
                         std::array::from_fn(|axis| origin[axis] + 2.0 * world_delta[axis]);
                     if flags & 1 != 0 {
-                        pass.control().reset_history();
+                        current = current.with_cut_count(2);
                     }
                     ({
                         let prepare = PrepareContext {
@@ -681,8 +697,15 @@ fn run_depth_history_fixture(translated_origin: bool) {
                 assert!((results[i][3] - 128.0 / 255.0).abs() < 0.001);
             }
             assert!(
-                (results[10][0] - results[7][0]).abs() > 0.0001,
-                "partial coverage must reduce history"
+                (results[10][0] - results[7][0]).abs() < 0.0001,
+                "partial coverage must keep history that agrees with the input"
+            );
+            let left = |i: usize| (results[i][0] - results[2][0]) / (2.0 - results[2][0]);
+            assert!(
+                left(14) < 0.9 * left(13),
+                "partial coverage must reduce history that doesn't: {} of {}",
+                left(14),
+                left(13)
             );
             for result in results {
                 assert!(

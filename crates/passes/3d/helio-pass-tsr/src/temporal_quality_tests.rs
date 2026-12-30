@@ -17,6 +17,8 @@ use helio_core::graph::ports::{Io, Port, PortDecl, Texture};
 use helio_frame_api::{color, gbuffer};
 use std::sync::Arc;
 
+mod followed_objects;
+
 const SCENE_WGSL: &str = r#"
 struct Scene {
     inv_view_proj: mat4x4<f32>,
@@ -30,6 +32,8 @@ struct Scene {
     // the bar's world x shift since last frame; 1 to write its motion vectors;
     // the plaster's light: its slope along x and its slow ripple, both in log
     motion: vec4<f32>,
+    // 1 if all but the bar flies ahead of the camera, and writes motion vectors
+    flight: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> s: Scene;
 
@@ -186,6 +190,15 @@ fn stochastic_foliage(frag: vec2<f32>) -> vec3<f32> {
     return albedo(world(frag / size)) * light * s.params.x;
 }
 
+// The motion vector, in this frame's raster, of the pixel at `frag` whose
+// surface was at world position `before` last frame (in its jittered raster).
+fn motion_from(frag: vec2<f32>, before: vec2<f32>) -> vec4<f32> {
+    let previous = s.prev_view_proj * vec4<f32>(before, 0.0, 1.0);
+    let ndc = previous.xy / previous.w;
+    let raster = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * s.frame_size.xy;
+    return vec4<f32>(frag - raster, 0.0, 1.0);
+}
+
 struct Out {
     @location(0) colour: vec4<f32>,
     // helio_frame_api::gbuffer::VELOCITY: the bar's, when it writes them.
@@ -202,7 +215,14 @@ struct Out {
     let ground = select(s.extra.y, mix(s.extra.w, s.extra.y, frag.y / s.frame_size.y), s.params.z > 1.5);
     out.depth = select(ground, s.extra.z, s.params.z > 1.5 && foreground(centre));
     out.motion = vec4<f32>(0.0);
-    if s.params.z > 2.5 {
+    if s.flight.x > 0.0 {
+        // One flat surface as far away as last frame, and the bar at the depth
+        // it uncovers: the depth test alone cannot tell them apart.
+        out.depth = s.extra.y;
+        if !on_bar(centre) {
+            out.motion = motion_from(frag.xy, centre);
+        }
+    } else if s.params.z > 2.5 {
         // The wall 3 m away, the pillar 2 m.
         out.depth = select(s.extra.y, s.extra.z, on_pillar(centre));
     } else if s.params.z > 1.5 && on_bar(centre) {
@@ -210,12 +230,7 @@ struct Out {
         // extra.y, the leaf blocks 2 m away at extra.z, the bar 1 m away.
         out.depth = 2.0 * s.extra.z - s.extra.y;
         if s.motion.y > 0.0 {
-            // Where this point of the bar was last frame, in last frame's
-            // (jittered) raster.
-            let previous = s.prev_view_proj * vec4<f32>(centre.x - s.motion.x, centre.y, 0.0, 1.0);
-            let ndc = previous.xy / previous.w;
-            let raster = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * s.frame_size.xy;
-            out.motion = vec4<f32>(frag.xy - raster, 0.0, 1.0);
+            out.motion = motion_from(frag.xy, vec2<f32>(centre.x - s.motion.x, centre.y));
         }
     }
     if n <= 1 {
@@ -253,6 +268,7 @@ struct SceneUniform {
     extra: [f32; 4],
     prev_view_proj: [f32; 16],
     motion: [f32; 4],
+    flight: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -472,6 +488,12 @@ struct Fixture {
     /// Depth of the background plane, of the foliage's nearer blocks and of
     /// the far edge of the foliage's receding ground.
     plane_depths: [f32; 3],
+    /// World units the picture moves by each frame, unknown to depth and
+    /// motion: a wave.
+    drift: f32,
+    /// World units the camera flies forward each frame, with all but the bar
+    /// flying ahead of it at the same distance (and writing motion vectors).
+    flight: f32,
     scene_pipeline: wgpu::RenderPipeline,
     scene_uniform: wgpu::Buffer,
     scene_bind: wgpu::BindGroup,
@@ -645,6 +667,8 @@ impl Fixture {
             reference,
             reference_depth_view: reference_depth.create_view(&Default::default()),
             plane_depths,
+            drift: 0.0,
+            flight: 0.0,
             scene_pipeline,
             scene_uniform,
             scene_bind,
@@ -656,8 +680,14 @@ impl Fixture {
 
     /// TSR keeping transparency coverage (a graph whose transparent passes
     /// mark what they cover, as water does), with nothing covered.
-    fn with_transparency_coverage(mut self) -> Self {
-        let coverage = self.device().create_texture(&wgpu::TextureDescriptor {
+    fn with_transparency_coverage(self) -> Self {
+        self.covered(0.0)
+    }
+
+    /// The same, with all of the view covered by `coverage`.
+    fn covered(mut self, coverage: f32) -> Self {
+        let value = (coverage * 255.0).round() as u8;
+        let texture = self.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("TSR fixture coverage"),
             size: wgpu::Extent3d {
                 width: self.internal[0],
@@ -672,7 +702,17 @@ impl Fixture {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        self.coverage_view = Some(coverage.create_view(&Default::default()));
+        self.queue().write_texture(
+            texture.as_image_copy(),
+            &vec![value; (self.internal[0] * self.internal[1]) as usize],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.internal[0]),
+                rows_per_image: None,
+            },
+            texture.size(),
+        );
+        self.coverage_view = Some(texture.create_view(&Default::default()));
         self
     }
 
@@ -689,12 +729,13 @@ impl Fixture {
         &self.input.queue
     }
 
-    fn view(pan: f32) -> Mat4 {
-        glam::camera::rh::view::look_at_mat4(
-            Vec3::new(pan, 0.0, 3.0),
-            Vec3::new(pan, 0.0, 0.0),
-            Vec3::Y,
-        )
+    /// The camera's position at `frame`, `pan` along world x.
+    fn eye(&self, pan: f32, frame: u64) -> Vec3 {
+        Vec3::new(pan, 0.0, 3.0 - self.flight * frame as f32)
+    }
+
+    fn view(eye: Vec3) -> Mat4 {
+        glam::camera::rh::view::look_at_mat4(eye, eye - Vec3::Z, Vec3::Y)
     }
 
     /// Draws `content` into `view`, `depth` and `motion` (the bar's motion
@@ -751,6 +792,7 @@ impl Fixture {
                 slope,
                 ripple,
             ],
+            flight: [if self.flight > 0.0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
         };
         self.queue()
             .write_buffer(&self.scene_uniform, 0, bytemuck::bytes_of(&uniform));
@@ -796,7 +838,8 @@ impl Fixture {
             jitter[0] * 2.0 / self.internal[0] as f32,
             jitter[1] * 2.0 / self.internal[1] as f32,
         ];
-        let view = Self::view(content.pan);
+        let eye = self.eye(content.pan, frame);
+        let view = Self::view(eye);
         let proj = Mat4::from_translation(Vec3::new(ndc[0], ndc[1], 0.0))
             * helio_core::depth::orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
         let view_proj = proj * view;
@@ -805,7 +848,7 @@ impl Fixture {
         let camera = helio_core::GpuCameraUniforms::new(
             view,
             proj,
-            Vec3::new(content.pan, 0.0, 3.0),
+            eye,
             0.1,
             10.0,
             frame as u32,
@@ -828,7 +871,7 @@ impl Fixture {
             &self.color_view,
             &self.depth_view,
             &self.motion_view,
-            view_proj.inverse(),
+            (proj * Self::view(eye + Vec3::X * self.drift * frame as f32)).inverse(),
             previous,
             bar_shift,
             content,
@@ -855,7 +898,7 @@ impl Fixture {
     /// Box-filtered ground truth of `content` at output resolution.
     fn reference(&self, content: Content) -> Vec<f32> {
         let proj = helio_core::depth::orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
-        let view_proj = proj * Self::view(content.pan);
+        let view_proj = proj * Self::view(self.eye(content.pan, 0));
         self.draw_scene(
             &self.reference_view,
             &self.reference_depth_view,
@@ -935,6 +978,9 @@ struct StillMetrics {
     changing: f32,
 }
 
+/// What the water plugin writes to the reactive mask.
+const WATER: f32 = 0.8;
+
 /// Display-referred luma.
 fn display(l: f32) -> f32 {
     l / (1.0 + l)
@@ -942,7 +988,13 @@ fn display(l: f32) -> f32 {
 
 /// Flicker of a converged still frame of `content`.
 fn still_metrics(quality: TsrQuality, content: Content) -> Option<StillMetrics> {
-    let mut fixture = Fixture::new(quality, [128, 128])?;
+    Some(still_metrics_of(
+        Fixture::new(quality, [128, 128])?,
+        content,
+    ))
+}
+
+fn still_metrics_of(mut fixture: Fixture, content: Content) -> StillMetrics {
     let truth = fixture.reference(content);
     // Pixels whose 3x3 footprint holds any contrast.
     let edges: Vec<bool> = (0..truth.len())
@@ -1001,7 +1053,7 @@ fn still_metrics(quality: TsrQuality, content: Content) -> Option<StillMetrics> 
         previous = Some((output, input));
     }
     metrics.error = mean_abs_difference(&average, &truth);
-    Some(metrics)
+    metrics
 }
 
 /// Frames until a converged still image follows a light switching by
@@ -1316,19 +1368,24 @@ fn emissive_trail_pixels(
         }
         // Screen-space left edge of the bar, in output pixels.
         let left = (bar - pan + 1.0) / px;
-        let right = left + width;
-        let count = output
-            .iter()
-            .zip(&without)
-            .enumerate()
-            .filter(|(i, (o, w))| {
-                let x = (i % 128) as f32 + 0.5;
-                (x < left - 1.5 || x > right + 1.5) && *o - *w > 0.1 * EMISSIVE_BAR
-            })
-            .count();
-        trails += count as f32 / MEASURED as f32;
+        trails += lit_trail_pixels(&output, &without, left, width) as f32 / MEASURED as f32;
     }
     Some(trails)
+}
+
+/// Pixels of `output` more than 1.5 px from the emissive bar (`width` wide,
+/// its left edge at `left` on screen) that are brighter than in `without`, the
+/// same frame without the bar, by over a tenth of the bar.
+fn lit_trail_pixels(output: &[f32], without: &[f32], left: f32, width: f32) -> usize {
+    let near = left - 1.5..=left + width + 1.5;
+    output
+        .iter()
+        .zip(without)
+        .enumerate()
+        .filter(|(i, (o, w))| {
+            !near.contains(&((i % 128) as f32 + 0.5)) && *o - *w > 0.1 * EMISSIVE_BAR
+        })
+        .count()
 }
 
 // Thresholds, from the metrics on an RTX 3060 (Vulkan). The still-pixel
@@ -1824,4 +1881,76 @@ fn a_still_view_does_not_darken() {
     let later = shown(400);
     println!("settled {settled:.3}, 400 frames later {later:.3} of 255");
     assert!((later - settled).abs() < 0.1, "{settled} became {later}");
+}
+
+/// Under water, or any other surface whose motion TSR isn't told, history
+/// can be wrong and the pass that draws it says so (0.8 for water). Where
+/// nothing moves history is right, and dropping it shows the jitter: a still
+/// view must stay still, at half resolution too, where most frames have no
+/// sample near a pixel.
+#[test]
+fn a_still_view_under_water_does_not_shimmer() {
+    for quality in [TsrQuality::Performance, TsrQuality::Quality] {
+        let Some(fixture) = Fixture::new(quality, [128, 128]) else {
+            return;
+        };
+        let m = still_metrics_of(fixture.covered(WATER), Content::DETAIL);
+        println!(
+            "TSR {quality:?} under water: display {:.5}, {:.2} % changing >2 %, error {:.5}",
+            m.display_flicker,
+            m.changing * 100.0,
+            m.error
+        );
+        assert!(
+            m.display_flicker < 0.005,
+            "{quality:?}: a still view under water shimmers: {:.5} mean |dT| per frame",
+            m.display_flicker
+        );
+        assert!(
+            m.error < 0.023,
+            "{quality:?}: it strays from ground truth: {:.5}",
+            m.error
+        );
+    }
+}
+
+/// What moves there without motion vectors (a wave) must still leave less
+/// behind than it does where no pass says that it may move.
+#[test]
+fn a_wave_leaves_less_behind_than_unmarked_motion() {
+    // Mean |dT| from the truth of a picture that drifts by `speed` output
+    // pixels a frame while depth and motion say it is still.
+    let error = |quality, speed: f32, coverage| {
+        let mut fixture = Fixture::new(quality, [128, 128])?.covered(coverage);
+        fixture.plane_depths = [fixture.plane_depths[1]; 3];
+        fixture.drift = speed * world_per_pixel(fixture.output);
+        let mut sum = 0.0;
+        for frame in 0..40 {
+            let shown = fixture.frame(Content::DETAIL);
+            if frame >= 24 {
+                let truth = fixture.reference(Content {
+                    pan: fixture.drift * frame as f32,
+                    ..Content::DETAIL
+                });
+                let [shown, truth] =
+                    [shown, truth].map(|image| image.into_iter().map(display).collect::<Vec<_>>());
+                sum += mean_abs_difference(&shown, &truth) / 16.0;
+            }
+        }
+        Some(sum)
+    };
+    for quality in [TsrQuality::Performance, TsrQuality::Quality] {
+        for speed in [0.25, 1.0, 4.0] {
+            let (Some(marked), Some(unmarked)) =
+                (error(quality, speed, WATER), error(quality, speed, 0.0))
+            else {
+                return;
+            };
+            println!("TSR {quality:?}, a wave at {speed} px a frame: {marked:.4}, unmarked {unmarked:.4}");
+            assert!(
+                marked < 0.99 * unmarked,
+                "{quality:?} at {speed} px a frame: {marked} against {unmarked} unmarked"
+            );
+        }
+    }
 }

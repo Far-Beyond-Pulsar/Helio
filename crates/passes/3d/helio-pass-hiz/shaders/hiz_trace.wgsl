@@ -33,12 +33,21 @@ struct HelioHizHit {
     hit: bool,
 }
 
+/// The screen in cells of 2^level pixels, which is what a texel of `level` stands
+/// for: not whole where the size is odd (a level's own size is rounded down).
 fn helio_hiz_level_size(hiz: texture_2d<f32>, level: i32) -> vec2<f32> {
-    return vec2<f32>(max(vec2<u32>(1u), textureDimensions(hiz) >> vec2<u32>(u32(level))));
+    return vec2<f32>(textureDimensions(hiz)) / f32(1u << u32(level));
 }
 
 fn helio_hiz_cell(uv: vec2<f32>, size: vec2<f32>) -> vec2<f32> {
     return floor(uv * size);
+}
+
+/// The nearest depth in `cell`. A level's last texel also covers the odd rest
+/// (`hiz_build.wgsl`), so that is where a cell past it is read.
+fn helio_hiz_nearest(hiz: texture_2d<f32>, cell: vec2<f32>, level: i32) -> f32 {
+    let last = max(vec2<i32>(textureDimensions(hiz) >> vec2<u32>(u32(level))), vec2<i32>(1)) - 1;
+    return textureLoad(hiz, clamp(vec2<i32>(cell), vec2<i32>(0), last), level).r;
 }
 
 fn helio_hiz_at_depth(o: vec3<f32>, d: vec3<f32>, z: f32) -> vec3<f32> {
@@ -108,7 +117,7 @@ fn helio_hiz_march(
 
         let size = helio_hiz_level_size(hiz, level);
         let old_cell = helio_hiz_cell(ray.xy, size);
-        let tile_nearest = textureLoad(hiz, vec2<i32>(old_cell), level).r;
+        let tile_nearest = helio_hiz_nearest(hiz, old_cell, level);
 
         // Receding means the ray's depth moves toward the far value.
         let receding = helio_depth_is_nearer(p0.z, p1.z);

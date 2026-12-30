@@ -182,8 +182,8 @@ const GBUFFER_ATTACHMENTS: [Attachment; 9] = [
     attachment(gbuffer::ORM),
     attachment(gbuffer::EMISSIVE),
     attachment(gbuffer::SURFACE),
-    attachment(gbuffer::SSS),
-    attachment(gbuffer::EXTRA),
+    attachment(gbuffer::LOBES),
+    attachment(gbuffer::SPECULAR),
     attachment(gbuffer::VELOCITY),
     attachment(gbuffer::DEPTH),
 ];

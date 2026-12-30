@@ -34,6 +34,8 @@
 //   7. Film grain
 //   INJECTION_POINT_2  — user effects (post-grain)
 //   INJECTION_POINT_3  — user effects (final)
+//   8. HDR display encoding
+//   9. Dither, to the steps of the output's format
 
 // ── Constants ───────────────────────────────────────────────────────────────────
 
@@ -49,6 +51,12 @@ override DEBUG_VIEW: bool = false;
 // The most taps motion blur takes per pixel (0: no motion blur). The host's
 // quality setting, per pipeline (`MotionBlurQuality`).
 override MOTION_BLUR_MAX_SAMPLES: i32 = 16;
+
+// How many steps the output's format has from 0 to 1 (255 with 8 bits, 0 for a
+// float one, which needs no dither), and whether it stores what is written
+// through the sRGB curve. Set per pipeline (`output_steps`).
+override OUTPUT_STEPS: f32 = 0.0;
+override OUTPUT_IS_SRGB: bool = false;
 
 
 // ── Group 0: main bindings ─────────────────────────────────────────────────────
@@ -1083,6 +1091,42 @@ fn sample_bspline(tex: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> {
          + textureSampleLevel(tex, linear_samp, vec2(t1.x, t1.y), 0.0).rgb * s1.x * s1.y;
 }
 
+// ── Dither ────────────────────────────────────────────────────────────────────
+
+fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
+    return select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, 12.92 * c, c <= vec3<f32>(0.0031308));
+}
+
+fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
+    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+
+// What `color` is moved by, in steps of the output, before the output rounds it:
+// within half a step either way, evenly, so that pixels next to each other round
+// up as often as the colour lies towards the next step. A slow gradient (a clear
+// sky, fog, a dark wall) then has no bands, its mean is right, and a colour that
+// is a step already stays what it is: black stays black.
+//
+// The pattern is interleaved gradient noise (Jimenez, "Next Generation Post
+// Processing in Call of Duty: Advanced Warfare", SIGGRAPH 2014), whose neighbours
+// differ as much as they can, read elsewhere for each channel. It is the same in
+// every frame, so a picture at rest rests.
+fn dither_offsets(position: vec2<f32>) -> vec3<f32> {
+    let along = dot(position, vec2<f32>(0.06711056, 0.00583715)) + vec3<f32>(0.0, 0.381966, 0.763932);
+    // Short of the half, where the output's own rounding decides.
+    return (fract(52.9829189 * fract(along)) - 0.5) * 0.998;
+}
+
+fn dither(color: vec3<f32>, position: vec2<f32>) -> vec3<f32> {
+    if OUTPUT_STEPS <= 0.0 { return color; }
+    let offset = dither_offsets(position) / OUTPUT_STEPS;
+    let shown = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+    if OUTPUT_IS_SRGB {
+        return srgb_decode(max(srgb_encode(shown) + offset, vec3<f32>(0.0)));
+    }
+    return shown + offset;
+}
+
 // ── fs_uber ────────────────────────────────────────────────────────────────────
 
 @fragment
@@ -1200,5 +1244,6 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     }
     // LDR (mode 0) and Passthrough (mode 3): pass through as-is
 
-    return vec4<f32>(color, source.a);
+    // 9. Dither
+    return vec4<f32>(dither(color, in.pos.xy), source.a);
 }

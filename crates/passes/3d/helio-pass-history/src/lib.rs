@@ -11,7 +11,10 @@
 //! of a sequential XR frame; a capture is a graph of its own. The renderer
 //! keeps each view's previous view-projection the same way
 //! (`prev_view_proj`); this keeps its previous view matrix, its origin and
-//! its guides. A view unseen for [`MAX_VIEWS`] others is dropped.
+//! its guides. A view unseen for [`MAX_VIEWS`] others is dropped. A camera
+//! cut (`GpuCameraUniforms::cut_count`) starts a view over: no previous
+//! frame for any reader, so the denoiser and the lighting's filters drop
+//! theirs.
 //!
 //! **Cost.** The reprojection is a 128-byte upload a frame. The pixels pass
 //! is one dispatch over the internal pixels: a depth, normal, roughness (and
@@ -33,7 +36,7 @@ use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
 use helio_feature_api::NodeBuild;
-use helio_frame_api::gbuffer::{self, EXTRA, SSS, VELOCITY};
+use helio_frame_api::gbuffer::{self, LOBES, VELOCITY};
 use helio_frame_api::history::{
     self, rebase_previous_view, HistoryPublisher, HistoryReprojection, DEPTH, FACE, NORMAL, PIXELS,
     PREVIOUS_DEPTH, PREVIOUS_NORMAL, REPROJECTION,
@@ -53,8 +56,10 @@ struct View {
     previous_view: [f32; 16],
     previous_origin: glam::DVec3,
     previous_jitter: [f32; 2],
-    /// Frames it has rendered (saturating).
+    /// Frames it has rendered (saturating) since its last camera cut.
     frames: u32,
+    /// The camera-cut count it last rendered with.
+    cuts: u32,
     guides: Option<Guides>,
     lit: Option<lit::Lit>,
 }
@@ -157,6 +162,7 @@ impl Views {
             previous_origin: glam::DVec3::ZERO,
             previous_jitter: [0.0; 2],
             frames: 0,
+            cuts: 0,
             guides: None,
             lit: None,
         });
@@ -338,6 +344,15 @@ impl RenderPass for HistoryReprojectionPass {
         let index = views.view(ctx.device, id, ctx.frame_num);
         views.active = Some(index);
         let view = &mut views.views[index];
+        // A camera cut: the view starts over, as on its first frame.
+        if view.cuts != camera.cut_count() {
+            view.cuts = camera.cut_count();
+            view.frames = 0;
+            if let Some(guides) = &mut view.guides {
+                guides.written_at = None;
+            }
+            view.lit = None;
+        }
         let has_previous = view.frames > 0;
         // The previous view in this frame's coordinates; a view's first
         // frame has none (its previous matrices are this frame's).
@@ -419,8 +434,7 @@ struct PixelsPorts {
     orm: Port<Texture>,
     /// Absent: every pixel moves with the camera.
     velocity: Port<Texture>,
-    sss: Port<Texture>,
-    extra: Port<Texture>,
+    lobes: Port<Texture>,
     pixels: Port<Texture>,
     out_depth: Port<Texture>,
     out_normal: Port<Texture>,
@@ -437,8 +451,7 @@ impl Ports for PixelsPorts {
             normal: io.read(gbuffer::NORMAL.name, gbuffer::NORMAL),
             orm: io.read(gbuffer::ORM.name, gbuffer::ORM),
             velocity: io.optional(VELOCITY.name, VELOCITY),
-            sss: io.optional(SSS.name, SSS),
-            extra: io.optional(EXTRA.name, EXTRA),
+            lobes: io.optional(LOBES.name, LOBES),
             pixels: io.publish(PIXELS.name, PIXELS),
             out_depth: io.publish(DEPTH.name, DEPTH),
             out_normal: io.publish(NORMAL.name, NORMAL),
@@ -490,7 +503,7 @@ impl HistoryPixelsPass {
             label: Some("History pixels"),
             entries: &[
                 texture(0, wgpu::TextureSampleType::Depth),
-                texture(1, float),
+                texture(1, wgpu::TextureSampleType::Uint),
                 texture(2, float),
                 texture(3, float),
                 buffer(4, wgpu::BufferBindingType::Storage { read_only: true }),
@@ -501,8 +514,7 @@ impl HistoryPixelsPass {
                 storage(9, history::PREVIOUS_NORMAL_FORMAT),
                 storage(10, history::PIXELS_FORMAT),
                 buffer(11, wgpu::BufferBindingType::Uniform),
-                texture(12, float),
-                texture(13, float),
+                texture(12, wgpu::TextureSampleType::Uint),
                 storage(14, history::FACE_FORMAT),
             ],
         });
@@ -605,13 +617,12 @@ impl RenderPass for HistoryPixelsPass {
         let frames = view.frames;
         let reprojection = ctx.buffer(self.io.reprojection);
         let moving = ctx.written(self.io.velocity);
-        let [depth, normal, orm, velocity, sss, extra] = [
+        let [depth, normal, orm, velocity, lobes] = [
             self.io.depth,
             self.io.normal,
             self.io.orm,
             self.io.velocity,
-            self.io.sss,
-            self.io.extra,
+            self.io.lobes,
         ]
         .map(|h| ctx.view(h));
         let guides = view.guides.as_mut().expect("prepared");
@@ -648,8 +659,7 @@ impl RenderPass for HistoryPixelsPass {
                     texture_entry(9, &guides.normal[next]),
                     texture_entry(10, &guides.pixels),
                     buffer_entry(11, &self.info),
-                    texture_entry(12, &sss),
-                    texture_entry(13, &extra),
+                    texture_entry(12, &lobes),
                     texture_entry(14, &guides.face),
                 ],
             },

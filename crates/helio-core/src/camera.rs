@@ -7,6 +7,10 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
+/// The bits of `view_info.y` below the cut count.
+const CUT_SHIFT: u32 = 16;
+const VIEW_FLAGS_MASK: u32 = (1 << CUT_SHIFT) - 1;
+
 /// Per-frame camera uniforms uploaded to GPU every frame: one per view the
 /// frame renders (the host's camera, its XR eyes, and the secondary views of
 /// [`crate::view`]).
@@ -42,7 +46,8 @@ pub struct GpuCameraUniforms {
     /// clipped view ([`crate::view::ViewDescription::clipped`]).
     pub clip_plane: [f32; 4],
     /// What view this is: `x` the texture level bias of an upscaled view (an `f32`'s bits; 0 none), `y` flags
-    /// ([`crate::view::VIEW_MIRRORED`], [`crate::view::VIEW_CLIPPED`]), `z`
+    /// ([`crate::view::VIEW_MIRRORED`], [`crate::view::VIEW_CLIPPED`]) with the
+    /// cut count ([`Self::cut_count`]) in its upper 16 bits, `z`
     /// the view's depth in views (0 for the frame's own), `w` is the authored
     /// coordinate-space slot plus one (zero makes the view unrestricted).
     pub view_info: [u32; 4],
@@ -62,6 +67,28 @@ impl GpuCameraUniforms {
     pub fn with_view_id(mut self, view_id: u32) -> Self {
         self.jitter_frame[3] = f32::from_bits(view_id);
         self
+    }
+
+    /// How many camera cuts the renderer had seen when it drew this view, in
+    /// the bits of `view_info.y` above the view flags.
+    pub fn with_cut_count(mut self, cuts: u32) -> Self {
+        self.view_info[1] = (self.view_info[1] & VIEW_FLAGS_MASK) | (cuts << CUT_SHIFT);
+        self
+    }
+
+    /// The frame's one camera-cut signal. Whatever keeps history from frame
+    /// to frame (a temporal filter, eye adaptation, autofocus) remembers the
+    /// count it wrote with and starts again when this one differs: the view
+    /// looks through another camera, or the host cut. It says nothing about
+    /// the camera moving. It wraps: compare for difference only.
+    pub fn cut_count(&self) -> u32 {
+        self.view_info[1] >> CUT_SHIFT
+    }
+
+    /// Which view's history this is, and of which shot: what a filter that
+    /// keeps one history (not one per view) compares.
+    pub fn history_key(&self) -> (u32, u32) {
+        (self.jitter_frame[3].to_bits(), self.cut_count())
     }
 
     /// Creates a new camera uniform from decomposed matrices.

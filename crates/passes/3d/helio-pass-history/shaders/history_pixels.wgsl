@@ -35,15 +35,14 @@
 // MOVING_DEPTH of itself a frame.
 
 @group(0) @binding(0) var depth_tex: texture_depth_2d;
-@group(0) @binding(1) var normal_tex: texture_2d<f32>;
+@group(0) @binding(1) var normal_tex: texture_2d<u32>;
 @group(0) @binding(2) var orm_tex: texture_2d<f32>;
 @group(0) @binding(3) var velocity_tex: texture_2d<f32>;
 @group(0) @binding(4) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(5) var<uniform> history: HistoryReprojection;
 @group(0) @binding(6) var previous_depth: texture_2d<f32>;
 @group(0) @binding(7) var previous_normal: texture_2d<f32>;
-@group(0) @binding(12) var sss_tex: texture_2d<f32>;
-@group(0) @binding(13) var extra_tex: texture_2d<f32>;
+@group(0) @binding(12) var lobes_tex: texture_2d<u32>;
 @group(0) @binding(8) var out_depth: texture_storage_2d<r32float, write>;
 @group(0) @binding(9) var out_normal: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(14) var out_face: texture_storage_2d<r32uint, write>;
@@ -278,7 +277,7 @@ fn history_pixels(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgro
             if !helio_is_sky(d) {
                 let h = history_reproject(history, (vec2<f32>(q) + 0.5) / vec2<f32>(size), d);
                 r = vec4<f32>(h.xy * vec2<f32>(size), h.w, helio_view_depth(cameras[0].proj, d));
-                m = helio_gbuffer_normal(textureLoad(normal_tex, q, 0).xyz);
+                m = helio_gbuffer_normal(textureLoad(normal_tex, q, 0));
             }
         }
         tile_previous[i] = r;
@@ -295,13 +294,14 @@ fn history_pixels(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgro
     var n = vec3<f32>(0.0);
     var roughness = 0.0;
     if !sky {
-        n = helio_gbuffer_normal(textureLoad(normal_tex, p, 0).xyz);
-        // Past a one-texel stand-in (no extension targets): zero, no flag.
-        roughness = gbuffer_sharpest_roughness(
-            textureLoad(orm_tex, p, 0).g,
-            textureLoad(sss_tex, min(p, vec2<i32>(textureDimensions(sss_tex)) - 1), 0),
-            textureLoad(extra_tex, min(p, vec2<i32>(textureDimensions(extra_tex)) - 1), 0),
-        );
+        n = helio_gbuffer_normal(textureLoad(normal_tex, p, 0));
+        let orm = textureLoad(orm_tex, p, 0);
+        var lobes = vec2<u32>(0u);
+        if gbuffer_has_lobes(orm) {
+            // One texel where no drawer writes the lobes: zero, no coat.
+            lobes = textureLoad(lobes_tex, min(p, vec2<i32>(textureDimensions(lobes_tex)) - 1), 0).xy;
+        }
+        roughness = gbuffer_sharpest_roughness(orm, lobes);
     }
     textureStore(out_depth, p, vec4<f32>(vd, 0.0, 0.0, 0.0));
     textureStore(out_normal, p, vec4<f32>(n, roughness));
