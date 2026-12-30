@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use helio::{
-    required_wgpu_limits, with_metal_stage_buffers, Camera, RendererBuilder, RendererConfig,
+    required_wgpu_limits, with_metal_stage_limits, Camera, RendererBuilder, RendererConfig,
 };
 use helio_core::TEXTURE_BINDING_ARRAYS;
 
@@ -53,7 +53,7 @@ fn default_graph_renders_on_a_device_with_texture_binding_arrays() {
             return;
         }
         // Every layout of the graph also fits a Mac's shader stages.
-        let limits = with_metal_stage_buffers(required_wgpu_limits(adapter.limits()));
+        let limits = with_metal_stage_limits(required_wgpu_limits(adapter.limits()));
         run_default_graph(adapter, required_features, limits, "Bindless Native").await;
     });
 }

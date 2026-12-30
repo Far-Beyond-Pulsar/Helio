@@ -23,7 +23,7 @@ pub use builder::{PassBuildContext, PassGraphBuilderFn, RendererBuilder, SceneDb
 pub use config::{
     ray_queries_usable, recommended_instance_flags, required_experimental_features,
     required_experimental_features_with, required_wgpu_features, required_wgpu_features_with,
-    required_wgpu_limits, usable_adapter_features, with_metal_stage_buffers, PerfOverlayMode,
+    required_wgpu_limits, usable_adapter_features, with_metal_stage_limits, PerfOverlayMode,
     RenderMode, RendererConfig,
 };
 pub use coordinate_spaces::CoordinateSpace;

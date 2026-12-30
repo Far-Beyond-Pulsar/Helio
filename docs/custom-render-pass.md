@@ -187,7 +187,7 @@ impl Feature for TintFeature {
 
 The working passes to compare with: `crates/passes/3d/helio-pass-fxaa` (this shape), `helio-pass-hiz` (a texture with mips and a published resource), and `crates/helio-core/tests/pass_recipe.rs` (scene rows, optional inputs, offered values, run on a no-op device).
 
-A shader stage binds at most 29 buffers on a Mac, uniform and storage buffers of all its groups together (`helio_core::METAL_STAGE_BUFFERS`); a pipeline with more is refused there. Kernels that share a shader but not all its buffers get a layout each. A test finds this on any PC when it asks for its device with `helio::with_metal_stage_buffers`.
+A shader stage binds at most 29 buffers on a Mac, uniform and storage buffers of all its groups together (`helio_core::METAL_STAGE_BUFFERS`), and at most 96 sampled textures and 16 samplers; a pipeline with more is refused there. Kernels that share a shader but not all its buffers get a layout each. A test finds this on any PC when it asks for its device with `helio::with_metal_stage_limits`.
 
 ## 3. Ports
 

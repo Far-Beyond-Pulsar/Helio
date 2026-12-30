@@ -1,4 +1,6 @@
-use helio_core::{METAL_STAGE_BUFFERS, TEXTURE_BINDING_ARRAYS, TEXTURE_TABLE_BINDINGS_LIMIT};
+use helio_core::{
+    METAL_STAGE_BUFFERS, STAGE_TEXTURES_LIMIT, TEXTURE_BINDING_ARRAYS, TEXTURE_TABLE_BINDINGS_LIMIT,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RenderMode {
@@ -168,7 +170,7 @@ pub fn required_experimental_features(
 #[cfg(test)]
 mod tests {
     use super::{ray_queries_usable, required_wgpu_features, required_wgpu_limits, RendererConfig};
-    use helio_core::{TEXTURE_BINDING_ARRAYS, TEXTURE_TABLE_BINDINGS_LIMIT};
+    use helio_core::{STAGE_TEXTURES_LIMIT, TEXTURE_BINDING_ARRAYS};
 
     fn adapter(name: &str, driver: &str, device_type: wgpu::DeviceType) -> wgpu::AdapterInfo {
         wgpu::AdapterInfo {
@@ -262,7 +264,7 @@ mod tests {
         );
         assert_eq!(
             requested.max_sampled_textures_per_shader_stage,
-            TEXTURE_TABLE_BINDINGS_LIMIT as u32
+            STAGE_TEXTURES_LIMIT
         );
         // So the table a device made with them holds what the adapter allows.
         assert_eq!(
@@ -300,7 +302,7 @@ mod tests {
 
 pub fn required_wgpu_limits(adapter_limits: wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits {
-        max_sampled_textures_per_shader_stage: (TEXTURE_TABLE_BINDINGS_LIMIT as u32)
+        max_sampled_textures_per_shader_stage: STAGE_TEXTURES_LIMIT
             .min(adapter_limits.max_sampled_textures_per_shader_stage),
         max_samplers_per_shader_stage: (TEXTURE_TABLE_BINDINGS_LIMIT as u32)
             .min(adapter_limits.max_samplers_per_shader_stage),
@@ -325,12 +327,16 @@ pub fn required_wgpu_limits(adapter_limits: wgpu::Limits) -> wgpu::Limits {
     }
 }
 
-/// `limits` with no more buffers a shader stage than on Metal. A device made
-/// with them refuses the layouts that a Mac would, whatever it runs on: tests
-/// ask for theirs with these.
-pub fn with_metal_stage_buffers(limits: wgpu::Limits) -> wgpu::Limits {
+/// `limits` with no more buffers, textures and samplers a shader stage than on
+/// a Mac. A device made with them refuses the layouts that a Mac would,
+/// whatever it runs on: tests ask for theirs with these.
+pub fn with_metal_stage_limits(limits: wgpu::Limits) -> wgpu::Limits {
     let within = |limit: u32| limit.min(METAL_STAGE_BUFFERS);
     wgpu::Limits {
+        // How wgpu splits Metal's 128 textures a stage.
+        max_sampled_textures_per_shader_stage: limits.max_sampled_textures_per_shader_stage.min(96),
+        max_storage_textures_per_shader_stage: limits.max_storage_textures_per_shader_stage.min(32),
+        max_samplers_per_shader_stage: limits.max_samplers_per_shader_stage.min(16),
         max_storage_buffers_per_shader_stage: within(limits.max_storage_buffers_per_shader_stage),
         max_uniform_buffers_per_shader_stage: within(limits.max_uniform_buffers_per_shader_stage),
         max_acceleration_structures_per_shader_stage: within(
