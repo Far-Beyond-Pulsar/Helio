@@ -39,6 +39,12 @@ pub const RULE: [f32; 4] = rgba(0x262626, 1.0);
 pub const TRACK: [f32; 4] = rgba(0x2e2e2e, 1.0);
 pub const FILL: [f32; 4] = rgba(0x3b82f6, 1.0);
 
+/// What a player sees while the pipeline builds: the field, the bar's track and
+/// the bar.
+pub const PLAYER_FIELD: [f32; 4] = rgba(0x050506, 1.0);
+pub const PLAYER_TRACK: [f32; 4] = rgba(0xffffff, 0.14);
+pub const PLAYER_BAR: [f32; 4] = rgba(0xffffff, 0.9);
+
 pub const INK: [f32; 4] = rgba(0xe5e5e5, 1.0);
 pub const INK_SOFT: [f32; 4] = rgba(0xa3a3a3, 1.0);
 pub const INK_DIM: [f32; 4] = rgba(0x808080, 1.0);
