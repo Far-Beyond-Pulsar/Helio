@@ -503,6 +503,9 @@ struct Fixture {
     /// The bar's shift since last frame as its motion vectors say, for the
     /// next frame only (a writer's bad vectors).
     bar_shift_override: Option<f32>,
+    /// The camera's pre-exposure, as a power of two: what `step`'s content is
+    /// brighter by.
+    pre_exposure_ev: i32,
     adapter: wgpu::AdapterInfo,
     /// The pass's timestamps (`TsrPass::enable_timing`), where the adapter has them.
     timing: Option<wgpu::QuerySet>,
@@ -684,6 +687,7 @@ impl Fixture {
             previous_view_proj: None,
             previous_bar: None,
             bar_shift_override: None,
+            pre_exposure_ev: 0,
             adapter: adapter.get_info(),
             timing,
         })
@@ -871,7 +875,12 @@ impl Fixture {
             frame as u32,
             ndc,
             previous,
-        );
+        )
+        .with_pre_exposure_ev(self.pre_exposure_ev);
+        let content = Content {
+            brightness: content.brightness * camera.pre_exposure(),
+            ..content
+        };
         self.queue().write_buffer(
             &self.input.camera,
             0,
@@ -1938,6 +1947,50 @@ fn a_still_view_does_not_darken() {
     let later = shown(400);
     println!("settled {settled:.3}, 400 frames later {later:.3} of 255");
     assert!((later - settled).abs() < 0.1, "{settled} became {later}");
+}
+
+/// A step of the pre-exposure is no change of the picture: with it divided out,
+/// a still view changes no more in that frame, nor in the ones after it, than in
+/// any other, and keeps its history.
+#[test]
+fn a_step_of_the_pre_exposure_does_not_flicker() {
+    for quality in [TsrQuality::Performance, TsrQuality::Quality] {
+        for step in [1, -1, 4, -4] {
+            let Some(mut fixture) = Fixture::new(quality, [128, 128]) else {
+                eprintln!("skipping: no GPU adapter available");
+                return;
+            };
+            let mut shown = |ev: i32| -> Vec<f32> {
+                fixture.pre_exposure_ev = ev;
+                let scale = (ev as f32).exp2();
+                fixture
+                    .frame(Content::DETAIL)
+                    .iter()
+                    .map(|l| display(l / scale))
+                    .collect()
+            };
+            let mut last = shown(0);
+            let mut usual = 0.0f32;
+            for frame in 1..96 {
+                let now = shown(0);
+                if frame >= 80 {
+                    usual = usual.max(mean_abs_difference(&last, &now));
+                }
+                last = now;
+            }
+            let mut most = 0.0f32;
+            for _ in 0..8 {
+                let now = shown(step);
+                most = most.max(mean_abs_difference(&last, &now));
+                last = now;
+            }
+            println!("{quality:?}, {step} stops: {most:.5} a frame, {usual:.5} without");
+            assert!(
+                most < 1.5 * usual + 0.5 / 255.0,
+                "{quality:?}, {step} stops: {most} a frame, {usual} without"
+            );
+        }
+    }
 }
 
 /// Under water, or any other surface whose motion TSR isn't told, history

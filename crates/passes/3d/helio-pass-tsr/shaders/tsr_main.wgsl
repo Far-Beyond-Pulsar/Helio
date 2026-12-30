@@ -210,6 +210,8 @@ const LOCK_FRAMES: f32 = 8.0;
 // Luminance ratio between neighbours treated as the same surface when
 // looking for thin ridges (FSR 2's 1.05).
 const RIDGE_SIMILARITY: f32 = 1.05;
+// The least log luminance of a texel, ln 1e-4: black has one too.
+const LOG_LUMA_FLOOR: f32 = -9.2103404;
 // RCAS strength in stops below its maximum (0 = strongest).
 const SHARPEN_STOPS: f32 = 0.5;
 // RCAS lobe limit, 0.25 - 1/16.
@@ -234,7 +236,8 @@ struct TsrUniform {
     // Share of the sharpening's strength applied: 1 all, 0 none.
     sharpening: f32,
     frame: u32,
-    _pad0: u32,
+    // This frame's pre-exposure over the one the history was written with.
+    history_scale: f32,
     // The input's size, and last frame's: the part of the state textures the
     // resolve writes and reads.
     input_size: vec2<u32>,
@@ -257,7 +260,7 @@ struct TsrUniform {
 @group(0) @binding(11) var history_noise: texture_2d<f32>;
 // Motion vectors (helio_frame_api::gbuffer::VELOCITY): xy each texel's motion since last
 // frame in input pixels, from last frame's raster position to this one's
-// (both jittered), for geometry that moves by itself (bit 0 of w); other
+// (both jittered), z how much its view depth grew, for geometry that moves by itself (bit 0 of w); other
 // texels move with the camera. Read when tsr.flags bit 2 is set.
 @group(0) @binding(14) var motion_vectors: texture_2d<f32>;
 // Last frame's nearest depth per input texel, reconstructed this frame
@@ -341,6 +344,30 @@ fn linear_rgb(ycocg: vec3<f32>) -> vec3<f32> {
     return reverse_tonemap(clamp(ycocg_to_rgb(ycocg), vec3<f32>(0.0), vec3<f32>(1.0)));
 }
 
+// ── Pre-exposure ──────────────────────────────────────────────────────────────
+
+// The history and all it remembers are of the picture as last frame's
+// pre-exposure scaled it (`helio_scene_color`). Where that changed they are
+// taken to this frame's before anything compares them, so that no detector
+// mistakes the step for a change of the scene.
+
+// A stored mean of log luminances. One at the floor stays there, as what is
+// black does at any scale.
+fn rescaled_log(mean: f32) -> f32 {
+    if mean <= LOG_LUMA_FLOOR + 1.0 / 64.0 { return mean; }
+    return max(mean + log(tsr.history_scale), LOG_LUMA_FLOOR);
+}
+
+// What a small difference of tonemapped luma about `now` was a difference of
+// before the step, inverted: by how much `x / (1 + x)` is steeper at the
+// scaled luminance than it was at the stored one, the scale included.
+fn rescaled_difference(now: f32) -> f32 {
+    let s = tsr.history_scale;
+    let t = clamp(now, 0.0, 1.0);
+    let ratio = 1.0 - t + t / s;
+    return s * ratio * ratio;
+}
+
 // ── History sampling ──────────────────────────────────────────────────────────
 
 // Keys' cubic convolution at a = -3/4, whose second derivative is continuous
@@ -417,25 +444,26 @@ fn reproject_history(raster_uv: vec2<f32>, depth: f32) -> vec4<f32> {
     return vec4<f32>(r.xy - tsr.previous_jitter_uv, r.zw);
 }
 
-// The motion of input texel `texel` (xy) if it moves by itself (z 1), else
-// zero (it moves with the camera).
-fn motion_vector(texel: vec2<i32>) -> vec3<f32> {
+// The motion of input texel `texel` (xy: pixels, z: view depth) if it moves by
+// itself (w 1), else zero (it moves with the camera).
+fn motion_vector(texel: vec2<i32>) -> vec4<f32> {
     if (tsr.flags & 4u) == 0u {
-        return vec3<f32>(0.0);
+        return vec4<f32>(0.0);
     }
     let m = textureLoad(motion_vectors, texel, 0);
     // A non-finite vector (a writer's division by a zero w) is none.
-    let finite = all((bitcast<vec2<u32>>(m.xy) & vec2<u32>(0x7f800000u)) != vec2<u32>(0x7f800000u));
-    return select(vec3<f32>(0.0), vec3<f32>(m.xy, 1.0), (u32(m.w) & 1u) != 0u && finite);
+    let finite = all((bitcast<vec3<u32>>(m.xyz) & vec3<u32>(0x7f800000u)) != vec3<u32>(0x7f800000u));
+    return select(vec4<f32>(0.0), vec4<f32>(m.xyz, 1.0), (u32(m.w) & 1u) != 0u && finite);
 }
 
 // `reproject_history` for the surface input texel `texel` shows, which may move
 // by itself.
 fn history_uv_of(raster_uv: vec2<f32>, depth: f32, texel: vec2<i32>) -> vec4<f32> {
-    let camera = reproject_history(raster_uv, depth);
     let motion = motion_vector(texel);
+    if motion.w == 0.0 { return reproject_history(raster_uv, depth); }
     let own = raster_uv - (motion.xy / vec2<f32>(textureDimensions(current_frame)) + tsr.previous_jitter_uv);
-    return select(camera, vec4<f32>(own, 1.0, camera.w), motion.z != 0.0);
+    let before = view_depth(depth) - motion.z;
+    return vec4<f32>(own, before, before);
 }
 
 fn history_depth_matches(expected: f32, stored: f32, tolerance: f32) -> bool {
@@ -502,12 +530,12 @@ fn load_tile(origin: vec2<i32>, thread: u32) {
     for (var i = i32(thread); i < i32(FOOTPRINT_TEXELS); i += 64) {
         let p = clamp(origin + vec2<i32>(i % ROW, i / ROW) - BORDER, vec2<i32>(0), dims - 1);
         let rgb = finite_rgb(textureLoad(current_frame, p, 0).rgb);
-        let l = log(max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1.0e-4));
+        let l = max(log(max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1.0e-6)), LOG_LUMA_FLOOR);
         tile_colour[i] = vec4<f32>(perceptual(rgb), l);
         let d = textureLoad(depth_tex, p, 0);
         tile_depth[i] = vec2<f32>(d, view_depth(d));
         let before = history_uv_of((vec2<f32>(p) + 0.5) / vec2<f32>(dims), d, p).xy;
-        tile_shown[i] = perceptual(finite_rgb(textureSampleLevel(history_frame, linear_sampler, before, 0.0).rgb));
+        tile_shown[i] = perceptual(finite_rgb(textureSampleLevel(history_frame, linear_sampler, before, 0.0).rgb) * tsr.history_scale);
     }
 }
 
@@ -584,7 +612,7 @@ fn cs_reconstruct(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let texel = vec2<i32>(id.xy);
     let motion = motion_vector(texel);
-    if motion.z == 0.0 {
+    if motion.w == 0.0 {
         return;
     }
     let depth = textureLoad(depth_tex, texel, 0);
@@ -728,7 +756,7 @@ fn judge(texel: vec2<u32>, local: vec2<i32>) -> Verdict {
     let nearest_texel = clamp(at + nearest_offset, vec2<i32>(0), vec2<i32>(tsr.input_size) - 1);
     let history = history_uv_of(cur_uv, nearest_depth, nearest_texel);
     let history_uv = history.xy;
-    let expected_own = reproject_history(cur_uv, own_depth.x).w;
+    let expected_own = history_uv_of(cur_uv, own_depth.x, at).w;
     let depth_tolerance = max(0.002, abs(expected_own) * 0.004) + DEPTH_SLOPE_TEXELS * slope;
     // Full reactivity promises current-frame-only output, as a reset does.
     var reactivity = max(tsr.reactivity, coverage);
@@ -755,11 +783,16 @@ fn judge(texel: vec2<u32>, local: vec2<i32>) -> Verdict {
         valid = matched || (helio_is_sky(nearest_depth) && sky_stored);
     }
     if valid {
-        let moments = finite4(textureSampleLevel(history_noise, linear_sampler, before, 0.0));
+        // Deviations and the mean residual are of tonemapped luma.
+        let rescaled = rescaled_difference(shown.x);
+        var moments = finite4(textureSampleLevel(history_noise, linear_sampler, before, 0.0));
+        moments.x *= rescaled;
         reactivity = max(reactivity, select(0.0, clamp(moments.z, 0.0, 1.0), (tsr.flags & 2u) != 0u));
         valid = reactivity < 1.0;
         if valid {
-            let previous = finite4(textureSampleLevel(history_state, linear_sampler, before, 0.0));
+            var previous = finite4(textureSampleLevel(history_state, linear_sampler, before, 0.0));
+            previous.z *= rescaled;
+            previous.w *= rescaled;
             let means = finite4(textureSampleLevel(history_depth_coarse, linear_sampler, before, 0.0)).zw;
             // Inside one surface: the texel's own is the dilated one (whose
             // motion `history_uv` follows), and so is all that history blends
@@ -792,17 +825,17 @@ fn judge(texel: vec2<u32>, local: vec2<i32>) -> Verdict {
             // Coarse change detector: the mean log luminance's fast mean
             // against its slow one, and FSR 2's decisive shading change
             // against the reference.
-            let slow = means.x;
-            let fast = mix(means.y, log_luma, FAST_RATE);
+            let slow = rescaled_log(means.x);
+            let fast = mix(rescaled_log(means.y), log_luma, FAST_RATE);
             let coarse_deviation = moments.y;
             let coarse_tolerance = CHANGE_SIGMAS * coarse_deviation + CHANGE_RELATIVE;
             let coarse_excess = max(abs(fast - slow) / coarse_tolerance, 1.0);
             let coarse_unchanged = saturate(2.0 - coarse_excess);
-            let coarse_learnt = clamp((log_luma - means.y) * COARSE_NOISE,
+            let coarse_learnt = clamp((log_luma - rescaled_log(means.y)) * COARSE_NOISE,
                 -LEARN_SIGMAS * coarse_deviation - CHANGE_RELATIVE, LEARN_SIGMAS * coarse_deviation + CHANGE_RELATIVE);
             let learnt_coarse_deviation = sqrt(mix(coarse_deviation * coarse_deviation,
                 coarse_learnt * coarse_learnt, NOISE_RATE));
-            let reference = moments.w;
+            let reference = rescaled_log(moments.w);
             let change = shading_change(reference, fast);
             // Within the coarse luma's own noise, even 10 % is not evidence.
             let decisive = min(change / SHADING_CHANGE, abs(fast - reference) / coarse_tolerance);
@@ -931,7 +964,7 @@ fn accumulate(pixel: vec2<u32>, verdict: Verdict, origin: vec2<i32>) -> vec4<f32
     let nearest = tile_index(clamp(vec2<i32>(floor(in_pos + 0.5)) - origin, vec2<i32>(-1), vec2<i32>(i32(TILE))));
     let history = sample_history(history_uv);
     let off_centre = fract(uv * vec2<f32>(tsr.input_size)) - 0.5;
-    let history_colour = perceptual(history.rgb) * max(verdict.relit + dot(verdict.relit_slope, off_centre), 0.0);
+    let history_colour = perceptual(history.rgb * tsr.history_scale) * max(verdict.relit + dot(verdict.relit_slope, off_centre), 0.0);
     let kept_weight = min(history.a, verdict.most) * verdict.kept;
     let extent = max(max(VARIANCE_CLIP_GAMMA * tile_deviation[nearest], vec3<f32>(verdict.widened)), vec3<f32>(MIN_BOX_EXTENT));
     let clip = clip_toward_mean(history_colour, tile_mean[nearest], extent);
