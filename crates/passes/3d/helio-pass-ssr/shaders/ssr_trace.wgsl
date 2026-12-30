@@ -140,6 +140,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         0.0, 1.0,
     );
 
-    let reflection = textureSampleLevel(scene_color, linear_sampler, hit_uv, 0.0).rgb;
+    let reflection = helio_scene_light(
+        textureSampleLevel(scene_color, linear_sampler, hit_uv, 0.0).rgb, cameras[0].view_info.z);
     textureStore(ssr_output, px, vec4<f32>(reflection, confidence));
 }

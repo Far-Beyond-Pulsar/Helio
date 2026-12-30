@@ -38,9 +38,10 @@ struct Camera {
     /// The view's clip plane (xyz normal, w offset, frame space): nothing on
     /// its negative side is drawn. Zero for none. See `helio_view_clipped`.
     clip_plane:     vec4<f32>,
-    /// x: unused (0), y: flags (`HELIO_VIEW_MIRRORED`, `HELIO_VIEW_CLIPPED`;
+    /// x: texture level bias (an f32's bits), y: flags (`HELIO_VIEW_MIRRORED`, `HELIO_VIEW_CLIPPED`;
     /// the bits from 16 up count camera cuts, so test flags with `&`),
-    /// z: depth in views, w: authored space slot plus one (0: unrestricted).
+    /// z: depth in views, and from bit 16 up the pre-exposure's stops
+    /// (`helio_pre_exposure`), w: authored space slot plus one (0: unrestricted).
     view_info:      vec4<u32>,
 }
 
@@ -67,6 +68,31 @@ const HELIO_VIEW_CLIPPED: u32 = 2u;
 fn helio_view_clipped(view_flags: u32, clip_plane: vec4<f32>, world_pos: vec3<f32>) -> bool {
     return (view_flags & HELIO_VIEW_CLIPPED) != 0u
         && dot(clip_plane.xyz, world_pos) + clip_plane.w < 0.0;
+}
+
+// ── Pre-exposure ────────────────────────────────────────────────────────────
+// The scene colour (helio_frame_api::color) holds light times the view's
+// pre-exposure, a power of two near the frame's exposure, so that what is seen
+// lies where a half float is precise. Light is in scene units everywhere else.
+// What writes the scene colour stores `helio_scene_color`, what reads it takes
+// `helio_scene_light`. `view_info_z` is the camera's `view_info.z`: like
+// `helio_view_clipped`, these do not take the whole `Camera`.
+
+/// What the view's scene colour holds light times. Exact, unlike `exp2`.
+fn helio_pre_exposure(view_info_z: u32) -> f32 {
+    return bitcast<f32>(u32((bitcast<i32>(view_info_z) >> 16u) + 127) << 23u);
+}
+
+/// `light` as the scene colour holds it, no more than a half float does (what
+/// is not a number stays that, for the readers that leave such a texel out).
+fn helio_scene_color(light: vec3<f32>, view_info_z: u32) -> vec3<f32> {
+    let color = light * helio_pre_exposure(view_info_z);
+    return select(color, vec3<f32>(65504.0), color > vec3<f32>(65504.0));
+}
+
+/// The light a texel of the scene colour holds.
+fn helio_scene_light(color: vec3<f32>, view_info_z: u32) -> vec3<f32> {
+    return color / helio_pre_exposure(view_info_z);
 }
 
 // ── Hashing ─────────────────────────────────────────────────────────────────

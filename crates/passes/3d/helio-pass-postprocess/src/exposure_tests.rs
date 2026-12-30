@@ -1,3 +1,5 @@
+use bytemuck::Zeroable;
+
 use super::{exposure_groups, GpuPostProcessUniforms, PostProcessPass};
 
 #[test]
@@ -45,6 +47,16 @@ fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -142,16 +154,31 @@ fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
         });
         let reduce = pipeline("cs_exposure_reduce");
 
+        // The same picture metered as light, and as a scene colour that holds
+        // an eighth, or four times, of the light.
         // All drawn, then the upper half sky that counts in part, in full and
         // not at all: brighter than the ground, black space in its left third.
-        for (width, height, sky_weight) in [
-            (1u32, 1u32, None),
-            (137, 83, None),
-            (384, 140, None),
-            (384, 140, Some(0.0f32)),
-            (384, 140, Some(0.5)),
-            (384, 140, Some(1.0)),
+        for (width, height, sky_weight, pre_exposure_ev) in [
+            (1u32, 1u32, None, 0),
+            (137, 83, None, 0),
+            (384, 140, None, 0),
+            (384, 140, None, -3),
+            (384, 140, None, 2),
+            (384, 140, Some(0.0f32), 0),
+            (384, 140, Some(0.5), 0),
+            (384, 140, Some(0.5), -3),
+            (384, 140, Some(1.0), 0),
         ] {
+            let camera =
+                helio_core::GpuCameraUniforms::zeroed().with_pre_exposure_ev(pre_exposure_ev);
+            let cameras = wgpu::util::DeviceExt::create_buffer_init(
+                &device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("Exposure reduction test cameras"),
+                    contents: bytemuck::cast_slice(&[camera; 2]),
+                    usage: wgpu::BufferUsages::STORAGE,
+                },
+            );
             let horizon = if sky_weight.is_some() { height / 2 } else { 0 };
             let space = move |x: u32, y: u32| y < horizon && x < width / 3;
             let pixels: Vec<u8> = (0..height)
@@ -185,7 +212,8 @@ fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
                             Some(weight) if y < horizon => f64::from(weight),
                             _ => 1.0,
                         };
-                        logs.push((luminance.max(0.00001).log2(), weight));
+                        let light = luminance / f64::from(camera.pre_exposure());
+                        logs.push((light.max(0.00001).log2(), weight));
                     }
                 }
                 windowed_mean(&logs)
@@ -271,6 +299,10 @@ fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: uniforms.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: cameras.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,

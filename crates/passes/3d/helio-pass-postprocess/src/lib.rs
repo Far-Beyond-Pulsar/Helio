@@ -37,6 +37,7 @@ use helio_core::graph::ports::{
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
+use helio_frame_api::color::PreExposure;
 use std::sync::{Arc, Mutex};
 
 mod agx_lut;
@@ -45,7 +46,9 @@ pub use agx_lut::{agx_lut_f16, create_agx_lut_texture, AGX_LUT_HEIGHT, AGX_LUT_W
 pub use gpu_types::*;
 
 mod lut_builder;
+mod pre_exposure;
 pub use lut_builder::LutBuilder;
+use pre_exposure::ExposureReadback;
 
 #[cfg(test)]
 mod abi_tests;
@@ -244,6 +247,7 @@ pub struct PostProcessPorts {
     bloom_maybe: Opt<Value<bool>>,
     exposure_maybe: Opt<Value<bool>>,
     control: Port<Value<PostProcessControl>>,
+    pre_exposure: Port<Value<PreExposure>>,
 }
 
 impl Ports for PostProcessPorts {
@@ -266,6 +270,7 @@ impl Ports for PostProcessPorts {
             bloom_maybe: io.maybe("bloom_maybe_active", BLOOM_MAYBE_ACTIVE),
             exposure_maybe: io.maybe("auto_exposure_maybe_active", AUTO_EXPOSURE_MAYBE_ACTIVE),
             control: io.offer("control", CONTROL),
+            pre_exposure: io.offer("pre_exposure", helio_frame_api::color::PRE_EXPOSURE),
         };
         io.host_write("target", host::TARGET);
         ports
@@ -369,10 +374,12 @@ pub struct PostProcessPass {
     baseline: GpuPostProcessUniforms,
     avg_luminance_buf: wgpu::Buffer,
     exposure_partials_buf: wgpu::Buffer,
+    exposure_readback: ExposureReadback,
 
     exposure_pipeline: wgpu::ComputePipeline,
     exposure_reduce_pipeline: wgpu::ComputePipeline,
     exposure_adapt_pipeline: wgpu::ComputePipeline,
+    pre_exposure_pipeline: wgpu::ComputePipeline,
     local_exposure_grid_pipeline: wgpu::ComputePipeline,
     local_exposure_blur_pipeline: wgpu::ComputePipeline,
     local_exposure_curve_pipeline: wgpu::ComputePipeline,
@@ -606,9 +613,12 @@ impl PostProcessPass {
 
         let avg_luminance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("PostProcess Avg Luminance"),
-            // measured log2, adapted log2, delta seconds, history valid.
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            // measured log2, adapted log2, delta seconds, history valid, then
+            // the exposure's log2 (and padding).
+            size: 32,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let exposure_partials_buf = exposure_partial_buffer(device, width, height);
@@ -900,6 +910,8 @@ impl PostProcessPass {
             "cs_exposure_adapt",
             &exposure_pl,
         );
+        let pre_exposure_pipeline =
+            mk_compute("PostProcess Pre-Exposure", "cs_pre_exposure", &exposure_pl);
         // Zeroes its own bins: naga's zeroing would do it from one invocation.
         let local_exposure_grid_pipeline = helio_core::shader::create_compute_pipeline(
             device,
@@ -1031,9 +1043,11 @@ impl PostProcessPass {
             baseline: PostProcessSettings::default().to_gpu(),
             avg_luminance_buf,
             exposure_partials_buf,
+            exposure_readback: ExposureReadback::new(),
             exposure_pipeline,
             exposure_reduce_pipeline,
             exposure_adapt_pipeline,
+            pre_exposure_pipeline,
             local_exposure_grid_pipeline,
             local_exposure_blur_pipeline,
             local_exposure_curve_pipeline,
@@ -1502,6 +1516,10 @@ impl RenderPass for PostProcessPass {
 
     fn offer(&self, ports: &mut PassIo<'_>) {
         ports.publish(self.io.control, self.control.clone());
+        ports.publish(
+            self.io.pre_exposure,
+            self.exposure_readback.pre_exposure.clone(),
+        );
     }
 
     fn set_debug_mode(&mut self, mode: u32) {
@@ -1558,6 +1576,7 @@ impl PostProcessPass {
     }
 
     fn prepare_frame(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        self.exposure_readback.receive();
         // After a camera cut the eye has not adapted to anything yet: the new
         // shot's first metering is taken as it is.
         let cuts = ctx.camera_data.cut_count();
@@ -1749,6 +1768,8 @@ impl PostProcessPass {
                 timestamp_writes: None,
             });
             cpass.set_bind_group(0, compute_bg, &[]);
+            cpass.set_pipeline(&self.pre_exposure_pipeline);
+            cpass.dispatch_workgroups(1, 1, 1);
             let pipelines = [
                 &self.local_exposure_grid_pipeline,
                 &self.local_exposure_blur_pipeline,
@@ -1760,6 +1781,8 @@ impl PostProcessPass {
                 cpass.dispatch_workgroups(x, y, z);
             }
         }
+        self.exposure_readback
+            .request(ctx.device, &mut cmds, &self.avg_luminance_buf);
         ctx.end_gpu_scope(&mut cmds, SCOPE_EXPOSURE);
 
         // 2. Bloom, unless no settings source can enable it this frame: then

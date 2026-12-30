@@ -99,6 +99,19 @@ pub struct AccumulatePass {
     sample: Option<u32>,
 }
 
+fn params_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
 fn texture_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -137,21 +150,15 @@ impl AccumulatePass {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: compute_stage,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                params_entry(3, compute_stage),
             ],
         });
         let write_back_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Accumulate Write Back BGL"),
-            entries: &[texture_entry(0, wgpu::ShaderStages::FRAGMENT)],
+            entries: &[
+                texture_entry(0, wgpu::ShaderStages::FRAGMENT),
+                params_entry(1, wgpu::ShaderStages::FRAGMENT),
+            ],
         });
         let compute_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -278,7 +285,7 @@ impl RenderPass for AccumulatePass {
             ctx.write_buffer(
                 &self.params,
                 0,
-                bytemuck::cast_slice(&[weight, 0.0, 0.0, 0.0]),
+                bytemuck::cast_slice(&[weight.to_bits(), ctx.camera_data.view_info[2], 0, 0]),
             );
         } else if self.means.take().is_some() {
             *self.image.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -327,10 +334,16 @@ impl RenderPass for AccumulatePass {
                 ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Accumulate Write Back BG"),
                     layout: &self.write_back_layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&means.views[written]),
-                    }],
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&means.views[written]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.params.as_entire_binding(),
+                        },
+                    ],
                 })
             });
             means.bound = Some((color.clone(), compute, write_back));

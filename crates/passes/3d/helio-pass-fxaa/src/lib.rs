@@ -27,11 +27,7 @@ impl Ports for FxaaPorts {
         let color = io.read("pre_aa", color::SCENE_COLOR);
         io.any_extent();
         // At the input's resolution: the upscale is the tone map's.
-        let out = io.write(
-            "fxaa_color",
-            color::SCENE_COLOR,
-            Access::ColorAttachment,
-        );
+        let out = io.write("fxaa_color", color::SCENE_COLOR, Access::ColorAttachment);
         io.bypass(color, out);
         Self { color, out }
     }
@@ -43,7 +39,7 @@ pub struct FxaaPass {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: Option<wgpu::BindGroup>,
-    bind_group_key: Option<wgpu::TextureView>,
+    bind_group_key: Option<(wgpu::TextureView, wgpu::Buffer)>,
     #[allow(dead_code)]
     sampler: wgpu::Sampler,
 }
@@ -89,6 +85,17 @@ impl FxaaPass {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                // 2: cameras
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -179,23 +186,27 @@ impl RenderPass for FxaaPass {
     }
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
-        let input_view = ctx.view(self.io.color);
-        if self.bind_group_key.as_ref() != Some(&input_view) {
+        let key = (ctx.view(self.io.color), ctx.camera.clone());
+        if self.bind_group_key.as_ref() != Some(&key) {
             self.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("FXAA BG"),
                 layout: &self.bind_group_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&input_view),
+                        resource: wgpu::BindingResource::TextureView(&key.0),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: key.1.as_entire_binding(),
+                    },
                 ],
             }));
-            self.bind_group_key = Some(input_view);
+            self.bind_group_key = Some(key);
         }
 
         let mut rp = ctx.render_cmds().unwrap();

@@ -52,6 +52,13 @@ fn bloom_extraction_rejects_invalid_texels_before_filtering() {
             contents: bytemuck::bytes_of(&uniforms),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+        // Zero: a scene colour that is the light itself.
+        let cameras = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 2 * std::mem::size_of::<helio_core::GpuCameraUniforms>() as u64,
+            mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 512,
@@ -86,6 +93,10 @@ fn bloom_extraction_rejects_invalid_texels_before_filtering() {
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: cameras.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,

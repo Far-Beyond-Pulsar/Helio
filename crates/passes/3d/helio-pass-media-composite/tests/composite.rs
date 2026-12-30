@@ -65,8 +65,10 @@ impl Layer {
 
 #[derive(Clone)]
 struct Setup {
-    /// The scene colour, whatever it holds.
+    /// The scene's light, whatever it holds.
     colour: [f32; 3],
+    /// The stops the scene colour holds it with.
+    pre_exposure_ev: i32,
     /// Distances along the ray through [`PIXEL`]; the sky at [`SKY`].
     scene: f32,
     surface: Option<f32>,
@@ -83,6 +85,7 @@ impl Default for Setup {
     fn default() -> Self {
         Self {
             colour: SCENE,
+            pre_exposure_ev: 0,
             scene: SKY,
             surface: None,
             slope: 0.0,
@@ -696,7 +699,8 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
         0,
         [0.0; 2],
         proj,
-    );
+    )
+    .with_pre_exposure_ev(setup.pre_exposure_ev);
     let rows = buffer(&[1; 64], wgpu::BufferUsages::STORAGE);
     let handle = BufferHandle {
         buffer: rows,
@@ -732,7 +736,7 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
     graph.add_pass(Box::new(Sources {
         decls,
         io,
-        colour: setup.colour,
+        colour: setup.colour.map(|c| c * data.pre_exposure()),
         medium: soft.map(|grid| MediaGrid { grid, parameters }),
         surface,
         opening,
@@ -870,6 +874,28 @@ fn media_composite_in_depth_order() {
                 assert_eq!(answer.pixel[3], 0.75, "{what}: the coverage stays");
             }
         }
+    }
+}
+
+/// The layers' light is added as the scene colour holds light.
+#[test]
+fn the_pre_exposure_leaves_the_light_as_it_is() {
+    let gpu = gpu_or_skip!();
+    for pre_exposure_ev in [-9, 6] {
+        let setup = Setup {
+            pre_exposure_ev,
+            fog: true,
+            scene: face(45),
+            layers: vec![Layer::new(SMOKE, face(40)), Layer::new(SHAFT, face(20))],
+            ..Default::default()
+        };
+        let scale = (pre_exposure_ev as f32).exp2();
+        let light: Vec<_> = run(&gpu, &setup).pixel[..3]
+            .iter()
+            .map(|c| c / scale)
+            .collect();
+        let what = format!("{pre_exposure_ev} stops");
+        close(&light, &along(&setup, setup.scene, SCENE), &what);
     }
 }
 

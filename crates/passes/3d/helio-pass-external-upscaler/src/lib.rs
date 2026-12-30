@@ -36,8 +36,13 @@ pub use pass::ExternalUpscalerPass;
 pub struct Frame<'a> {
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
-    /// Scene-linear, unexposed, at `render_size`.
+    /// Scene-linear light times `pre_exposure`, at `render_size`.
     pub color: &'a wgpu::TextureView,
+    /// What `color` holds light times, and `output` is to hold it times: a
+    /// power of two near the exposure the picture is shown with
+    /// (`helio_frame_api::color`). It differs from frame to frame, so a
+    /// library that keeps a history of the colour has to be told.
+    pub pre_exposure: f32,
     /// Reversed (1 near, 0 at infinity).
     pub depth: &'a wgpu::TextureView,
     /// Where each texel's surface was last frame minus where it is, in render

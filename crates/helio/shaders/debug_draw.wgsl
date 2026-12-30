@@ -1,10 +1,12 @@
+//!use helio_prelude
 struct DebugCamera {
     view_proj: mat4x4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> debug_camera: DebugCamera;
-@group(0) @binding(1) var depth_texture: texture_depth_2d;
-@group(0) @binding(2) var depth_sampler: sampler_comparison;
+// x: the camera's `view_info.z` where the target is the scene colour, which
+// holds light times its pre-exposure; 0 where it is the output.
+@group(0) @binding(1) var<uniform> target_info: vec4<u32>;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -14,8 +16,6 @@ struct VertexIn {
 struct VertexOut {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) color: vec4<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) depth: f32,
 }
 
 @vertex
@@ -23,22 +23,10 @@ fn vs_main(input: VertexIn) -> VertexOut {
     var out: VertexOut;
     out.clip_position = debug_camera.view_proj * vec4<f32>(input.position, 1.0);
     out.color = input.color;
-    let ndc = out.clip_position.xy / out.clip_position.w;
-    out.uv = ndc * vec2<f32>(0.5, 0.5) + vec2<f32>(0.5, 0.5);
-    out.depth = out.clip_position.z / out.clip_position.w;
     return out;
 }
 
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
-    return input.color;
-}
-
-@fragment
-fn fs_main_depth(input: VertexOut) -> @location(0) vec4<f32> {
-    let depth_hit = textureSampleCompare(depth_texture, depth_sampler, input.uv, input.depth);
-    if depth_hit < 0.5 {
-        discard;
-    }
-    return input.color;
+    return vec4<f32>(helio_scene_color(input.color.rgb, target_info.x), input.color.a);
 }

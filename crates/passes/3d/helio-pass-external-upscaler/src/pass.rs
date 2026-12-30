@@ -99,6 +99,7 @@ pub struct ExternalUpscalerPass {
     seconds: f32,
     near: f32,
     fov_y: f32,
+    pre_exposure: f32,
     /// The view the history is of, once there is one.
     /// The view and camera cut the evaluator's history was written for.
     history_key: Option<(u32, u32)>,
@@ -221,6 +222,7 @@ impl ExternalUpscalerPass {
             seconds: 0.0,
             near: 0.0,
             fov_y: 0.0,
+            pre_exposure: 1.0,
             history_key: None,
         }
     }
@@ -372,6 +374,7 @@ impl RenderPass for ExternalUpscalerPass {
         self.seconds = ctx.delta_time;
         self.near = ctx.camera_data.position_near[3];
         self.fov_y = 2.0 * ctx.camera_data.proj[5].recip().atan();
+        self.pre_exposure = ctx.camera_data.pre_exposure();
         self.render_scale = ctx.render_scale();
         let key = ctx.camera_data.history_key();
         let resets = self.control.resets();
@@ -401,6 +404,7 @@ impl RenderPass for ExternalUpscalerPass {
                 device: ctx.device,
                 queue: ctx.queue,
                 color: &color,
+                pre_exposure: self.pre_exposure,
                 depth: &depth,
                 motion: &self.motion.view,
                 reactive: reactive.as_ref(),

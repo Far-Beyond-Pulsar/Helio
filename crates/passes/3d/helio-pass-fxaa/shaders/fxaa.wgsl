@@ -1,8 +1,10 @@
+//!use helio_prelude
 // FXAA (Fast Approximate Anti-Aliasing) shader
 // Edge-directed spatial filtering with bounded span search.
 
 @group(0) @binding(0) var input_tex: texture_2d<f32>;
 @group(0) @binding(1) var input_sampler: sampler;
+@group(0) @binding(2) var<storage, read> cameras: array<Camera, 2>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -19,6 +21,7 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     return out;
 }
 
+// The least contrast that is an edge, in the scene's light.
 const EDGE_THRESHOLD_MIN: f32 = 0.0312;
 const EDGE_THRESHOLD_MAX: f32 = 0.125;
 const SUBPIXEL_QUALITY: f32 = 0.75;
@@ -56,7 +59,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let luma_range = luma_max - luma_min;
     
     // Early exit if no edge
-    if luma_range < max(EDGE_THRESHOLD_MIN, luma_max * EDGE_THRESHOLD_MAX) {
+    let threshold_min = EDGE_THRESHOLD_MIN * helio_pre_exposure(cameras[0].view_info.z);
+    if luma_range < max(threshold_min, luma_max * EDGE_THRESHOLD_MAX) {
         return vec4<f32>(rgb_center, center_sample.a);
     }
     

@@ -82,7 +82,7 @@ fn projected_hit_color(hit: vec4<f32>, direction: vec3<f32>) -> vec4<f32> {
     if abs(hit_z-visible_z)>max(0.02,0.005*hit_z) { return vec4<f32>(0.0); }
     let normal=helio_gbuffer_normal(textureLoad(gbuf_normal,px,0).xyz);
     if dot(normal,-direction)<=0.0 { return vec4<f32>(0.0); }
-    return vec4<f32>(textureLoad(scene_color,px,0).rgb,1.0);
+    return vec4<f32>(helio_scene_light(textureLoad(scene_color,px,0).rgb,cameras[0].view_info.z),1.0);
 }
 
 @compute @workgroup_size(8, 8)
@@ -167,7 +167,7 @@ fn cs_rt(@builtin(global_invocation_id) gid: vec3<u32>) {
             final_confidence=clamp(smoothstep(-0.15,0.15,-dot(R2,n_hit))
                 *smoothstep(0.0,0.1,border)*(1.0-smoothstep(0.26,0.5,dot(R2,V)))
                 *(1.0-smoothstep(FADE_START,1.0,travelled))*roughness_fade,0.0,1.0);
-            final_color=textureSampleLevel(scene_color,linear_sampler,hit_uv,0.0).rgb;
+            final_color=helio_scene_light(textureSampleLevel(scene_color,linear_sampler,hit_uv,0.0).rgb,cameras[0].view_info.z);
         }
     }
     // Screen-space traversal cannot see panes absent from the opaque G-buffer.

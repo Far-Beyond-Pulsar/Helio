@@ -1,6 +1,6 @@
 //! Whether a library upscales: a drawn picture comes out closer to the truth
-//! than it went in, still and moving, and only with the jitter and the motion
-//! [`Frame`] says.
+//! than it went in, still and moving, and only with the jitter, the motion and
+//! the pre-exposure [`Frame`] says.
 //!
 //! For the tests of the plugins that bring one (the feature `conformance`),
 //! on a card that runs it.
@@ -12,6 +12,16 @@ use crate::{Engine, Frame, SAMPLING};
 const RENDER: [u32; 2] = [640, 360];
 const OUTPUT: [u32; 2] = [1280, 720];
 const FRAMES: u32 = 64;
+
+/// What `frame`'s colour holds light times: a night's, then a noon's from two
+/// frames before the picture is judged.
+fn pre_exposure(frame: u32) -> f32 {
+    if frame + 2 < FRAMES {
+        16.0
+    } else {
+        0.25
+    }
+}
 
 /// Edges and lines at `x`, `y` in output pixels, linear and past white.
 fn scene(x: f32, y: f32) -> [f32; 3] {
@@ -225,12 +235,14 @@ impl<'a> Bench<'a> {
 
     /// The error after [`FRAMES`] frames of the scene moving by `pan` output
     /// pixels a frame, and the last frame's on its own. `jitter_scale` and
-    /// `motion_scale` are 1 for what [`Frame`] says.
+    /// `motion_scale` are 1 for what [`Frame`] says, and `told` whether it says
+    /// the pre-exposure.
     fn run(
         &self,
         pan: [f32; 2],
         jitter_scale: f32,
         motion_scale: f32,
+        told: bool,
     ) -> Result<(Error, Error), String> {
         let mut view = self.engine.evaluator(self.device, self.queue)?;
         let motion = pan.map(|pan| -pan / 2.0 * motion_scale);
@@ -244,14 +256,18 @@ impl<'a> Bench<'a> {
         for frame in 0..FRAMES {
             let jitter = (SAMPLING.jitter)(frame.into(), 0.5);
             let picture = draw(RENDER, offset(frame), jitter);
+            let scale = pre_exposure(frame);
             self.write(
                 &self.color,
-                picture.iter().flat_map(|&[r, g, b]| [r, g, b, 1.0]),
+                picture
+                    .iter()
+                    .flat_map(|&[r, g, b]| [r * scale, g * scale, b * scale, 1.0]),
             );
             let commands = view.evaluate(&Frame {
                 device: self.device,
                 queue: self.queue,
                 color: &color,
+                pre_exposure: if told { scale } else { 1.0 },
                 depth: &depth,
                 motion: &moved,
                 reactive: None,
@@ -269,7 +285,11 @@ impl<'a> Bench<'a> {
         }
         let truth = truth(offset(FRAMES - 1));
         let alone = bilinear(&draw(RENDER, offset(FRAMES - 1), [0.0; 2]));
-        Ok((error(&self.read(), &truth), error(&alone, &truth)))
+        let light = self.read().into_iter();
+        let light: Vec<_> = light
+            .map(|texel| texel.map(|value| value / pre_exposure(FRAMES - 1)))
+            .collect();
+        Ok((error(&light, &truth), error(&alone, &truth)))
     }
 }
 
@@ -289,31 +309,32 @@ pub fn check(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
 ) -> Result<(), String> {
-    const JITTER: (&str, f32, f32) = ("jitter turned around", -1.0, 1.0);
+    const JITTER: (&str, f32, f32, bool) = ("jitter turned around", -1.0, 1.0, true);
+    const UNTOLD: (&str, f32, f32, bool) = ("the pre-exposure untold", 1.0, 1.0, false);
     let bench = Bench::new(engine, device, queue);
     let mut wrong = Vec::new();
     for (pan, bar, others) in [
-        ([0.0, 0.0], 0.8, &[JITTER][..]),
+        ([0.0, 0.0], 0.8, &[JITTER, UNTOLD][..]),
         (
             [2.6, 1.4],
             1.0,
             &[
                 JITTER,
-                ("motion turned around", 1.0, -1.0),
-                ("half the motion", 1.0, 0.5),
-                ("twice the motion", 1.0, 2.0),
+                ("motion turned around", 1.0, -1.0, true),
+                ("half the motion", 1.0, 0.5, true),
+                ("twice the motion", 1.0, 2.0, true),
             ],
         ),
     ] {
-        let (upscaled, alone) = bench.run(pan, 1.0, 1.0)?;
+        let (upscaled, alone) = bench.run(pan, 1.0, 1.0, true)?;
         println!("pan {pan:?}: upscaled {upscaled}, stretched {alone}");
         if upscaled.brightness >= alone.brightness * bar {
             wrong.push(format!(
                 "pan {pan:?}: {upscaled} is not under {bar} of the stretched {alone}"
             ));
         }
-        for &(what, jitter, motion) in others {
-            let (other, _) = bench.run(pan, jitter, motion)?;
+        for &(what, jitter, motion, told) in others {
+            let (other, _) = bench.run(pan, jitter, motion, told)?;
             println!("pan {pan:?}: {what} {other}");
             if upscaled.brightness >= other.brightness * 0.9 {
                 wrong.push(format!("pan {pan:?}: no worse with {what} ({other})"));
