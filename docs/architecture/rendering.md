@@ -37,6 +37,7 @@ the `Deferred` preset runs it (`helio-presets/src/presets.rs`).
 | `Slot::Media`, `Phase::Transparent` | Fog, clouds and other media in depth order; transparent surfaces | `helio-pass-media-composite`, the kinds | |
 | anti-aliasing | The chosen upscaler (TSR unless another is registered and chosen), or FXAA. It takes the frame to the output's resolution | spine | 11, 12 |
 | `Slot::Resolved`, tone map | The lens; bloom, exposure, tone curve | `lens`, spine | |
+| `Slot::Display` | Over the finished image, in order: debug and 2D overlays, world widgets, then the view transition (a fade to a colour, a dissolve from a held image), then screen widgets, so the HUD is never faded | spine for the transition | |
 
 What they share:
 
@@ -2463,9 +2464,9 @@ atmosphere pass and rebuilt only when its rows change:
   (the deferred lighting's ambient, the clouds' sky light).
 - `sky_radiance_eval(from_camera, d)` (`//!use sky_radiance`, bindings
   `sky_frame`, `sky_radiance`, `sky_radiance_sampler`): the four entries
-  about the point's altitude and each sun's cosine, each read at the
-  coordinate of `d` at the point's actual radius (each row's map is laid
-  out about its own horizon, so the horizon lines up between rows), mixed
+  about the point's altitude and each sun's cosine, each read where its row
+  looks at the same part of the sky as `d` does (`sky_zenith_from`: each row's
+  map is laid out about its own horizon and level, so both line up), mixed
   geometrically (the sky falls exponentially with altitude and with the
   sun's depth below the horizon; a linear mix was 25% high at 80 km and
   10% in twilight), summed over the frame's suns by their radiance. From
@@ -2476,7 +2477,7 @@ atmosphere pass and rebuilt only when its rows change:
 - **The sky-view LUT was symmetric about the first sun**: its azimuth was
   `|atan2|`, so with two suns (a sun and a moon) the second one's glow was
   mirrored across the first one's vertical plane. It now covers the full
-  circle (256 x 108, columns concentrated on both sides of the first
+  circle (256 x 216, columns concentrated on both sides of the first
   sun); `sky_view_uv` and `sky_view_direction_angles` changed for every
   reader (the composite, water, the eye's irradiance).
 
@@ -3391,7 +3392,7 @@ size. The api crate holds no `static`, `thread_local!` or
   otherwise the cell has none for `p` until its rays have explored that way
   (a reader then finds nothing, or a coarser cell that holds; a mark does
   not go finer for it). Two of a cell's four rays are low, in two opposite
-  ways that turn each frame, so every way is explored within four updates.
+  ways that turn each update, so every way is explored within four updates.
   A cell's point does not move (above). A cell whose light holds everywhere its readers meet it (open
   ground, a room's middle) is read at its footprint's level as before;
   finer cells exist only along the occluders that split coarse ones.
@@ -3486,6 +3487,15 @@ cache's size.
    after the lamp went out and a tenth after 631; now a tenth is left after
    121 to 124. A still scene lights as many cells as before
    (1,490 a frame against 1,485; 1,626 against 1,595 with 64 lamps).
+   *(Added after the lighting review:)* a cell also takes what the lamps light
+   close by, their own glass first, from 128 rays a frame that leave from the
+   lamps (`gi_lamps.wgsl`, the same code as the pixels' gather, rays of the
+   cache's own), one of four of them drawn by what it brings, with one shadow
+   ray, weighed against the cell's four cosine rays by the balance heuristic.
+   Its own rays find such a place a few times in thousands, and the cell that
+   did held it for the light of its whole surroundings: 144 floor cells under a
+   lamp 10 cm from a ceiling held 0.12 to 8.6 times the integral, now 0.87 to
+   1.12; `lamp_room`'s light moved by 15% over 350 still frames, now 4%.
 
 **The probes read the cache** (GI's `gi_light`; *the stand-ins, the hold
 and the projection over the lit hits below are replaced in "GI on the
@@ -3970,7 +3980,7 @@ test checks each derivation):
 |---|---|---|
 | `RETRACE_PERIOD` | 4 | a light switched on or off reaches every texel's confidence within 4 frames (67 ms at 60 Hz), for a quarter more rays |
 | `MORE_RAYS` | 7 | a texel new to the view is worth 8 of the 32 frames the history holds: twice a settled texel's noise, not 5.7 times |
-| `LAMP_RAYS` | 128 | over 32 frames 4096 directions for a lamp alone in the scene, a patch 5 cm across at a metre each; under a thousandth of the view's rays |
+| `LAMP_RAYS` | 128 (and 128 for the radiance cache's cells) | over 32 frames 4096 directions for a lamp alone in the scene, a patch 5 cm across at a metre each; under a thousandth of the view's rays |
 | `LAMPS_WEIGHED` | 4 | one drawn of four by what it brings; one shadow ray |
 | `GI_RAY_SPREAD` | sqrt(2 pi / 32) | a 32-frame history's share of the hemisphere |
 | ray width | the block's footprint | the patch one ray's estimate stands for |
@@ -9424,7 +9434,8 @@ double counted, and its test against exact walks of the steps measured the
 two double counts against each other (with recognition fixed, the surface
 rays were 0.03-0.08 darker on the desert under a 15-degree sun).
 
-The askers today, read from their sources:
+The askers then, read from their sources (every ray starts at the offset of no width
+since "What was left of the bar's first bounce"):
 
 - *Pixels* (step 0's measurement now, step 6's direct pass): started
   `scene_surface_offset(p, w)` off with the width they are sent with: the
@@ -11819,7 +11830,8 @@ the light itself, which no guide (depth, normal, hit distance) shows.
   holds no sample yet is skipped: the filter used to have filled it from its
   neighbours. Memory: 56 bytes a pixel a signal, 40 before.
 - *Indirect light keeps the feedback* (`Signal::filtered_history`, set by the
-  pixels' gather). It has no edges of its own that the stops miss, and rests
+  pixels' gather; it has edges of its own, which stop it since "Bounced light
+  stops at its own edges"). It rests
   on the filter's accumulated work: without it `emitter_box` had 31% more
   noise between frames (1.6 times at the 99th percentile) and voxel_craft
   more speckles, with no smaller error.
@@ -12018,6 +12030,11 @@ shadow grey on opaque surfaces.
   analytic tier, which knows no emitters) the hit is all there is, and leaving
   it out lost every glowing object's light. The gather's guide leaves it out by
   the same rule.
+  GI's probes hold an emitter's light apart from the rest (their glow), so each
+  reader takes it once: a ray's hit never (its own light sample draws the
+  emitter), a pixel only where nothing samples lights at the pixels, the air,
+  particles and transparent surfaces always. With one sum for all of them, a
+  closed room of glowing metal reflected 2.42 where 2.13 is right.
 - *The traced specular layer names itself.* `traced_specular::TracedSpecular`
   holds the roughness the traced layer reaches, set by its node after it has
   its layer. It was an offer made before anyone knew whether a layer was left:
@@ -12647,6 +12664,33 @@ banding (UE-21858). The other history targets
 (weights, detectors, depths) still store as the card rounds: they are compared
 with tolerances far wider than a half's step.
 
+**A still view under water keeps its history.** The reactive mask marks what is
+drawn with motion TSR isn't told: water writes 0.8, a transparent mesh its
+coverage. TSR dropped that share of the history every frame, whether it was wrong
+or not. A pixel under water then held little more than the frame's own jittered
+samples: thin light patterns on the ground shimmered (on an RTX 4090 the view of
+`voxel_islands` changed by 0.69 to 0.86 of 255 a frame, by 0.21 without TSR), and at half
+resolution, where most frames have no sample near a pixel, they broke into dots.
+What is marked now drops history only as far as it disagrees with the input, in
+the spreads the clip already uses, and by how much of a sample the frame has of
+the pixel. A pixel marked 1 still shows the frame alone.
+
+A picture that drifts while its depth and motion say it is still, marked 0.8,
+stands for a wave. Mean difference from the truth, in tonemapped luma (at 1 pixel
+a frame; `a_wave_leaves_less_behind_than_unmarked_motion`), and the change per
+frame of the same picture at rest (`a_still_view_under_water_does_not_shimmer`):
+
+| | At rest, before | At rest | Wave, before | Wave | Wave, unmarked |
+|---|---:|---:|---:|---:|---:|
+| Performance (50 %) | 0.0288 | 0.0016 | 0.0421 | 0.0425 | 0.0439 |
+| Quality (75 %) | 0.0273 | 0.0035 | 0.0338 | 0.0388 | 0.0420 |
+
+So a wave leaves more behind than before at Quality, up to 0.007 at a quarter of a
+pixel a frame, and always less than if it weren't marked. FSR 2 caps the
+accumulation under its mask every frame, as TSR did. Motion vectors for the water's
+surface would serve both, and need a second motion a pixel: the ground seen
+through it moves by another.
+
 ## 11. r9: dynamic resolution
 
 ### The problem
@@ -12832,6 +12876,16 @@ shade's light. In `pixel_gather`'s lamp test the floor behind the screen gets
 0.70 to 0.81 of its integral, which is 0.2 to 0.3% of the light on the open
 floor beside it; that floor gets 0.99 to 1.00.
 
+**The shade keeps none of it.** By the mean of what a texel got of late, a texel in the
+shade that once had some of the taken light went on having it: the mean counted what
+it had been given. And what a cell's texels could not carry went to all of them alike.
+In Bistro's bar that light lay under the tables and on the shaded side of the pillars.
+Now a texel's part goes by what its own rays kept over 32 frames, without what it was
+given. It goes to all alike only where a cell's rays keep less than an eighth of what
+is taken: which of them kept it is chance there. A cell gives back no more in a frame
+than its texels can carry. A shade that should be black gets 7% of the open floor's
+light in `what_many_sunlit_spots_bring_stays_out_of_the_shade`, 19% before.
+
 **What is a change of light.** The denoiser forgets by the gather's confidence, and
 fast: a change of 3% leaves 4 of its 32 frames. A ray sent again was taken for a
 change where it met something else than before, or where its cache cell had fewer
@@ -12907,6 +12961,31 @@ converging ones leave of the budget, instead of once in 21 frames. The verdict i
 A settled scene costs what it did; one that settles, up to the budget it had
 for new cells. (lavapipe; not timed on a GPU yet.)
 
+**A hit without a cell counts.** The cache holds light where the screen's rays go. A
+cell's own rays go on from there, behind and under things, and where a hit had no cell
+its ray was left out of the bounced part's mean. So it counted as bright as the hits
+that have one, and it is darker more often than not. In Bistro's bar 4 of 10 hits are
+such, and the third and later bounces were 2 to 2.5 times the path tracer's in the
+bar's corners. Four stand-ins were tried:
+
+| a hit without a cell reflects | dark end of a corridor, of its radiosity solution | |
+|---|---:|---|
+| nothing, its ray left out (before) | 2.8 to 4.8 | |
+| the light of the cell that sent the ray | 0.33 to 0.66 | the shade under a thin card 60% too bright |
+| the probes' irradiance | 0.92 to 0.96 | a lamp's light stayed for over 240 frames after it went out, and the glow of a lit surface counted twice |
+| that cell's light, as many times as bright as the probes hold the hit beside the cell | 0.75 to 1.05 | a cell raises itself: a cluttered room climbed from 4.5 to 16 and never settled |
+| the probes' irradiance, less as far as they hold more at the cell than the cell does (now) | 0.84 to 0.95 | a lamp's light is gone after 56 frames (121 before) |
+
+The rule to keep: a stand-in may be lowered by what a cell holds, never raised by it.
+The bar's corner at a 1920x1080 picture's detail, all bounces (view 23, 120 frames):
+
+| | path tracer | before | now |
+|---|---:|---:|---:|
+| the wall beside the pillar | 0.031 | 0.048 | 0.032 |
+| the pillar's shaded side | 0.056 | 0.083 | 0.061 |
+| under a table | 0.012 | 0.019 | 0.014 |
+| the whole piece | 0.139 | 0.157 | 0.145 |
+
 **A bumpy floor does not reflect itself.** A normal map can mirror the view
 into the drawn face. The reflection ray met the floor it had left and showed
 its light along every bump (0.19 of what the floor sends out, in the test).
@@ -12925,11 +13004,12 @@ corner. In Bistro's bar it was 36% of the first bounce, and the first bounce was
 
 A light sample at a hit now goes through the BSDF (`gi_hit_direct`), for the
 pixels' rays, the probes' and the cache's alike. A smooth surface's lobe is then a
-caustic: one ray in thousands finds it. So the lobe is no narrower than roughness
-0.67 at the end of a diffuse ray (`GI_PATH_ROUGHNESS`): path space regularization
-(Kaplanyan and Dachsbacher, 2013), at the width Cycles' "Filter Glossy" gives
-after a diffuse bounce. It keeps the lobe's energy. The light a cell of the cache
-holds still leaves by the directional albedo.
+caustic: one ray in thousands finds it. At first the lobe was no narrower than
+roughness 0.67 at the end of a diffuse ray: path space regularization (Kaplanyan
+and Dachsbacher, 2013), at the width Cycles' "Filter Glossy" gives after a diffuse
+bounce. Since "What was left of the bar's first bounce" that holds for the cache's and
+the probes' rays alone. The light a cell of the cache holds still leaves by the
+directional albedo.
 
 | Bistro's bar, first bounce (view 23, no emission met) | over the path tracer's |
 |---|---:|
@@ -12939,6 +13019,97 @@ holds still leaves by the directional albedo.
 (The path tracer at 3,000 samples a pixel; the real-time picture at 320 x 180 on a
 software driver. A reference of 100 samples a pixel reads 40% dark here: what
 lamps light close by is found by one path in a hundred thousand.)
+
+## As built: What was left of the bar's first bounce
+
+Against a path tracer of 4,096 samples a pixel (1920x1080, values cut at 1, view
+23), the first bounce of Bistro's bar was 11% too bright, and more than twice as bright in
+the narrow dark strips beside its pillars. Averages of 600 frames, with one part
+changed at a time, say what each part gives:
+
+| | the first bounce over the path tracer's |
+|---|---:|
+| as it was | 1.11 |
+| the lobe at a ray's hit not widened | 1.04 |
+| rays start 2 mm off, whatever their width | 1.07 |
+| both | 1.01 |
+
+**The lobe at a hit is the surface's own.** Widened, it keeps its energy and sends it
+where the path never does. It bought no calm: from one picture to the next the bar
+moves by 0.161 of its light without it and by 0.174 with it, because the limit on a
+ray's light (`guide_keeps`) already holds what one ray in thousands finds. The rays of
+the cache's cells and the probes keep the least roughness (`GI_PATH_ROUGHNESS`), and so do
+reflections: they have no such limit. A find would light all that reads the cell for as
+long as its history holds. In a room of metal walls the reflections were then 0.16 to 0.20
+off their light at a pixel in the mean, 0.11 with it (`reflections`, limit 0.12).
+
+**A ray starts where its surface is.** It started a hundredth of its width further off,
+which is nothing for a pixel's ray and centimetres for a bounced one. That is another
+point: nearer to what lights the surface, and past the edge that shades it. The path
+tracer had this fault once ("The reference's offsets", step 5b). A ray now starts
+`scene_surface_offset(p, 0.0)` off, however wide it is, and `light_occlusion_ray` takes
+no width. The width stays in how far off its own surface a tracer looks for a ray's
+origin: a terrain holds the surface as coarsely as the ray is wide. The voxel tracer's
+tests with rays 0.2 and 1 m wide pass with starts of 2 mm.
+
+**Bounced light stops at its own edges.** The filter's result is the next frame's
+history for bounced light, so the filter reaches a block further every frame: over 32
+frames a Gaussian of 21 pixels (measured on the strips). The stops (depth, normal, hit
+distance) do not see the shadow of a pillar in the light that the bright wall round a lamp
+sends. What passes between two places is now also weighed by
+
+    noise / (noise + d^2),    noise = s^2 m^2 (1 / n_p + 1 / n_q)
+
+with `d` how far apart the light is that the two histories held before the frame's
+samples came, `m` its mean, `n` their lengths and `s` one sample's deviation over its
+mean (`DENOISE_SAMPLE_NOISE`). It is Perona and Malik's diffusion (1990), with the
+estimate's own noise for its tolerance. Three choices make it hold:
+
+- *The frame's samples have no say.* With them, a rare bright one is far from its
+  neighbours, walls itself in and stays: a dot.
+- *The weight is the same from either side, and what is stopped stays where it was.* So
+  no light is made or lost: a signal of rare bright samples keeps its mean within 0.8%.
+- *The history's luminance shares the 32 bits of its length* (two half floats). No new
+  texture, no new read.
+
+An edge fainter than the noise of as many samples as the history holds still softens. In
+`light_fed_back_stops_at_its_own_edge` the dark side of an edge has 1.06 of its own light
+beside it, 2.3 without the stop, and a third of the noise of a history of single samples.
+SVGF stops at the light's own edges too, by the variance of the noisy signal; there the
+sample itself decides, and ReBLUR leaves it to the hit distance.
+
+**All of it together.** The same view with every change in, on an RTX 4090 (averages of
+16 pictures, ours over the path tracer's):
+
+| | first bounce, before | after | all bounces, before | after |
+|---|---:|---:|---:|---:|
+| the bar | 1.13 | 1.04 | 1.07 | 1.03 |
+| the wall at the right | 1.76 | 1.09 | 1.60 | 1.38 |
+| the pillar's left side | 2.0 | 1.23 | 1.65 | 1.38 |
+| under a table | | | 2.28 | 1.87 |
+| the open wall beside the large painting | | | 1.00 | 0.95 |
+| the bar's right end, among glasses | | | 1.39 | 1.64 |
+
+What is open: the later bounces still bring the corners a third too much, the open wall
+has a twentieth too little (the limit on a ray's light takes it there and gives it back
+elsewhere). At the bar's right end what is too bright is the wall between a jar and a pint
+glass, by 1.9; the wall and the wood a hand's breadth beside them have 1.01 and 0.92 of
+their light. The path tracer sees through that glass, and view 23 of the real-time frame
+has it as a white body. That is the likely reason, not a tested one: the wall's rays that end on
+the back of it count since hits without a cell do.
+
+With no limit on a ray's light at all, the wall at the right has 1.17 of its light and the
+pillar's left side 1.15, but a picture differs from the next by five times as much. What
+was tried in between: a texel keeps what is cut from its own ray, the more the oftener its
+cell finds such light. The shade of `what_many_sunlit_spots_bring_stays_out_of_the_shade`
+had less than half of its leak, and under the table the bar had 1.58, but the two dark
+sides kept their 1.36 and 1.38 and the pictures differed by a tenth more. It is not built: in
+those corners the light that is cut is found by one ray in thousands, and no texel finds
+it often enough to know it for its own.
+
+**What it costs.** At 2240x1260 on an RTX 4090 with DX12 a frame of the bar takes 7.61 ms
+(7.56 before) and one of a cathedral 5.51 ms (5.43 before). It is the denoiser: all its
+passes together went from 0.82 to 0.88 ms and from 0.83 to 0.90 ms.
 
 ## A sun the roof keeps out does not take the lamps' samples
 

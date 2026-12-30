@@ -316,11 +316,12 @@ fn scene_occlusion_light(row: SceneHit) -> u32 {
 // surface (a radiance cache cell's point, a probe).
 //
 // A ray that names its surface (this word, or a hit's `scene_hit_origin`)
-// is started `scene_surface_offset(p, w)` off it along the surface's normal,
-// `w` the width it is sent with; so its origin lies offset x |n . a| from a
-// face of normal a, plus the point's own error, which the offset's ulp term
-// already bounds, and a tracer takes an origin within twice that offset of
-// its own surface as on it. What a tracer may then do: a surface it lights
+// is started `scene_surface_offset(p, 0.0)` off it along the surface's
+// normal, however wide it is; so its origin lies offset x |n . a| from a face
+// of normal a, plus the point's own error, which the offset's ulp term
+// already bounds. A tracer takes an origin within twice
+// `scene_surface_offset(p, w)` of its own surface as on it, `w` the ray's
+// width: it may hold the surface as coarsely as the ray is wide. What a tracer may then do: a surface it lights
 // by a normal other than its geometry's (a filtered normal: a slope standing
 // for steps) has that geometry's shadowing of itself in its normal, so the
 // tracer answers the ray for everything except that geometry (it passes the
@@ -329,9 +330,13 @@ fn scene_occlusion_light(row: SceneHit) -> u32 {
 // is answered against all geometry.
 const SCENE_ORIGIN_SURFACE: u32 = 1u;
 
-// How far off the surface it leaves, at frame point `p`, a ray as wide as
-// `width` starts: 2 mm, a few ulps of f32 at the point, and a hundredth of
-// the footprint (a tracer resolves geometry about as fine as the footprint;
+// How far off its surface, at frame point `p`, a ray's origin is: 2 mm and a
+// few ulps of f32 at the point, where a ray starts (`width` 0, whatever its
+// own width: a start further off is another point, nearer to what lights the
+// surface and past what shades it there; bounced rays a few metres wide
+// started centimetres off, and Bistro's bar was 4% too bright). A tracer that
+// asks whether the origin is on its own surface gives it the ray's width: a
+// hundredth of it more (it resolves geometry about as fine as the footprint;
 // a terrain then a level of cells about that wide).
 fn scene_surface_offset(p: vec3<f32>, width: f32) -> f32 {
     return 0.002 + 4e-6 * max(abs(p.x), max(abs(p.y), abs(p.z))) + 0.01 * width;

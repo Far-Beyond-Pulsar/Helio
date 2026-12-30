@@ -316,6 +316,8 @@ pub struct Fixture {
     previous: Option<Previous>,
     pub frame: u64,
     pub view_id: u32,
+    /// The renderer's camera-cut count.
+    pub cuts: u32,
     /// This frame's G-buffer, as cast (row-major).
     pub texels: Vec<Texel>,
     /// This frame's camera uniforms.
@@ -526,6 +528,7 @@ impl Fixture {
             previous: None,
             frame: 0,
             view_id: 0,
+            cuts: 0,
             texels: Vec::new(),
             camera: GpuCameraUniforms::zeroed(),
             origin: DVec3::ZERO,
@@ -638,7 +641,8 @@ impl Fixture {
             ],
             f(previous_view_proj),
         )
-        .with_view_id(self.view_id);
+        .with_view_id(self.view_id)
+        .with_cut_count(self.cuts);
         // The renderer composes view-projection in f32 from these.
         camera.view_proj = (Mat4::from_cols_array(&camera.proj)
             * Mat4::from_cols_array(&camera.view))

@@ -39,6 +39,9 @@ struct Layer {
     metres: f32,
     /// Nothing left of the test pixel.
     edge: bool,
+    /// At half the picture's resolution, each texel this far before the surface where
+    /// its own ray meets it; its colour fades to the right.
+    before_surface: Option<f32>,
 }
 
 impl Layer {
@@ -49,6 +52,7 @@ impl Layer {
             in_scene_colour: false,
             metres: 1.0,
             edge: false,
+            before_surface: None,
         }
     }
     /// The scene colour holds it, with its distances in kilometres.
@@ -66,6 +70,10 @@ struct Setup {
     /// Distances along the ray through [`PIXEL`]; the sky at [`SKY`].
     scene: f32,
     surface: Option<f32>,
+    /// How much nearer the surface comes with each pixel to the right, as a share.
+    slope: f32,
+    /// And by `bend` times the pixels to the right squared.
+    bend: f32,
     opening: Option<f32>,
     fog: bool,
     layers: Vec<Layer>,
@@ -77,6 +85,8 @@ impl Default for Setup {
             colour: SCENE,
             scene: SKY,
             surface: None,
+            slope: 0.0,
+            bend: 0.0,
             opening: None,
             fog: false,
             layers: Vec::new(),
@@ -86,9 +96,19 @@ impl Default for Setup {
 
 /// How far along the test pixel's ray a metre of view depth is.
 fn stretch() -> f32 {
-    let ndc = (PIXEL as f32 + 0.5) / SIDE as f32 * 2.0 - 1.0;
+    stretch_at([PIXEL as f32 + 0.5; 2])
+}
+
+/// The same along the ray through `at`, in pixels.
+fn stretch_at(at: [f32; 2]) -> f32 {
     let half = (0.75_f32 / 2.0).tan();
-    (1.0 + 2.0 * (ndc * half).powi(2)).sqrt()
+    let [x, y] = at.map(|p| (p / SIDE as f32 * 2.0 - 1.0) * half);
+    (1.0 + x * x + y * y).sqrt()
+}
+
+/// What a texel of a layer that fades to the right keeps of its colour.
+fn fades(column: u32) -> f32 {
+    [1.0, 1.0, 0.05, 0.0][column as usize]
 }
 
 /// The distance along that ray of the grid's `slice`'s far face, where the
@@ -224,9 +244,13 @@ fn filled<T: bytemuck::Pod>(
     texture.create_view(&Default::default())
 }
 
-/// A depth image whose every pixel is at `distance` along the test pixel's
-/// ray.
-fn depth_view((device, queue): &Gpu, distance: Option<f32>) -> wgpu::TextureView {
+/// A depth image of a plane at `distance` along the test pixel's ray, nearer by
+/// `slope` of that with each pixel to the right, and by `bend` with their square.
+fn depth_view(
+    (device, queue): &Gpu,
+    distance: Option<f32>,
+    [slope, bend]: [f32; 2],
+) -> wgpu::TextureView {
     let view = texture(
         device,
         [SIDE, SIDE, 1],
@@ -235,14 +259,59 @@ fn depth_view((device, queue): &Gpu, distance: Option<f32>) -> wgpu::TextureView
     )
     .create_view(&Default::default());
     let raw = distance.map_or(0.0, |d| NEAR / (d / stretch()));
+    // A plane's depth is linear over the screen.
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(
+            format!(
+                "@vertex fn plane(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
+                    let x = f32((i << 1u) & 2u);
+                    return vec4<f32>(2.0 * x - 1.0, 1.0 - 2.0 * f32(i & 2u), 0.0, 1.0);
+                }}
+                @fragment fn depth(@builtin(position) at: vec4<f32>) -> @builtin(frag_depth) f32 {{
+                    let right = at.x - {:?};
+                    return {raw:?} * (1.0 + right * ({slope:?} + right * {bend:?}));
+                }}",
+                PIXEL as f32 + 0.5,
+            )
+            .into(),
+        ),
+    });
+    let plane = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None,
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("plane"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("depth"),
+            compilation_options: Default::default(),
+            targets: &[],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
     let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: None,
         color_attachments: &[],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: &view,
             depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(raw),
+                load: wgpu::LoadOp::Clear(0.0),
                 store: wgpu::StoreOp::Store,
             }),
             stencil_ops: None,
@@ -251,6 +320,9 @@ fn depth_view((device, queue): &Gpu, distance: Option<f32>) -> wgpu::TextureView
         occlusion_query_set: None,
         multiview_mask: None,
     });
+    pass.set_pipeline(&plane);
+    pass.draw(0..3, 0..1);
+    drop(pass);
     queue.submit([encoder.finish()]);
     view
 }
@@ -534,6 +606,19 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
         } else {
             setup.scene / layer.metres
         };
+        if let (Some(before), Some(end)) = (layer.before_surface, setup.surface) {
+            let side = SIDE / 2;
+            let texels = 0..side * side;
+            let info = texels.clone().map(|i| {
+                let at = [i % side, i / side].map(|t| 2.0 * t as f32 + 1.0);
+                let right = at[0] - PIXEL as f32 - 0.5;
+                let nearer = 1.0 + right * (setup.slope + right * setup.bend);
+                let met = end / stretch() / nearer * stretch_at(at);
+                [(met - before) / layer.metres, surface, 0.0, 0.0]
+            });
+            let colour = texels.map(|i| layer.colour.map(|c| half(c * fades(i % side))));
+            return ([side, side, 1], colour.collect(), info.collect());
+        }
         let side = if layer.edge { SIDE } else { 1 };
         let there = |i: u32| !layer.edge || i % SIDE >= PIXEL;
         let colour = |i| if there(i) { layer.colour } else { [0.0; 4] }.map(half);
@@ -567,7 +652,9 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
             .collect();
         filled(gpu, [SIDE, SIDE, SLICES], FORMAT, &texels)
     });
-    let surface = setup.surface.map(|d| depth_view(gpu, Some(d)));
+    let surface = setup
+        .surface
+        .map(|d| depth_view(gpu, Some(d), [setup.slope, setup.bend]));
     let opening = setup.opening.map(|opening| {
         let raw = (NEAR / (opening / stretch())).to_bits();
         let texels = vec![[1, raw]; (SIDE * SIDE) as usize];
@@ -690,7 +777,7 @@ fn run(gpu: &Gpu, setup: &Setup) -> Answer {
     }));
     graph.lock(SIDE, SIDE);
     graph.validate_dependencies().expect("wired");
-    let depth = depth_view(gpu, (setup.scene != SKY).then_some(setup.scene));
+    let depth = depth_view(gpu, (setup.scene != SKY).then_some(setup.scene), [0.0; 2]);
     let target = texture(
         device,
         [SIDE, SIDE, 1],
@@ -832,6 +919,50 @@ fn media_end_at_a_surface_drawn_over_the_scene() {
         let expected = along(&setup, face(45), SCENE);
         let what = format!("water, fog {fog}");
         close(&run(&gpu, &setup).pixel[..3], &expected, &what);
+    }
+}
+
+/// Clouds over a sea seen from space: a texel is wider than they are high, and
+/// the sea sinks away under it by more than that.
+#[test]
+fn a_layer_over_a_slope_is_not_behind_it() {
+    let gpu = gpu_or_skip!();
+    let mut cloud = Layer::new(CLOUD, 0.0).held();
+    cloud.before_surface = Some(0.02);
+    // The test pixel is a quarter from the texel's middle, on both axes.
+    let share = 0.25 * fades(1) + 0.75 * fades(2);
+    let cover = CLOUD.map(|c| c * share);
+    let over: [f32; 3] = std::array::from_fn(|c| cover[c] + SCENE[c] * (1.0 - cover[3]));
+    // The planet's edge bends away as well.
+    for (slope, bend) in [
+        (-0.1, 0.0),
+        (0.0, 0.0),
+        (0.1, 0.0),
+        (0.1, -4e-4),
+        (-0.1, -4e-4),
+    ] {
+        let mut setup = Setup {
+            scene: 30.0,
+            surface: Some(20.0),
+            slope,
+            bend,
+            layers: vec![cloud],
+            ..Default::default()
+        };
+        let seen = run(&gpu, &setup).pixel;
+        close(
+            &seen[..3],
+            &over,
+            &format!("over a slope of {slope}, {bend}"),
+        );
+        // As far under it, it is hidden.
+        setup.layers[0].before_surface = Some(-0.02);
+        let seen = run(&gpu, &setup).pixel;
+        close(
+            &seen[..3],
+            &SCENE,
+            &format!("under a slope of {slope}, {bend}"),
+        );
     }
 }
 

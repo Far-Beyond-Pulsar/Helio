@@ -3741,6 +3741,14 @@ depth, was a special case of the clouds.
   sorts the layers of a pixel by distance, holds the frame's fog between them,
   and draws once, in place, into the scene colour. A layer marched at reduced
   size is resized by the distances of the surfaces its texels stopped at.
+- **A texel of a layer is another ray than the pixel's**, and can meet the
+  surface much nearer or farther: at a grazing angle, or from space, where the
+  sea sinks away under one texel by more than clouds are high. Its distance is
+  therefore carried to the pixel's ray by how far the surface is on each of the
+  two (`on_this_ray`: the depth drawn at the texel, and the slope at the pixel
+  for the rest of a pixel), so clouds over a sea stay over it from any height.
+  A layer lies on the unjittered screen. A picture made on the jittered raster
+  is up to half a pixel beside that, which is kilometres from space.
 - **What draws later sees every medium.** The pass writes the layers into the
   published grid (or makes one), which is enough for particles. A froxel spans
   many pixels, so smoke read from it is a blur inside the outline of a pane
@@ -3886,10 +3894,16 @@ the frame knew what is over a place.
 - **A reader asks** while its graph builds (`request`, or `request_while` for one
   that needs it in some frames only). Without a reader in the frame, or without
   a tracer, there is no pass, and all lies open.
-- **Read by** the particles' rain, snow and splashes, and by the fog for the haze
-  of what falls.
-- **Not yet**: the ground does not stay dry by it, rain at a slant is judged
-  straight down, and glass lets rays through and so the rain.
+- **Two maps** (`shelter::Level`). The near one ends 32 m away, which is enough
+  for drops but not for the ground: a dry floor under a bridge 50 m off is seen.
+  The far one has columns 2 m apart and goes on to 256 m, for as many rays. Each
+  is asked for on its own, and `shelter_open_far` reads the near one where it
+  reaches. A slope is higher in its next column, so a surface says how much it
+  rises and gets that much slack; else each hillside sheltered itself.
+- **Read by** the particles' rain, snow and splashes, by the fog for the haze
+  of what falls, and by loose ground for what gets wet (both maps).
+- **Not yet**: rain at a slant is judged straight down, and glass lets rays
+  through and so the rain.
 
 ## As built: the shadows of the media in the scene
 

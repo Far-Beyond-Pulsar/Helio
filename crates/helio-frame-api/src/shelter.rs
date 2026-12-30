@@ -19,6 +19,11 @@
 //! it costs the same however much there is in the scene, and it follows what
 //! moves that much later.
 //!
+//! A second map, [`Level::Far`], is eight times as wide and as coarse, for what
+//! one still sees out there: the floor of a hall across the road is dry. Who
+//! wants both asks for both, and `shelter_open_far` reads the near one where it
+//! reaches.
+//!
 //! No side names another, and any may be missing.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +50,19 @@ pub const REACH: f64 = SIDE as f64 * STEP;
 /// Frames in which each column is asked once.
 pub const PARTS: u32 = 16;
 
+/// Which of the two maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// [`FRAME`] and [`MAP`], [`REACH`] metres wide.
+    Near,
+    /// [`FAR_FRAME`] and [`FAR_MAP`], [`FAR_REACH`] metres wide.
+    Far,
+}
+
+/// Metres from one column of the far map to the next, and along its sides.
+pub const FAR_STEP: f64 = 2.0;
+pub const FAR_REACH: f64 = SIDE as f64 * FAR_STEP;
+
 /// Which way is up at the eye, a unit vector in the world's axes. +Y where no
 /// host says so.
 pub const UP: PayloadContract<DVec3> = PayloadContract::new("helio.shelter.up");
@@ -61,6 +79,18 @@ pub const FRAME: Contract<Buffer> = Contract::buffer(
 /// middle; [`NOTHING`] where there is none.
 pub const MAP: Contract<Texture> = Contract::texture(
     "frame_shelter_map",
+    TextureType::internal(FORMAT).extent(Extent::Absolute(SIDE, SIDE)),
+);
+/// [`FRAME`] and [`MAP`] of the far map.
+pub const FAR_FRAME: Contract<Buffer> = Contract::buffer(
+    "frame_shelter_far",
+    Layout {
+        id: "helio.frame_shelter",
+        stride: size_of::<ShelterFrame>() as u64,
+    },
+);
+pub const FAR_MAP: Contract<Texture> = Contract::texture(
+    "frame_shelter_far_map",
     TextureType::internal(FORMAT).extent(Extent::Absolute(SIDE, SIDE)),
 );
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
@@ -91,22 +121,26 @@ pub struct Place {
     /// The unit vectors along its sides, and up.
     pub ways: [DVec3; 2],
     pub up: DVec3,
+    /// Metres from one column to the next.
+    pub step: f64,
 }
 
 impl Place {
-    /// The map round `eye`. Its columns are where those of any other map with
-    /// the same `up` are, so an edge stays where it is as the eye moves.
-    pub fn round(eye: DVec3, up: DVec3) -> Self {
+    /// The map of `level` round `eye`. Its columns are where those of any other
+    /// one with the same `up` are, so an edge stays where it is as the eye moves.
+    pub fn round(eye: DVec3, up: DVec3, level: Level) -> Self {
+        let step = level.step();
         let up = up.try_normalize().unwrap_or(DVec3::Y);
         let across = if up.x.abs() < 0.8 { DVec3::X } else { DVec3::Z };
         let first = (across - up * across.dot(up)).normalize();
         let ways = [first, up.cross(first)];
         let onto_a_column =
-            |way: DVec3| way * ((eye.dot(way) / STEP).round() * STEP - eye.dot(way));
+            |way: DVec3| way * ((eye.dot(way) / step).round() * step - eye.dot(way));
         Self {
             middle: eye + onto_a_column(ways[0]) + onto_a_column(ways[1]),
             ways,
             up,
+            step,
         }
     }
 
@@ -119,7 +153,7 @@ impl Place {
         };
         let half = f64::from(SIDE) * 0.5;
         ShelterFrame {
-            ways: self.ways.map(|way| row(way, 1.0 / STEP, half)),
+            ways: self.ways.map(|way| row(way, 1.0 / self.step, half)),
             up: row(self.up, 1.0, 0.0),
             known: 1.0,
             waits: 0.0,
@@ -140,20 +174,25 @@ impl Place {
     /// column to the next along each side.
     pub fn columns(&self, origin: DVec3) -> (Vec3, [Vec3; 2]) {
         let first = 0.5 - f64::from(SIDE) * 0.5;
-        let ways = self.ways.map(|way| way * STEP);
+        let ways = self.ways.map(|way| way * self.step);
         let begin = self.middle + (ways[0] + ways[1]) * first - origin;
         (begin.as_vec3(), ways.map(|way| way.as_vec3()))
     }
 }
 
-/// Adds the passes that make [`MAP`] and [`FRAME`]. Says whether anything
-/// answers its rays: without, it adds none.
+/// Adds the passes that make the map of a level and its frame. Says whether
+/// anything answers its rays: without, it adds none.
 pub type ShelterPublisher =
-    Arc<dyn Fn(&mut NodeBuild<'_, '_>) -> Result<bool, String> + Send + Sync>;
+    Arc<dyn Fn(&mut NodeBuild<'_, '_>, Level) -> Result<bool, String> + Send + Sync>;
 
 #[derive(Default)]
 struct State {
     publisher: Option<ShelterPublisher>,
+    levels: [Asked; 2],
+}
+
+#[derive(Default)]
+struct Asked {
     askers: helio_core::SharedGate,
     /// Whether the passes are there, once they were asked for.
     built: Option<bool>,
@@ -161,7 +200,7 @@ struct State {
 
 /// What a feature offers the frame's shelter through.
 pub trait RegisterShelter {
-    /// Registers who makes [`MAP`], for every graph built with this feature.
+    /// Registers who makes the maps, for every graph built with this feature.
     fn shelter(&mut self, publisher: ShelterPublisher);
 }
 
@@ -186,42 +225,86 @@ pub fn offer(env: &mut BuildEnv<'_>, publisher: ShelterPublisher) {
     state.publisher = Some(publisher);
 }
 
-/// Asks for the map at this point of the graph being built; call it before
-/// adding the pass that reads it. Returns whether there will be one.
-pub fn request(build: &mut NodeBuild<'_, '_>) -> Result<bool, String> {
-    build.hidden(|build| {
-        let state = build.env.shared(State::default);
-        let Some(publisher) = state.publisher.clone() else {
-            return Ok(false);
-        };
-        let (askers, built) = (state.askers.clone(), state.built);
-        askers.ask(build.graph);
-        if let Some(built) = built {
-            return Ok(built);
+impl Level {
+    /// Metres from one column to the next.
+    pub const fn step(self) -> f64 {
+        match self {
+            Self::Near => STEP,
+            Self::Far => FAR_STEP,
         }
-        let built = build
-            .for_askers(&askers, |build| publisher(build))
-            .map_err(|e| format!("the frame's shelter: {e}"))?;
-        build.env.shared(State::default).built = Some(built);
-        Ok(built)
-    })
+    }
+
+    /// Metres along each side.
+    pub const fn reach(self) -> f64 {
+        SIDE as f64 * self.step()
+    }
+
+    pub const fn frame(self) -> Contract<Buffer> {
+        match self {
+            Self::Near => FRAME,
+            Self::Far => FAR_FRAME,
+        }
+    }
+
+    pub const fn map(self) -> Contract<Texture> {
+        match self {
+            Self::Near => MAP,
+            Self::Far => FAR_MAP,
+        }
+    }
+
+    /// Asks for the map at this point of the graph being built; call it before
+    /// adding the pass that reads it. Returns whether there will be one.
+    pub fn request(self, build: &mut NodeBuild<'_, '_>) -> Result<bool, String> {
+        build.hidden(|build| {
+            let state = build.env.shared(State::default);
+            let Some(publisher) = state.publisher.clone() else {
+                return Ok(false);
+            };
+            let asked = &state.levels[self as usize];
+            let (askers, built) = (asked.askers.clone(), asked.built);
+            askers.ask(build.graph);
+            if let Some(built) = built {
+                return Ok(built);
+            }
+            let built = build
+                .for_askers(&askers, |build| publisher(build, self))
+                .map_err(|e| format!("the frame's shelter: {e}"))?;
+            build.env.shared(State::default).levels[self as usize].built = Some(built);
+            Ok(built)
+        })
+    }
+
+    /// [`Self::request`], for a reader that needs the map only in some frames:
+    /// those in which it set `asks`. In the others nothing is asked for it.
+    ///
+    /// A reader that sets it as it joins a frame can be too late for that one:
+    /// where this said that there will be a map and its frame is not written, the
+    /// next frame has it.
+    pub fn request_while(
+        self,
+        build: &mut NodeBuild<'_, '_>,
+        asks: Arc<AtomicBool>,
+    ) -> Result<bool, String> {
+        let outer = build.graph.member_gate();
+        let within = outer.clone();
+        build.graph.set_member_gate(Some(Arc::new(move || {
+            asks.load(Ordering::Relaxed) && within.as_ref().is_none_or(|open| open())
+        })));
+        let asked = self.request(build);
+        build.graph.set_member_gate(outer);
+        asked
+    }
 }
 
-/// [`request`], for a reader that needs the map only in some frames: those in
-/// which it set `asks`. In the others nothing is asked for it.
-///
-/// A reader that sets it as it joins a frame can be too late for that one:
-/// where this said that there will be a map and [`FRAME`] is not written, the
-/// next frame has it.
+/// [`Level::request`] of the near map.
+pub fn request(build: &mut NodeBuild<'_, '_>) -> Result<bool, String> {
+    Level::Near.request(build)
+}
+
+/// [`Level::request_while`] of the near map.
 pub fn request_while(build: &mut NodeBuild<'_, '_>, asks: Arc<AtomicBool>) -> Result<bool, String> {
-    let outer = build.graph.member_gate();
-    let within = outer.clone();
-    build.graph.set_member_gate(Some(Arc::new(move || {
-        asks.load(Ordering::Relaxed) && within.as_ref().is_none_or(|open| open())
-    })));
-    let asked = request(build);
-    build.graph.set_member_gate(outer);
-    asked
+    Level::Near.request_while(build, asks)
 }
 
 #[cfg(test)]
@@ -248,22 +331,24 @@ mod tests {
             (DVec3::new(-6.4e6, 2.5, 0.3), DVec3::NEG_X),
             (DVec3::splat(3.7e6), DVec3::ONE),
         ] {
-            let place = Place::round(eye, up);
             let origin = eye + DVec3::new(40.0, -7.0, 12.0);
-            let (first, ways) = place.columns(origin);
-            let frame = place.frame(origin);
-            let up = place.up.as_vec3();
-            for (i, j, height) in [(0, 0, 0.0), (200, 3, 12.0), (255, 255, -40.0)] {
-                let p = first + ways[0] * i as f32 + ways[1] * j as f32 + up * height;
-                let [x, y, h] = column(&frame, p);
-                assert!((x - i as f32 - 0.5).abs() < 0.01, "{x} {i}");
-                assert!((y - j as f32 - 0.5).abs() < 0.01, "{y} {j}");
-                assert!((h - height).abs() < 0.01, "{h} {height}");
+            let places = [Level::Near, Level::Far].map(|level| Place::round(eye, up, level));
+            for place in places {
+                let (first, ways) = place.columns(origin);
+                let frame = place.frame(origin);
+                let up = place.up.as_vec3();
+                for (i, j, height) in [(0, 0, 0.0), (200, 3, 12.0), (255, 255, -40.0)] {
+                    let p = first + ways[0] * i as f32 + ways[1] * j as f32 + up * height;
+                    let [x, y, h] = column(&frame, p);
+                    assert!((x - i as f32 - 0.5).abs() < 0.01, "{x} {i}");
+                    assert!((y - j as f32 - 0.5).abs() < 0.01, "{y} {j}");
+                    assert!((h - height).abs() < 0.01, "{h} {height}");
+                }
+                // The eye is in the middle.
+                let [x, y, h] = column(&frame, (eye - origin).as_vec3());
+                let half = SIDE as f32 * 0.5;
+                assert!((x - half).abs() < 0.6 && (y - half).abs() < 0.6 && h.abs() < 0.01);
             }
-            // The eye is in the middle.
-            let [x, y, h] = column(&frame, (eye - origin).as_vec3());
-            let half = SIDE as f32 * 0.5;
-            assert!((x - half).abs() < 0.6 && (y - half).abs() < 0.6 && h.abs() < 0.01);
         }
     }
 
@@ -271,7 +356,7 @@ mod tests {
     fn an_edge_stays_where_it_is_as_the_eye_moves() {
         let p = Vec3::new(4.06, 2.0, -3.3);
         let cell = |eye: DVec3| {
-            let frame = Place::round(eye, DVec3::Y).frame(DVec3::ZERO);
+            let frame = Place::round(eye, DVec3::Y, Level::Near).frame(DVec3::ZERO);
             let [x, y, _] = column(&frame, p);
             [x.fract(), y.fract()]
         };

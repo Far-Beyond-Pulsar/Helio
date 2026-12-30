@@ -61,3 +61,21 @@ fn shelter_open(s: FrameShelter, map: texture_2d<f32>, p: vec3<f32>, slack: f32)
     }
     return open;
 }
+
+// The same from both maps, for a place on a surface that rises by `rise` metres
+// a metre: the near one where it reaches, and the far one (`FAR_FRAME`,
+// `FAR_MAP`) around it, into which it goes over in its last columns. A slope is
+// no roof over itself: its next column lies higher by what it rises until there.
+fn shelter_open_far(near: FrameShelter, near_map: texture_2d<f32>, far: FrameShelter, far_map: texture_2d<f32>, p: vec3<f32>, slack: f32, rise: f32) -> f32 {
+    let at = shelter_place(near, p);
+    let inside = min(min(at.x, at.y), f32(SHELTER_SIDE) - max(at.x, at.y));
+    let share = clamp(inside / 16.0, 0.0, 1.0) * select(0.0, 1.0, near.known > 0.0 || near.waits > 0.0);
+    var open = 0.0;
+    if share > 0.0 {
+        open += share * shelter_open(near, near_map, p, slack + 1.42 * rise / length(near.ways[0].xyz));
+    }
+    if share < 1.0 {
+        open += (1.0 - share) * shelter_open(far, far_map, p, slack + 1.42 * rise / max(length(far.ways[0].xyz), 1.0e-3));
+    }
+    return open;
+}

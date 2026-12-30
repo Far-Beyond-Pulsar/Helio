@@ -522,6 +522,28 @@ fn a_first_frame_has_no_history() {
     }
 }
 
+/// A camera cut starts the view over, as its first frame does: a still camera
+/// that would keep every pixel keeps none, and the frame after has history
+/// again.
+#[test]
+fn a_camera_cut_has_no_history() {
+    let Some(gpu) = support::gpu() else { return };
+    let mut f = fixture(gpu);
+    let view = camera(DVec3::new(0.3, 3.0, 2.0), DVec2::ZERO);
+    let has_previous = |f: &mut Fixture| {
+        f.draw(&scene(), &view, DVec3::ZERO);
+        f.run(&[]);
+        pixels(f)
+            .iter()
+            .any(|t| t[3] as u32 & pixel_flags::HAS_PREVIOUS != 0)
+    };
+    assert!(!has_previous(&mut f));
+    assert!(has_previous(&mut f));
+    f.cuts += 1;
+    assert!(!has_previous(&mut f), "a cut drops the history");
+    assert!(has_previous(&mut f), "and the new shot builds its own");
+}
+
 /// The roughness a filter of reflected light keeps apart by is the sharpest
 /// lobe's: a clear coat's where one lies over the base (here over the left
 /// half of the image), the base's elsewhere and where no surface extension is
