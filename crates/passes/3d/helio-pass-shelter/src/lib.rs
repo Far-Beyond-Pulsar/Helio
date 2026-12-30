@@ -1,5 +1,6 @@
 //! What lies open to the sky round the eye (`helio_frame_api::shelter`): a
-//! ray straight down each column of a map, a part of them in every frame.
+//! ray straight down each column of a map, a part of them in every frame. The
+//! near map and the far one are made alike, each for who asks for it.
 //!
 //! A map is made in [`shelter::PARTS`] frames and shown when it is whole, so
 //! what is shown is of one place and up to twice that many frames old. Until
@@ -20,21 +21,25 @@ use helio_feature_api::{Feature, FeatureRegistrar};
 use helio_frame_api::rays::stream::{
     self, Answers, RayClass, SceneHit, SceneRay, Stream, StreamBuffers, StreamPorts, SurfaceDetail,
 };
-use helio_frame_api::shelter::{self, Place, RegisterShelter, ShelterFrame, PARTS, SIDE};
+use helio_frame_api::shelter::{self, Level, Place, RegisterShelter, ShelterFrame, PARTS, SIDE};
 
 /// Metres over the eye where the rays begin: over what stands round it, and in
 /// a cave in the rock over it, which is shelter as well.
 const ABOVE: f32 = 500.0;
-/// Metres under the eye where they end.
-const BELOW: f32 = 100.0;
+/// Metres under the eye where they end, in the near map and in the far one.
+const BELOW: [f32; 2] = [100.0, 500.0];
 /// Rays in a frame.
 const RAYS: u32 = SIDE * SIDE / PARTS;
 /// A smaller turn of up is not followed: over the map it is a few centimetres.
 const LEAST_TURN: f64 = 1.0e-3;
 
-/// The stream of the map's rays.
-pub fn rays() -> Stream {
-    Stream::new("shelter", RayClass::Nearest, RAYS).with_detail(SurfaceDetail::Diffuse)
+/// The stream of the rays of `level`'s map.
+pub fn rays(level: Level) -> Stream {
+    let name = match level {
+        Level::Near => "shelter",
+        Level::Far => "shelter far",
+    };
+    Stream::new(name, RayClass::Nearest, RAYS).with_detail(SurfaceDetail::Diffuse)
 }
 
 /// `Ask` (`shelter_rays.wgsl`).
@@ -51,15 +56,16 @@ struct Ask {
     cone: u32,
 }
 
-/// Metres that the eye may go while a map is made. The map is shown for as
-/// long again, and the eye is still in it then.
-const GOES: f64 = shelter::REACH * 0.2;
+/// How far the eye may go while a map is made, as a share of its width. The map
+/// is shown for as long again, and the eye is still in it then.
+const GOES: f64 = 0.2;
 /// Maps begun one after the other, none of them whole, after which the eye is
 /// too fast for any: then all is open, as it mostly is where one goes so fast.
 const TOO_FAST: u32 = 2;
 
 /// Which map is shown and which is being made.
 struct Maps {
+    level: Level,
     views: [wgpu::TextureView; 2],
     /// The one that is being made, and how many parts of it are there.
     making: usize,
@@ -77,8 +83,8 @@ impl Maps {
         let held = self
             .place
             .filter(|place| place.up.distance(up) < LEAST_TURN);
-        let here = Place::round(eye, held.map_or(up, |place| place.up));
-        let near = |place: &Place| place.middle.distance(here.middle) < GOES;
+        let here = Place::round(eye, held.map_or(up, |place| place.up), self.level);
+        let near = |place: &Place| place.middle.distance(here.middle) < GOES * self.level.reach();
         if self.parts > 0 {
             if let Some(place) = held.filter(near) {
                 return place;
@@ -104,7 +110,7 @@ impl Maps {
     /// What an eye at `eye` is told in a frame at `origin`, while the map of
     /// `place` is being made.
     fn told(&self, eye: DVec3, place: Place, origin: DVec3) -> ShelterFrame {
-        let is_in = |shown: &Place| shown.middle.distance(eye) < shelter::REACH * 0.5;
+        let is_in = |shown: &Place| shown.middle.distance(eye) < self.level.reach() * 0.5;
         match self.shown.filter(is_in) {
             Some(shown) => shown.frame(origin),
             None if self.left < TOO_FAST => place.frame_to_come(origin),
@@ -231,6 +237,7 @@ fn run(
 
 /// Sends a part of the map's rays, and publishes the map that is whole.
 pub struct ShelterRaysPass {
+    level: Level,
     decls: Vec<PortDecl>,
     up: Opt<Value<DVec3>>,
     frame_out: Port<Buffer>,
@@ -251,7 +258,10 @@ pub struct ShelterRaysPass {
 
 impl RenderPass for ShelterRaysPass {
     fn name(&self) -> &'static str {
-        "ShelterRays"
+        match self.level {
+            Level::Near => "ShelterRays",
+            Level::Far => "ShelterFarRays",
+        }
     }
 
     fn ports(&self) -> &[PortDecl] {
@@ -276,7 +286,7 @@ impl RenderPass for ShelterRaysPass {
         let place = maps.place(eye, up);
         let (first, [along, across]) = place.columns(ctx.world_origin);
         // As wide as a column, so a tree stops its share of them.
-        let cone = SceneRay::cone(shelter::STEP as f32, 0.0, stream::MASK_ALL);
+        let cone = SceneRay::cone(self.level.step() as f32, 0.0, stream::MASK_ALL);
         let ray =
             SceneRay::new([0.0; 3], 0.0, [0.0; 3], cone).in_space(ctx.camera_data.view_info[3]);
         let ask = Ask {
@@ -285,7 +295,7 @@ impl RenderPass for ShelterRaysPass {
             along: along.to_array(),
             above: ABOVE,
             across: across.to_array(),
-            reach: ABOVE + BELOW,
+            reach: ABOVE + BELOW[self.level as usize],
             up: place.up.as_vec3().to_array(),
             cone: ray.cone,
         };
@@ -331,6 +341,7 @@ impl RenderPass for ShelterRaysPass {
 
 /// Keeps what the rays found.
 pub struct ShelterMapPass {
+    level: Level,
     decls: Vec<PortDecl>,
     ports: StreamPorts,
     maps: Shared,
@@ -342,7 +353,10 @@ pub struct ShelterMapPass {
 
 impl RenderPass for ShelterMapPass {
     fn name(&self) -> &'static str {
-        "ShelterMap"
+        match self.level {
+            Level::Near => "ShelterMap",
+            Level::Far => "ShelterFarMap",
+        }
     }
 
     fn ports(&self) -> &[PortDecl] {
@@ -391,11 +405,11 @@ impl Feature for ShelterFeature {
     }
 
     fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
-        registrar.shelter(Arc::new(|build| {
+        registrar.shelter(Arc::new(|build, level| {
             if stream::traced(build.env) == 0 {
                 return Ok(false);
             }
-            let stream = rays();
+            let stream = rays(level);
             let device = build.env.device.clone();
             let view = |_| {
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -417,6 +431,7 @@ impl Feature for ShelterFeature {
                 texture.create_view(&Default::default())
             };
             let maps: Shared = Arc::new(Mutex::new(Maps {
+                level,
                 views: [0, 1].map(view),
                 making: 0,
                 parts: 0,
@@ -430,10 +445,11 @@ impl Feature for ShelterFeature {
 
             let mut io = Io::default();
             let up = io.payload(shelter::UP);
-            let frame_out = io.publish(shelter::FRAME.name, shelter::FRAME);
-            let map_out = io.publish(shelter::MAP.name, shelter::MAP);
+            let frame_out = io.publish(level.frame().name, level.frame());
+            let map_out = io.publish(level.map().name, level.map());
             let ports = stream.declare_owner(&mut io);
             build.graph.add_pass(Box::new(ShelterRaysPass {
+                level,
                 decls: io.into_ports(),
                 up,
                 frame_out,
@@ -454,6 +470,7 @@ impl Feature for ShelterFeature {
             let mut io = Io::default();
             let ports = stream.declare_reader(&mut io);
             build.graph.add_pass(Box::new(ShelterMapPass {
+                level,
                 decls: io.into_ports(),
                 ports,
                 maps,
