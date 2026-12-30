@@ -282,7 +282,7 @@ const MAX_VIEWS: usize = 4;
 pub struct GtaoPorts {
     depth: Port<Texture>,
     normal: Port<Texture>,
-    extra: Port<Texture>,
+    orm: Port<Texture>,
     surface: Port<Texture>,
     /// The empty buffer while the frame has no reprojection (`info.x` 0: no
     /// history).
@@ -295,7 +295,7 @@ impl Ports for GtaoPorts {
         Self {
             depth: io.read("depth", gbuffer::DEPTH),
             normal: io.read("gbuffer_normal", gbuffer::NORMAL),
-            extra: io.optional("gbuffer_extra", gbuffer::EXTRA),
+            orm: io.optional("gbuffer_orm", gbuffer::ORM),
             surface: io.optional("gbuffer_surface", gbuffer::SURFACE),
             reprojection: io.optional("history_reprojection", history::REPROJECTION),
             occlusion: io.write(
@@ -325,16 +325,14 @@ pub struct GtaoPass {
     cache: helio_core::gpu_cache::GpuCache,
 }
 
-fn texture_entry(binding: u32, depth: bool) -> wgpu::BindGroupLayoutEntry {
+const FLOAT: wgpu::TextureSampleType = wgpu::TextureSampleType::Float { filterable: false };
+
+fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Texture {
-            sample_type: if depth {
-                wgpu::TextureSampleType::Depth
-            } else {
-                wgpu::TextureSampleType::Float { filterable: false }
-            },
+            sample_type,
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         },
@@ -376,8 +374,11 @@ fn view_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_
 }
 
 /// The snippets `gtao.wgsl` is built with.
-pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 2] =
-    [history::SNIPPET, indirect_occlusion::SNIPPET];
+pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 3] = [
+    history::SNIPPET,
+    indirect_occlusion::SNIPPET,
+    helio_frame_api::gbuffer::SURFACE_SNIPPET,
+];
 
 impl GtaoPass {
     pub fn new(device: &wgpu::Device, search: (u32, u32), radius: f32, intensity: f32) -> Self {
@@ -392,18 +393,18 @@ impl GtaoPass {
             "GTAO shared",
             &[
                 uniform_entry(0),
-                texture_entry(1, true),
-                texture_entry(2, false),
-                texture_entry(3, false),
-                texture_entry(4, false),
+                texture_entry(1, wgpu::TextureSampleType::Depth),
+                texture_entry(2, wgpu::TextureSampleType::Uint),
+                texture_entry(3, FLOAT),
+                texture_entry(4, FLOAT),
                 uniform_entry(5),
             ],
         );
         let trace_layout = layout(
             "GTAO trace",
             &[
-                texture_entry(0, false),
-                texture_entry(1, false),
+                texture_entry(0, FLOAT),
+                texture_entry(1, FLOAT),
                 storage_entry(2, ESTIMATE),
                 storage_entry(3, LENGTH),
             ],
@@ -411,7 +412,7 @@ impl GtaoPass {
         let resolve_layout = layout(
             "GTAO resolve",
             &[
-                texture_entry(4, false),
+                texture_entry(4, FLOAT),
                 storage_entry(5, indirect_occlusion::FORMAT),
             ],
         );
@@ -522,7 +523,7 @@ impl RenderPass for GtaoPass {
         let depth = ctx.view(self.io.depth);
         let normal = ctx.view(self.io.normal);
         let surface = ctx.view(self.io.surface);
-        let extra = ctx.view(self.io.extra);
+        let orm = ctx.view(self.io.orm);
         let reprojection = ctx.buffer(self.io.reprojection);
         let mut views = self.views.lock().unwrap();
         let Some(targets) = self
@@ -553,7 +554,7 @@ impl RenderPass for GtaoPass {
                 },
                 view_entry(1, &depth),
                 view_entry(2, &normal),
-                view_entry(3, &extra),
+                view_entry(3, &orm),
                 view_entry(4, &surface),
                 wgpu::BindGroupEntry {
                     binding: 5,

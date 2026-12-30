@@ -1,3 +1,4 @@
+//!use helio_prelude
 // A ray stream's rows (`helio_frame_api::rays::stream`,
 // `//!use frame_ray_stream`): the rays a consumer writes, the hits the
 // kinds' tracers answer with, and the surfaces at those hits. Positions and
@@ -343,41 +344,3 @@ fn scene_surface_offset(p: vec3<f32>, width: f32) -> f32 {
 
 // The surface at a nearest hit is a `SceneSurface` row
 // (`//!use frame_ray_surface`, with `//!use frame_surface`).
-
-// A unit vector in 32 bits (octahedral, 16 bits an axis).
-fn scene_pack_unit(n: vec3<f32>) -> u32 {
-    var p = n.xy / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-20);
-    if n.z < 0.0 {
-        p = (1.0 - abs(p.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
-    }
-    let q = vec2<u32>(clamp(p * 0.5 + 0.5, vec2<f32>(0.0), vec2<f32>(1.0)) * 65535.0 + 0.5);
-    return q.x | (q.y << 16u);
-}
-
-fn scene_unpack_unit(p: u32) -> vec3<f32> {
-    let e = vec2<f32>(f32(p & 0xffffu), f32(p >> 16u)) / 65535.0 * 2.0 - 1.0;
-    var n = vec3<f32>(e, 1.0 - abs(e.x) - abs(e.y));
-    let fold = max(-n.z, 0.0);
-    n.x += select(fold, -fold, n.x >= 0.0);
-    n.y += select(fold, -fold, n.y >= 0.0);
-    return normalize(n);
-}
-
-// Linear radiance in 32 bits (RGB9E5: 9 bits a channel, a shared 5-bit
-// exponent), up to 65408.
-fn scene_pack_radiance(c: vec3<f32>) -> u32 {
-    let v = clamp(c, vec3<f32>(0.0), vec3<f32>(65408.0));
-    let most = max(v.r, max(v.g, v.b));
-    var e = clamp(floor(log2(max(most, 1e-10))) + 1.0, -15.0, 16.0);
-    // The largest channel rounding up to 512 takes the next exponent.
-    if floor(most * exp2(9.0 - e) + 0.5) >= 512.0 {
-        e += 1.0;
-    }
-    let q = vec3<u32>(floor(v * exp2(9.0 - e) + 0.5));
-    return q.r | (q.g << 9u) | (q.b << 18u) | (u32(e + 15.0) << 27u);
-}
-
-fn scene_unpack_radiance(p: u32) -> vec3<f32> {
-    let scale = exp2(f32(p >> 27u) - 24.0);
-    return vec3<f32>(f32(p & 511u), f32((p >> 9u) & 511u), f32((p >> 18u) & 511u)) * scale;
-}

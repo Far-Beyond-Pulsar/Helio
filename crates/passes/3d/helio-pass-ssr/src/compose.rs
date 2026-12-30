@@ -9,7 +9,7 @@ use helio_frame_api::{color, gbuffer, lighting};
 pub struct SsrCompositePorts {
     normal: Port<Texture>,
     orm: Port<Texture>,
-    emissive: Port<Texture>,
+    specular: Port<Texture>,
     depth: Port<Texture>,
     layers: Port<Texture>,
     color: Port<Texture>,
@@ -20,7 +20,7 @@ impl Ports for SsrCompositePorts {
         Self {
             normal: io.read("gbuffer_normal", gbuffer::NORMAL),
             orm: io.read("gbuffer_orm", gbuffer::ORM),
-            emissive: io.read("gbuffer_emissive", gbuffer::EMISSIVE),
+            specular: io.read("gbuffer_specular", gbuffer::SPECULAR),
             depth: io.read("depth", gbuffer::DEPTH),
             layers: io.list("specular_layers", lighting::INDIRECT_SPECULAR_LAYERS),
             color: io.draw("lit", color::SCENE_COLOR),
@@ -57,10 +57,10 @@ impl SsrCompositePass {
         });
         let entries: Vec<_> = (0..5)
             .map(|i| {
-                let mut entry = if i == 3 {
-                    super::texture_depth_entry(i)
-                } else {
-                    super::texture_unfiltered_entry(i)
+                let mut entry = match i {
+                    0 | 2 => super::texture_uint_entry(i),
+                    3 => super::texture_depth_entry(i),
+                    _ => super::texture_unfiltered_entry(i),
                 };
                 entry.visibility = wgpu::ShaderStages::FRAGMENT;
                 entry
@@ -74,7 +74,10 @@ impl SsrCompositePass {
             device,
             "SSR composition",
             helio_core::include_wgsl!("../shaders/ssr_compose.wgsl"),
-            &[helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET],
+            &[
+                helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET,
+                gbuffer::SURFACE_SNIPPET,
+            ],
         );
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("SSR composition"),
@@ -142,14 +145,14 @@ impl RenderPass for SsrCompositePass {
         }
         let normal = ctx.view(self.io.normal);
         let orm = ctx.view(self.io.orm);
-        let emissive = ctx.view(self.io.emissive);
+        let specular = ctx.view(self.io.specular);
         let depth = ctx.view(self.io.depth);
         let output = ctx.view(self.io.color);
         self.groups.end_frame();
         let groups: Vec<_> = layers
             .iter()
             .map(|layer| {
-                let entries: Vec<_> = [&normal, &orm, &emissive, &depth, layer]
+                let entries: Vec<_> = [&normal, &orm, &specular, &depth, layer]
                     .iter()
                     .enumerate()
                     .map(|(i, v)| super::texture_view_entry(i as u32, v))
@@ -258,16 +261,34 @@ mod tests {
                 );
                 t.create_view(&Default::default())
             };
-            let normal = upload(&[[0., 0., 1., 0.5]; 3]);
-            let orm = upload(&[[0.8, 1., 0., 0.25], [0.8, 1., 0., 0.25], [0., 1., 0., 0.25]]);
-            let emissive = upload(&[[0., 0., 0., 0.125]; 3]);
+            let words = |word: u32| {
+                let t = texture(
+                    wgpu::TextureFormat::R32Uint,
+                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                );
+                queue.write_texture(
+                    t.as_image_copy(),
+                    bytemuck::cast_slice(&[word; 3]),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(12),
+                        rows_per_image: Some(1),
+                    },
+                    size,
+                );
+                t.create_view(&Default::default())
+            };
+            let normal = words(helio_frame_api::rays::stream::pack_unit([0., 0., 1.]));
+            let orm = upload(&[[0.8, 1., 0., 0.], [0.8, 1., 0., 0.], [0., 1., 0., 0.]]);
+            // F0 (0.5, 0.25, 0.125) in 10 bits a channel.
+            let specular = words(512 | (256 << 10) | (128 << 20));
             let reflected = upload(&[[2., 4., 8., 0.5], [2., 4., 8., 0.], [2., 4., 8., 1.]]);
             let depth = texture(
                 wgpu::TextureFormat::Depth32Float,
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             )
             .create_view(&Default::default());
-            let views = [&normal, &orm, &emissive, &depth, &reflected];
+            let views = [&normal, &orm, &specular, &depth, &reflected];
             let entries: Vec<_> = views
                 .iter()
                 .enumerate()

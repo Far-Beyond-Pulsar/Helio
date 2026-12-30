@@ -64,7 +64,7 @@ impl UnlitPass {
             label: Some("Unlit"),
             entries: &[
                 texture(0, colour),
-                texture(1, colour),
+                texture(1, wgpu::TextureSampleType::Uint),
                 texture(2, wgpu::TextureSampleType::Depth),
             ],
         });
