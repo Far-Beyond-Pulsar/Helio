@@ -90,20 +90,29 @@ impl Gpu {
         )
     }
 
-    /// Renders one frame and reads it back as RGBA8.
-    pub fn frame(&self, renderer: &mut Renderer) -> Frame {
-        self.frame_in(renderer, FORMAT)
+    /// Renders one frame into a target of `format`, as a host does: a pipeline
+    /// that is building is not waited for.
+    pub fn draw(&self, renderer: &mut Renderer, format: wgpu::TextureFormat) {
+        let target = self.target(renderer, format);
+        let view = target.create_view(&Default::default());
+        let camera = Camera::perspective_look_at(
+            Vec3::new(0.0, 2.0, 5.0),
+            Vec3::ZERO,
+            Vec3::Y,
+            1.0,
+            1.0,
+            0.1,
+            100.0,
+        );
+        renderer.render(&camera, &view).expect("the frame renders");
     }
 
-    /// [`frame`](Self::frame) for a renderer that draws to `format` (the
-    /// pixels come back as RGBA whatever the channel order).
-    pub fn frame_in(&self, renderer: &mut Renderer, format: wgpu::TextureFormat) -> Frame {
-        let (width, height) = (renderer.output_width(), renderer.output_height());
-        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+    fn target(&self, renderer: &Renderer, format: wgpu::TextureFormat) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("test target"),
             size: wgpu::Extent3d {
-                width,
-                height,
+                width: renderer.output_width(),
+                height: renderer.output_height(),
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -113,7 +122,19 @@ impl Gpu {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
             texture_binding_view_dimension: None,
-        });
+        })
+    }
+
+    /// Renders one frame and reads it back as RGBA8.
+    pub fn frame(&self, renderer: &mut Renderer) -> Frame {
+        self.frame_in(renderer, FORMAT)
+    }
+
+    /// [`frame`](Self::frame) for a renderer that draws to `format` (the
+    /// pixels come back as RGBA whatever the channel order).
+    pub fn frame_in(&self, renderer: &mut Renderer, format: wgpu::TextureFormat) -> Frame {
+        let (width, height) = (renderer.output_width(), renderer.output_height());
+        let target = self.target(renderer, format);
         let view = target.create_view(&Default::default());
         let camera = Camera::perspective_look_at(
             Vec3::new(0.0, 2.0, 5.0),

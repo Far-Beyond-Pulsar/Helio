@@ -44,11 +44,16 @@ pub mod gpu_types;
 pub use agx_lut::{agx_lut_f16, create_agx_lut_texture, AGX_LUT_HEIGHT, AGX_LUT_WIDTH};
 pub use gpu_types::*;
 
+mod display;
+pub use display::{DisplayEncoder, DisplayEncoding, DisplayOutput, HDR_TARGET, SCRGB_WHITE_NITS};
+
 mod lut_builder;
 pub use lut_builder::LutBuilder;
 
 #[cfg(test)]
 mod abi_tests;
+#[cfg(test)]
+mod display_tests;
 #[cfg(test)]
 mod dither_tests;
 #[cfg(test)]
@@ -291,6 +296,15 @@ fn with_grading(source: &str) -> String {
     )
 }
 
+/// `source` (the tone map) with all it is made of.
+fn with_tone_map_parts(source: &str) -> String {
+    format!(
+        "{}\n{}",
+        with_grading(source),
+        include_str!("../shaders/display.wgsl")
+    )
+}
+
 /// The crate's shaders as compiled, for shader validation without a device:
 /// each file's path and its source with the post settings' declarations (the
 /// tone map without host effects).
@@ -298,7 +312,11 @@ pub fn validation_sources() -> Vec<(String, String)> {
     vec![
         (
             concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/postprocess.wgsl").to_string(),
-            with_grading(include_str!("../shaders/postprocess.wgsl")),
+            with_tone_map_parts(include_str!("../shaders/postprocess.wgsl")),
+        ),
+        (
+            concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/display_encode.wgsl").to_string(),
+            display::source(),
         ),
         (
             concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/lut_build.wgsl").to_string(),
@@ -505,7 +523,7 @@ fn uber_pipelines(
                 layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module,
-                    entry_point: Some("vs_fullscreen"),
+                    entry_point: Some("vs_uber"),
                     buffers: &[],
                     compilation_options: Default::default(),
                 },
@@ -697,6 +715,7 @@ impl PostProcessPass {
 
         let cv = wgpu::ShaderStages::COMPUTE;
         let fv = wgpu::ShaderStages::FRAGMENT;
+        let vfv = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let cfv = wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT;
 
         // ── compute_main_bgl: exposure partials and shared postprocess inputs ──
@@ -734,11 +753,12 @@ impl PostProcessPass {
         let render_main_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("PostProcess Render Main BGL"),
             entries: &[
-                uniform_entry(0, fv),
+                // The vertex shader reads the tone curve at middle grey.
+                uniform_entry(0, vfv),
                 storage_ro_entry(1, fv),
                 sampled_tex_entry(2, fv, false),
                 sampled_tex_entry(3, fv, true),
-                sampler_entry(4, fv, true),
+                sampler_entry(4, vfv, true),
                 sampler_entry(5, fv, false),
                 sampled_tex_entry(6, fv, false),
                 sampled_tex_entry(7, fv, false),
@@ -786,7 +806,7 @@ impl PostProcessPass {
                     count: None,
                 },
                 // Baked AgX base / punchy contrast LUT (1024x2 R16Float).
-                sampled_tex_entry(27, fv, false),
+                sampled_tex_entry(27, vfv, false),
             ],
         });
 
@@ -1098,7 +1118,7 @@ impl PostProcessPass {
             "PostProcess Shader",
             helio_core::include_wgsl!("../shaders/postprocess.wgsl"),
         );
-        let mut result = with_grading(&base);
+        let mut result = with_tone_map_parts(&base);
 
         // Collect module-scope definitions and per-position calls.
         let mut defs = String::new();

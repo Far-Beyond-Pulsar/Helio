@@ -150,6 +150,7 @@ impl Renderer {
             full_res_depth_texture,
             full_res_depth_view,
             surface_format,
+            target_format: surface_format,
             camera_buffer,
             camera_data: helio_core::GpuCameraUniforms::zeroed(),
             camera_generation: 0,

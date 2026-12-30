@@ -61,6 +61,7 @@ pub mod gpu_cache;
 pub mod graph;
 pub mod instance;
 pub mod movability;
+pub mod output;
 pub mod profiling;
 pub mod radix_sort;
 pub mod render_environment;
