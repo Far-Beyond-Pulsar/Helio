@@ -690,6 +690,12 @@ fn compile_module(device: &wgpu::Device, label: &str, text: &str) -> wgpu::Shade
     // The one sanctioned call: every other site goes through here so the
     // shader is hot reloadable (see clippy.toml).
     let started = std::time::Instant::now();
+    // Experiment only, never merged: what each check costs.
+    let mut checks = RUNTIME_CHECKS;
+    let without = std::env::var("EXPERIMENT_WITHOUT_CHECKS").unwrap_or_default();
+    checks.bounds_checks &= !without.contains("bounds");
+    checks.int_div_checks &= !without.contains("divisions");
+    checks.ray_query_initialization_tracking &= !without.contains("rays");
     // SAFETY: only `force_loop_bounding` is off, which asks that no loop is
     // endless. Every loop of the engine's shaders has an exit its data reaches.
     let module = unsafe {
@@ -698,7 +704,7 @@ fn compile_module(device: &wgpu::Device, label: &str, text: &str) -> wgpu::Shade
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(text)),
             },
-            RUNTIME_CHECKS,
+            checks,
         )
     };
     in_flight::note_module(&module, text);
