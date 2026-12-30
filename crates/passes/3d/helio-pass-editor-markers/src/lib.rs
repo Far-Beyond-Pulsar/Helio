@@ -359,6 +359,18 @@ impl RenderPass for EditorMarkersPass {
         self.editor = enabled;
     }
 
+    /// A member while the editor publishes at least one marker: the same
+    /// payload `prepare` reads, so the pass joins on the frame the first
+    /// marker is published. It writes no graph resource; it only draws over
+    /// the final image.
+    fn is_member(&mut self, scene: &mut helio_core::SceneContent<'_>) -> bool {
+        self.editor
+            && scene
+                .scene_buffers()
+                .and_then(|buffers| buffers.payload(&EDITOR_MARKERS))
+                .is_some_and(|markers| !markers.0.is_empty())
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let published = if self.editor {
             ctx.ports.try_value(self.io.markers)
