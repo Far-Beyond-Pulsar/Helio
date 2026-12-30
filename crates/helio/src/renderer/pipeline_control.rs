@@ -781,9 +781,11 @@ pub(crate) fn guard_build(
                 .map(|s| (*s).to_owned())
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "unknown panic".to_owned());
-            Some(Err(
-                PipelineFailure::new(status_screen::REASON_PANIC).with_errors([message])
-            ))
+            // The GPU's first refusal is often why the constructor panicked (an
+            // invalid layout says what is wrong with it only there).
+            let errors = gpu_error.map(|e| e.to_string()).into_iter();
+            Some(Err(PipelineFailure::new(status_screen::REASON_PANIC)
+                .with_errors(errors.chain([message]))))
         }
         Ok(Some(Ok(mut graph))) => match gpu_error {
             None => Some(Ok(graph)),
