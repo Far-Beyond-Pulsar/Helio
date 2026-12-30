@@ -44,8 +44,8 @@ pub mod gpu_types;
 pub use agx_lut::{agx_lut_f16, create_agx_lut_texture, AGX_LUT_HEIGHT, AGX_LUT_WIDTH};
 pub use gpu_types::*;
 
-mod lut_builder;
-pub use lut_builder::LutBuilder;
+mod grading_tables;
+pub use grading_tables::{GradingTables, GRADING_TABLES};
 
 #[cfg(test)]
 mod abi_tests;
@@ -207,12 +207,6 @@ impl PostProcessControl {
 pub const POST_BASELINE: helio_core::PayloadContract<PostProcessSettings> =
     helio_core::PayloadContract::new("post_settings_baseline");
 
-/// The camera's 3D colour-grading LUT (a renderer config's `features`):
-/// `Rgba16Float`, `TextureDimension::D3`, more than one texel a side. Without
-/// it the grading settings are evaluated per pixel, whatever `lut_platform` says.
-#[derive(Clone, Debug)]
-pub struct ColorGradingLut(pub wgpu::TextureView);
-
 /// False only when no source the post settings' publisher blends from
 /// (defaults, camera rows, volumes) can enable bloom, so the resolved
 /// `bloom_enabled` is certainly 0 this frame and nothing samples the bloom
@@ -243,6 +237,8 @@ pub struct PostProcessPorts {
     baseline: Opt<Value<PostProcessSettings>>,
     bloom_maybe: Opt<Value<bool>>,
     exposure_maybe: Opt<Value<bool>>,
+    /// The tables the post settings name; none without a publisher.
+    tables: Opt<Value<GradingTables>>,
     control: Port<Value<PostProcessControl>>,
 }
 
@@ -265,6 +261,7 @@ impl Ports for PostProcessPorts {
             baseline: io.payload(POST_BASELINE),
             bloom_maybe: io.maybe("bloom_maybe_active", BLOOM_MAYBE_ACTIVE),
             exposure_maybe: io.maybe("auto_exposure_maybe_active", AUTO_EXPOSURE_MAYBE_ACTIVE),
+            tables: io.payload(GRADING_TABLES),
             control: io.offer("control", CONTROL),
         };
         io.host_write("target", host::TARGET);
@@ -276,13 +273,7 @@ impl Ports for PostProcessPorts {
 /// readers ([`with_post_settings`]).
 pub const POST_SETTINGS_WGSL: &str = include_str!("../shaders/post_settings.wgsl");
 
-/// The colour-grading LUT build shader as [`LutBuilder`] compiles it.
-pub fn lut_build_source() -> String {
-    with_grading(include_str!("../shaders/lut_build.wgsl"))
-}
-
-/// `source` with the post settings and the grade (`grading.wgsl`) that the
-/// tone map and the LUT build share.
+/// `source` with the post settings and the grade (`grading.wgsl`).
 fn with_grading(source: &str) -> String {
     format!(
         "{}\n{}",
@@ -295,16 +286,10 @@ fn with_grading(source: &str) -> String {
 /// each file's path and its source with the post settings' declarations (the
 /// tone map without host effects).
 pub fn validation_sources() -> Vec<(String, String)> {
-    vec![
-        (
-            concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/postprocess.wgsl").to_string(),
-            with_grading(include_str!("../shaders/postprocess.wgsl")),
-        ),
-        (
-            concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/lut_build.wgsl").to_string(),
-            lut_build_source(),
-        ),
-    ]
+    vec![(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/postprocess.wgsl").to_string(),
+        with_grading(include_str!("../shaders/postprocess.wgsl")),
+    )]
 }
 
 /// `source` (a shader opting into Helio's prelude) with the post settings'
@@ -437,12 +422,10 @@ pub struct PostProcessPass {
     // ── Custom effect infrastructure ───────────────────────────────────────
     noise_view: wgpu::TextureView,
     noise_sampler: wgpu::Sampler,
-    /// Bound at b19 when no LUT is loaded; the shader takes it for none.
+    /// Bound at b19 while no grading tables are published.
     fallback_lut_view: wgpu::TextureView,
     /// Baked 1024x2 R16Float AgX contrast LUT bound at b27.
     agx_lut_view: wgpu::TextureView,
-    /// The grading LUT ([`ColorGradingLut`]).
-    color_grading_lut: Option<wgpu::TextureView>,
     custom_params_buf: wgpu::Buffer,
     custom_params: Vec<[f32; 4]>,
 
@@ -544,12 +527,6 @@ fn uber_pipelines(
 }
 
 impl PostProcessPass {
-    /// Grades with `lut` where the post settings ask for one.
-    pub fn with_color_grading_lut(mut self, lut: Option<wgpu::TextureView>) -> Self {
-        self.color_grading_lut = lut;
-        self
-    }
-
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -763,7 +740,7 @@ impl PostProcessPass {
                     },
                     count: None,
                 },
-                // 3D LUT texture for colour grading
+                // The colour-grading tables, a 3D texture
                 wgpu::BindGroupLayoutEntry {
                     binding: 19,
                     visibility: fv,
@@ -997,7 +974,7 @@ impl PostProcessPass {
             ..Default::default()
         });
 
-        let fallback_lut_view = lut_builder::no_lut(device);
+        let fallback_lut_view = grading_tables::no_grading_tables(device);
 
         let agx_lut_texture = agx_lut::create_agx_lut_texture(device, queue);
         let agx_lut_view = agx_lut_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1070,7 +1047,6 @@ impl PostProcessPass {
             noise_sampler,
             fallback_lut_view,
             agx_lut_view,
-            color_grading_lut: None,
             custom_params_buf,
             custom_params: Vec::new(),
             user_shader_snippet: stored_snippet,
@@ -1642,7 +1618,7 @@ impl PostProcessPass {
         // rebuilds the group instead of leaving a binding stale.
         let glare_view = ctx.view(self.io.glare);
         let velocity_view = ctx.view(self.io.velocity);
-        let lut_view = self.color_grading_lut.clone();
+        let lut_view = ctx.try_value(self.io.tables).map(|tables| tables.0.clone());
         let lut_view = lut_view.as_ref();
 
         let bg_key = (

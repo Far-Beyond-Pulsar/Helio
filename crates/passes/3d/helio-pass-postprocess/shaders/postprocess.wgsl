@@ -28,7 +28,7 @@
 //   3. Color grading
 //   4. White balance
 //   5. Tonemapping
-//   5b. Grading LUT, or without one the hue shift and lift/gamma/gain wheels
+//   5b. The hue shift and lift/gamma/gain wheels, then the grading table
 //   INJECTION_POINT_1  — user effects (post-tonemap)
 //   6. Vignette
 //   7. Film grain
@@ -794,7 +794,6 @@ fn tonemap_film_wide(x: vec3<f32>, slope: f32, toe: f32, shoulder: f32, white_cl
 // The wide-gamut operator's grade, in AP1 and in the order saturation, contrast
 // (around 0.18), gamma, gain, offset.
 fn color_grade_wide(color: vec3<f32>) -> vec3<f32> {
-    if grading_lut_given() { return color; }
     var c = ap1_from_rec709(color);
     let luma = dot(c, AP1_LUMA);
     let range_gain = tonal_gain(luma, postprocess.shadows_gain, postprocess.midtones_gain,
@@ -829,24 +828,6 @@ fn apply_tonemap(color: vec3<f32>) -> vec3<f32> {
 
 // ── Color grading ──────────────────────────────────────────────────────────────
 
-// Whether the settings ask for a LUT and one is loaded: the texture bound
-// without one has a single texel (`lut_builder::no_lut`).
-fn grading_lut_given() -> bool {
-    return postprocess.lut_platform > 0u && textureDimensions(lut_tex).x > 1u;
-}
-
-fn sample_lut(c: vec3<f32>) -> vec3<f32> {
-    let uvw = grading_lut_uvw(c, f32(textureDimensions(lut_tex).x));
-    return textureSampleLevel(lut_tex, linear_samp, uvw, 0.0).rgb;
-}
-
-// The grading LUT (hue shift, lift/gamma/gain baked over [0, 1]) on
-// display-referred colour, after tone mapping: scene-linear HDR clamped
-// into it would clip every highlight before the tone curve.
-fn apply_lut_grade(color: vec3<f32>) -> vec3<f32> {
-    return mix(color, sample_lut(color), postprocess.lut_intensity);
-}
-
 // The grading wheels (hue shift, then lift/gamma/gain) are off at their
 // identity values: no hue shift, lift 0, gamma 0 (exponent 1), gain 1.
 fn grading_wheels_active() -> bool {
@@ -856,22 +837,48 @@ fn grading_wheels_active() -> bool {
         || any(postprocess.gain_color != vec3<f32>(1.0));
 }
 
-// The same grade the LUT bakes (`lut_build.wgsl`: hue shift, then
-// lift/gamma/gain over display-referred [0, 1]), evaluated per pixel when no
-// LUT is bound. Post volumes blend these fields on the GPU, so the CPU never
-// learns when a baked LUT would be stale; the analytic form needs no rebuild
-// and costs a 3x3 multiply and a pow per pixel, only while a wheel is set.
+// Post volumes blend the wheels' fields on the GPU, so they are evaluated per
+// pixel: a 3x3 multiply and a pow, only while a wheel is set.
 fn apply_wheel_grade(color: vec3<f32>) -> vec3<f32> {
     if !grading_wheels_active() { return color; }
     let graded = grade_wheels(color);
     return mix(color, graded, postprocess.lut_intensity);
 }
 
-// The grade of display-referred colour: the LUT's, or without one the wheels
-// it would bake.
+// ── Grading tables ─────────────────────────────────────────────────────────────
+//
+// `lut_tex` holds the frame's tables (`GradingTables`): N texels wide and high
+// and N deep per table, table k in the k-th block of depth. Without any it is a
+// single texel (`no_grading_tables`).
+
+// `color` as table `table` shows it; unchanged for 0 and for a table the
+// texture does not hold.
+fn sample_table(table: u32, color: vec3<f32>) -> vec3<f32> {
+    let dims = textureDimensions(lut_tex);
+    if table == 0u || dims.x < 2u || table > dims.z / dims.x { return color; }
+    let size = f32(dims.x);
+    var uvw = grading_lut_uvw(color, size);
+    // Between the first and last texel centre of the table's own block, so no
+    // neighbour is filtered in.
+    uvw.z = (f32(table - 1u) + uvw.z) * size / f32(dims.z);
+    return textureSampleLevel(lut_tex, linear_samp, uvw, 0.0).rgb;
+}
+
+// The grading table on display-referred colour, after tone mapping:
+// scene-linear HDR clamped into it would clip every highlight before the tone
+// curve. Where volumes fade from one table to another, both are read.
+fn apply_table_grade(color: vec3<f32>) -> vec3<f32> {
+    if postprocess.lut_from == 0u && postprocess.lut_to == 0u { return color; }
+    var graded = sample_table(postprocess.lut_to, color);
+    if postprocess.lut_from != postprocess.lut_to {
+        graded = mix(sample_table(postprocess.lut_from, color), graded, postprocess.lut_mix);
+    }
+    return mix(color, graded, postprocess.lut_intensity);
+}
+
+// The grade of display-referred colour: the wheels, then the table.
 fn grade_display(color: vec3<f32>) -> vec3<f32> {
-    if grading_lut_given() { return apply_lut_grade(color); }
-    return apply_wheel_grade(color);
+    return apply_table_grade(apply_wheel_grade(color));
 }
 
 // The gain of light of luminance `l` from the gains of the three tonal ranges:
@@ -887,11 +894,10 @@ fn tonal_gain(l: f32, shadows: vec3<f32>, midtones: vec3<f32>, highlights: vec3<
     return (shadows * ws + midtones * wm + highlights * wh) / (ws + wm + wh);
 }
 
-// Scene-linear grading (without a LUT): gain, offset and gamma, contrast in
+// Scene-linear grading: gain, offset and gamma, contrast in
 // log2 around middle grey (it keeps 0.18 and spreads stops), saturation
 // around luminance (it keeps brightness).
 fn color_grade(color: vec3<f32>) -> vec3<f32> {
-    if grading_lut_given() { return color; }
     var c = color;
     let range_gain = tonal_gain(luminance(c), postprocess.shadows_gain, postprocess.midtones_gain,
         postprocess.highlights_gain, postprocess.shadows_max, postprocess.highlights_min);
@@ -1195,7 +1201,7 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     // 5. Tonemapping
     color = apply_tonemap(color);
 
-    // 5b. The grading LUT, on display-referred colour, or the wheels.
+    // 5b. The wheels and the grading table, on display-referred colour.
     color = grade_display(color);
 
     //%P1
