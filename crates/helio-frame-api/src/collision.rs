@@ -20,13 +20,18 @@
 //! | 1 | `layers` | the physics layers it is a member of (bit `i`: layer `i`); 0 when the producer resolves none |
 //! | 2 | `kind` | the [`shape`] kind; [`shape::NONE`] or one a reader does not know is inert |
 //! | 3 | `axis` | the [`axis`] a capsule, cylinder or cone runs along |
-//! | 4..7 | `center` | the shape's centre offset from its owner's origin, in the owner's space (`w` 0) |
+//! | 4..7 | `center` | the shape's centre offset from its owner's origin, in the owner's space; `w` is [`METRES`] or [`OWNER_SCALE`] |
 //! | 8..11 | `dims` | a box's half extents; a sphere's radius in `x`; a capsule's, cylinder's or cone's radius in `x` and full length along its axis in `y` (`w` 0) |
 //! | 12..15 | `linear_velocity` | the velocity of the shape's centre, m/s, world axes (`w` 0); zero for a collider no body moves |
 //! | 16..19 | `angular_velocity` | rad/s about each world axis (`w` 0) |
 //!
 //! A shape is where physics simulates it: at its owner's position and
-//! rotation, never its scale. The velocity at a point `p` of the shape is
+//! rotation. Its offset and sizes are metres whatever its owner's scale,
+//! unless the row says [`OWNER_SCALE`]: then the placement scales them, so a
+//! producer need not know the owner. A shape stays the kind it is: a sphere
+//! takes the largest of the three, a capsule, cylinder or cone the one along
+//! it for its length (a capsule's from tip to tip) and the larger of the
+//! other two for its radius. The velocity at a point `p` of the shape is
 //! `linear + angular × (p − centre)`.
 //!
 //! Edge softness and push strength are not here: they are how a medium
@@ -64,6 +69,12 @@ pub const SOURCE_WORDS: u32 = 20;
 pub const SOURCE_ROW_BYTES: u64 = SOURCE_WORDS as u64 * 4;
 /// The source word a consumer's gate reads: the effects mask.
 pub const EFFECTS_WORD: u32 = 0;
+
+/// `center`'s `w`: the row's offset and sizes are metres.
+pub const METRES: f32 = 0.0;
+/// `center`'s `w`: they are in the owner's own units, and its scale makes them
+/// metres.
+pub const OWNER_SCALE: f32 = 1.0;
 
 /// The shape kinds a source row's `kind` word may hold. A reader treats
 /// [`NONE`](shape::NONE) and any kind past [`LAST`](shape::LAST) as inert.
@@ -171,7 +182,7 @@ impl PlacedCollider {
 /// Marker opting a shader into [`SNIPPET`].
 pub const MARKER: &str = "//!use frame_collision";
 /// The rows' WGSL structs, kinds, effect bits and point tests
-/// (`collision_shape_sdf`, `placed_collider_sdf`, `placed_collider_velocity`).
+/// (`collision_source_scaled`, `collision_shape_sdf`, `placed_collider_sdf`, `placed_collider_velocity`).
 pub const SNIPPET: helio_core::shader::ShaderSnippet =
     helio_core::wgsl_snippet!(MARKER, "shaders/collision.wgsl");
 
