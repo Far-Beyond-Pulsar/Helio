@@ -101,11 +101,13 @@ fn scene_ray_sees_space(ray: SceneRay, slot: u32) -> bool {
 
 // Casters that never move and casters that may; partial ones, whose triangles
 // are mostly air (a far plant's picture on a card: right for what a ray's hit
-// sees, coarser than what a pixel's own shadow takes); every surface; and
+// sees, coarser than what a pixel's own shadow takes); the lights' own shapes
+// and a sun's disc, on a stream that meets lights; every surface; and
 // everything (the mask holds four bits).
 const RAY_MASK_STATIC: u32 = 1u;
 const RAY_MASK_MOVABLE: u32 = 2u;
 const RAY_MASK_PARTIAL: u32 = 4u;
+const RAY_MASK_LIGHTS: u32 = 8u;
 const RAY_MASK_SURFACES: u32 = 3u;
 const RAY_MASK_ALL: u32 = 0xfu;
 

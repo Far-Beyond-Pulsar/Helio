@@ -31,7 +31,9 @@ use helio_frame_api::rays::light_samples::{
     self, LightPdfBatch, LightRecords, LightSampler, RecordsFrame,
 };
 use helio_frame_api::rays::stream::{self, RayClass, Stream, Tracer, TracerId};
-use helio_pass_reference::{ReferenceFeature, ReferenceSettings, REFERENCE_HANDLE, REFERENCE_VIEW};
+use helio_pass_reference::{
+    PathStart, PathStarts, ReferenceFeature, ReferenceSettings, REFERENCE_HANDLE, REFERENCE_VIEW,
+};
 
 const SIZE: u32 = 32;
 
@@ -806,6 +808,29 @@ fn render_held(
     light_samples: bool,
     bsdf_samples: bool,
 ) -> ([Vec<[f32; 4]>; 2], u32) {
+    let settings = ReferenceSettings {
+        resolution_scale: 1.0,
+        paths_per_frame: SIZE * SIZE,
+        max_depth: depth,
+        roulette_depth: 3,
+        light_samples,
+        bsdf_samples,
+        starts: false,
+    };
+    render_from(gpu, scene, media, camera, settings, runs, None)
+}
+
+/// [`render_held`] with the reference's `settings`, its paths from `starts`
+/// where the settings ask for some.
+fn render_from(
+    gpu: &'static Gpu,
+    scene: Scene,
+    media: &[Fog],
+    camera: GpuCameraUniforms,
+    settings: ReferenceSettings,
+    runs: &[(u32, bool)],
+    starts: Option<PathStarts>,
+) -> ([Vec<[f32; 4]>; 2], u32) {
     use wgpu::util::DeviceExt;
     let scene_buffer = gpu
         .device
@@ -839,14 +864,7 @@ fn render_held(
         &stats,
         true,
     )
-    .with_setting(ReferenceSettings {
-        resolution_scale: 1.0,
-        paths_per_frame: SIZE * SIZE,
-        max_depth: depth,
-        roulette_depth: 3,
-        light_samples,
-        bsdf_samples,
-    })
+    .with_setting(settings)
     .with_setting(LightingSettings {
         debug_mode: REFERENCE_VIEW,
         ..Default::default()
@@ -898,7 +916,15 @@ fn render_held(
         .expect("the reference builds");
     }
     graph.lock(SIZE, SIZE);
-    graph.set_debug_mode(REFERENCE_VIEW);
+    if let Some(starts) = starts {
+        // Given to a reference no view shows, as a bake does.
+        let handle = graph
+            .offered(REFERENCE_HANDLE)
+            .expect("the reference offers its handle");
+        assert!(handle.trace_starts(Some(starts)));
+    } else {
+        graph.set_debug_mode(REFERENCE_VIEW);
+    }
     let mut input = Input {
         gpu,
         camera: camera_buffer,
@@ -981,6 +1007,118 @@ fn a_held_image_is_summed_again_once_answered_in_full() {
     assert!(held.iter().all(|s| s[3] == 0.0), "held frames were summed");
     let resumed = sums(&[(4, true), (3, false)]);
     assert!(resumed.iter().all(|s| s[3] == 3.0 && s[0] > 0.0));
+}
+
+/// Each start's sum, the whole light's and the indirect diffuse's, after
+/// `frames` frames of `rows`, given from `origin`.
+fn trace(
+    gpu: &'static Gpu,
+    scene: Scene,
+    origin: DVec3,
+    rows: &[PathStart],
+    depth: u32,
+    frames: u32,
+) -> [Vec<[f32; 4]>; 2] {
+    let starts = PathStarts {
+        origin,
+        rows: rows.into(),
+        paths_per_frame: u32::MAX,
+        fixed_only: true,
+    };
+    let settings = ReferenceSettings {
+        paths_per_frame: SIZE * SIZE,
+        max_depth: depth,
+        starts: true,
+        ..Default::default()
+    };
+    let ([mut all, mut diffuse], _) = render_from(
+        gpu,
+        scene,
+        &[],
+        room_camera(),
+        settings,
+        &[(frames, false)],
+        Some(starts),
+    );
+    all.truncate(rows.len());
+    diffuse.truncate(rows.len());
+    [all, diffuse]
+}
+
+/// In a furnace every start sees the furnace's radiance, a wall's point by its
+/// irradiance over pi and a point of the air along its direction, wherever the
+/// starts' origin is; and the light of walls a sampler draws is apart from the
+/// rest of what arrives at the wall.
+#[test]
+fn starts_see_the_furnace_as_the_camera_does() {
+    let Some(gpu) = gpu() else {
+        skipped("starts_see_the_furnace_as_the_camera_does");
+        return;
+    };
+    let origin = DVec3::new(0.5, -1.5, 0.25);
+    let rows: Vec<PathStart> = (0..SIZE * SIZE / 2)
+        .flat_map(|_| {
+            [
+                PathStart::surface([0.1, 0.0, -0.3], [0.0, 1.0, 0.0]),
+                PathStart::look([0.0, 1.0, 0.0], [0.6, 0.0, -0.8], 0.1),
+            ]
+        })
+        .collect();
+    for (depth, expected) in [(1, 1.0), (3, 1.75)] {
+        let [all, diffuse] = trace(gpu, furnace(0.5, 1.0), origin, &rows, depth, 8);
+        for kind in 0..2 {
+            let mean = |sums: &[[f32; 4]]| {
+                let own = || sums.iter().skip(kind).step_by(2);
+                own().map(|s| s[0]).sum::<f32>() / own().map(|s| s[3]).sum::<f32>()
+            };
+            let error = (mean(&all) - expected).abs();
+            assert!(error < 0.01, "start {kind}, depth {depth}: {}", mean(&all));
+            // A look has no diffuse surface.
+            let own = [expected, 0.0][kind];
+            assert!(
+                (mean(&diffuse) - own).abs() < 0.01,
+                "start {kind}, depth {depth}: {} of the diffuse",
+                mean(&diffuse)
+            );
+        }
+    }
+    let mut sampled = furnace(0.5, 1.0);
+    sampled.emission[3] = 1.0;
+    let [all, diffuse] = trace(gpu, sampled, origin, &rows[..1], 1, 4);
+    assert_eq!((all[0][0], all[0][3]), (4.0, 4.0));
+    assert_eq!((diffuse[0][0], diffuse[0][3]), (0.0, 4.0));
+}
+
+/// What the lights shine on a start itself is not in it, and what they shine
+/// on the surface a start looks at is.
+#[test]
+fn a_start_leaves_out_its_own_direct_light() {
+    let Some(gpu) = gpu() else {
+        skipped("a_start_leaves_out_its_own_direct_light");
+        return;
+    };
+    let scene = Scene {
+        lo: [0.0; 4],
+        hi: [0.0; 4],
+        albedo: [0.4, 0.4, 0.4, 1.0],
+        emission: [0.0; 4],
+        point: [0.0; 4],
+        range: [1.0, 0.0, 0.0, 0.0],
+        sun: [0.0, 1.0, 0.0, 3.0],
+    };
+    let rows = [
+        PathStart::surface([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        PathStart::look([0.0, 2.0, 0.0], [0.0, -1.0, 0.0], 0.0),
+    ];
+    let [all, _] = trace(gpu, scene, DVec3::ZERO, &rows, 2, 4);
+    let mean: Vec<f32> = all.iter().map(|s| s[0] / s[3]).collect();
+    assert_eq!(mean[0], 0.0, "the ground's point holds the sun's own light");
+    let expected = 0.4 / std::f32::consts::PI * 3.0;
+    assert!(
+        (mean[1] - expected).abs() < 1e-3 * expected,
+        "{} against {expected}",
+        mean[1]
+    );
 }
 
 /// Says a test did not run. Not `eprintln!`: the harness captures it.

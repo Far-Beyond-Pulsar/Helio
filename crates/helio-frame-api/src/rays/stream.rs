@@ -131,6 +131,10 @@ pub const MASK_MOVABLE: u8 = 2;
 /// Ray mask bit: casters whose triangles are mostly air
 /// ([`INSTANCE_PARTIAL`], `RAY_MASK_PARTIAL`).
 pub const MASK_PARTIAL: u8 = 4;
+/// Ray mask bit: the lights' own shapes and a sun's disc, on a stream that
+/// meets lights ([`Stream::meeting_lights`], `RAY_MASK_LIGHTS`): a ray
+/// without it passes them, whatever the stream's others do.
+pub const MASK_LIGHTS: u8 = 8;
 /// TLAS instance mask bit of what [`MASK_PARTIAL`] asks for: a far plant's
 /// picture on a card. Such a caster stops a ray only where the test of the
 /// tracer that placed it says so, so a pass that takes a TLAS hit as it is

@@ -23,7 +23,7 @@
 // no denoiser, no clamp: each pixel's paths are summed in 32-bit floats over
 // frames.
 
-// The frame (`GpuFrame` in Rust, 144 bytes).
+// The frame (`GpuFrame` in Rust, 176 bytes).
 struct ReferenceFrame {
     // Clip to frame space, without the camera's jitter.
     clip_to_frame: mat4x4<f32>,
@@ -40,6 +40,24 @@ struct ReferenceFrame {
     // that are media, bit `n` for tracer `n` (ground.w).
     sky: vec4<f32>,
     ground: vec4<f32>,
+    // Where the starts' origin is in the frame (xyz). w: 1 where paths leave a
+    // host's starts, 0 where they leave the eye.
+    start: vec4<f32>,
+    // x: the casters the paths meet (`RAY_MASK_*`); y: bits every light query
+    // carries (`LIGHT_QUERY_FIXED_LIGHTS`).
+    casters: vec4<u32>,
+}
+
+// A point paths leave in place of the eye (`PathStart` in Rust, 32 bytes).
+// `position`: against the starts' origin. `cone`: below 0, a diffuse surface's
+// point, its paths about `dir`, its normal, by the cosine (their mean is the
+// irradiance over pi); else the tangent of the half-angle about `dir` its paths
+// spread over (their mean is the radiance from there).
+struct PathStart {
+    position: vec3<f32>,
+    cone: f32,
+    dir: vec3<f32>,
+    _pad: f32,
 }
 
 // A path (48 bytes): what reaches the eye from here on is multiplied by
@@ -84,6 +102,8 @@ struct Owner {
 }
 
 const REFERENCE_DIFFUSE_FIRST: u32 = 1u;
+// The path's first ray met the inside of something solid (a start within it).
+const REFERENCE_FROM_INSIDE: u32 = 0x80000000u;
 // How far a ray goes: past the far side of an Earth-sized planet.
 const REFERENCE_REACH: f32 = 1e9;
 
@@ -129,6 +149,7 @@ const REFERENCE_REACH: f32 = 1e9;
 @group(0) @binding(30) var<storage, read> radiances: array<vec4<f32>>;
 @group(0) @binding(31) var<storage, read_write> cur_origins: array<u32>;
 @group(0) @binding(32) var<storage, read_write> next_origins: array<u32>;
+@group(0) @binding(33) var<storage, read> starts: array<PathStart>;
 
 override REFERENCE_STAT: u32 = 0u;
 
@@ -154,7 +175,13 @@ fn luminance(c: vec3<f32>) -> f32 {
 // voxel terrain's walk does) and its surface's finest detail; the path keeps
 // its own cone (`Path::cone`) for what it needs a footprint for.
 fn exact_cone(space: u32) -> u32 {
-    return scene_cone_in_space(scene_ray_cone(0.0, 0.0, RAY_MASK_ALL), space);
+    return scene_cone_in_space(scene_ray_cone(0.0, 0.0, frame.casters.x | RAY_MASK_LIGHTS), space);
+}
+
+// Surfaces a path left before the one its ray of depth `depth` meets: a
+// start is a surface the camera would have met.
+fn surfaces_left(depth: u32) -> u32 {
+    return depth + u32(frame.start.w);
 }
 
 // A ray of cone `cone`, for its footprint and spread.
@@ -216,6 +243,44 @@ fn reference_camera(@builtin(global_invocation_id) id: vec3<u32>) {
     paths[p] = Path(vec3<f32>(1.0), pixel, vec3<f32>(0.0), 0u, vec3<f32>(0.0), 0.0, cone);
     cur_rows[p] = p;
     cur_rays[p] = SceneRay(frame.eye.xyz, REFERENCE_REACH, dir, cone);
+    cur_hits[p] = SceneHit(0.0, 0u, 0u, 0u);
+    cur_origins[p] = 0u;
+}
+
+// The starts' rays: a path a start of this frame's window. They pass the
+// lights' own shapes: what a light shines on the start itself is direct
+// light, which the lights give it at runtime.
+@compute @workgroup_size(RAY_STREAM_GROUP)
+fn reference_start(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = ray_stream_row(id);
+    if p >= frame.info.x { return; }
+    let pixel = (frame.size.w + p) % frame.size.z;
+    let s = starts[pixel];
+    let at = s.position + frame.start.xyz;
+    let u = vec2<f32>(random(pixel, 0u, 0u), random(pixel, 0u, 1u));
+    // Frisvad / Duff et al. 2017: a basis about `dir`.
+    let side = select(-1.0, 1.0, s.dir.z >= 0.0);
+    let a = -1.0 / (side + s.dir.z);
+    let b = s.dir.x * s.dir.y * a;
+    let t0 = vec3<f32>(1.0 + side * s.dir.x * s.dir.x * a, side * b, -side * s.dir.x);
+    let t1 = vec3<f32>(b, side + s.dir.y * s.dir.y * a, -s.dir.y);
+    let angle = 6.28318530718 * u.y;
+    let disc = sqrt(u.x) * (t0 * cos(angle) + t1 * sin(angle));
+    var origin = at;
+    var dir = s.dir;
+    var spread = 2.0;
+    var flags = REFERENCE_DIFFUSE_FIRST | first_share_bits(vec3<f32>(1.0));
+    if s.cone < 0.0 {
+        dir = normalize(disc + s.dir * sqrt(max(1.0 - u.x, 1e-6)));
+        origin += s.dir * scene_surface_offset(at, 0.0);
+    } else {
+        dir = normalize(s.dir + disc * s.cone);
+        spread = 2.0 * s.cone;
+        flags = 0u;
+    }
+    paths[p] = Path(vec3<f32>(1.0), pixel, vec3<f32>(0.0), flags, vec3<f32>(0.0), 0.0, scene_ray_cone(0.0, spread, RAY_MASK_ALL));
+    cur_rows[p] = p;
+    cur_rays[p] = SceneRay(origin, REFERENCE_REACH, dir, scene_cone_in_space(scene_ray_cone(0.0, 0.0, frame.casters.x), frame.info.z));
     cur_hits[p] = SceneHit(0.0, 0u, 0u, 0u);
     cur_origins[p] = 0u;
 }
@@ -286,18 +351,19 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
         // Everything the ray brings back came through the glass it passed.
         path.throughput *= scene_way_through(hit, cur_surfaces[r]);
         if hit.t <= 0.0 {
-            add(&path, path.throughput * sky_radiance_at(ray.origin, ray.dir), depth >= 1u);
+            add(&path, path.throughput * sky_radiance_at(ray.origin, ray.dir), surfaces_left(depth) >= 1u);
         } else if in_medium(hit) {
             // A point in a medium: lit from every side, and light leaves it
             // by its phase function. No face to leave, so its rays start at
             // the point itself.
             let m = scene_medium_unpack(cur_surfaces[r]);
             let at = ray.origin + ray.dir * hit.t;
-            add(&path, path.throughput * m.emissive, depth >= 1u);
+            add(&path, path.throughput * m.emissive, surfaces_left(depth) >= 1u);
             let footprint = scene_ray_footprint(cone_ray(path.cone), hit.t);
             let pixel = path.pixel;
             let u = vec2<f32>(random(pixel, depth, 2u), random(pixel, depth, 3u));
             query = light_query_point(at, footprint, -ray.dir, true, u, frame_hash(frame_hash(pixel ^ frame.info.y) ^ (depth * 0x9e3779b9u)), scene_ray_space(ray));
+            query.space |= frame.casters.y;
             owner = Owner(path.throughput, p, r, path.cone, 0u, 0u);
             want_query = any(m.albedo > vec3<f32>(0.0));
             prev[p] = light_pdf_query_of(query, 0u);
@@ -314,8 +380,10 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
                     want_next = true;
                 }
             }
-        } else if !scene_hit_inside(hit) {
-            // (The inside of something solid gives no light.)
+        } else if scene_hit_inside(hit) {
+            // The inside of something solid gives no light.
+            if depth == 0u { path.flags |= REFERENCE_FROM_INSIDE; }
+        } else {
             let row = cur_surfaces[r];
             let face = scene_surface_face(row);
             let wo = -ray.dir;
@@ -343,7 +411,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             }
             // What a first bounce meets of a light the samplers draw is the
             // camera's hit's direct light, the BSDF's share of it.
-            add(&path, path.throughput * emissive * w, depth > 1u || (depth == 1u && densities[r] <= 0.0));
+            add(&path, path.throughput * emissive * w, surfaces_left(depth) > 1u || (surfaces_left(depth) == 1u && densities[r] <= 0.0));
             let footprint = scene_ray_footprint(cone_ray(path.cone), hit.t);
             // One light sample at the hit (every kind's samplers'), lit from
             // both sides where light passes through it.
@@ -354,6 +422,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             // each other's equals, or a room under a sun its roof keeps out would
             // choose one of its lamps once in a thousand paths.
             query = light_query_known(light_query_point(at, footprint, s.normal, two_sided, u, frame_hash(frame_hash(pixel ^ frame.info.y) ^ (depth * 0x9e3779b9u)), scene_ray_space(ray)), 0.0, 0u);
+            query.space |= frame.casters.y;
             owner = Owner(path.throughput, p, r, path.cone, 0u, 0u);
             want_query = true;
             // Where a BSDF ray from here leaves: its hit's density question.
@@ -374,7 +443,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
                 }
                 if kept && random(pixel, depth, 7u) < survive {
                     throughput /= survive;
-                    if depth == 0u {
+                    if surfaces_left(depth) == 0u {
                         // The diffuse lobe's share of the BSDF along the
                         // direction (light through a thin surface is
                         // diffuse): the BSDF less the same surface with
@@ -554,13 +623,15 @@ fn reference_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = pending[n];
     let p = c.w;
     var path = paths[p];
-    add(&path, bitcast<vec3<f32>>(c.xyz) * scene_occlusion_through(shadow_hits[n]), stage.x >= 1u);
+    add(&path, bitcast<vec3<f32>>(c.xyz) * scene_occlusion_through(shadow_hits[n]), surfaces_left(stage.x) >= 1u);
     paths[p] = path;
 }
 
 // The frame's paths into the image: each pixel's sum and its count of
 // paths, in 32-bit floats. A path that came back not finite (a fault
-// upstream) is counted as no light, so one cannot erase a pixel's sum.
+// upstream) is counted as no light, so one cannot erase a pixel's sum. The
+// indirect diffuse's count leaves out the paths that started inside something
+// solid, so a host knows the starts that are.
 @compute @workgroup_size(RAY_STREAM_GROUP)
 fn reference_accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = ray_stream_row(id);
@@ -570,5 +641,5 @@ fn reference_accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     let radiance = select(vec3<f32>(0.0), path.radiance, finite);
     let diffuse = select(vec3<f32>(0.0), path.diffuse, finite);
     image[path.pixel] += vec4<f32>(radiance, 1.0);
-    image_diffuse[path.pixel] += vec4<f32>(diffuse, 1.0);
+    image_diffuse[path.pixel] += vec4<f32>(diffuse, select(1.0, 0.0, frame.start.w > 0.0 && (path.flags & REFERENCE_FROM_INSIDE) != 0u));
 }
