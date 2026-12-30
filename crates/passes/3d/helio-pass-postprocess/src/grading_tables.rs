@@ -3,9 +3,9 @@
 /// The frame's colour-grading tables, published by whoever loads them
 /// ([`GRADING_TABLES`]): one `Rgba16Float` 3D texture, `N` texels wide and high
 /// and `N * K` deep, table `k` (counted from 1) in the `k`-th block of depth.
-/// A table maps display-referred colour in `[0, 1]`, its first and last texels
-/// holding what 0 and 1 become; red runs along x, green along y, blue along z
-/// (the order of a `.cube` file's rows).
+/// A table maps encoded (sRGB) display colour in `[0, 1]` to the same, its
+/// first and last texels holding what 0 and 1 become; red runs along x, green
+/// along y, blue along z (the order of a `.cube` file's rows).
 #[derive(Clone, Debug)]
 pub struct GradingTables(pub wgpu::TextureView);
 

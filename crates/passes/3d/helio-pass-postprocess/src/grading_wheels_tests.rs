@@ -33,6 +33,25 @@ fn rotated(c: [f32; 3]) -> [f32; 3] {
     [c[2], c[0], c[1]]
 }
 
+fn encode(v: f32) -> f32 {
+    match v <= 0.003_130_8 {
+        true => 12.92 * v,
+        false => 1.055 * v.powf(1.0 / 2.4) - 0.055,
+    }
+}
+
+fn decode(v: f32) -> f32 {
+    match v <= 0.040_45 {
+        true => v / 12.92,
+        false => ((v + 0.055) / 1.055).powf(2.4),
+    }
+}
+
+/// What a table makes of linear colour: it is looked up with the encoded one.
+fn through(table: fn([f32; 3]) -> [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    table(c.map(encode)).map(decode)
+}
+
 /// The two tables of [`Tables::Two`] as one texture.
 fn two_tables(device: &wgpu::Device, queue: &wgpu::Queue, size: u32) -> wgpu::TextureView {
     let extent = wgpu::Extent3d {
@@ -336,7 +355,7 @@ fn a_table_is_read_by_its_number_and_mixed_by_the_strength() {
             };
             let out = graded(&settings, Tables::Two(16), &INPUTS);
             let want = INPUTS.map(|c| {
-                let t = table(c);
+                let t = through(table, c);
                 std::array::from_fn(|i| c[i] + (t[i] - c[i]) * strength)
             });
             assert_near(&out, &want, 4e-3, "table");
@@ -359,8 +378,8 @@ fn the_blend_fades_between_tables() {
     }
     for (from, to) in [(1, 2), (0, 1), (2, 0)] {
         let shown = |number: u32, c: [f32; 3]| match number {
-            1 => negative(c),
-            2 => rotated(c),
+            1 => through(negative, c),
+            2 => through(rotated, c),
             _ => c,
         };
         let mut uniforms = PostProcessSettings::default().to_gpu();
@@ -368,7 +387,8 @@ fn the_blend_fades_between_tables() {
         let out = graded_gpu(uniforms, Tables::Two(16), &INPUTS);
         let want = INPUTS.map(|c| {
             let (a, b) = (shown(from, c), shown(to, c));
-            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * 0.25)
+            // The two looks are mixed encoded, an even fade to the eye.
+            std::array::from_fn(|i| decode(encode(a[i]) + (encode(b[i]) - encode(a[i])) * 0.25))
         });
         assert_near(&out, &want, 4e-3, "fade");
     }
@@ -390,6 +410,9 @@ fn the_table_reads_the_wheels_grade() {
     };
     let graded_by_wheels = graded(&wheels, Tables::Unpublished, &INPUTS);
     let out = graded(&with_table, Tables::Two(16), &INPUTS);
-    let want: Vec<_> = graded_by_wheels.into_iter().map(negative).collect();
+    let want: Vec<_> = graded_by_wheels
+        .into_iter()
+        .map(|c| through(negative, c))
+        .collect();
     assert_near(&out, &want, 4e-3, "wheels, then table");
 }

@@ -851,8 +851,8 @@ fn apply_wheel_grade(color: vec3<f32>) -> vec3<f32> {
 // and N deep per table, table k in the k-th block of depth. Without any it is a
 // single texel (`no_grading_tables`).
 
-// `color` as table `table` shows it; unchanged for 0 and for a table the
-// texture does not hold.
+// The encoded `color` as table `table` shows it; unchanged for 0 and for a
+// table the texture does not hold.
 fn sample_table(table: u32, color: vec3<f32>) -> vec3<f32> {
     let dims = textureDimensions(lut_tex);
     if table == 0u || dims.x < 2u || table > dims.z / dims.x { return color; }
@@ -866,14 +866,19 @@ fn sample_table(table: u32, color: vec3<f32>) -> vec3<f32> {
 
 // The grading table on display-referred colour, after tone mapping:
 // scene-linear HDR clamped into it would clip every highlight before the tone
-// curve. Where volumes fade from one table to another, both are read.
+// curve. A table is made on the encoded (sRGB) picture, as grading tools and
+// `.cube` files have it, so the linear colour is encoded to look it up and what
+// comes out is decoded. Where volumes fade from one table to another, both are
+// read.
 fn apply_table_grade(color: vec3<f32>) -> vec3<f32> {
-    if postprocess.lut_from == 0u && postprocess.lut_to == 0u { return color; }
-    var graded = sample_table(postprocess.lut_to, color);
+    let dims = textureDimensions(lut_tex);
+    if dims.x < 2u || (postprocess.lut_from == 0u && postprocess.lut_to == 0u) { return color; }
+    let encoded = srgb_encode(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)));
+    var looked_up = sample_table(postprocess.lut_to, encoded);
     if postprocess.lut_from != postprocess.lut_to {
-        graded = mix(sample_table(postprocess.lut_from, color), graded, postprocess.lut_mix);
+        looked_up = mix(sample_table(postprocess.lut_from, encoded), looked_up, postprocess.lut_mix);
     }
-    return mix(color, graded, postprocess.lut_intensity);
+    return mix(color, srgb_decode(looked_up), postprocess.lut_intensity);
 }
 
 // The grade of display-referred colour: the wheels, then the table.
