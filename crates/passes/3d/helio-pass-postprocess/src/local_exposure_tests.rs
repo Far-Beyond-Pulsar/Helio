@@ -83,6 +83,10 @@ impl Probe {
         };
         let shared = [
             entry(0, buffer(wgpu::BufferBindingType::Uniform)),
+            entry(
+                1,
+                buffer(wgpu::BufferBindingType::Storage { read_only: true }),
+            ),
             entry(2, texture(wgpu::TextureViewDimension::D2)),
             entry(
                 4,
@@ -193,6 +197,13 @@ impl Probe {
             contents: bytemuck::bytes_of(&uniforms),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+        // Zero: a scene colour that is the light itself.
+        let cameras = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 2 * std::mem::size_of::<helio_core::GpuCameraUniforms>() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let adaptation = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::cast_slice(&[adapted_log2, adapted_log2, 0.0f32, 1.0]),
@@ -250,6 +261,10 @@ impl Probe {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: cameras.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -443,12 +458,19 @@ fn a_held_exposure_holds_the_metered_pivot() {
     // Held at exposure 1 (0 EV): the pivot is middle grey.
     probe.limits.set((0.0, 0.0));
     let held = run(GREY.log2());
-    assert!(held[0] > 1.5, "shade under the pivot is lifted: {}", held[0]);
+    assert!(
+        held[0] > 1.5,
+        "shade under the pivot is lifted: {}",
+        held[0]
+    );
     for adapted in [GREY.log2() + 3.0, GREY.log2() - 3.0] {
         assert_eq!(run(adapted), held, "adapted {adapted}");
     }
     probe.limits.set((-16.0, 16.0));
-    assert!((run(dark.log2())[0] - 1.0).abs() < 0.01, "free, the image is its own average");
+    assert!(
+        (run(dark.log2())[0] - 1.0).abs() < 0.01,
+        "free, the image is its own average"
+    );
 }
 
 /// Texture within a region keeps its contrast at detail strength 1: the

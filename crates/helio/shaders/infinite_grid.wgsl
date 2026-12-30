@@ -1,8 +1,11 @@
+//!use helio_prelude
 struct GridUniform {
     inv_view_proj: mat4x4<f32>,
     view_proj: mat4x4<f32>,
     camera_position: vec4<f32>,
-    viewport: vec4<f32>,
+    // x: the camera's `view_info.z` where the grid is drawn into the scene
+    // colour, which holds light times its pre-exposure; 0 over the output.
+    target_info: vec4<u32>,
     // x, z: world origin modulo the grid period; y: frame-local height of
     // the world y = 0 plane (frames may be camera-relative).
     origin: vec4<f32>,
@@ -144,7 +147,7 @@ fn fs_main(input: VertexOut) -> FragmentOut {
     let projected = grid.view_proj * vec4<f32>(hit, 1.0);
     let depth = projected.z / projected.w;
     var out: FragmentOut;
-    out.color = vec4<f32>(color, alpha);
+    out.color = vec4<f32>(helio_scene_color(color, grid.target_info.x), alpha);
     out.depth = depth;
     return out;
 }

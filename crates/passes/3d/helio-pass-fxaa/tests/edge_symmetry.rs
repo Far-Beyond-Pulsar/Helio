@@ -7,13 +7,13 @@ fn edges_are_reflection_symmetric_and_constant_borders_stay_constant() {
         let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
         // Invoke the production pixel function at exact texel centers. The
         // asymmetric triangle and its reflection expose directional edge bias.
-        let source = include_str!("../shaders/fxaa.wgsl")
+        let source = helio_core::shader::resolve(include_str!("../shaders/fxaa.wgsl"))
             .replace("@fragment", "")
             .replace("-> @location(0) vec4<f32>", "-> vec4<f32>");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,
             source: wgpu::ShaderSource::Wgsl(format!("{source}\n\
-                @group(0) @binding(2) var<storage,read_write> output: array<vec4<f32>>;\n\
+                @group(0) @binding(3) var<storage,read_write> output: array<vec4<f32>>;\n\
                 @compute @workgroup_size(8,8) fn check(@builtin(global_invocation_id) id: vec3<u32>) {{\n\
                   var pixel: VertexOutput;\n\
                   pixel.position=vec4<f32>(vec2<f32>(id.xy)+0.5,0.0,1.0);\n\
@@ -50,6 +50,13 @@ fn edges_are_reflection_symmetric_and_constant_borders_stay_constant() {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        // Zero: a scene colour that is the light itself.
+        let cameras = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 2 * std::mem::size_of::<helio_core::GpuCameraUniforms>() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let output = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 65536,
@@ -76,6 +83,10 @@ fn edges_are_reflection_symmetric_and_constant_borders_stay_constant() {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
+                    resource: cameras.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
                     resource: output.as_entire_binding(),
                 },
             ],

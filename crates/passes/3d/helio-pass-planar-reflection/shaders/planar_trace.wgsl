@@ -148,8 +148,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(planar_output, px, vec4<f32>(0.0)); return;
     }
 
-    let reflection = textureSampleLevel(
+    let reflection = helio_scene_light(textureSampleLevel(
         scene_color, linear_sampler, vec2<f32>(hu, hv), 0.0
-    ).rgb;
+    ).rgb, cameras[0].view_info.z);
     textureStore(planar_output, px, vec4<f32>(reflection, confidence));
 }

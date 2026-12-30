@@ -1,3 +1,4 @@
+//!use helio_prelude
 //! Pass-to-pass color overdraw analysis compute shader.
 //!
 //! Compares current color buffer with previous pass's snapshot to detect
@@ -6,8 +7,8 @@
 struct ColorCompareParams {
     screen_width: u32,
     screen_height: u32,
-    _pad0: u32,
-    _pad1: u32,
+    view_info_z: u32,
+    _pad: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: ColorCompareParams;
@@ -32,7 +33,7 @@ fn analyze_color_overdraw(@builtin(global_invocation_id) gid: vec3<u32>) {
     let color_after = textureLoad(color_current, coord, 0);
 
     // Calculate color delta (linear RGB distance)
-    let delta = color_after.rgb - color_before.rgb;
+    let delta = helio_scene_light(color_after.rgb - color_before.rgb, params.view_info_z);
     let distance = length(delta);
 
     // If color changed significantly, a pass overwrote this pixel

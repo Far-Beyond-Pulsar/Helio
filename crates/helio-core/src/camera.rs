@@ -10,6 +10,12 @@ use glam::{Mat4, Vec3};
 /// The bits of `view_info.y` below the cut count.
 const CUT_SHIFT: u32 = 16;
 const VIEW_FLAGS_MASK: u32 = (1 << CUT_SHIFT) - 1;
+/// The bits of `view_info.z` below the pre-exposure.
+const PRE_EXPOSURE_SHIFT: u32 = 16;
+const VIEW_DEPTH_MASK: u32 = (1 << PRE_EXPOSURE_SHIFT) - 1;
+
+/// The most a scene colour is scaled by, in stops either way.
+pub const MAX_PRE_EXPOSURE_EV: i32 = 24;
 
 /// Per-frame camera uniforms uploaded to GPU every frame: one per view the
 /// frame renders (the host's camera, its XR eyes, and the secondary views of
@@ -48,7 +54,8 @@ pub struct GpuCameraUniforms {
     /// What view this is: `x` the texture level bias of an upscaled view (an `f32`'s bits; 0 none), `y` flags
     /// ([`crate::view::VIEW_MIRRORED`], [`crate::view::VIEW_CLIPPED`]) with the
     /// cut count ([`Self::cut_count`]) in its upper 16 bits, `z`
-    /// the view's depth in views (0 for the frame's own), `w` is the authored
+    /// the view's depth in views (0 for the frame's own) with the pre-exposure
+    /// ([`Self::pre_exposure`]) in its upper 16 bits, `w` is the authored
     /// coordinate-space slot plus one (zero makes the view unrestricted).
     pub view_info: [u32; 4],
 }
@@ -83,6 +90,32 @@ impl GpuCameraUniforms {
     /// the camera moving. It wraps: compare for difference only.
     pub fn cut_count(&self) -> u32 {
         self.view_info[1] >> CUT_SHIFT
+    }
+
+    /// The view's scene colour holds light times two to the power of `ev`, in
+    /// the bits of `view_info.z` above the view's depth. A camera that says
+    /// nothing (a capture's) has 0: its scene colour is the light itself.
+    pub fn with_pre_exposure_ev(mut self, ev: i32) -> Self {
+        let ev = ev.clamp(-MAX_PRE_EXPOSURE_EV, MAX_PRE_EXPOSURE_EV);
+        self.view_info[2] =
+            (self.view_info[2] & VIEW_DEPTH_MASK) | ((ev as u32) << PRE_EXPOSURE_SHIFT);
+        self
+    }
+
+    /// The value of [`Self::with_pre_exposure_ev`].
+    pub fn pre_exposure_ev(&self) -> i32 {
+        self.view_info[2] as i32 >> PRE_EXPOSURE_SHIFT
+    }
+
+    /// What this view's scene colour holds light times
+    /// (`helio_frame_api::color`): the prelude's `helio_pre_exposure`.
+    pub fn pre_exposure(&self) -> f32 {
+        (self.pre_exposure_ev() as f32).exp2()
+    }
+
+    /// The view's depth in views (0 for the frame's own).
+    pub fn view_depth(&self) -> u32 {
+        self.view_info[2] & VIEW_DEPTH_MASK
     }
 
     /// Which view's history this is, and of which shot: what a filter that
@@ -158,6 +191,22 @@ impl GpuCameraUniforms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pre_exposure_shares_its_word_with_the_views_depth() {
+        let mut camera = GpuCameraUniforms::zeroed();
+        assert_eq!((camera.pre_exposure_ev(), camera.pre_exposure()), (0, 1.0));
+        camera.view_info[2] = 3;
+        for ev in [-MAX_PRE_EXPOSURE_EV, -7, -1, 0, 1, 12, MAX_PRE_EXPOSURE_EV] {
+            camera = camera.with_pre_exposure_ev(ev);
+            assert_eq!((camera.pre_exposure_ev(), camera.view_depth()), (ev, 3));
+            assert_eq!(camera.pre_exposure(), 2f32.powi(ev));
+        }
+        assert_eq!(
+            camera.with_pre_exposure_ev(1000).pre_exposure_ev(),
+            MAX_PRE_EXPOSURE_EV
+        );
+    }
 
     #[test]
     fn forward_matches_look_direction_under_yaw_pitch_and_translation() {

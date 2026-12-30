@@ -25,8 +25,9 @@ pub use helio_frame_api::diagnostics::PerfOverlayMode;
 pub(crate) struct ColorCompareParams {
     pub screen_width: u32,
     pub screen_height: u32,
-    pub _pad0: u32,
-    pub _pad1: u32,
+    /// The camera's `view_info.z`, for the colours' pre-exposure.
+    pub view_info_z: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]

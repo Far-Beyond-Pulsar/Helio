@@ -139,6 +139,7 @@ struct Asked {
     reactive: bool,
     sizes: [[u32; 2]; 2],
     follows_budget: bool,
+    pre_exposure: f32,
     seconds: f32,
     near: f32,
     fov_y: f32,
@@ -162,6 +163,7 @@ impl Evaluator for StandIn {
             reactive: frame.reactive.is_some(),
             sizes: [frame.render_size, frame.output_size],
             follows_budget: frame.follows_budget,
+            pre_exposure: frame.pre_exposure,
             seconds: frame.seconds,
             near: frame.near,
             fov_y: frame.fov_y,
@@ -311,6 +313,7 @@ struct Fixture {
     kept: wgpu::Texture,
     target: View,
     previous: Option<(Mat4, [f32; 2])>,
+    pre_exposure_ev: i32,
 }
 
 impl Fixture {
@@ -399,6 +402,7 @@ impl Fixture {
             kept,
             target: target(&device, OUTPUT, hdr).1,
             previous: None,
+            pre_exposure_ev: 0,
         })
     }
 
@@ -432,7 +436,8 @@ impl Fixture {
             self.input.frame as u32,
             ndc,
             previous,
-        );
+        )
+        .with_pre_exposure_ev(self.pre_exposure_ev);
         self.input.queue.write_buffer(
             &self.input.camera,
             0,
@@ -586,6 +591,18 @@ fn the_next_pass_reads_what_the_library_wrote_or_the_stretched_frame() {
     }
     // It failed once and is not asked again.
     assert_eq!(fixture.shared.lock().unwrap().asked.len(), 2);
+}
+
+#[test]
+fn the_library_is_told_each_frames_pre_exposure() {
+    let Some(mut fixture) = Fixture::new() else {
+        return;
+    };
+    for (ev, told) in [(0, 1.0), (-7, 1.0 / 128.0), (3, 8.0)] {
+        fixture.pre_exposure_ev = ev;
+        fixture.frame(0.0, Scene::Wall, false);
+        assert_eq!(fixture.asked().pre_exposure, told);
+    }
 }
 
 #[test]

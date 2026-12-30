@@ -11,7 +11,7 @@
 
 use helio_core::graph::ports::{Access, Io, Port, PortDecl, Ports, Texture};
 use helio_core::graph::DescriptorContext;
-use helio_core::{PassContext, RenderPass, Result as HelioResult};
+use helio_core::{PassContext, PrepareContext, RenderPass, Result as HelioResult};
 use helio_frame_api::color;
 
 /// The lit scene colour's first link.
@@ -31,7 +31,9 @@ impl Ports for BackgroundPorts {
 pub struct BackgroundPass {
     decls: Vec<PortDecl>,
     io: BackgroundPorts,
-    color: wgpu::Color,
+    color: [f32; 4],
+    /// `color` as this frame's scene colour holds it.
+    clear: wgpu::Color,
 }
 
 impl BackgroundPass {
@@ -40,12 +42,8 @@ impl BackgroundPass {
         Self {
             decls,
             io,
-            color: wgpu::Color {
-                r: f64::from(color[0]),
-                g: f64::from(color[1]),
-                b: f64::from(color[2]),
-                a: f64::from(color[3]),
-            },
+            color,
+            clear: wgpu::Color::BLACK,
         }
     }
 }
@@ -59,6 +57,18 @@ impl RenderPass for BackgroundPass {
         &self.decls
     }
 
+    fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        let pre_exposure = ctx.camera_data.pre_exposure();
+        let [r, g, b] = [0, 1, 2].map(|i| f64::from(self.color[i] * pre_exposure));
+        self.clear = wgpu::Color {
+            r,
+            g,
+            b,
+            a: f64::from(self.color[3]),
+        };
+        Ok(())
+    }
+
     fn render_pass_descriptor<'a>(
         &'a self,
         ctx: &DescriptorContext<'a>,
@@ -70,7 +80,7 @@ impl RenderPass for BackgroundPass {
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(self.color),
+                    load: wgpu::LoadOp::Clear(self.clear),
                     store: wgpu::StoreOp::Store,
                 },
             })]));

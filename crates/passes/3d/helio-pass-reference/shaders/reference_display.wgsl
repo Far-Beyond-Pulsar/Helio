@@ -1,3 +1,4 @@
+//!use helio_prelude
 // The reference's image on screen (`helio_pass_reference`): each pixel of
 // the resolved scene colour takes the mean of the paths of the image's pixels
 // around it, bilinearly (the image may be smaller: an upscaled frame's
@@ -10,7 +11,8 @@
 struct DisplayView {
     // The image's width and height; the scene colour's.
     size: vec4<u32>,
-    // x: 0 the image, 1 its indirect diffuse.
+    // x: 0 the image, 1 its indirect diffuse; y: the camera's `view_info.z`,
+    // for the scene colour's pre-exposure (the image is light).
     mode: vec4<u32>,
 }
 
@@ -44,7 +46,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let p = vec2<i32>(base);
     let top = mix(image_mean(p), image_mean(p + vec2<i32>(1, 0)), f.x);
     let bottom = mix(image_mean(p + vec2<i32>(0, 1)), image_mean(p + vec2<i32>(1, 1)), f.x);
-    return vec4<f32>(mix(top, bottom, f.y), 1.0);
+    return vec4<f32>(helio_scene_color(mix(top, bottom, f.y), view.mode.y), 1.0);
 }
 
 @group(0) @binding(3) var scene_color: texture_2d<f32>;
@@ -56,5 +58,6 @@ fn reference_snapshot(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= view.size.x * view.size.y { return; }
     let xy = vec2<u32>(id.x % view.size.x, id.x / view.size.x);
     let at = min((2u * xy + 1u) * view.size.zw / (2u * view.size.xy), view.size.zw - 1u);
-    snapshot[id.x] = textureLoad(scene_color, vec2<i32>(at), 0);
+    let color = textureLoad(scene_color, vec2<i32>(at), 0);
+    snapshot[id.x] = vec4<f32>(helio_scene_light(color.rgb, view.mode.y), color.a);
 }

@@ -499,6 +499,9 @@ pub struct DebugPass {
     #[allow(dead_code)]
     bgl: wgpu::BindGroupLayout,
     camera_buf: wgpu::Buffer,
+    /// The shader's `target_info`, and what it holds.
+    target_info_buf: wgpu::Buffer,
+    target_info: u32,
     bind_group: Option<wgpu::BindGroup>,
     bind_group_key: Option<wgpu::Buffer>,
     vertex_buf: wgpu::Buffer,
@@ -523,16 +526,27 @@ impl DebugPass {
 
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Debug Draw BGL"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+            entries: &[
+                (0, wgpu::ShaderStages::VERTEX),
+                (1, wgpu::ShaderStages::FRAGMENT),
+            ]
+            .map(|(binding, visibility)| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },
                 count: None,
-            }],
+            }),
+        });
+        // Made zero: the output, until `set_target_info` says otherwise.
+        let target_info_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Debug Draw Target Info"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -736,6 +750,8 @@ impl DebugPass {
             pipeline_tri_no_depth,
             bgl,
             camera_buf: camera_buf.clone(),
+            target_info_buf,
+            target_info: 0,
             bind_group: None,
             bind_group_key: None,
             vertex_buf,
@@ -743,6 +759,14 @@ impl DebugPass {
             tri_buf,
             tri_count: 0,
             depth_test_enabled: depth_test,
+        }
+    }
+
+    /// What is drawn into: the scene colour of a camera with this
+    /// `view_info.z`, or the output (0).
+    fn set_target_info(&mut self, ctx: &PrepareContext, view_info_z: u32) {
+        if std::mem::replace(&mut self.target_info, view_info_z) != view_info_z {
+            ctx.write_buffer(&self.target_info_buf, 0, bytemuck::bytes_of(&view_info_z));
         }
     }
 
@@ -836,10 +860,16 @@ impl DebugPass {
             self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Debug Draw BG"),
                 layout: &self.bgl,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.camera_buf.as_entire_binding(),
-                }],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.camera_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.target_info_buf.as_entire_binding(),
+                    },
+                ],
             }));
             self.bind_group_key = Some(self.camera_buf.clone());
         }
@@ -1058,7 +1088,7 @@ impl DebugDrawPass {
             inv_view_proj: camera.inv_view_proj,
             view_proj: camera.view_proj,
             camera_position: camera.position_near,
-            viewport: [ctx.width as f32, ctx.height as f32, 0.0, 0.0],
+            target_info: [self.pass.target_info, 0, 0, 0],
             origin: [
                 origin.x.rem_euclid(period) as f32,
                 (-origin.y) as f32,
@@ -1181,6 +1211,13 @@ impl RenderPass for DebugDrawPass {
     }
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
+        self.pass.set_target_info(
+            ctx,
+            match self.io {
+                DebugDrawPorts::Scene(_) => ctx.camera_data.view_info[2],
+                DebugDrawPorts::Output(_) => 0,
+            },
+        );
         let state_arc = Arc::clone(&self.state);
         let state = state_arc.lock().unwrap();
 
@@ -1234,10 +1271,11 @@ impl RenderPass for DebugDrawPass {
                 }
                 self.editor_last_volume_gen = Some((volume_gen, layers_gen));
             }
-            let tris = (rebuilt || self.editor_origin != Some(origin)).then(|| -> Vec<DebugVertex> {
-                let layers = state.editor_triangle_layers.values();
-                layers.flatten().map(|v| v.in_frame(origin)).collect()
-            });
+            let tris =
+                (rebuilt || self.editor_origin != Some(origin)).then(|| -> Vec<DebugVertex> {
+                    let layers = state.editor_triangle_layers.values();
+                    layers.flatten().map(|v| v.in_frame(origin)).collect()
+                });
             drop(state);
             if let Some(tris) = tris.filter(|tris| !tris.is_empty() || self.cached_tri_gen != 0) {
                 self.cached_tri_gen = u64::from(!tris.is_empty());
@@ -1307,7 +1345,7 @@ struct InfiniteGridUniform {
     inv_view_proj: [f32; 16],
     view_proj: [f32; 16],
     camera_position: [f32; 4],
-    viewport: [f32; 4],
+    target_info: [u32; 4],
     /// x, z: world origin modulo the grid period; y: frame-local height of
     /// the world y = 0 plane.
     origin: [f32; 4],
@@ -1581,9 +1619,18 @@ mod layer_tests {
     fn a_layer_keeps_whole_shapes_and_shares_the_room() {
         let some = |n: usize| vec![WorldVertex::new(glam::DVec3::ZERO, [1.0; 4]); n];
         let mut layers = std::collections::BTreeMap::new();
-        assert!(set_layer(&mut layers, "a", some(MAX_EDITOR_LAYER_VERTS - 5), 1));
+        assert!(set_layer(
+            &mut layers,
+            "a",
+            some(MAX_EDITOR_LAYER_VERTS - 5),
+            1
+        ));
         assert!(set_layer(&mut layers, "b", some(9), 3));
-        assert_eq!(layers["b"].len(), 3, "one whole triangle fits in the five left");
+        assert_eq!(
+            layers["b"].len(),
+            3,
+            "one whole triangle fits in the five left"
+        );
         assert!(!set_layer(&mut layers, "b", some(9), 3), "nothing changed");
         assert!(set_layer(&mut layers, "a", Vec::new(), 1));
         assert!(!layers.contains_key("a"));

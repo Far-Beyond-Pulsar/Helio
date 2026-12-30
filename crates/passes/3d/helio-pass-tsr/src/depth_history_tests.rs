@@ -321,7 +321,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
                 filter_sigma: 0.4,
                 sharpening: 1.0,
                 frame: 0,
-                _pad0: 0,
+                history_scale: 1.0,
                 input_size: [64, 8],
                 previous_input_size: [64, 8],
             };

@@ -208,7 +208,11 @@ fn agx_punchy_saturates_and_keeps_grey() {
     let saturation = |c: [f32; 3]| {
         let [r, g, b] = c.map(|v| v.max(0.0).powf(1.0 / 2.2));
         let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-        if max > 0.0 { (max - min) / max } else { 0.0 }
+        if max > 0.0 {
+            (max - min) / max
+        } else {
+            0.0
+        }
     };
     let inputs = [
         [0.05f32; 3],

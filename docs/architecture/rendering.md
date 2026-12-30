@@ -13227,8 +13227,8 @@ ask for the same frame, so what they are handed has one owner in Helio,
   an `Engine`, which says whether the library runs on a device and makes an
   `Evaluator` for each view.
 - **`ExternalUpscalerPass`** draws the motion the libraries reproject by (every
-  texel's, without the jitter), and hands the evaluator the frame: colour,
-  depth, motion, the reactive mask, the jitter as the picture's shift, the
+  texel's, without the jitter), and hands the evaluator the frame: colour and
+  its pre-exposure, depth, motion, the reactive mask, the jitter as the picture's shift, the
   sizes, the time, the camera's near plane and field of view, and whether to
   start over. It also says whether the render size follows a frame budget: a
   library made for a quality (DLSS) is made again, without its history, when
@@ -13240,8 +13240,8 @@ ask for the same frame, so what they are handed has one owner in Helio,
 - **`conformance`** (a feature, for a plugin's tests) draws a known picture
   through an engine on a card that runs it, still and moving. It fails when
   the result is no nearer the truth than a stretched frame (a still one has to
-  be well nearer), or when a flipped jitter, or a flipped, halved or doubled
-  motion does as well: a wrong one still looks like anti-aliasing. It judges
+  be well nearer), or when a flipped jitter, an untold change of the
+  pre-exposure, or a flipped, halved or doubled motion does as well: a wrong one still looks like anti-aliasing. It judges
   the brightness and prints the colour beside it, which some libraries rebuild
   more coarsely. How much detail is left while the picture moves is the
   library's own trade. FSR 3.1 gives the frames before little weight then, and
@@ -13320,3 +13320,44 @@ computed in closed form and shadowed by the atlas, so a lit surface carries no
 sampling noise. `resampled` (ReSTIR DI) remains a choice for scenes with more
 lamps than the closed form affords. Where an earlier section calls the
 resampled pass the default, it describes the state before this change.
+
+## As built: The scene colour is scaled to the exposure
+
+The scene colour is a texture of half floats. A half float has 11 significant
+bits between 0.00006 and 65504, fewer below that range and nothing above it. A
+moonless night lies at the lower end, where a gradient shows as bands, and a
+lamp seen from close by in a sunlit scene can pass the upper end.
+
+The scene colour therefore holds light times the view's **pre-exposure**, a
+power of two near the exposure the tone map shows the frame with. Multiplying a
+float by a power of two loses nothing, so the picture is the same at every
+pre-exposure except where a half float would have rounded or overflowed.
+
+**It is held at 1 for now**, which is the light itself. TSR keeps colours, and
+the average and spread of their brightness, from frame to frame, and does not
+yet scale them when the pre-exposure changes. Letting go is one line,
+`pre_exposure.hold(Some(0))` in `helio-pass-postprocess/src/pre_exposure.rs`.
+
+- **The contract** is `helio_frame_api::color`: every link of the chain and
+  `GLARE` hold light times the pre-exposure. All other light is in scene units:
+  the G-buffer's emission, the lighting's inputs, media, probes, the lit colour
+  the history keeps, the mean of a movie frame's samples and what a capture
+  draws.
+- **The value** travels in the camera (`GpuCameraUniforms::pre_exposure`), in
+  the upper half of `view_info.z`, so it is one value for the whole frame and
+  every pass that binds the camera has it. A camera that says nothing, such as a
+  capture's, has 1.
+- **A pass that writes light** into the scene colour stores the prelude's
+  `helio_scene_color`, and one that reads light out of it takes
+  `helio_scene_light`. What only scales, blurs or bends the scene colour needs
+  neither. `helio_scene_color` also stops at the largest half float, so a light
+  that is too bright is stored as that and not as an infinity.
+- **The exposure** may be blended on the GPU, so the tone map reads its own back
+  (`cs_pre_exposure`) without waiting. It arrives some frames late, which costs
+  precision for those frames and never brightness. `PreExposure::follow` moves
+  in whole stops and only when the exposure is more than three quarters of a
+  stop away, so an exposure that hovers does not switch it.
+- **An external upscaler** is told each frame's value (`Frame::pre_exposure`)
+  and has to hand it to its library.
+- **A host** whose frames may not differ in their last bit can hold the value
+  (`PreExposure::hold`, from the graph's `PRE_EXPOSURE`).
