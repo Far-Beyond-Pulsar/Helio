@@ -25,7 +25,7 @@ pub use layout::Layout;
 
 use helio_core::graph::host;
 use helio_core::graph::ports::{Io, Port, PortDecl, Ports, Texture};
-use helio_core::shader::BuildMonitor;
+use helio_core::shader::{BuildMonitor, BuildPresentation};
 use helio_core::{
     PassContext, PortReads, PrepareContext, RenderPass, RenderSize, Result as HelioResult,
 };
@@ -52,8 +52,8 @@ pub struct StatusScreenPass {
     content: StatusContent,
     /// Where the build this screen reports is published.
     monitor: Option<BuildMonitor>,
-    /// The host shows the progress itself: draw the field alone.
-    background_only: bool,
+    /// How the build is shown.
+    presentation: BuildPresentation,
     size: [u32; 2],
     srgb_target: bool,
     layout: Option<Layout>,
@@ -233,7 +233,7 @@ impl StatusScreenPass {
             io,
             content,
             monitor: None,
-            background_only: false,
+            presentation: BuildPresentation::default(),
             size: [size[0].max(1), size[1].max(1)],
             srgb_target: helio_core::output::takes_linear(target_format),
             layout: None,
@@ -248,8 +248,8 @@ impl StatusScreenPass {
         }
     }
 
-    /// Shows the build `monitor` publishes, and draws only the field while
-    /// the host presents it.
+    /// Shows the build `monitor` publishes, the way it says
+    /// ([`BuildPresentation`]).
     pub fn with_progress(mut self, monitor: BuildMonitor) -> Self {
         self.monitor = Some(monitor);
         self
@@ -277,12 +277,12 @@ impl RenderPass for StatusScreenPass {
 
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         if let Some(monitor) = &self.monitor {
-            let background_only = monitor.presented_by_host();
+            let presentation = monitor.presentation();
             // Between a build ending and its graph being installed the monitor
             // is empty: the last counts stay up.
             let progress = monitor.snapshot().or_else(|| self.content.progress.clone());
-            if background_only != self.background_only || progress != self.content.progress {
-                self.background_only = background_only;
+            if presentation != self.presentation || progress != self.content.progress {
+                self.presentation = presentation;
                 self.content.progress = progress;
                 self.dirty = true;
             }
@@ -290,10 +290,11 @@ impl RenderPass for StatusScreenPass {
         if !self.dirty {
             return Ok(());
         }
-        let layout = if self.background_only {
-            layout::background(self.size[0], self.size[1])
-        } else {
-            layout::compute(&self.content, self.size[0], self.size[1])
+        let [width, height] = self.size;
+        let layout = match self.presentation {
+            BuildPresentation::Details => layout::compute(&self.content, width, height),
+            BuildPresentation::Bar => layout::bar(self.content.progress.as_ref(), width, height),
+            BuildPresentation::Host => layout::background(width, height),
         };
         ctx.write_buffer(
             &self.params,
