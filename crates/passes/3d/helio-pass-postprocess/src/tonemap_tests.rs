@@ -9,6 +9,15 @@ fn agx(inputs: &[[f32; 3]], punchy: bool) -> Vec<[f32; 3]> {
 /// The pass's WGSL expression `call` of the colour `x` on scene-linear `inputs`,
 /// read back display-linear.
 fn curve(inputs: &[[f32; 3]], call: &str) -> Vec<[f32; 3]> {
+    curve_with(&crate::PostProcessSettings::default(), inputs, call)
+}
+
+/// [`curve`] with the pass's uniforms made from `settings`.
+pub(crate) fn curve_with(
+    settings: &crate::PostProcessSettings,
+    inputs: &[[f32; 3]],
+    call: &str,
+) -> Vec<[f32; 3]> {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let adapter = instance.request_adapter(&Default::default()).await.unwrap();
@@ -41,6 +50,16 @@ fn curve(inputs: &[[f32; 3]], call: &str) -> Vec<[f32; 3]> {
         let group0_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Curve probe g0"),
             entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -102,10 +121,22 @@ fn curve(inputs: &[[f32; 3]], call: &str) -> Vec<[f32; 3]> {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let uniforms = settings.to_gpu();
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: std::mem::size_of_val(&uniforms) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &group0_layout,
             entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(&linear_sampler),

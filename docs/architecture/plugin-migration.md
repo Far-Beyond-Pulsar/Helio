@@ -2801,7 +2801,8 @@ kernel; `docs/public/docs/engine-dev/foundations/crates.md` there, "The layers")
   with descriptor indexing both hold the cap. A table bound one binding per
   texture keeps the per-stage sampled-texture limit (one sampler binding,
   whatever its size), capped at `TEXTURE_TABLE_BINDINGS_LIMIT` (256 native,
-  16 baseline), which is also all hosts ask devices for of those limits.
+  16 baseline). Hosts ask devices for `STAGE_TEXTURES_LIMIT` sampled textures
+  a stage: a Mac's table is small, but its passes bind up to the 96 it offers.
   Per-texture sampler states (`TextureSamplerDesc` on an upload) do not
   reach the GPU table; when they do, they become a small indexed sampler set
   (a sampler index per slot in `MaterialTextureData`), still not one per
@@ -3674,9 +3675,12 @@ its existing rigid routes using the engine's space producer extension.
   source rows), physics' `NeuralFogObstacleSourceRow`, and the two copies of
   the obstacle placement and placed-row struct in the fog and fluids plugins;
   fog's private obstacle SDF moved into the snippet.
-- A shape is placed as physics simulates it: the owner's position and
-  rotation, not its scale (the old fog placement scaled it, and divided by
-  the scale vector instead of the axis' scale). Hidden owners still collide.
+- A shape is placed as physics simulates it: at the owner's position and
+  rotation, in metres. Only a row that says `OWNER_SCALE` (in `center`'s `w`)
+  takes the owner's scale, in the placement, since the producer writes a row
+  without knowing its owner. Shapes stay the kind they are, and the placed
+  row is in metres either way, so consumers do not change. Hidden owners still
+  collide.
 - Pulsar's `docs/public/docs/engine-dev/scene-data/collision-sources.md` has the layout, the cost and how a
   consumer plugs in.
 

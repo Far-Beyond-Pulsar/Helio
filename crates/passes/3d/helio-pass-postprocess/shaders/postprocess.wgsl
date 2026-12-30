@@ -29,13 +29,17 @@
 //   4. White balance
 //   5. Tonemapping
 //   5b. Grading LUT, or without one the hue shift and lift/gamma/gain wheels
+//   5c. Highlights above white, on an HDR display
 //   INJECTION_POINT_1  — user effects (post-tonemap)
 //   6. Vignette
 //   7. Film grain
 //   INJECTION_POINT_2  — user effects (post-grain)
 //   INJECTION_POINT_3  — user effects (final)
-//   8. HDR display encoding
-//   9. Dither, to the steps of the output's format
+//   8. Dither, to the steps of the output's format
+//
+// The picture is display-linear and 1 is the white of the user interface. On an
+// HDR display highlights go on above it, up to `display_headroom` (5c); what the
+// display is sent for a value is `display_encode.wgsl`'s.
 
 // ── Constants ───────────────────────────────────────────────────────────────────
 
@@ -122,14 +126,18 @@ struct VOut {
     @location(0)       uv:  vec2<f32>,
 }
 
-@vertex
-fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
+fn fullscreen(vi: u32) -> VOut {
     let x = f32((vi << 1u) & 2u);
     let y = f32(vi & 2u);
     var out: VOut;
     out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
     out.uv  = vec2<f32>(x, y);
     return out;
+}
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
+    return fullscreen(vi);
 }
 
 // ── Luminance ──────────────────────────────────────────────────────────────────
@@ -841,6 +849,56 @@ fn apply_tonemap(color: vec3<f32>) -> vec3<f32> {
     return c; // fallback: pass through
 }
 
+// ── Highlights on an HDR display ───────────────────────────────────────────────
+//
+// Every operator above ends at 1, the white of an SDR display: its shoulder
+// presses all that is brighter into the last bit under it. A display with
+// headroom gets that light back. The operator's straight part, a line in log-log
+// through middle grey with the slope the operator has there, is carried on past
+// white, and what the shoulder took off it is added again, rolled off so that it
+// ends at the display's peak. So
+//   - with no headroom the picture is the SDR one, exactly;
+//   - up to middle grey it is the SDR one on every display, and it leaves it
+//     smoothly from there: a project is graded once;
+//   - an operator keeps its colours, also how bright ones go to white: the gain
+//     is one factor for the whole pixel.
+
+const MIDDLE_GREY: f32 = 0.18;
+
+// How far above white the display goes: 1 is an SDR display.
+fn display_headroom() -> f32 {
+    return max(postprocess.display_headroom, 1.0);
+}
+
+fn tonemapped_grey(x: f32) -> f32 {
+    let shown = apply_tonemap(vec3<f32>(x));
+    return max(shown.r, max(shown.g, shown.b));
+}
+
+// x: what the operator shows middle grey as. y: its slope there, log over log,
+// taken half a stop wide.
+fn grey_anchor() -> vec2<f32> {
+    if display_headroom() <= 1.0 { return vec2<f32>(1.0); }
+    let quarter_stop = exp2(0.25);
+    let above = max(tonemapped_grey(MIDDLE_GREY * quarter_stop), 1e-6);
+    let below = max(tonemapped_grey(MIDDLE_GREY / quarter_stop), 1e-6);
+    return vec2<f32>(tonemapped_grey(MIDDLE_GREY), max(2.0 * log2(above / below), 0.0));
+}
+
+// What the tone mapped colour of the scene-linear `color` is multiplied by.
+// `grey` is `grey_anchor()`.
+fn highlight_gain(color: vec3<f32>, grey: vec2<f32>) -> f32 {
+    let over = display_headroom() - 1.0;
+    // Without an operator nothing was pressed together.
+    if over <= 0.0 || postprocess.tonemap_operator == 5u { return 1.0; }
+    let x = max(color.r, max(color.g, color.b));
+    if x <= MIDDLE_GREY { return 1.0; }
+    let shown = max(tonemapped_grey(x), 1e-6);
+    let straight = grey.x * pow(x / MIDDLE_GREY, grey.y);
+    let pressed = max(straight - shown, 0.0);
+    return 1.0 + pressed * over / ((pressed + over) * shown);
+}
+
 // ── Color grading ──────────────────────────────────────────────────────────────
 
 // Whether the settings ask for a LUT and one is loaded: the texture bound
@@ -1107,30 +1165,11 @@ fn sample_bspline(tex: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> {
 
 // ── Dither ────────────────────────────────────────────────────────────────────
 
-fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
-    return select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, 12.92 * c, c <= vec3<f32>(0.0031308));
-}
-
-fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
-    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
-}
-
 // What `color` is moved by, in steps of the output, before the output rounds it:
 // within half a step either way, evenly, so that pixels next to each other round
 // up as often as the colour lies towards the next step. A slow gradient (a clear
 // sky, fog, a dark wall) then has no bands, its mean is right, and a colour that
 // is a step already stays what it is: black stays black.
-//
-// The pattern is interleaved gradient noise (Jimenez, "Next Generation Post
-// Processing in Call of Duty: Advanced Warfare", SIGGRAPH 2014), whose neighbours
-// differ as much as they can, read elsewhere for each channel. It is the same in
-// every frame, so a picture at rest rests.
-fn dither_offsets(position: vec2<f32>) -> vec3<f32> {
-    let along = dot(position, vec2<f32>(0.06711056, 0.00583715)) + vec3<f32>(0.0, 0.381966, 0.763932);
-    // Short of the half, where the output's own rounding decides.
-    return (fract(52.9829189 * fract(along)) - 0.5) * 0.998;
-}
-
 fn dither(color: vec3<f32>, position: vec2<f32>) -> vec3<f32> {
     if OUTPUT_STEPS <= 0.0 { return color; }
     let offset = dither_offsets(position) / OUTPUT_STEPS;
@@ -1143,8 +1182,21 @@ fn dither(color: vec3<f32>, position: vec2<f32>) -> vec3<f32> {
 
 // ── fs_uber ────────────────────────────────────────────────────────────────────
 
+struct UberOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0)       uv:  vec2<f32>,
+    // The tone curve at middle grey (`grey_anchor`).
+    @location(1) @interpolate(flat, either) grey: vec2<f32>,
+}
+
+@vertex
+fn vs_uber(@builtin(vertex_index) vi: u32) -> UberOut {
+    let at = fullscreen(vi);
+    return UberOut(at.pos, at.uv, grey_anchor());
+}
+
 @fragment
-fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
+fn fs_uber(in: UberOut) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(textureDimensions(hdr_input));
     let uv = in.uv;
 
@@ -1207,10 +1259,17 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
     }
 
     // 5. Tonemapping
+    let highlight = highlight_gain(color, in.grey);
     color = apply_tonemap(color);
 
     // 5b. The grading LUT, on display-referred colour, or the wheels.
     color = grade_display(color);
+
+    // 5c. Highlights above white, for a display that shows them. After the
+    // grade, whose LUT ends at white.
+    if display_headroom() > 1.0 {
+        color = min(color * highlight, vec3<f32>(display_headroom()));
+    }
 
     //%P1
 
@@ -1224,40 +1283,6 @@ fn fs_uber(in: VOut) -> @location(0) vec4<f32> {
 
     //%P3
 
-    // 8. HDR display encoding
-    //
-    // Scene values are in arbitrary linear units. The uniform fields
-    // hdr_max_nits and hdr_ui_brightness map them to cd/m²:
-    //   scene value = hdr_ui_brightness  →  hdr_max_nits cd/m²
-    //   scene value = 1.0                →  hdr_max_nits / hdr_ui_brightness cd/m²
-    if postprocess.hdr_output_mode == 1u {
-        // HDR10: PQ ST 2084 per-channel + BT.2020 gamut
-        const PQ_M1: f32 = 0.1593017578125;
-        const PQ_M2: f32 = 78.84375;
-        const PQ_C1: f32 = 0.8359375;
-        const PQ_C2: f32 = 18.8515625;
-        const PQ_C3: f32 = 18.6875;
-        const REC709_TO_BT2020: mat3x3<f32> = mat3x3<f32>(
-            vec3<f32>(0.6274, 0.0691, 0.0164),
-            vec3<f32>(0.3293, 0.9355, 0.1370),
-            vec3<f32>(0.0433, -0.0046, 0.8466),
-        );
-        // Map scene units → absolute linear cd/m²
-        let scene_to_nits = postprocess.hdr_max_nits / max(postprocess.hdr_ui_brightness, 0.001);
-        color = color * (scene_to_nits / 10000.0);  // normalise to [0, 1] where 1 = 10000 nits
-        // BT.2020 primaries (applied to linear scene values)
-        color = REC709_TO_BT2020 * color;
-        // PQ ST 2084 per-channel: linear light → non-linear code values
-        let Y = pow(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(PQ_M1));
-        color = pow((PQ_C1 + PQ_C2 * Y) / (vec3<f32>(1.0) + PQ_C3 * Y), vec3<f32>(PQ_M2));
-    } else if postprocess.hdr_output_mode == 2u {
-        // scRGB: linear float, 1.0 = 80 cd/m²
-        let scene_to_nits = postprocess.hdr_max_nits / max(postprocess.hdr_ui_brightness, 0.001);
-        color = color * (scene_to_nits / 80.0);
-        color = clamp(color, vec3<f32>(0.0), vec3<f32>(65504.0)); // f16 max
-    }
-    // LDR (mode 0) and Passthrough (mode 3): pass through as-is
-
-    // 9. Dither
+    // 8. Dither
     return vec4<f32>(dither(color, in.pos.xy), source.a);
 }

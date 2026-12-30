@@ -23,7 +23,9 @@
 // no denoiser, no clamp: each pixel's paths are summed in 32-bit floats over
 // frames.
 
-// The frame (`GpuFrame` in Rust, 144 bytes).
+// The frame (`GpuFrame` in Rust, 144 bytes) and the stage's four words after
+// it (160 bytes): one uniform a depth, so both take one of the buffer slots
+// (Metal gives a stage 29).
 struct ReferenceFrame {
     // Clip to frame space, without the camera's jitter.
     clip_to_frame: mat4x4<f32>,
@@ -40,6 +42,11 @@ struct ReferenceFrame {
     // that are media, bit `n` for tracer `n` (ground.w).
     sky: vec4<f32>,
     ground: vec4<f32>,
+    // x: this stage's depth; y: the samplers whose lights the stage's rays can
+    // meet (`light_samples::pdf`'s answer, a bit a sampler); z: those the next
+    // stage's rays can meet (the BSDF rays this stage sends); w: technique bits
+    // (bit 0: no light samples, bit 1: no BSDF light hits).
+    stage: vec4<u32>,
 }
 
 // A path (48 bytes): what reaches the eye from here on is multiplied by
@@ -93,11 +100,12 @@ const REFERENCE_REACH: f32 = 1e9;
 @group(0) @binding(3) var<storage, read_write> cur_rays: array<SceneRay>;
 @group(0) @binding(4) var<storage, read_write> cur_hits: array<SceneHit>;
 @group(0) @binding(5) var<storage, read> cur_surfaces: array<SceneSurface>;
-@group(0) @binding(6) var<storage, read_write> cur_rows: array<u32>;
+// Each stream row's path, for the current stream and the next: two halves of
+// `frame.info.x` rows, taking turns by depth (`rows_at`).
+@group(0) @binding(6) var<storage, read_write> rows: array<u32>;
 @group(0) @binding(7) var<storage, read_write> next_header: array<atomic<u32>, 4>;
 @group(0) @binding(8) var<storage, read_write> next_rays: array<SceneRay>;
 @group(0) @binding(9) var<storage, read_write> next_hits: array<SceneHit>;
-@group(0) @binding(10) var<storage, read_write> next_rows: array<u32>;
 @group(0) @binding(11) var<storage, read_write> batch_header: array<atomic<u32>, 4>;
 @group(0) @binding(12) var<storage, read_write> queries: array<LightQuery>;
 @group(0) @binding(13) var<storage, read> samples: array<LightSample>;
@@ -113,11 +121,6 @@ const REFERENCE_REACH: f32 = 1e9;
 @group(0) @binding(21) var<uniform> sky_frame: SkyFrame;
 @group(0) @binding(22) var sky_radiance: texture_3d<f32>;
 @group(0) @binding(23) var<storage, read_write> stats: array<atomic<u32>>;
-// x: this stage's depth; y: the samplers whose lights the stage's rays can
-// meet (`light_samples::pdf`'s answer, a bit a sampler); z: those the next
-// stage's rays can meet (the BSDF rays this stage sends); w: technique bits
-// (bit 0: no light samples, bit 1: no BSDF light hits).
-@group(0) @binding(24) var<uniform> stage: vec4<u32>;
 @group(0) @binding(25) var sky_radiance_sampler: sampler;
 // Each path's last light query (where its last BSDF ray left), the density
 // questions about the current stage's hits, and their answers (`radiances.w > 0`
@@ -136,6 +139,12 @@ override REFERENCE_STAT: u32 = 0u;
 // its lanes count into these, one lane reserves the block.
 var<workgroup> w_count: array<atomic<u32>, 2>;
 var<workgroup> w_base: array<u32, 2>;
+
+// Where `rows` holds row `r` of the stream `ahead` stages from this one (0:
+// the current, 1: the next).
+fn rows_at(ahead: u32, r: u32) -> u32 {
+    return ((frame.stage.x + ahead) & 1u) * frame.info.x + r;
+}
 
 // Uniform number `dim` of pixel `pixel`'s path this frame at depth `depth`,
 // in [0, 1): white noise from the frame's hash (an unbiased reference must
@@ -214,7 +223,7 @@ fn reference_camera(@builtin(global_invocation_id) id: vec3<u32>) {
     let dir = normalize(mid.xyz / mid.w - near.xyz / near.w);
     let cone = scene_cone_in_space(scene_ray_cone(0.0, frame.eye.w, RAY_MASK_ALL), frame.info.z);
     paths[p] = Path(vec3<f32>(1.0), pixel, vec3<f32>(0.0), 0u, vec3<f32>(0.0), 0.0, cone);
-    cur_rows[p] = p;
+    rows[rows_at(0u, p)] = p;
     cur_rays[p] = SceneRay(frame.eye.xyz, REFERENCE_REACH, dir, cone);
     cur_hits[p] = SceneHit(0.0, 0u, 0u, 0u);
     cur_origins[p] = 0u;
@@ -236,7 +245,7 @@ fn reference_ask(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if r >= count { return; }
     var q: LightPdfQuery;
-    if stage.x == 0u {
+    if frame.stage.x == 0u {
         let ray = cur_rays[r];
         q = light_pdf_query_of(
             light_query_point(
@@ -251,7 +260,7 @@ fn reference_ask(@builtin(global_invocation_id) id: vec3<u32>) {
             r,
         );
     } else {
-        q = prev[cur_rows[r]];
+        q = prev[rows[rows_at(0u, r)]];
         q.row = r;
     }
     pdf_queries[r] = q;
@@ -269,7 +278,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
     }
     workgroupBarrier();
     let r = ray_stream_row(id);
-    let depth = stage.x;
+    let depth = frame.stage.x;
     let live = r < atomicLoad(&cur_header[3]);
     var path: Path;
     var p = 0u;
@@ -279,7 +288,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
     var want_query = false;
     var want_next = false;
     if live {
-        p = cur_rows[r];
+        p = rows[rows_at(0u, r)];
         path = paths[p];
         let ray = cur_rays[r];
         let hit = cur_hits[r];
@@ -333,11 +342,11 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             let emissive = select(s.emissive, rad_ans.xyz, rad_ans.w > 0.0);
             var w = 1.0;
             if depth > 0u {
-                if (stage.w & 2u) != 0u {
+                if (frame.stage.w & 2u) != 0u {
                     if rad_ans.w > 0.0 || densities[r] > 0.0 {
                         w = 0.0;
                     }
-                } else if (stage.w & 1u) == 0u {
+                } else if (frame.stage.w & 1u) == 0u {
                     w = light_mis_power(path.pdf, densities[r]);
                 }
             }
@@ -430,7 +439,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
     }
     if want_next {
         let n = w_base[1] + n_slot;
-        next_rows[n] = p;
+        rows[rows_at(1u, n)] = p;
         next_rays[n] = next;
         next_hits[n] = SceneHit(0.0, 0u, 0u, 0u);
         next_origins[n] = select(scene_hit_origin(cur_hits[r]), 0u, in_medium(cur_hits[r]));
@@ -470,7 +479,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
     var light = vec4<u32>(0u);
     if q < atomicLoad(&batch_header[3]) {
         let sample = samples[q];
-        if light_sample_found(sample) && (stage.w & 1u) == 0u {
+        if light_sample_found(sample) && (frame.stage.w & 1u) == 0u {
             let o = owners[q];
             let ray = cur_rays[o.row];
             let hit = cur_hits[o.row];
@@ -507,7 +516,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
             // samples send) and BSDF light hits are active; else weight 1,
             // and 1 for a delta light (density 0).
             var w = 1.0;
-            if stage.x < frame.info.w && light_sample_met(sample, stage.z) && (stage.w & 2u) == 0u {
+            if frame.stage.x < frame.info.w && light_sample_met(sample, frame.stage.z) && (frame.stage.w & 2u) == 0u {
                 w = light_mis_power(light_sample_pdf(sample), density);
             }
             let c = o.throughput * scattered * light_sample_radiance(sample) * w;
@@ -554,7 +563,7 @@ fn reference_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = pending[n];
     let p = c.w;
     var path = paths[p];
-    add(&path, bitcast<vec3<f32>>(c.xyz) * scene_occlusion_through(shadow_hits[n]), stage.x >= 1u);
+    add(&path, bitcast<vec3<f32>>(c.xyz) * scene_occlusion_through(shadow_hits[n]), frame.stage.x >= 1u);
     paths[p] = path;
 }
 
