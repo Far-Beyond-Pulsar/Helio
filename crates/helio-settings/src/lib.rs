@@ -467,6 +467,29 @@ pub const fn replaces(key: &'static str, unit: WasUnit, mut setting: Setting) ->
     setting
 }
 
+/// The key of the quality preset in the renderer's group: one choice over the
+/// settings of every group that follow it ([`quality_preset!`]). Its
+/// [`CUSTOM`] option, the default, leaves every setting its own value.
+pub const QUALITY_PRESET: &str = "quality_preset";
+
+/// The [`Follows`] of a setting the quality preset decides: what it is under
+/// Low, Medium, High and Ultra, as `Text`, `Number` or `Bool` values.
+#[macro_export]
+macro_rules! quality_preset {
+    ($kind:ident: $low:expr, $medium:expr, $high:expr, $ultra:expr) => {
+        $crate::Follows {
+            group: "rendering",
+            key: $crate::QUALITY_PRESET,
+            values: &[
+                ("low", $crate::Fixed::$kind($low)),
+                ("medium", $crate::Fixed::$kind($medium)),
+                ("high", $crate::Fixed::$kind($high)),
+                ("ultra", $crate::Fixed::$kind($ultra)),
+            ],
+        }
+    };
+}
+
 /// The choices of `tsr_quality` under which the upscaler runs.
 const UPSCALING: &str = "auto|dynamic|ultra_performance|performance|balanced|quality|native";
 
@@ -476,7 +499,23 @@ pub static RENDERER: Group = Group {
     title: "Rendering",
     description: "Renderer quality, effects and budgets",
     settings: &[
-        live_then_rebuild(pick(
+        live(pick(
+            QUALITY_PRESET,
+            "Quality Preset",
+            "Quality",
+            &[
+                choice("low", "Low"),
+                choice("medium", "Medium"),
+                choice("high", "High"),
+                choice("ultra", "Ultra"),
+                choice(CUSTOM, "Custom (own values)"),
+            ],
+            CUSTOM,
+            "Sets the quality settings of the renderer and of every plugin's features together. \
+             Low is for phones and old graphics cards, Ultra for strong ones. Changing one of \
+             those settings by hand turns this to Custom, where each keeps its own value",
+        )),
+        following(quality_preset!(Text: "performance", "balanced", "quality", "native"), live_then_rebuild(pick(
             "tsr_quality",
             "Upscaling",
             "Quality",
@@ -497,7 +536,7 @@ pub static RENDERER: Group = Group {
              while it runs, so the graphics card keeps up with the display. Off uses Render Scale \
              instead, with noisier light. Sizes given in display pixels stay the same \
              on screen at every choice",
-        )),
+        ))),
         only_when("tsr_quality", "off", live(number(
             "render_scale",
             "Render Scale",
@@ -575,7 +614,7 @@ pub static RENDERER: Group = Group {
             "deferred",
             "Renderer path",
         ),
-        pick(
+        following(quality_preset!(Text: "low", "medium", "high", "ultra"), pick(
             "motion_blur_quality",
             "Motion Blur Quality",
             "Quality",
@@ -589,7 +628,7 @@ pub static RENDERER: Group = Group {
             "high",
             "Samples along each pixel's motion where a camera has motion blur on: up to 6, 10, 
              16 or 32. Off removes it for every camera",
-        ),
+        )),
         toggle(
             "environment_reflections",
             "Environment Reflections",
@@ -611,14 +650,14 @@ pub static RENDERER: Group = Group {
             false,
             "Render authored planar reflection surfaces",
         ),
-        integer(
+        following(quality_preset!(Number: 1.0, 1.0, 2.0, 3.0), integer(
             "capture_depth",
             "Capture Depth",
             "Reflections",
             (1, 4),
             2,
             "How deep captures nest (a water reflection, a mirror): 2 lets a reflection show              another; past it a surface shows its fallback",
-        ),
+        )),
         integer(
             "max_captures",
             "Captures per Frame",
@@ -714,7 +753,7 @@ pub static AMBIENT_OCCLUSION: Group = Group {
     title: "Ambient Occlusion",
     description: "Screen-space occlusion of the indirect light (horizon-based, at half resolution)",
     settings: &[
-        pick(
+        following(quality_preset!(Text: "low", "medium", "high", "ultra"), pick(
             "quality",
             "Quality",
             "Quality",
@@ -728,7 +767,7 @@ pub static AMBIENT_OCCLUSION: Group = Group {
             "medium",
             "Slices and steps of the horizon search a frame: 1x4, 2x6, 3x8 or 4x12 (the temporal \
              filter accumulates the rest). Off builds no pass",
-        ),
+        )),
         number(
             "radius",
             "Radius",
@@ -766,7 +805,7 @@ pub static DENOISE: Group = Group {
             "The most frames of history a pixel keeps: more is less noise, and more lag where the \
              light changes without its producer saying so",
         ),
-        integer(
+        following(quality_preset!(Number: 1.0, 1.0, 2.0, 2.0), integer(
             "visibility_passes",
             "Shadow Filter Passes",
             "Denoiser",
@@ -775,7 +814,7 @@ pub static DENOISE: Group = Group {
             "How often a traced shadow's penumbra is filtered across the screen a frame: 1 saves \
              the second pass and leaves more grain in soft shadows (GPU time: the scope \
              `Denoise <signal>: spatial` of the shadows' signal)",
-        ),
+        )),
         number(
             "reflection_roughness",
             "Reflection Filter Roughness Limit",
