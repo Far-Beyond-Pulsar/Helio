@@ -261,7 +261,7 @@ After:
 #[derive(Clone, Copy)]
 struct DecalPorts {
     surface: GBufferModify,          // frame-api bundle: albedo, normal, orm, emissive
-    tags: Tex, extra: Tex, depth: Depth,
+    tags: Tex, specular: Tex, depth: Depth,
     materials: Val<MaterialTable>,
     remaps: Buf<ViewRemap>,          // optional: the graph's empty buffer when unbound
     decals: Buf<DecalRow>,
@@ -272,7 +272,7 @@ impl Ports for DecalPorts {
         Self {
             surface:   GBufferModify::declare(io),
             tags:      io.read(gbuffer::SURFACE),
-            extra:     io.read(gbuffer::EXTRA),
+            specular:  io.read(gbuffer::SPECULAR),
             depth:     io.read(depth::DEPTH),
             materials: io.read(helio_mats::MATERIAL_TABLE),
             remaps:    io.optional(lighting::VIEW_REMAPS, StandIn::Empty),

@@ -23,7 +23,7 @@ struct PlanarGlobals {
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(0) @binding(1) var<uniform> planar:       PlanarGlobals;
-@group(1) @binding(0) var gbuf_normal:           texture_2d<f32>;
+@group(1) @binding(0) var gbuf_normal:           texture_2d<u32>;
 @group(1) @binding(1) var gbuf_depth:            texture_depth_2d;
 @group(1) @binding(2) var scene_color:           texture_2d<f32>;
 @group(1) @binding(3) var linear_sampler:        sampler;
@@ -46,7 +46,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(planar_output, px, vec4<f32>(0.0)); return;
     }
 
-    let N = helio_gbuffer_normal(textureLoad(gbuf_normal, px, 0).xyz);
+    let N = helio_gbuffer_normal(textureLoad(gbuf_normal, px, 0));
     // Exit if surface doesn't face the plane.
     if dot(N, planar.plane_normal.xyz) < planar.cos_angle_threshold {
         textureStore(planar_output, px, vec4<f32>(0.0)); return;

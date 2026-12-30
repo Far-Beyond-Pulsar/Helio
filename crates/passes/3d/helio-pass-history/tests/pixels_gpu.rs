@@ -551,7 +551,7 @@ fn a_camera_cut_has_no_history() {
 #[test]
 fn a_clear_coat_s_roughness_guides_the_filters() {
     let Some(gpu) = support::gpu() else { return };
-    let target = |texel: &dyn Fn(u32) -> [f32; 4]| {
+    let target = |format: wgpu::TextureFormat, texel: &dyn Fn(u32) -> Vec<u8>| {
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("surface extension"),
             size: wgpu::Extent3d {
@@ -562,28 +562,39 @@ fn a_clear_coat_s_roughness_guides_the_filters() {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba32Float,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        let texels: Vec<[f32; 4]> = (0..SIZE[0] * SIZE[1]).map(|i| texel(i % SIZE[0])).collect();
+        let texels: Vec<u8> = (0..SIZE[0] * SIZE[1])
+            .flat_map(|i| texel(i % SIZE[0]))
+            .collect();
         gpu.queue.write_texture(
             texture.as_image_copy(),
-            bytemuck::cast_slice(&texels),
+            &texels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(SIZE[0] * 16),
+                bytes_per_row: Some(SIZE[0] * format.block_copy_size(None).unwrap()),
                 rows_per_image: None,
             },
             texture.size(),
         );
         texture.create_view(&Default::default())
     };
-    // `SURFACE_FLAG_CLEARCOAT` and `SURFACE_FLAG_SHEEN`; strength 1, roughness
-    // 0.125 (the fixture's base is 0.5).
-    let sss = target(&|_| [1.0, 0.0, 0.0, 0.125]);
-    let extra = target(&|x| [0.0, 0.0, 0.0, if x < SIZE[0] / 2 { 32.0 } else { 16.0 }]);
+    // `SURFACE_FLAG_CLEARCOAT` and `SURFACE_FLAG_SHEEN` in the ORM's alpha, over
+    // the fixture's roughness of 0.5; the lobes' strength 1 and
+    // roughness 0.125, a ninth as r / (1 + r) (`surface_pack_lobes`).
+    let ninth = 28u32;
+    let coat = ninth as f32 / (255 - ninth) as f32;
+    let orm = target(wgpu::TextureFormat::Rgba32Float, &|x| {
+        let flags = if x < SIZE[0] / 2 { 32.0 } else { 16.0 };
+        bytemuck::cast_slice(&[1.0f32, 0.5, 0.0, flags / 255.0]).to_vec()
+    });
+    let lobes = target(helio_frame_api::gbuffer::LOBES_FORMAT, &|_| {
+        let strength = helio_frame_api::rays::stream::pack_radiance([1.0, 0.0, 0.0]);
+        bytemuck::cast_slice(&[strength, ninth << 24]).to_vec()
+    });
     for coated in [false, true] {
         let mut f = fixture(gpu);
         f.draw(
@@ -593,8 +604,8 @@ fn a_clear_coat_s_roughness_guides_the_filters() {
         );
         if coated {
             f.run(&[
-                (helio_frame_api::gbuffer::SSS.name, &sss),
-                (helio_frame_api::gbuffer::EXTRA.name, &extra),
+                (helio_frame_api::gbuffer::ORM.name, &orm),
+                (helio_frame_api::gbuffer::LOBES.name, &lobes),
             ]);
         } else {
             f.run(&[]);
@@ -606,8 +617,13 @@ fn a_clear_coat_s_roughness_guides_the_filters() {
                 continue;
             }
             let left = (i as u32 % SIZE[0]) < SIZE[0] / 2;
-            let expected = if coated && left { 0.125 } else { 0.5 };
-            assert_eq!(guide[3], expected, "texel {i}, coated {coated}");
+            let expected = if coated && left { coat } else { 0.5 };
+            // The guide is a half float.
+            assert!(
+                (guide[3] - expected).abs() < 1e-4,
+                "texel {i}, coated {coated}: {} for {expected}",
+                guide[3]
+            );
         }
     }
 }
