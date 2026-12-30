@@ -775,6 +775,25 @@ table (a plain-coloured voxel) writes one: the frame owns it.
 - **The G-buffer's encoding**: `gbuffer_surface_texels` (encode; drawers call
   `gbuffer_output(surface, tag, motion)` or `gbuffer_depth_output`) and
   `gbuffer_surface_at` (decode; the deferred lighting's `fs_main`).
+  Eight targets, 40 bytes a pixel and 4 of depth:
+
+  | Target | Format | Bytes | What it holds |
+  |---|---|---|---|
+  | `gbuffer_albedo` | `Rgba8Unorm` | 4 | Albedo, and the alpha |
+  | `gbuffer_normal` | `R32Uint` | 4 | The shading normal, octahedral, 16 bits an axis (`scene_pack_unit`, the ray streams' own) |
+  | `gbuffer_orm` | `Rgba8Unorm` | 4 | Occlusion, roughness, metallic, and the low byte of the surface's flags |
+  | `gbuffer_emissive` | `R32Uint` | 4 | Emission, RGB9E5 |
+  | `gbuffer_surface` | `Rg16Float` | 4 | The surface's tag |
+  | `gbuffer_lobes` | `Rg32Uint` | 8 | Subsurface, sheen, clear coat or anisotropy (`surface_pack_lobes`, the ray streams' own); zero where the flags are |
+  | `gbuffer_specular` | `R32Uint` | 4 | The reflectance at normal incidence, 10 bits a channel, and the bit that keeps decals off |
+  | `gbuffer_velocity` | `Rgba16Float` | 8 | Motion, the depth's residual and the motion's flags |
+
+  A light reads albedo, normal, ORM and specular, 16 bytes, and the lobes only
+  where `gbuffer_has_lobes(orm)`. No light reads emission. The packed targets
+  are integer formats because a compute shader can write those everywhere
+  (virtual geometry's shade and the decals do), which it cannot do for
+  `Rgb10a2Unorm` or `Rgb9e5Ufloat`. An integer target is read with
+  `textureLoad` and never filtered, and it does not blend.
 - **The ray's encoding**: `SceneSurface`, 36 bytes, `scene_surface_pack`
   (a tracer) and `scene_surface_unpack` (a consumer), every G-buffer field
   plus the face's normal a hit needs to leave its surface.
@@ -960,7 +979,7 @@ lists the snippet):
 
 | Marker | Const | What |
 |---|---|---|
-| `//!use frame_surface` | `gbuffer::SURFACE_SNIPPET` | `SurfaceData`, `SURFACE_FLAG_*` (1 subsurface, 2 anisotropic, 4 low specular, 8 two-sided), `surface_data`, `surface_with_transmission`, `surface_transmission`, `GBufferSurfaceTexels`, `gbuffer_surface_texels`, `gbuffer_surface_at` |
+| `//!use frame_surface` | `gbuffer::SURFACE_SNIPPET` | `SurfaceData`, `SURFACE_FLAG_*` (1 subsurface, 2 anisotropic, 4 low specular, 8 two-sided), `surface_data`, `surface_with_transmission`, `surface_transmission`, `GBufferSurfaceTexels`, `gbuffer_surface_texels`, `gbuffer_surface_at`, `gbuffer_flags(orm)`, `gbuffer_has_lobes(orm)`; asks for the prelude (its packings) |
 | `//!use gbuffer_output` | `gbuffer::OUTPUT_SNIPPET` | adds `gbuffer_output(surface, tag, motion)` and `gbuffer_depth_output(.., depth)` (with `frame_surface`) |
 | `//!use frame_ray_stream` | `rays::stream::SNIPPET` | the rays, hits, packings; `scene_ray_cone(width, spread, mask)` (every space), `scene_cone_in_space(cone, space)`, `scene_ray_space(ray)`, `SCENE_SPACE_ANY`, `scene_space_of_slot`, `scene_ray_sees_space(ray, slot)`; needs nothing else |
 | `//!use frame_ray_surface` | `rays::stream::SURFACE_SNIPPET` | `SceneSurface`, `scene_surface_pack(surface, face)`, `scene_surface_unpack(row)`, `scene_surface_face(row)`, `scene_way_through(hit, surface)` (with `frame_ray_stream` and `frame_surface`) |

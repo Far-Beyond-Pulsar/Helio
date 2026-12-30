@@ -7,7 +7,7 @@ enable wgpu_ray_query;
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 
-@group(1) @binding(0) var gbuf_normal:          texture_2d<f32>;
+@group(1) @binding(0) var gbuf_normal:          texture_2d<u32>;
 @group(1) @binding(1) var gbuf_orm:             texture_2d<f32>;
 @group(1) @binding(2) var gbuf_depth:           texture_depth_2d;
 @group(1) @binding(3) var scene_color:          texture_2d<f32>;
@@ -80,7 +80,7 @@ fn projected_hit_color(hit: vec4<f32>, direction: vec3<f32>) -> vec4<f32> {
     let hit_z=-(cameras[0].view*vec4<f32>(hit.xyz,1.0)).z;
     let visible_z=helio_view_depth(cameras[0].proj,depth);
     if abs(hit_z-visible_z)>max(0.02,0.005*hit_z) { return vec4<f32>(0.0); }
-    let normal=helio_gbuffer_normal(textureLoad(gbuf_normal,px,0).xyz);
+    let normal=helio_gbuffer_normal(textureLoad(gbuf_normal,px,0));
     if dot(normal,-direction)<=0.0 { return vec4<f32>(0.0); }
     return vec4<f32>(helio_scene_light(textureLoad(scene_color,px,0).rgb,cameras[0].view_info.z),1.0);
 }
@@ -105,7 +105,7 @@ fn cs_rt(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let N = helio_gbuffer_normal(textureLoad(gbuf_normal, source_px, 0).xyz);
+    let N = helio_gbuffer_normal(textureLoad(gbuf_normal, source_px, 0));
     let roughness = textureLoad(gbuf_orm, source_px, 0).g;
     let roughness_fade = 1.0 - smoothstep(0.4, 0.7, roughness);
     if roughness_fade <= 0.0 {
@@ -161,7 +161,7 @@ fn cs_rt(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ray_z=helio_view_depth(cameras[0].proj,tr.z);
         let scene_z=helio_view_depth(cameras[0].proj,textureLoad(gbuf_depth,hit_px,0));
         if abs(ray_z-scene_z)<=max(0.02,scene_z*THICKNESS) {
-            let n_hit=helio_gbuffer_normal(textureLoad(gbuf_normal,hit_px,0).xyz);
+            let n_hit=helio_gbuffer_normal(textureLoad(gbuf_normal,hit_px,0));
             let border=min(min(hit_uv.x,1.0-hit_uv.x),min(hit_uv.y,1.0-hit_uv.y));
             let travelled=length(hit_uv-p0.xy)/max(length(d.xy),1e-6);
             final_confidence=clamp(smoothstep(-0.15,0.15,-dot(R2,n_hit))

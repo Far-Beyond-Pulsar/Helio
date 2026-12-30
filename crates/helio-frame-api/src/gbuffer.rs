@@ -3,8 +3,8 @@
 //!
 //! Eight columns. A drawer draws into all of them ([`GBufferTargets`]); a
 //! drawer that has nothing for a target still binds it, so drawers fuse. A
-//! reader of the surface's four material targets declares
-//! [`GBufferReads`], and the others one by one.
+//! reader of the surface declares [`GBufferReads`], and
+//! the others one by one.
 
 use helio_core::graph::ports::{Contract, Io, Port, Tag, Texture, TextureType};
 use helio_feature_api::BuildEnv;
@@ -33,8 +33,12 @@ pub const SURFACE: Contract<Texture> = Contract::texture(
     TextureType::internal(SURFACE_FORMAT).tag(Tag::SurfaceId),
 );
 
-pub const SSS: Contract<Texture> = target("gbuffer_sss", SSS_FORMAT);
-pub const EXTRA: Contract<Texture> = target("gbuffer_extra", EXTRA_FORMAT);
+/// What a surface's flags give it past its base (subsurface, sheen, clear
+/// coat, anisotropy): zero, and worth no read, where the ORM's flags are zero
+/// (`gbuffer_has_lobes`).
+pub const LOBES: Contract<Texture> = target("gbuffer_lobes", LOBES_FORMAT);
+/// The reflectance at normal incidence, and the flag that keeps decals off.
+pub const SPECULAR: Contract<Texture> = target("gbuffer_specular", SPECULAR_FORMAT);
 /// Per-texel motion vectors, written by every G-buffer drawer.
 ///
 /// `xy` is the texel's motion since last frame in pixels: its raster position
@@ -58,19 +62,20 @@ pub const VELOCITY: Contract<Texture> = Contract::texture(
 pub const DEPTH: Contract<Texture> = helio_core::host::DEPTH;
 
 pub const ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-pub const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 pub const ORM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-pub const EMISSIVE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub const EMISSIVE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 pub const SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
-pub const SSS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-pub const EXTRA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub const LOBES_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
+pub const SPECULAR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 pub const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Every target a drawer of [`crate::Phase::GBuffer`] binds, in fragment
 /// location order (`@location(0)` to `@location(7)`). A drawer builds its
 /// pipeline's colour targets from [`TARGET_FORMATS`], never from its own list.
-pub const TARGETS: [Contract<Texture>; 8] =
-    [ALBEDO, NORMAL, ORM, EMISSIVE, SURFACE, SSS, EXTRA, VELOCITY];
+pub const TARGETS: [Contract<Texture>; 8] = [
+    ALBEDO, NORMAL, ORM, EMISSIVE, SURFACE, LOBES, SPECULAR, VELOCITY,
+];
 
 /// A drawer's ports: every target, drawn over (the first drawer of a frame
 /// clears it, [`TARGET_CLEARS`]).
@@ -81,14 +86,14 @@ pub struct GBufferTargets {
     pub orm: Port<Texture>,
     pub emissive: Port<Texture>,
     pub surface: Port<Texture>,
-    pub sss: Port<Texture>,
-    pub extra: Port<Texture>,
+    pub lobes: Port<Texture>,
+    pub specular: Port<Texture>,
     pub velocity: Port<Texture>,
 }
 
 impl GBufferTargets {
     pub fn declare(io: &mut Io) -> Self {
-        let [albedo, normal, orm, emissive, surface, sss, extra, velocity] =
+        let [albedo, normal, orm, emissive, surface, lobes, specular, velocity] =
             TARGETS.map(|c| io.draw(c.name, c));
         Self {
             albedo,
@@ -96,8 +101,8 @@ impl GBufferTargets {
             orm,
             emissive,
             surface,
-            sss,
-            extra,
+            lobes,
+            specular,
             velocity,
         }
     }
@@ -110,20 +115,22 @@ impl GBufferTargets {
             self.orm,
             self.emissive,
             self.surface,
-            self.sss,
-            self.extra,
+            self.lobes,
+            self.specular,
             self.velocity,
         ]
     }
 }
 
-/// The albedo, normal, ORM and emissive targets, read together.
+/// What a light reads of a surface: every surface target but its emission
+/// ([`EMISSIVE`], which only what shows the surface reads).
 #[derive(Clone, Copy, Debug)]
 pub struct GBufferReads {
     pub albedo: Port<Texture>,
     pub normal: Port<Texture>,
     pub orm: Port<Texture>,
-    pub emissive: Port<Texture>,
+    pub lobes: Port<Texture>,
+    pub specular: Port<Texture>,
 }
 
 impl GBufferReads {
@@ -132,7 +139,8 @@ impl GBufferReads {
             albedo: io.read(ALBEDO.name, ALBEDO),
             normal: io.read(NORMAL.name, NORMAL),
             orm: io.read(ORM.name, ORM),
-            emissive: io.read(EMISSIVE.name, EMISSIVE),
+            lobes: io.read(LOBES.name, LOBES),
+            specular: io.read(SPECULAR.name, SPECULAR),
         }
     }
 }
@@ -211,8 +219,8 @@ pub const TARGET_FORMATS: [wgpu::TextureFormat; 8] = [
     ORM_FORMAT,
     EMISSIVE_FORMAT,
     SURFACE_FORMAT,
-    SSS_FORMAT,
-    EXTRA_FORMAT,
+    LOBES_FORMAT,
+    SPECULAR_FORMAT,
     VELOCITY_FORMAT,
 ];
 

@@ -434,6 +434,14 @@ pub fn uses_prelude(source: &str) -> bool {
     source.contains(MARKER)
 }
 
+/// Whether [`resolve_with`] prepends the prelude to `source`: it or one of its
+/// `snippets`' texts asks for it, and an earlier resolve of a part of it has not
+/// (a program composed of resolved parts asks once more in the others).
+fn needs_prelude<T: AsRef<str>>(source: &str, mut snippets: impl Iterator<Item = T>) -> bool {
+    !source.contains("//!used helio_prelude")
+        && (uses_prelude(source) || snippets.any(|text| uses_prelude(text.as_ref())))
+}
+
 /// Lines prepended ahead of `source` by [`resolve`] (prelude only).
 pub fn expanded_lines(source: &str) -> usize {
     expanded_lines_with(source, &[])
@@ -454,7 +462,7 @@ pub(crate) fn expanded_lines_from(
 ) -> usize {
     let active: Vec<&ShaderSnippet> = snippets.iter().filter(|s| s.used_by(source)).collect();
     let mut lines = 0;
-    if uses_prelude(source) || active.iter().any(|s| uses_prelude(&text.snippet(s))) {
+    if needs_prelude(source, active.iter().map(|s| text.snippet(s))) {
         lines += text.prelude().lines().count() + 1;
     }
     for snippet in active {
@@ -501,7 +509,7 @@ pub(crate) fn resolve_from<'a>(
     text: &dyn TextSource,
 ) -> Cow<'a, str> {
     let active: Vec<&ShaderSnippet> = snippets.iter().filter(|s| s.used_by(source)).collect();
-    let prelude = uses_prelude(source) || active.iter().any(|s| uses_prelude(&text.snippet(s)));
+    let prelude = needs_prelude(source, active.iter().map(|s| text.snippet(s)));
     if !prelude && active.is_empty() {
         return Cow::Borrowed(source);
     }
@@ -751,6 +759,27 @@ mod tests {
         assert!(out.contains("struct Camera"));
         // The body follows, its marker marked as expanded.
         assert!(out.ends_with(&src.replace("//!use helio_prelude", "//!used helio_prelude")));
+    }
+
+    /// A snippet can ask for the prelude, and a program composed of snippets and
+    /// resolved again gets it once.
+    #[test]
+    fn a_snippet_that_asks_for_the_prelude_gets_it_once() {
+        let snippet = ShaderSnippet {
+            marker: "//!use test_snippet",
+            source: "//!use helio_prelude\nfn f() {}\n",
+            #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
+            file: None,
+        };
+        let once = resolve_with("//!use test_snippet\n", &[snippet]).into_owned();
+        assert_eq!(once.matches("struct Camera {").count(), 1);
+        let more = format!("{once}//!use test_snippet\n");
+        let twice = resolve_with(&more, &[snippet]);
+        assert_eq!(twice.matches("struct Camera {").count(), 1);
+        assert_eq!(twice.matches("fn f()").count(), 2);
+        // Nor does a part that asks by itself bring it again.
+        let composed = format!("{once}//!use helio_prelude\n");
+        assert_eq!(resolve(&composed).matches("struct Camera {").count(), 1);
     }
 
     #[test]

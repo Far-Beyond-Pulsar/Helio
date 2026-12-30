@@ -1,6 +1,7 @@
 //!use helio_prelude
 //!use frame_history
 //!use frame_indirect_occlusion
+//!use frame_surface
 // Ground-truth ambient occlusion (Jimenez, Wu, Pesce and Jarabo 2016,
 // "Practical Real-Time Strategies for Accurate Indirect Occlusion"), in two
 // stages (lib.rs documents them and where each constant comes from):
@@ -50,8 +51,8 @@ const PRIMED: u32 = 1u;
 
 @group(0) @binding(0) var<uniform> params: GtaoParams;
 @group(0) @binding(1) var gbuf_depth: texture_depth_2d;
-@group(0) @binding(2) var gbuf_normal: texture_2d<f32>;
-@group(0) @binding(3) var gbuf_extra: texture_2d<f32>;
+@group(0) @binding(2) var gbuf_normal: texture_2d<u32>;
+@group(0) @binding(3) var gbuf_orm: texture_2d<f32>;
 @group(0) @binding(4) var gbuf_surface: texture_2d<f32>;
 @group(0) @binding(5) var<uniform> reprojection: HistoryReprojection;
 
@@ -92,8 +93,6 @@ const THIN_OCCLUDER_RECEIVER: f32 = 0.85;
 // both sides, so half of what its own hemisphere's horizon search finds sits
 // on the side whose light it also takes through itself.
 const THIN_RECEIVER_STRENGTH: f32 = 0.5;
-// SURFACE_FLAG_TWO_SIDED (`frame_surface`).
-const GTAO_FLAG_TWO_SIDED: u32 = 8u;
 // A tap's history is the same surface within this share of its depth, plus
 // four pixels' width (the frame's history uses the same two numbers:
 // HISTORY_POINT_DEPTH, HISTORY_POINT_SLOPE).
@@ -113,7 +112,7 @@ fn frame_depth(px: vec2<i32>) -> f32 {
 }
 
 fn view_normal(px: vec2<i32>) -> vec3<f32> {
-    let n = helio_gbuffer_normal(textureLoad(gbuf_normal, px, 0).xyz);
+    let n = helio_gbuffer_normal(textureLoad(gbuf_normal, px, 0));
     return normalize((params.view_rotation * vec4<f32>(n, 0.0)).xyz);
 }
 
@@ -128,8 +127,7 @@ fn own_occlusion(px: vec2<i32>) -> bool {
 }
 
 fn two_sided(px: vec2<i32>) -> bool {
-    let flags = u32(round(max(textureLoad(gbuf_extra, px, 0).a, 0.0)));
-    return (flags & GTAO_FLAG_TWO_SIDED) != 0u;
+    return (gbuffer_flags(textureLoad(gbuf_orm, px, 0)) & SURFACE_FLAG_TWO_SIDED) != 0u;
 }
 
 // ── Noise ───────────────────────────────────────────────────────────────────
@@ -354,7 +352,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let px = vec2<i32>(id.xy);
     let depth = frame_depth(px);
-    let N0 = helio_gbuffer_normal(textureLoad(gbuf_normal, px, 0).xyz);
+    let N0 = helio_gbuffer_normal(textureLoad(gbuf_normal, px, 0));
     if helio_is_sky(depth) || own_occlusion(px) {
         textureStore(occlusion_out, px, indirect_occlusion_texel(1.0, N0));
         return;
@@ -388,7 +386,7 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
             // Geometry: the texel's surface is the pixel's, in depth and
             // in normal.
             let w_depth = saturate(1.0 - abs(e.w - z) / tolerance);
-            let w_normal = pow(saturate(dot(N0, helio_gbuffer_normal(textureLoad(gbuf_normal, source, 0).xyz))), 8.0);
+            let w_normal = pow(saturate(dot(N0, helio_gbuffer_normal(textureLoad(gbuf_normal, source, 0)))), 8.0);
             let w = w_space * w_depth * w_normal;
             weight += w;
             visibility += e.x * w;

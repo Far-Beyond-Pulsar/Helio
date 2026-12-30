@@ -20,7 +20,7 @@
 //!use helio_hiz
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
-@group(1) @binding(0) var gbuf_normal:          texture_2d<f32>;
+@group(1) @binding(0) var gbuf_normal:          texture_2d<u32>;
 @group(1) @binding(1) var gbuf_orm:             texture_2d<f32>;
 @group(1) @binding(2) var gbuf_depth:           texture_depth_2d;
 @group(1) @binding(3) var scene_color:          texture_2d<f32>;
@@ -57,7 +57,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let N = helio_gbuffer_normal(textureLoad(gbuf_normal, source_px, 0).xyz);
+    let N = helio_gbuffer_normal(textureLoad(gbuf_normal, source_px, 0));
     let roughness = textureLoad(gbuf_orm, source_px, 0).g;
     let roughness_fade = 1.0 - smoothstep(0.4, 0.7, roughness);
     if roughness_fade <= 0.0 {
@@ -122,7 +122,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // ── Validity and confidence ─────────────────────────────────────────────
     let n_hit = helio_gbuffer_normal(
-        textureLoad(gbuf_normal, vec2<i32>(hit_uv * vec2<f32>(source_dims)), 0).xyz
+        textureLoad(gbuf_normal, vec2<i32>(hit_uv * vec2<f32>(source_dims)), 0)
     );
     let arriving = -dot(R, n_hit);
     let backface_fade = smoothstep(-0.15, 0.15, arriving);
