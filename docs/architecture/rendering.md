@@ -8675,9 +8675,8 @@ importer turns an area light into a rect light instead of a point.
 
 **IES profiles and light functions do not reach the row in Pulsar** (part 2
 says `to_helio_gpu_light` writes their indices): nothing in Pulsar has an
-index to write. The component has no IES property; its light function is a
-material path (`LightFunctionProps::light_function_material`) that nothing
-renders into a texture layer; `IesProfiles` (the texture array the indices
+index to write. The component has no setting for either (they did nothing and
+were removed); `IesProfiles` (the texture array the indices
 select) is set only by the lights' `ies_demo` example; the only IES parser
 is the meshes' `asset-compat` (`IesProfile::parse`). Uploading them needs an
 IES asset type, a light-function bake and a profile table owned by the

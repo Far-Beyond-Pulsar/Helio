@@ -235,7 +235,7 @@ impl StatusScreenPass {
             monitor: None,
             background_only: false,
             size: [size[0].max(1), size[1].max(1)],
-            srgb_target: target_format.has_srgb_suffix(),
+            srgb_target: helio_core::output::takes_linear(target_format),
             layout: None,
             dirty: true,
             pipeline,
