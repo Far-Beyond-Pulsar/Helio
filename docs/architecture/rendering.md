@@ -6436,7 +6436,11 @@ reflections on):
 - A viewport rested as soon as its camera stopped unless TSR was in the
   graph, so GI, the cache and both denoisers froze half built. Passes now
   say how many frames after a change their picture keeps improving
-  (`RenderPass::settling_frames`), and the host draws that many.
+  (`RenderPass::settling_frames`), and the host draws that many. A still
+  capture asks `RenderPass::capture_settling_frames` instead, with
+  `Renderer::set_still_capture` on: eye adaptation takes each frame's metering
+  as it is there, so it adds no frames (300 in a viewport, five seconds at
+  60 Hz).
 - A re-traced reservoir scaled its sample by the ratio of the cache's light
   at its hit now to then; a cell sampled while still nearly dark multiplied
   it without bound. It now adds the difference, which cannot exceed what
