@@ -13320,3 +13320,37 @@ computed in closed form and shadowed by the atlas, so a lit surface carries no
 sampling noise. `resampled` (ReSTIR DI) remains a choice for scenes with more
 lamps than the closed form affords. Where an earlier section calls the
 resampled pass the default, it describes the state before this change.
+
+## As built: TSR checks its history once per input texel
+
+Whether history can be trusted is asked of this frame's input: motion,
+disocclusion, changes of the light, thin features, the reactive mask. TSR asked
+it once per output pixel, so upscaling from a quarter of the texels cost almost
+as much as resolving at native. The resolve now runs over 8x8 tiles of input
+texels (`tsr_main.wgsl`):
+
+- **`judge`**, once per input texel, returns a `Verdict`: where history is, how
+  much of its weight stays, how it is relit, how far the clip yields. What the
+  checks learn (depths, noise, locks) is kept at the input's resolution.
+- **`accumulate`**, once per output pixel, blends the four samples nearest the
+  pixel with history by the verdict of the texel under it, clipped to the box
+  around its nearest sample. Colour history stays at the output's resolution.
+
+**The nearest sample has a say too.** The jitter can make another texel's sample
+the nearest to a pixel than the one under it, and that texel may have seen a
+change which the other did not. A pixel keeps the smaller of the two shares of
+its history. With the texel under it alone, a bar passing an object the camera
+follows left 7.8 pixels of light a frame at Balanced; it leaves 4.9 (4.8 with a
+check per output pixel). Everything else stays with the texel under the pixel:
+its running means assume that its own relighting reached its own pixels, and
+taking the nearest sample's instead made still wires flicker three times as much
+and left steps in light that settles.
+
+**An input as large as the output has an entry point of its own**, `cs_native`,
+of the same `judge` and `accumulate`. There each texel has one pixel, so the
+thread that judged it goes on to that pixel, and the verdict and the box do not
+pass through workgroup memory or wait for the tile's other threads.
+`native_draws_what_the_general_resolve_draws` holds the two to one picture.
+
+FSR 2 computes its depth clip and locks at the input's resolution, and Unreal's
+TSR its history rejection; both accumulate at the output's.
