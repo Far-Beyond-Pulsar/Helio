@@ -20,8 +20,10 @@
 // once per input texel (`judge`), and the state they learn is kept at the
 // input's resolution. Steps 1, 4, 6 and 8 run for each output pixel whose
 // centre lies in the tile (`accumulate`), with the verdict of the texel under
-// it; step 1 takes the four samples nearest the pixel, and step 6 the box of
-// the nearest one. "The pixel" of a judged step is that texel.
+// it, and of the nearest sample's where that one keeps less; step 1 takes the
+// four samples nearest the pixel, and step 6 the box of the nearest one. Where
+// the input is as large as the output, one thread does both for its texel
+// (`cs_native`). "The pixel" of a judged step is that texel.
 //
 // Resolve:
 //   1. Reconstruct this frame's colour from the jittered input samples around
@@ -479,9 +481,13 @@ var<workgroup> tile_depth: array<vec2<f32>, FOOTPRINT_TEXELS>;
 var<workgroup> tile_shown: array<vec3<f32>, FOOTPRINT_TEXELS>;
 // Whether a thin feature crosses the texel (all but the outermost ring).
 var<workgroup> tile_ridge: array<u32, FOOTPRINT_TEXELS>;
-// The box: mean and deviation of the 3x3 samples around each but the outermost.
-var<workgroup> tile_mean: array<vec3<f32>, FOOTPRINT_TEXELS>;
-var<workgroup> tile_deviation: array<vec3<f32>, FOOTPRINT_TEXELS>;
+// The box of step 6: mean and deviation of the 3x3 samples around a texel.
+struct Box {
+    mean: vec3<f32>,
+    deviation: vec3<f32>,
+}
+// That of each texel but the outermost (`cs_main` only).
+var<workgroup> tile_box: array<Box, FOOTPRINT_TEXELS>;
 
 // What the detectors make of a texel's history, for the pixels under it.
 struct Verdict {
@@ -494,6 +500,7 @@ struct Verdict {
     protection: f32,    // how far the clip yields to history
     forgets: f32,       // log2 of the share a whole sample leaves (step 9)
 }
+// Each texel's (`cs_main` only).
 var<workgroup> tile_verdict: array<Verdict, 64>;
 
 // The index in the tile arrays of a texel, from the tile's first one.
@@ -523,29 +530,34 @@ fn load_tile(origin: vec2<i32>, thread: u32) {
     }
 }
 
-// Tests the tile's texels but its outermost ring for thin features, all
-// threads of the workgroup sharing the work.
-fn measure_tile(thread: u32) {
-    const SPAN: i32 = ROW - 2;
-    for (var i = i32(thread); i < SPAN * SPAN; i += 64) {
-        let c = (1 + i / SPAN) * ROW + 1 + i % SPAN;
-        let top = vec3<f32>(tile_colour[c - ROW - 1].x, tile_colour[c - ROW].x, tile_colour[c - ROW + 1].x);
-        let middle = vec3<f32>(tile_colour[c - 1].x, tile_colour[c].x, tile_colour[c + 1].x);
-        let bottom = vec3<f32>(tile_colour[c + ROW - 1].x, tile_colour[c + ROW].x, tile_colour[c + ROW + 1].x);
-        tile_ridge[c] = u32(thin_ridge(top, middle, bottom));
-        var m1 = vec3<f32>(0.0);
-        var m2 = vec3<f32>(0.0);
-        for (var y = -1; y <= 1; y++) {
-            for (var x = -1; x <= 1; x++) {
-                let q = tile_colour[c + y * ROW + x].xyz;
-                m1 += q;
-                m2 += q * q;
-            }
+// Whether a thin feature crosses the texel at tile index `c`.
+fn ridge_at(c: i32) -> u32 {
+    let top = vec3<f32>(tile_colour[c - ROW - 1].x, tile_colour[c - ROW].x, tile_colour[c - ROW + 1].x);
+    let middle = vec3<f32>(tile_colour[c - 1].x, tile_colour[c].x, tile_colour[c + 1].x);
+    let bottom = vec3<f32>(tile_colour[c + ROW - 1].x, tile_colour[c + ROW].x, tile_colour[c + ROW + 1].x);
+    return u32(thin_ridge(top, middle, bottom));
+}
+
+// The mean and deviation of the 3x3 samples around the texel at tile index `c`.
+fn box_at(c: i32) -> Box {
+    var m1 = vec3<f32>(0.0);
+    var m2 = vec3<f32>(0.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let q = tile_colour[c + y * ROW + x].xyz;
+            m1 += q;
+            m2 += q * q;
         }
-        let mean = m1 / 9.0;
-        tile_mean[c] = mean;
-        tile_deviation[c] = sqrt(max(m2 / 9.0 - mean * mean, vec3<f32>(0.0)));
     }
+    let mean = m1 / 9.0;
+    return Box(mean, sqrt(max(m2 / 9.0 - mean * mean, vec3<f32>(0.0))));
+}
+
+// The tile's texels but its outermost ring, which have all their neighbours in
+// the tile: SPAN per axis, shared by the threads of the workgroup.
+const SPAN: i32 = ROW - 2;
+fn inner_index(i: i32) -> i32 {
+    return (1 + i / SPAN) * ROW + 1 + i % SPAN;
 }
 
 // FSR 2's thin-feature test on a 3x3 of luma, by rows: the centre is
@@ -642,11 +654,15 @@ fn cs_main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
     let origin = group.xy * TILE;
     load_tile(vec2<i32>(origin), thread);
     workgroupBarrier();
-    measure_tile(thread);
+    for (var i = i32(thread); i < SPAN * SPAN; i += 64) {
+        let c = inner_index(i);
+        tile_ridge[c] = ridge_at(c);
+        tile_box[c] = box_at(c);
+    }
     workgroupBarrier();
     let texel = origin + local.xy;
     if all(texel < tsr.input_size) {
-        tile_verdict[thread] = judge(texel, vec2<i32>(local.xy));
+        tile_verdict[thread] = judge(texel, vec2<i32>(local.xy), tile_box[tile_index(vec2<i32>(local.xy))]);
     }
     workgroupBarrier();
     // The output pixels over the tile's texels, the threads sharing them.
@@ -656,9 +672,38 @@ fn cs_main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id
     for (var i = thread; i < span.x * span.y; i += TILE * TILE) {
         let pixel = first + vec2<u32>(i % span.x, i / span.x);
         let under = texel_under(pixel, pixels) - origin;
-        let colour = accumulate(pixel, tile_verdict[under.y * TILE + under.x], vec2<i32>(origin));
-        let hash = frame_hash((pixel.y * pixels.x + pixel.x) ^ frame_hash(tsr.frame));
-        textureStore(out_color, pixel, frame_half4(colour, hash));
+        var verdict = tile_verdict[under.y * TILE + under.x];
+        // The jitter can make another texel's sample the nearest, and that one
+        // may have seen a change which the texel under the pixel did not: with
+        // the latter's word alone, light stayed behind what moved. (A sample
+        // in the next tile has no verdict here; its box still clips.)
+        let nearest = nearest_sample(pixel, vec2<i32>(origin));
+        let judged = clamp(nearest, vec2<i32>(0), vec2<i32>(i32(TILE) - 1));
+        verdict.kept = min(verdict.kept, tile_verdict[judged.y * i32(TILE) + judged.x].kept);
+        accumulate(pixel, verdict, tile_box[tile_index(nearest)], vec2<i32>(origin));
+    }
+}
+
+// The same where the input is as large as the output. A pixel then lies over
+// the texel of its own number, and the sample nearest it is that texel's (the
+// jitter moves it by half a texel at most): the thread that judged the texel
+// goes on to its pixel, and neither verdict nor box passes through workgroup
+// memory or waits for the other threads.
+@compute @workgroup_size(8, 8)
+fn cs_native(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>,
+             @builtin(local_invocation_index) thread: u32) {
+    let origin = group.xy * TILE;
+    load_tile(vec2<i32>(origin), thread);
+    workgroupBarrier();
+    for (var i = i32(thread); i < SPAN * SPAN; i += 64) {
+        let c = inner_index(i);
+        tile_ridge[c] = ridge_at(c);
+    }
+    workgroupBarrier();
+    let texel = origin + local.xy;
+    if all(texel < tsr.input_size) {
+        let box = box_at(tile_index(vec2<i32>(local.xy)));
+        accumulate(texel, judge(texel, vec2<i32>(local.xy), box), box, vec2<i32>(origin));
     }
 }
 
@@ -671,8 +716,9 @@ fn state_uv(uv: vec2<f32>) -> vec2<f32> {
 }
 
 // Steps 2, 3, 5 and 7 for one input texel, `local` in the tile: writes its
-// state for the next frame, and returns what its pixels do with history.
-fn judge(texel: vec2<u32>, local: vec2<i32>) -> Verdict {
+// state for the next frame, and returns what its pixels do with history. `box`
+// is the texel's.
+fn judge(texel: vec2<u32>, local: vec2<i32>, box: Box) -> Verdict {
     let in_dims = vec2<f32>(tsr.input_size);
     // The texel of the picture, without jitter; its sample is this frame's.
     let uv = (vec2<f32>(texel) + 0.5) / in_dims;
@@ -686,8 +732,8 @@ fn judge(texel: vec2<u32>, local: vec2<i32>) -> Verdict {
     }
 
     // The 3x3 around the texel.
-    let mean = tile_mean[centre];
-    let spatial = tile_deviation[centre];
+    let mean = box.mean;
+    let spatial = box.deviation;
     var shown = vec3<f32>(0.0);
     // How the luma's distance from history changes a texel on.
     var residual_slope = vec2<f32>(0.0);
@@ -923,9 +969,23 @@ fn gaussian2(f: f32, to_output: f32) -> vec2<f32> {
     return exp(-0.5 * d * d / (tsr.filter_sigma * tsr.filter_sigma));
 }
 
+// The texel, from the tile's first one, whose sample is nearest an output pixel.
+fn nearest_sample(pixel: vec2<u32>, origin: vec2<i32>) -> vec2<i32> {
+    let uv = (vec2<f32>(pixel) + 0.5) / vec2<f32>(textureDimensions(history_frame));
+    let nearest = min(vec2<i32>(floor(jittered(uv) * vec2<f32>(tsr.input_size))), vec2<i32>(tsr.input_size) - 1);
+    return clamp(nearest - origin, vec2<i32>(-1), vec2<i32>(i32(TILE)));
+}
+
 // Steps 1, 4, 6 and 8 for one output pixel, over a texel of the tile at
-// `origin`: the accumulated colour and its weight.
-fn accumulate(pixel: vec2<u32>, verdict: Verdict, origin: vec2<i32>) -> vec4<f32> {
+// `origin`: stores the accumulated colour and its weight. `box` is the nearest
+// sample's.
+fn accumulate(pixel: vec2<u32>, verdict: Verdict, box: Box, origin: vec2<i32>) {
+    let pixels = textureDimensions(history_frame);
+    let hash = frame_hash((pixel.y * pixels.x + pixel.x) ^ frame_hash(tsr.frame));
+    textureStore(out_color, pixel, frame_half4(accumulated(pixel, verdict, box, origin), hash));
+}
+
+fn accumulated(pixel: vec2<u32>, verdict: Verdict, box: Box, origin: vec2<i32>) -> vec4<f32> {
     let out_dims = vec2<f32>(textureDimensions(history_frame));
     let uv = (vec2<f32>(pixel) + 0.5) / out_dims;
     // The four samples around the pixel: one further off weighs 4 % at most.
@@ -944,14 +1004,13 @@ fn accumulate(pixel: vec2<u32>, verdict: Verdict, origin: vec2<i32>) -> vec4<f32
         return vec4<f32>(linear_rgb(colour), weight);
     }
 
-    // Rectification (step 6), by the box around the nearest sample.
-    let nearest = tile_index(clamp(vec2<i32>(floor(in_pos + 0.5)) - origin, vec2<i32>(-1), vec2<i32>(i32(TILE))));
+    // Rectification (step 6).
     let history = sample_history(history_uv);
     let off_centre = fract(uv * vec2<f32>(tsr.input_size)) - 0.5;
     let history_colour = perceptual(history.rgb) * max(verdict.relit + dot(verdict.relit_slope, off_centre), 0.0);
     let kept_weight = min(history.a, verdict.most) * verdict.kept;
-    let extent = max(max(VARIANCE_CLIP_GAMMA * tile_deviation[nearest], vec3<f32>(verdict.widened)), vec3<f32>(MIN_BOX_EXTENT));
-    let clip = clip_toward_mean(history_colour, tile_mean[nearest], extent);
+    let extent = max(max(VARIANCE_CLIP_GAMMA * box.deviation, vec3<f32>(verdict.widened)), vec3<f32>(MIN_BOX_EXTENT));
+    let clip = clip_toward_mean(history_colour, box.mean, extent);
     // History outside the box by k box sizes keeps 1/k^2 of its weight: a
     // small excursion is sampling noise, a large one is a change. What is
     // left is clipped into the box, so a couple of samples of it may stay.

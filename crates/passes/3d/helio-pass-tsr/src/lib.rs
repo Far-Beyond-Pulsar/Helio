@@ -35,7 +35,8 @@
 //!    frame, for disocclusion).
 //! 2. One compute dispatch over 8x8 tiles of input texels (TSR resolve):
 //!    history is checked once per texel, colour accumulated per output pixel,
-//!    into one of two ping-pong histories.
+//!    into one of two ping-pong histories. An input as large as the output has
+//!    its own entry point, where one thread does both.
 //! 3. One fullscreen draw (RCAS sharpening of that resolve) into
 //!    `output_texture`, published as the next link of the scene colour chain
 //!    (`upscaled_color`).
@@ -236,7 +237,13 @@ pub struct TsrPass {
     io: UpscalePorts,
     timing_query: Option<wgpu::QuerySet>,
     // ── Resolve ───────────────────────────────────────────────────────────────
+    /// The resolve (`cs_main`), and the one for an input as large as the
+    /// output (`cs_native`).
     pipeline: wgpu::ComputePipeline,
+    native_pipeline: wgpu::ComputePipeline,
+    /// Resolve every size with `cs_main`, to compare the two.
+    #[cfg(test)]
+    never_native: bool,
     bgl: wgpu::BindGroupLayout,
     /// Per write index: the resolve writing `histories[i]` reads the other.
     bind_groups: [Option<wgpu::BindGroup>; 2],
@@ -442,28 +449,33 @@ impl TsrPass {
                 write_mask: wgpu::ColorWrites::ALL,
             })
         };
-        let pipeline = helio_core::shader::create_compute_pipeline(
-            device,
-            wgpu::ComputePipelineDescriptor {
-                label: Some("TSR Resolve Pipeline"),
-                layout: Some(
-                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("TSR Resolve Pipeline"),
-                        bind_group_layouts: &[Some(&bgl)],
-                        immediate_size: 0,
-                    }),
-                ),
-                module: &tsr_shader,
-                entry_point: Some("cs_main"),
-                // Every invocation fills its share of the tile before the barrier;
-                // naga would otherwise zero it from a single invocation first.
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    zero_initialize_workgroup_memory: false,
-                    ..Default::default()
+        let resolve_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("TSR Resolve Pipeline"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let [pipeline, native_pipeline] = [
+            ("TSR Resolve Pipeline", "cs_main"),
+            ("TSR Native Resolve Pipeline", "cs_native"),
+        ]
+        .map(|(label, entry_point)| {
+            helio_core::shader::create_compute_pipeline(
+                device,
+                wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&resolve_layout),
+                    module: &tsr_shader,
+                    entry_point: Some(entry_point),
+                    // Every invocation fills its share of the tile before the barrier;
+                    // naga would otherwise zero it from a single invocation first.
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        zero_initialize_workgroup_memory: false,
+                        ..Default::default()
+                    },
+                    cache: None,
                 },
-                cache: None,
-            },
-        );
+            )
+        });
         let reconstruct_pipeline = helio_core::shader::create_compute_pipeline(
             device,
             wgpu::ComputePipelineDescriptor {
@@ -498,6 +510,9 @@ impl TsrPass {
             io,
             timing_query: None,
             pipeline,
+            native_pipeline,
+            #[cfg(test)]
+            never_native: false,
             bgl,
             bind_groups: [None, None],
             bind_group_key: None,
@@ -1129,10 +1144,17 @@ impl RenderPass for TsrPass {
         }
 
         // ── 3. Resolve → histories[write] ─────────────────────────────────────
+        let native = [ctx.width, ctx.height] == [self.output_width, self.output_height];
+        #[cfg(test)]
+        let native = native && !self.never_native;
         ctx.begin_gpu_scope(&mut cmds, "TSR: resolve");
         dispatch_resolve(
             &mut cmds,
-            &self.pipeline,
+            if native {
+                &self.native_pipeline
+            } else {
+                &self.pipeline
+            },
             self.bind_groups[write].as_ref().unwrap(),
             ctx.width,
             ctx.height,

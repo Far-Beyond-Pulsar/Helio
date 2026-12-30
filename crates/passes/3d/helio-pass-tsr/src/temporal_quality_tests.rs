@@ -519,6 +519,12 @@ fn luma(rgba: &[f32; 4]) -> f32 {
 
 impl Fixture {
     fn new(quality: TsrQuality, output: [u32; 2]) -> Option<Self> {
+        Self::build(quality, output, false)
+    }
+
+    /// `never_native`: resolved as an input smaller than the output is, whatever
+    /// its size.
+    fn build(quality: TsrQuality, output: [u32; 2], never_native: bool) -> Option<Self> {
         let serial = Serial::take();
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
@@ -644,6 +650,7 @@ impl Fixture {
             helio_pass_history::HistoryReprojectionPass::standalone(),
         ));
         let mut tsr = TsrPass::new(&device, output[0], output[1]).with_motion_vectors();
+        tsr.never_native = never_native;
         tsr.enable_timing(&device);
         let timing = tsr.timing_query().cloned();
         graph.add_pass(Box::new(tsr));
@@ -2009,6 +2016,41 @@ fn a_wave_leaves_less_behind_than_unmarked_motion() {
                 "{quality:?} at {speed} px a frame: {marked} against {unmarked} unmarked"
             );
         }
+    }
+}
+
+/// At the output's own size the resolve has an entry point of its own
+/// (`cs_native`): it must draw what the one for all sizes draws, at rest, while
+/// the view pans and where something passes.
+#[test]
+fn native_draws_what_the_general_resolve_draws() {
+    let output = [128, 120];
+    let mut runs = Vec::new();
+    for never_native in [false, true] {
+        let Some(mut fixture) = Fixture::build(TsrQuality::Native, output, never_native) else {
+            return;
+        };
+        let px = world_per_pixel(output);
+        let mut frames = Vec::new();
+        for frame in 0..40u32 {
+            let passed = frame.saturating_sub(16) as f32;
+            frames.push(fixture.frame(Content {
+                pan: passed.min(12.0) * 1.3 * px,
+                bar: Some(-0.8 + passed * 3.0 * px),
+                bar_width: 6.0,
+                motion_vectors: true,
+                ..Content::FOLIAGE
+            }));
+        }
+        runs.push(frames);
+    }
+    for (frame, (native, general)) in runs[0].iter().zip(&runs[1]).enumerate() {
+        let most = native
+            .iter()
+            .zip(general)
+            .map(|(a, b)| (display(*a) - display(*b)).abs())
+            .fold(0.0, f32::max);
+        assert!(most < 1.0 / 255.0, "frame {frame}: {most} apart");
     }
 }
 
