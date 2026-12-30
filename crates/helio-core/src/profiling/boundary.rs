@@ -4,10 +4,15 @@
 //!
 //! A scope then has no timestamps of its own. Every wgpu pass that is opened
 //! on an encoder while scopes are open on it writes its start and end, and
-//! belongs to each of those scopes. A scope's time is the time its passes
-//! cover, so two that overlap on the chip count once. Copies and clears
-//! between passes are not timed.
+//! belongs to each of those scopes. Copies and clears between passes are not
+//! timed.
+//!
+//! The chip starts a pass's vertices long before the passes ahead of it are
+//! drawn, so from start to end a pass also holds the time of others. What a
+//! pass took is therefore counted from the last end before its own: the times
+//! of a frame's passes add up to the frame's.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::gpu::{GpuSpanTicks, QueryRange};
@@ -138,42 +143,47 @@ pub(crate) fn begin_compute_pass<'e>(
     }
 }
 
-/// Each scope of `passes` in the order they first had a pass: from its first
-/// pass's start to its last one's end, and the ticks its passes cover.
-pub(super) fn scopes(passes: &[QueryRange], timestamps: &[u64]) -> Vec<(GpuSpanTicks, u64)> {
-    let mut names: Vec<&'static str> = Vec::new();
-    for pass in passes {
-        if !names.contains(&pass.0) {
-            names.push(pass.0);
+/// Each scope of `passes` in the order they first had a pass: from where its
+/// first pass had the chip to its last one's end, and the ticks its passes
+/// took. `last_end` is the end of the frame before, and then of this one.
+pub(super) fn scopes(
+    passes: &[QueryRange],
+    timestamps: &[u64],
+    last_end: &mut u64,
+) -> Vec<(GpuSpanTicks, u64)> {
+    // A pass is in the list once for each of its scopes.
+    let mut ends: Vec<(u64, u64, u32)> = passes
+        .iter()
+        .filter_map(|pass| {
+            let begin = *timestamps.get(pass.1 as usize)?;
+            let end = *timestamps.get(pass.2 as usize)?;
+            // Metal answers all ones for a sample it could not take, and
+            // leaves 0 where a pass had nothing to run.
+            (begin != 0 && end != u64::MAX && begin <= end).then_some((end, begin, pass.1))
+        })
+        .collect();
+    ends.sort_unstable();
+    ends.dedup();
+    // Where each pass had the chip, by its first index.
+    let mut own: HashMap<u32, (u64, u64)> = HashMap::with_capacity(ends.len());
+    for (end, begin, index) in ends {
+        own.insert(index, (begin.max(*last_end).min(end), end));
+        *last_end = end.max(*last_end);
+    }
+    let mut scopes: Vec<(GpuSpanTicks, u64)> = Vec::new();
+    for &(name, index, _) in passes {
+        let Some(&(begin, end)) = own.get(&index) else {
+            continue;
+        };
+        if let Some((span, took)) = scopes.iter_mut().find(|(span, _)| span.name == name) {
+            span.begin = span.begin.min(begin);
+            span.end = span.end.max(end);
+            *took += end - begin;
+        } else {
+            scopes.push((GpuSpanTicks { name, begin, end }, end - begin));
         }
     }
-    let mut times: Vec<(u64, u64)> = Vec::new();
-    names
-        .into_iter()
-        .filter_map(|name| {
-            times.clear();
-            times.extend(passes.iter().filter(|p| p.0 == name).filter_map(|p| {
-                let begin = *timestamps.get(p.1 as usize)?;
-                let end = *timestamps.get(p.2 as usize)?;
-                // Metal answers all ones for a sample it could not take, and
-                // leaves 0 where a pass had nothing to run.
-                (begin != 0 && end != u64::MAX && begin <= end).then_some((begin, end))
-            }));
-            times.sort_unstable();
-            let begin = times.first()?.0;
-            let (mut covered, mut until) = (0, begin);
-            for &(from, to) in &times {
-                covered += to.saturating_sub(from.max(until));
-                until = until.max(to);
-            }
-            let span = GpuSpanTicks {
-                name,
-                begin,
-                end: until,
-            };
-            Some((span, covered))
-        })
-        .collect()
+    scopes
 }
 
 #[cfg(test)]
@@ -181,7 +191,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_scope_takes_the_time_its_passes_cover() {
+    fn overlapping_passes_share_a_frame_without_counting_twice() {
         let passes = [
             ("frame", 0, 1),
             ("draw", 0, 1),
@@ -192,18 +202,21 @@ mod tests {
             ("blur", 6, 7),
             ("idle", 8, 9),
         ];
-        // The second pass starts before the first ends, the fourth could not
-        // be sampled and the fifth had nothing to run.
-        let ticks = [10, 20, 15, 30, 40, 45, 50, u64::MAX, 0, 0];
-        let got = scopes(&passes, &ticks);
+        // The first starts while the frame before still draws. The third
+        // starts with the first and ends last. The fourth could not be
+        // sampled, and the fifth had nothing to run.
+        let ticks = [5, 20, 15, 30, 5, 45, 50, u64::MAX, 0, 0];
+        let mut last_end = 10;
+        let got = scopes(&passes, &ticks, &mut last_end);
         let span = |name, begin, end| GpuSpanTicks { name, begin, end };
         assert_eq!(
             got,
             [
-                (span("frame", 10, 45), 25),
+                (span("frame", 10, 45), 35),
                 (span("draw", 10, 30), 20),
-                (span("blur", 40, 45), 5),
+                (span("blur", 30, 45), 15),
             ]
         );
+        assert_eq!(last_end, 45);
     }
 }

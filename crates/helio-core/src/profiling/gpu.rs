@@ -23,7 +23,7 @@
 //!
 //! They take a timestamp only where a pass starts or ends (`TIMESTAMP_QUERY` without
 //! `TIMESTAMP_QUERY_INSIDE_ENCODERS`). There every render and compute pass writes its own times and a scope
-//! adds up those of its passes; copies and clears are not in them. See `profiling/boundary.rs`.
+//! adds up what those of its passes took; copies and clears are not in them. See `profiling/boundary.rs`.
 //!
 //! # Async Readback (Future)
 //!
@@ -126,6 +126,8 @@ pub struct GpuProfiler {
     /// Set where timestamps are only taken at the boundaries of passes: the
     /// passes write them, not the scopes.
     boundary: Option<boundary::PassTimes>,
+    /// When the last frame read back ended there, in ticks.
+    last_end: u64,
     next_index: u32,
     last_timings: Vec<GpuTimestamp>,
     /// The newest completed frames' scopes with their raw ticks, oldest
@@ -252,6 +254,7 @@ impl GpuProfiler {
             readback_slots,
             pending_queries: VecDeque::new(),
             boundary,
+            last_end: 0,
             next_index: 0,
             last_timings: Vec::new(),
             completed: VecDeque::with_capacity(COMPLETED_HISTORY),
@@ -546,7 +549,11 @@ impl GpuProfiler {
             spans.clear();
             if self.boundary.is_some() {
                 let period = self.timestamp_period;
-                let scopes = boundary::scopes(&self.readback_slots[index].queries, timestamps);
+                let scopes = boundary::scopes(
+                    &self.readback_slots[index].queries,
+                    timestamps,
+                    &mut self.last_end,
+                );
                 let samples = scopes.iter().map(|(span, covered)| GpuTimestamp {
                     name: span.name,
                     duration_ns: (*covered as f32 * period) as u64,
