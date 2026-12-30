@@ -881,7 +881,11 @@ fn judge(texel: vec2<u32>, local: vec2<i32>) -> Verdict {
             // Thin-feature locks (step 7), released by a detected change or
             // an object uncovering the texel. Full protection for most of the
             // lifetime, fading over its last frames.
-            let lock = select(max(previous.y - 1.0 / LOCK_FRAMES, 0.0), 1.0, ridge) * unchanged * f32(!uncovered);
+            // Nor has what moves by itself one: a still thing it passes that stood
+            // at its very depth is told apart by no test above, and a lock
+            // would spare its light.
+            let moves = motion_vector(nearest_texel).w != 0.0;
+            let lock = select(max(previous.y - 1.0 / LOCK_FRAMES, 0.0), 1.0, ridge) * unchanged * f32(!uncovered && !moves);
             // History the input agrees with is kept at any speed, inside one
             // surface: half of it `AGREES_SPREADS` times as far from this
             // frame's samples as they have been falling from it (`deviation`
