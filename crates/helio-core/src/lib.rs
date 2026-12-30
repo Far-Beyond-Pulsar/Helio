@@ -126,9 +126,9 @@ pub use view::{
 
 // Re-export managers
 pub use crate::acceleration::{
-    default_static_build, set_default_static_build, AccelerationError, BlasBatch, BlasCounters, BlasGeometry,
-    BlasManager, BlasMemory, BlasPolicy, BlasSegment, BlasWork, OpacityMicromaps, StaticBuild,
-    TlasCounters, TlasInstanceInput, TlasManager, TlasPolicy,
+    default_static_build, set_default_static_build, AccelerationError, BlasBatch, BlasCounters,
+    BlasGeometry, BlasManager, BlasMemory, BlasPolicy, BlasSegment, BlasWork, OpacityMicromaps,
+    StaticBuild, TlasCounters, TlasInstanceInput, TlasManager, TlasPolicy,
 };
 pub use crate::acceleration::{BlasSource, LayeredBlas, SHARED_BLAS_ID};
 // Re-export core types
@@ -201,6 +201,11 @@ pub const TEXTURE_TABLE_LIMIT: usize = 16;
     target_os = "android"
 )))]
 pub const TEXTURE_TABLE_BINDINGS_LIMIT: usize = 256;
+
+/// The buffers a shader stage of a Metal device takes, uniform and storage
+/// buffers and acceleration structures together, over all its bind groups:
+/// Metal's 31, less the two that wgpu keeps for itself.
+pub const METAL_STAGE_BUFFERS: u32 = 29;
 #[cfg(any(
     target_arch = "wasm32",
     target_os = "macos",
@@ -280,8 +285,8 @@ pub use scene_derivation::{
     SceneDerivationOutput,
 };
 pub use scene_input::{
-    AuthoredColumns, BufferContract, BufferHandle, BufferKey, BuildHints, ContractError, FlushedRows,
-    PayloadContract, PoolContract, SceneBufferProjection, SceneInput, ScenePayloads,
+    AuthoredColumns, BufferContract, BufferHandle, BufferKey, BuildHints, ContractError,
+    FlushedRows, PayloadContract, PoolContract, SceneBufferProjection, SceneInput, ScenePayloads,
     CAMERA_BUFFER_KEY, ENTITY_GENERATIONS_KEY,
 };
 pub use scene_liveness::SceneBufferLiveness;

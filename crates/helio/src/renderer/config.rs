@@ -1,4 +1,4 @@
-use helio_core::{TEXTURE_BINDING_ARRAYS, TEXTURE_TABLE_BINDINGS_LIMIT};
+use helio_core::{METAL_STAGE_BUFFERS, TEXTURE_BINDING_ARRAYS, TEXTURE_TABLE_BINDINGS_LIMIT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RenderMode {
@@ -322,6 +322,24 @@ pub fn required_wgpu_limits(adapter_limits: wgpu::Limits) -> wgpu::Limits {
         // real.
         max_buffer_size: adapter_limits.max_buffer_size.min(u32::MAX as u64),
         ..adapter_limits
+    }
+}
+
+/// `limits` with no more buffers a shader stage than on Metal. A device made
+/// with them refuses the layouts that a Mac would, whatever it runs on: tests
+/// ask for theirs with these.
+pub fn with_metal_stage_buffers(limits: wgpu::Limits) -> wgpu::Limits {
+    let within = |limit: u32| limit.min(METAL_STAGE_BUFFERS);
+    wgpu::Limits {
+        max_storage_buffers_per_shader_stage: within(limits.max_storage_buffers_per_shader_stage),
+        max_uniform_buffers_per_shader_stage: within(limits.max_uniform_buffers_per_shader_stage),
+        max_acceleration_structures_per_shader_stage: within(
+            limits.max_acceleration_structures_per_shader_stage,
+        ),
+        max_buffers_and_acceleration_structures_per_shader_stage: within(
+            limits.max_buffers_and_acceleration_structures_per_shader_stage,
+        ),
+        ..limits
     }
 }
 
