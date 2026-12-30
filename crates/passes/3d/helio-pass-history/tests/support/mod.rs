@@ -262,8 +262,7 @@ impl Producer {
             gbuffer::ORM,
             gbuffer::EMISSIVE,
             gbuffer::VELOCITY,
-            gbuffer::SSS,
-            gbuffer::EXTRA,
+            gbuffer::LOBES,
         ]
         .into_iter()
         .chain(inputs.iter().copied())
@@ -463,8 +462,15 @@ impl Fixture {
         let sampled = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         let depth_source = texture("test depth source", wgpu::TextureFormat::R32Float, sampled);
         // albedo, normal, orm, emissive, velocity
-        let targets = ["albedo", "normal", "orm", "emissive", "velocity"]
-            .map(|label| texture(label, wgpu::TextureFormat::Rgba32Float, sampled));
+        let colour = wgpu::TextureFormat::Rgba32Float;
+        let targets = [
+            ("albedo", colour),
+            ("normal", gbuffer::NORMAL_FORMAT),
+            ("orm", colour),
+            ("emissive", gbuffer::EMISSIVE_FORMAT),
+            ("velocity", colour),
+        ]
+        .map(|(label, format)| texture(label, format, sampled));
         let views = targets
             .each_ref()
             .map(|t| t.create_view(&Default::default()));
@@ -539,7 +545,7 @@ impl Fixture {
         let (w, h) = (size[0] as usize, size[1] as usize);
         let forward = view.forward;
         let mut depth = vec![0f32; w * h];
-        let mut normal = vec![[0f32; 4]; w * h];
+        let mut normal = vec![0u32; w * h];
         let mut velocity = vec![[0f32; 4]; w * h];
         let orm = vec![[1.0f32, self.roughness, 0.0, 0.0]; w * h];
         let albedo = vec![[0.5f32, 0.5, 0.5, 1.0]; w * h];
@@ -554,12 +560,8 @@ impl Fixture {
                 };
                 let view_depth = (hit.point - view.eye).dot(forward);
                 depth[i] = (NEAR / view_depth) as f32;
-                normal[i] = [
-                    hit.normal.x as f32,
-                    hit.normal.y as f32,
-                    hit.normal.z as f32,
-                    0.0,
-                ];
+                normal[i] =
+                    helio_frame_api::rays::stream::pack_unit(hit.normal.as_vec3().to_array());
                 if let Some(before) = hit.previous {
                     let (now, _) = project(view, size, hit.point);
                     let (then, _) = project(&previous, size, before);
@@ -588,12 +590,12 @@ impl Fixture {
         };
         write(&self.depth_source, bytemuck::cast_slice(&depth), 4);
         write(&self.targets[0], bytemuck::cast_slice(&albedo), 16);
-        write(&self.targets[1], bytemuck::cast_slice(&normal), 16);
+        write(&self.targets[1], bytemuck::cast_slice(&normal), 4);
         write(&self.targets[2], bytemuck::cast_slice(&orm), 16);
         write(
             &self.targets[3],
-            bytemuck::cast_slice(&vec![[0f32; 4]; w * h]),
-            16,
+            bytemuck::cast_slice(&vec![0u32; w * h]),
+            4,
         );
         write(&self.targets[4], bytemuck::cast_slice(&velocity), 16);
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());

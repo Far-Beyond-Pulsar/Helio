@@ -11,13 +11,11 @@
 //   normal      the shading normal (`scene_pack_unit`, on the side the ray met)
 //   face        the face's normal (the same)
 //   base_color  RGBA8: albedo rgb, metallic
-//   params      RGBA8: roughness, ao, subsurface radius as r / (1 + r), flags
+//   params      RGBA8: roughness, ao, zero, flags
 //   emissive    RGB9E5 (`scene_pack_radiance`)
-//   specular    F0, 10 bits a channel (unorm), 2 bits zero
-//   subsurface  RGB9E5: subsurface colour, or the share let through from
-//               behind (`SURFACE_FLAG_TWO_SIDED`)
-//   anisotropy  aniso x (8 bits unorm; a thin surface's directional
-//               share), aniso y (8), rotation (16: its fraction of a turn)
+//   specular    F0 (`surface_pack_f0`)
+//   subsurface, anisotropy  the lobes' two words (`surface_pack_lobes`, as in
+//               the G-buffer)
 //   way         what the ray passed before the hit stopped of the light that
 //               comes back along it (`scene_stopped`; 0: nothing, as packed)
 // The alpha a row unpacks to is 1 (a hit is where a surface is). A tracer
@@ -34,21 +32,17 @@ struct SceneSurface {
     way: u32,
 }
 
-const SCENE_TURN: f32 = 6.28318530718;
-
 fn scene_surface_pack(s: SurfaceData, face: vec3<f32>) -> SceneSurface {
-    let radius = max(s.subsurface_radius, 0.0);
-    let f0 = vec3<u32>(clamp(s.specular_f0, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0 + 0.5);
-    let turn = fract(s.aniso_rotation / SCENE_TURN);
+    let lobes = surface_pack_lobes(s);
     return SceneSurface(
         scene_pack_unit(s.normal),
         scene_pack_unit(face),
         pack4x8unorm(vec4<f32>(s.albedo.rgb, s.metallic)),
-        (pack4x8unorm(vec4<f32>(s.roughness, s.ao, radius / (1.0 + radius), 0.0)) & 0x00ffffffu) | ((s.flags & 0xffu) << 24u),
+        (pack4x8unorm(vec4<f32>(s.roughness, s.ao, 0.0, 0.0)) & 0x00ffffffu) | ((s.flags & 0xffu) << 24u),
         scene_pack_radiance(s.emissive),
-        f0.x | (f0.y << 10u) | (f0.z << 20u),
-        scene_pack_radiance(s.subsurface_color),
-        (pack4x8unorm(vec4<f32>(s.roughness_aniso_x, s.roughness_aniso_y, 0.0, 0.0)) & 0xffffu) | (u32(clamp(turn, 0.0, 1.0) * 65535.0 + 0.5) << 16u),
+        surface_pack_f0(s.specular_f0),
+        lobes.x,
+        lobes.y,
         0u,
     );
 }
@@ -56,24 +50,22 @@ fn scene_surface_pack(s: SurfaceData, face: vec3<f32>) -> SceneSurface {
 fn scene_surface_unpack(row: SceneSurface) -> SurfaceData {
     let base = unpack4x8unorm(row.base_color);
     let params = unpack4x8unorm(row.params);
-    let radius = params.z / max(1.0 - params.z, 1.0 / 255.0);
-    let f0 = vec3<f32>(f32(row.specular & 1023u), f32((row.specular >> 10u) & 1023u), f32((row.specular >> 20u) & 1023u)) / 1023.0;
-    let aniso = unpack4x8unorm(row.anisotropy & 0xffffu);
+    let lobes = surface_unpack_lobes(vec2<u32>(row.subsurface, row.anisotropy));
     return SurfaceData(
         vec4<f32>(base.rgb, 1.0),
         scene_unpack_unit(row.normal),
         params.y,
         params.x,
         base.a,
-        f0,
+        surface_unpack_f0(row.specular),
         scene_unpack_radiance(row.emissive),
         1.0,
         row.params >> 24u,
-        scene_unpack_radiance(row.subsurface),
-        radius,
-        aniso.x,
-        aniso.y,
-        f32(row.anisotropy >> 16u) / 65535.0 * SCENE_TURN,
+        lobes.subsurface_color,
+        lobes.subsurface_radius,
+        lobes.roughness_aniso_x,
+        lobes.roughness_aniso_y,
+        lobes.aniso_rotation,
     );
 }
 

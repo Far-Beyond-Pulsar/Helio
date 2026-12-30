@@ -17,6 +17,8 @@ use helio_core::graph::ports::{Io, Port, PortDecl, Texture};
 use helio_frame_api::{color, gbuffer};
 use std::sync::Arc;
 
+mod followed_objects;
+
 const SCENE_WGSL: &str = r#"
 struct Scene {
     inv_view_proj: mat4x4<f32>,
@@ -30,6 +32,8 @@ struct Scene {
     // the bar's world x shift since last frame; 1 to write its motion vectors;
     // the plaster's light: its slope along x and its slow ripple, both in log
     motion: vec4<f32>,
+    // 1 if all but the bar flies ahead of the camera, and writes motion vectors
+    flight: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> s: Scene;
 
@@ -186,6 +190,15 @@ fn stochastic_foliage(frag: vec2<f32>) -> vec3<f32> {
     return albedo(world(frag / size)) * light * s.params.x;
 }
 
+// The motion vector, in this frame's raster, of the pixel at `frag` whose
+// surface was at world position `before` last frame (in its jittered raster).
+fn motion_from(frag: vec2<f32>, before: vec2<f32>) -> vec4<f32> {
+    let previous = s.prev_view_proj * vec4<f32>(before, 0.0, 1.0);
+    let ndc = previous.xy / previous.w;
+    let raster = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * s.frame_size.xy;
+    return vec4<f32>(frag - raster, 0.0, 1.0);
+}
+
 struct Out {
     @location(0) colour: vec4<f32>,
     // helio_frame_api::gbuffer::VELOCITY: the bar's, when it writes them.
@@ -202,7 +215,14 @@ struct Out {
     let ground = select(s.extra.y, mix(s.extra.w, s.extra.y, frag.y / s.frame_size.y), s.params.z > 1.5);
     out.depth = select(ground, s.extra.z, s.params.z > 1.5 && foreground(centre));
     out.motion = vec4<f32>(0.0);
-    if s.params.z > 2.5 {
+    if s.flight.x > 0.0 {
+        // One flat surface as far away as last frame, and the bar at the depth
+        // it uncovers: the depth test alone cannot tell them apart.
+        out.depth = s.extra.y;
+        if !on_bar(centre) {
+            out.motion = motion_from(frag.xy, centre);
+        }
+    } else if s.params.z > 2.5 {
         // The wall 3 m away, the pillar 2 m.
         out.depth = select(s.extra.y, s.extra.z, on_pillar(centre));
     } else if s.params.z > 1.5 && on_bar(centre) {
@@ -210,12 +230,7 @@ struct Out {
         // extra.y, the leaf blocks 2 m away at extra.z, the bar 1 m away.
         out.depth = 2.0 * s.extra.z - s.extra.y;
         if s.motion.y > 0.0 {
-            // Where this point of the bar was last frame, in last frame's
-            // (jittered) raster.
-            let previous = s.prev_view_proj * vec4<f32>(centre.x - s.motion.x, centre.y, 0.0, 1.0);
-            let ndc = previous.xy / previous.w;
-            let raster = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * s.frame_size.xy;
-            out.motion = vec4<f32>(frag.xy - raster, 0.0, 1.0);
+            out.motion = motion_from(frag.xy, vec2<f32>(centre.x - s.motion.x, centre.y));
         }
     }
     if n <= 1 {
@@ -253,6 +268,7 @@ struct SceneUniform {
     extra: [f32; 4],
     prev_view_proj: [f32; 16],
     motion: [f32; 4],
+    flight: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -475,6 +491,9 @@ struct Fixture {
     /// World units the picture moves by each frame, unknown to depth and
     /// motion: a wave.
     drift: f32,
+    /// World units the camera flies forward each frame, with all but the bar
+    /// flying ahead of it at the same distance (and writing motion vectors).
+    flight: f32,
     scene_pipeline: wgpu::RenderPipeline,
     scene_uniform: wgpu::Buffer,
     scene_bind: wgpu::BindGroup,
@@ -658,6 +677,7 @@ impl Fixture {
             reference_depth_view: reference_depth.create_view(&Default::default()),
             plane_depths,
             drift: 0.0,
+            flight: 0.0,
             scene_pipeline,
             scene_uniform,
             scene_bind,
@@ -720,12 +740,13 @@ impl Fixture {
         &self.input.queue
     }
 
-    fn view(pan: f32) -> Mat4 {
-        glam::camera::rh::view::look_at_mat4(
-            Vec3::new(pan, 0.0, 3.0),
-            Vec3::new(pan, 0.0, 0.0),
-            Vec3::Y,
-        )
+    /// The camera's position at `frame`, `pan` along world x.
+    fn eye(&self, pan: f32, frame: u64) -> Vec3 {
+        Vec3::new(pan, 0.0, 3.0 - self.flight * frame as f32)
+    }
+
+    fn view(eye: Vec3) -> Mat4 {
+        glam::camera::rh::view::look_at_mat4(eye, eye - Vec3::Z, Vec3::Y)
     }
 
     /// Draws `content` into `view`, `depth` and `motion` (the bar's motion
@@ -782,6 +803,7 @@ impl Fixture {
                 slope,
                 ripple,
             ],
+            flight: [if self.flight > 0.0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
         };
         self.queue()
             .write_buffer(&self.scene_uniform, 0, bytemuck::bytes_of(&uniform));
@@ -833,7 +855,8 @@ impl Fixture {
             jitter[0] * 2.0 / self.internal[0] as f32,
             jitter[1] * 2.0 / self.internal[1] as f32,
         ];
-        let view = Self::view(content.pan);
+        let eye = self.eye(content.pan, frame);
+        let view = Self::view(eye);
         let proj = Mat4::from_translation(Vec3::new(ndc[0], ndc[1], 0.0))
             * helio_core::depth::orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
         let view_proj = proj * view;
@@ -842,7 +865,7 @@ impl Fixture {
         let camera = helio_core::GpuCameraUniforms::new(
             view,
             proj,
-            Vec3::new(content.pan, 0.0, 3.0),
+            eye,
             0.1,
             10.0,
             frame as u32,
@@ -865,7 +888,7 @@ impl Fixture {
             &self.color_view,
             &self.depth_view,
             &self.motion_view,
-            (proj * Self::view(content.pan + self.drift * frame as f32)).inverse(),
+            (proj * Self::view(eye + Vec3::X * self.drift * frame as f32)).inverse(),
             previous,
             bar_shift,
             content,
@@ -932,7 +955,7 @@ impl Fixture {
     /// Box-filtered ground truth of `content` at output resolution.
     fn reference(&self, content: Content) -> Vec<f32> {
         let proj = helio_core::depth::orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
-        let view_proj = proj * Self::view(content.pan);
+        let view_proj = proj * Self::view(self.eye(content.pan, 0));
         self.draw_scene(
             &self.reference_view,
             &self.reference_depth_view,
@@ -1402,19 +1425,24 @@ fn emissive_trail_pixels(
         }
         // Screen-space left edge of the bar, in output pixels.
         let left = (bar - pan + 1.0) / px;
-        let right = left + width;
-        let count = output
-            .iter()
-            .zip(&without)
-            .enumerate()
-            .filter(|(i, (o, w))| {
-                let x = (i % 128) as f32 + 0.5;
-                (x < left - 1.5 || x > right + 1.5) && *o - *w > 0.1 * EMISSIVE_BAR
-            })
-            .count();
-        trails += count as f32 / MEASURED as f32;
+        trails += lit_trail_pixels(&output, &without, left, width) as f32 / MEASURED as f32;
     }
     Some(trails)
+}
+
+/// Pixels of `output` more than 1.5 px from the emissive bar (`width` wide,
+/// its left edge at `left` on screen) that are brighter than in `without`, the
+/// same frame without the bar, by over a tenth of the bar.
+fn lit_trail_pixels(output: &[f32], without: &[f32], left: f32, width: f32) -> usize {
+    let near = left - 1.5..=left + width + 1.5;
+    output
+        .iter()
+        .zip(without)
+        .enumerate()
+        .filter(|(i, (o, w))| {
+            !near.contains(&((i % 128) as f32 + 0.5)) && *o - *w > 0.1 * EMISSIVE_BAR
+        })
+        .count()
 }
 
 // Thresholds, from the metrics on an RTX 3060 (Vulkan). The still-pixel

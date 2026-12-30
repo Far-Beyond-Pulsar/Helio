@@ -43,6 +43,12 @@
 //      metres): the reconstruction above finds those from the object's
 //      motion vectors. History there keeps no more than a rejection does
 //      (step 6) and no thin-feature lock (step 7).
+//      A motion vector says nothing of depth, so the depth expected of an
+//      object that moves by itself is where the camera's motion alone puts
+//      it. An object the camera follows (a chase camera's vehicle) is as far
+//      away as last frame instead: its present depth is accepted too. A still
+//      thing that stood at that very depth passes with it, so such a history
+//      gets no thin-feature lock either.
 //   4. Sample history with a cubic a little sharper than Catmull-Rom,
 //      de-ringed to its own 2x2.
 //   5. Detect what the per-pixel box cannot tell from noise, two ways, each
@@ -442,6 +448,12 @@ fn history_depth_matches(expected: f32, stored: f32, tolerance: f32) -> bool {
     return expected > 0.0 && stored > 0.0 && abs(expected-stored) <= tolerance;
 }
 
+// Either of the two depths history stores: the dilated one, the pixel's own.
+fn either_depth_matches(expected: f32, stored: vec2<f32>, tolerance: f32) -> bool {
+    return history_depth_matches(expected, stored.x, tolerance)
+        || history_depth_matches(expected, stored.y, tolerance);
+}
+
 // Positive view depth of a raw depth sample, 0 for sky (matching history):
 // from the projection's z and w rows alone, the same at every raster
 // position.
@@ -735,24 +747,27 @@ fn judge(texel: vec2<u32>, local: vec2<i32>) -> Verdict {
     var valid = (tsr.flags & 1u) == 0u && reactivity < 1.0
         && history.z > 0.0 && all(history_uv >= vec2<f32>(0.0)) && all(history_uv <= vec2<f32>(1.0));
     let before = state_uv(history_uv);
+    var matched = false;
+    var followed = false;
     if valid {
         // Disocclusion (step 3). Any match decides, so the centre is tried
         // first and the search stops there; sky only counts when nothing
         // matched.
         let last = vec2<i32>(tsr.previous_input_size) - 1;
         let depth_texel = vec2<i32>(history_uv * vec2<f32>(tsr.previous_input_size));
-        var matched = false;
         var sky_stored = false;
+        // Matched as an object the camera follows, at its present depth.
+        let moves = motion_vector(nearest_texel).z != 0.0;
         for (var i = 0; i < 9 && !matched; i++) {
             let offset = vec2<i32>((i + 1) % 3, (i / 3 + 1) % 3) - 1;
             let stored = textureLoad(history_depth_coarse, clamp(depth_texel + offset, vec2<i32>(0), last), 0).xy;
-            matched = history_depth_matches(history.w, stored.x, depth_tolerance)
-                || history_depth_matches(history.w, stored.y, depth_tolerance)
-                || history_depth_matches(expected_own, stored.x, depth_tolerance)
-                || history_depth_matches(expected_own, stored.y, depth_tolerance);
+            matched = either_depth_matches(history.w, stored, depth_tolerance)
+                || either_depth_matches(expected_own, stored, depth_tolerance);
+            followed = followed || (moves && either_depth_matches(current_depth.x, stored, depth_tolerance));
             sky_stored = sky_stored || stored.x == 0.0;
         }
-        valid = matched || (helio_is_sky(nearest_depth) && sky_stored);
+        matched = matched || (helio_is_sky(nearest_depth) && sky_stored);
+        valid = matched || followed;
     }
     if valid {
         let moments = finite4(textureSampleLevel(history_noise, linear_sampler, before, 0.0));
@@ -886,7 +901,9 @@ fn judge(texel: vec2<u32>, local: vec2<i32>) -> Verdict {
             verdict.kept = kept;
             verdict.most = select(tsr.history_frames, REJECTED_HISTORY_WEIGHT, uncovered);
             verdict.widened = widened;
-            verdict.protection = max(saturate(lock * 4.0) * still, agrees);
+            // Matched by its present depth alone, history may show what the
+            // object passes: no lock spares it (step 3).
+            verdict.protection = max(select(0.0, saturate(lock * 4.0) * still, matched), agrees);
             verdict.forgets = disagrees * log2(1.0 - reactivity);
             state = vec4<f32>(frames, lock, new_mean_residual, learnt_deviation);
             noise = vec4<f32>(sqrt((1.0 - learn) * (variance + learn * dot(spread, spread))), learnt_coarse_deviation,

@@ -92,9 +92,9 @@ impl PlanarReflectionPass {
         let bgl_1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Planar BGL1"),
             entries: &[
-                texture_float_entry(0),
+                texture_entry(0, wgpu::TextureSampleType::Uint),
                 texture_depth_entry(1),
-                texture_float_entry(2),
+                texture_entry(2, wgpu::TextureSampleType::Float { filterable: true }),
                 sampler_entry(3),
                 storage_entry(4),
             ],
@@ -285,12 +285,12 @@ fn buffer_uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn texture_float_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            sample_type,
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         },

@@ -186,7 +186,7 @@ fn the_gbuffer_encodes_and_decodes_a_surface() {
          @fragment
          fn main(@builtin(position) p: vec4<f32>) -> GBufferOutput {
              let t = textureLoad(albedo, vec2<i32>(p.xy), 0);
-             let s = gbuffer_surface_at(GBufferSurfaceTexels(t, t, t, t, t, t));
+             let s = gbuffer_surface_at(GBufferSurfaceTexels(t, 1u, t, 2u, vec2<u32>(3u), 4u));
              return gbuffer_output(s, vec2<f32>(-1.0), vec4<f32>(0.0));
          }
          @fragment
