@@ -921,6 +921,15 @@ impl RenderGraph {
             .unwrap_or(0)
     }
 
+    /// The most frames a still capture draws before the one it keeps
+    /// ([`RenderPass::capture_settling_frames`]).
+    pub fn capture_settling_frames(&self) -> u32 {
+        self.all_passes()
+            .map(|(_, pass)| pass.capture_settling_frames())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Whether any pass needs more frames ([`RenderPass::needs_frame`]).
     pub fn needs_frame(&self) -> bool {
         self.all_passes().any(|(_, pass)| pass.needs_frame()) || self.awaits_view_graphs()
