@@ -26,7 +26,9 @@ pub use helio_core::{
     RenderPass, RenderPassTiming, RenderTimingSnapshot, Result, StatSlot, StatsSnapshot,
 };
 pub use helio_frame_api::lighting::AmbientLight;
-pub use helio_pass_postprocess::{HdrOutputMode, TonemapOperator};
+pub use helio_pass_postprocess::{
+    DisplayEncoder, DisplayEncoding, DisplayOutput, TonemapOperator, HDR_TARGET, SCRGB_WHITE_NITS,
+};
 pub use helio_settings;
 pub use quark_commands::{register_helio_commands, HelioAction, HelioCommandBridge};
 pub use renderer::{
