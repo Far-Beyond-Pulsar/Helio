@@ -39,6 +39,12 @@
 //      metres): the reconstruction above finds those from the object's
 //      motion vectors. History there keeps no more than a rejection does
 //      (step 6) and no thin-feature lock (step 7).
+//      A motion vector says nothing of depth, so the depth expected of an
+//      object that moves by itself is where the camera's motion alone puts
+//      it. An object the camera follows (a chase camera's vehicle) is as far
+//      away as last frame instead: its present depth is accepted too. A still
+//      thing that stood at that very depth passes with it, so such a history
+//      gets no thin-feature lock either.
 //   4. Sample history with a cubic a little sharper than Catmull-Rom,
 //      de-ringed to its own 2x2.
 //   5. Detect what the per-pixel box cannot tell from noise, two ways, each
@@ -428,6 +434,12 @@ fn history_depth_matches(expected: f32, stored: f32, tolerance: f32) -> bool {
     return expected > 0.0 && stored > 0.0 && abs(expected-stored) <= tolerance;
 }
 
+// Either of the two depths history stores: the dilated one, the pixel's own.
+fn either_depth_matches(expected: f32, stored: vec2<f32>, tolerance: f32) -> bool {
+    return history_depth_matches(expected, stored.x, tolerance)
+        || history_depth_matches(expected, stored.y, tolerance);
+}
+
 // Positive view depth of a raw depth sample, 0 for sky (matching history):
 // from the projection's z and w rows alone, the same at every raster
 // position.
@@ -771,14 +783,16 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     // there; sky only counts when nothing matched.
     var matched = false;
     var sky_stored = false;
+    // Matched as an object the camera follows, at its present depth.
+    let moves = motion_vector(n.nearest_texel).z != 0.0;
+    var followed = false;
     for (var i = 0; i < 9 && !matched; i++) {
         let offset = vec2<i32>((i + 1) % 3, (i / 3 + 1) % 3) - 1;
         let stored = textureLoad(history_depth_coarse,
             clamp(depth_texel + offset, vec2<i32>(0), out_dims - 1), 0).xy;
-        matched = history_depth_matches(history.w, stored.x, depth_tolerance)
-            || history_depth_matches(history.w, stored.y, depth_tolerance)
-            || history_depth_matches(expected_own, stored.x, depth_tolerance)
-            || history_depth_matches(expected_own, stored.y, depth_tolerance);
+        matched = either_depth_matches(history.w, stored, depth_tolerance)
+            || either_depth_matches(expected_own, stored, depth_tolerance);
+        followed = followed || (moves && either_depth_matches(current_depth.x, stored, depth_tolerance));
         sky_stored = sky_stored || stored.x == 0.0;
     }
     // Inside one surface: the pixel's own is the dilated one (whose motion
@@ -788,7 +802,7 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
         && abs(expected_own - history.w) <= depth_tolerance
         && all(abs(own_before - expected_own) <= vec4<f32>(depth_tolerance));
     let sky_continues = helio_is_sky(n.nearest_depth) && sky_stored;
-    if !sky_continues && !matched {
+    if !sky_continues && !matched && !followed {
         return fresh;
     }
 
@@ -897,7 +911,10 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     let apart = length(difference) / expected;
     let spreads = apart / mix(AGREES_SPREADS_MOVING, AGREES_SPREADS, still);
     let agrees = (1.0 - shading_changed) * f32(same_surface) / (1.0 + spreads * spreads);
-    let protection = max(saturate(lock * 4.0) * still, agrees);
+    // Matched by its present depth alone, history may show what the object
+    // passes: no lock spares it (step 3).
+    let locked = select(0.0, saturate(lock * 4.0) * still, matched || sky_continues);
+    let protection = max(locked, agrees);
 
     // Rectification (step 6).
     let history_colour = perceptual(sample_history(history_uv)) * relit;
