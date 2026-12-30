@@ -13333,11 +13333,6 @@ power of two near the exposure the tone map shows the frame with. Multiplying a
 float by a power of two loses nothing, so the picture is the same at every
 pre-exposure except where a half float would have rounded or overflowed.
 
-**It is held at 1 for now**, which is the light itself. TSR keeps colours, and
-the average and spread of their brightness, from frame to frame, and does not
-yet scale them when the pre-exposure changes. Letting go is one line,
-`pre_exposure.hold(Some(0))` in `helio-pass-postprocess/src/pre_exposure.rs`.
-
 - **The contract** is `helio_frame_api::color`: every link of the chain and
   `GLARE` hold light times the pre-exposure. All other light is in scene units:
   the G-buffer's emission, the lighting's inputs, media, probes, the lit colour
@@ -13357,6 +13352,10 @@ yet scale them when the pre-exposure changes. Letting go is one line,
   precision for those frames and never brightness. `PreExposure::follow` moves
   in whole stops and only when the exposure is more than three quarters of a
   stop away, so an exposure that hovers does not switch it.
+- **TSR** keeps colours, and the average and spread of their brightness, from
+  frame to frame. When the pre-exposure changes it takes them all to the new one
+  before it compares them with anything (`history_scale`), so that no change
+  detector takes the step for a change of the scene.
 - **An external upscaler** is told each frame's value (`Frame::pre_exposure`)
   and has to hand it to its library.
 - **A host** whose frames may not differ in their last bit can hold the value
