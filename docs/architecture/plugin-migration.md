@@ -3674,9 +3674,12 @@ its existing rigid routes using the engine's space producer extension.
   source rows), physics' `NeuralFogObstacleSourceRow`, and the two copies of
   the obstacle placement and placed-row struct in the fog and fluids plugins;
   fog's private obstacle SDF moved into the snippet.
-- A shape is placed as physics simulates it: the owner's position and
-  rotation, not its scale (the old fog placement scaled it, and divided by
-  the scale vector instead of the axis' scale). Hidden owners still collide.
+- A shape is placed as physics simulates it: at the owner's position and
+  rotation, in metres. Only a row that says `OWNER_SCALE` (in `center`'s `w`)
+  takes the owner's scale, in the placement, since the producer writes a row
+  without knowing its owner. Shapes stay the kind they are, and the placed
+  row is in metres either way, so consumers do not change. Hidden owners still
+  collide.
 - Pulsar's `docs/public/docs/engine-dev/scene-data/collision-sources.md` has the layout, the cost and how a
   consumer plugs in.
 
