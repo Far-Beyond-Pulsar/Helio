@@ -13351,5 +13351,22 @@ thread that judged it goes on to that pixel, and the verdict and the box do not
 pass through workgroup memory or wait for the tile's other threads.
 `native_draws_what_the_general_resolve_draws` holds the two to one picture.
 
+**What it costs**, to 4K on an RTX 4090, in milliseconds. "Before" is main at
+a564a538, with a check per output pixel; "after" is 20fd89a7. Each is the mean
+of two runs in the order before, after, after, before. Moving pans 3.3 pixels a
+frame. Remote desktop was connected and took about a quarter of the card.
+
+| Quality | Vulkan still, before / after | Vulkan moving | DX12 still | DX12 moving |
+|---|---|---|---|---|
+| Native | 0.76 / 0.77 | 0.82 / 0.81 | 0.98 / 0.88 | 1.00 / 0.92 |
+| Quality | 0.68 / 0.65 | 0.71 / 0.69 | 0.84 / 0.69 | 0.88 / 0.73 |
+| Balanced | 0.65 / 0.56 | 0.68 / 0.60 | 0.82 / 0.62 | 0.86 / 0.66 |
+| Performance | 0.61 / 0.37 | 0.63 / 0.40 | 0.76 / 0.39 | 0.78 / 0.42 |
+| Ultra Performance | 0.58 / 0.25 | 0.59 / 0.30 | 0.71 / 0.26 | 0.72 / 0.30 |
+
+Two runs of one version differ by up to 0.03 ms, so Native on Vulkan is level.
+Without `cs_native` it was 1.03 ms on Vulkan and 1.11 ms on DX12. `cost_at_4k`
+in `helio-pass-tsr` measures this.
+
 FSR 2 computes its depth clip and locks at the input's resolution, and Unreal's
 TSR its history rejection; both accumulate at the output's.
