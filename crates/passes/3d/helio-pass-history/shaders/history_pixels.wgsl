@@ -5,14 +5,14 @@
 // guides for the next one, one thread a pixel at the internal resolution.
 //
 // For each pixel: its view depth, normal, roughness and drawn face go to this
-// frame's guides; its previous position is the velocity's where the surface moves by
-// itself (bit 0 of the velocity's w), the reprojection's elsewhere; each of
+// frame's guides; its previous position and view depth are the velocity's where the
+// surface moves by itself (bit 0 of the velocity's w), the reprojection's elsewhere; each of
 // the 2x2 texels of the previous guides around that position holds the same
 // surface when
 //
 // - its view depth is the one the surface had there, within what the
 //   surface's own slope moves depth by over the tap's offset. The pixel's
-//   neighbours, reprojected too, map a step of one current pixel along each
+//   neighbours, where they were found the same way, map a step of one current pixel along each
 //   axis to a displacement on the previous raster and a change of previous
 //   depth (`Axis`); the tap's offset, solved in those two steps, times the
 //   larger of each axis's two one-pixel changes bounds what a plane's depth
@@ -29,10 +29,6 @@
 //   two sides of a surface thinner than the tolerance apart (a leaf, a thin
 //   wall), whose normals oppose; a stricter test would reject a normal-mapped
 //   surface's own detail, which differs between texels of one surface.
-//
-// A surface that moves by itself keeps its view depth only approximately
-// (the velocity carries screen motion alone): it may change it by
-// MOVING_DEPTH of itself a frame.
 
 @group(0) @binding(0) var depth_tex: texture_depth_2d;
 @group(0) @binding(1) var normal_tex: texture_2d<u32>;
@@ -63,18 +59,30 @@ const ABSOLUTE_DEPTH: f32 = 0.001;
 // surface for the slope: a crease (a wall on the ground is 90); a
 // normal-mapped surface's own detail stays within it.
 const CREASE: f32 = 0.5;
-// A surface that moves by itself changes its view depth by at most this
-// share a frame before its history is rejected: 20 m/s at 10 m and 60 Hz.
-const MOVING_DEPTH: f32 = 0.03125;
+// What the velocity's change of view depth loses to its half floats, as a share
+// of the change (a whole step of FP16).
+const MOTION_ROUNDING: f32 = 0.0009765625;
 
 // The workgroup's 8x8 pixels and a ring of one, each texel once: its
-// previous position (pixels) and previous view depth (as a static surface),
-// its view depth (0: sky or past the image) and its normal. Every pixel's
-// four neighbours read from here rather than each loading and reprojecting
-// them again.
+// previous position (pixels) and previous view depth, its view depth (0: sky
+// or past the image), its normal and whether it moves by itself (w 1). Every
+// pixel's four neighbours read from here rather than each loading and
+// reprojecting them again.
 const TILE: i32 = 10;
 var<workgroup> tile_previous: array<vec4<f32>, 100>;
-var<workgroup> tile_normal: array<vec3<f32>, 100>;
+var<workgroup> tile_normal: array<vec4<f32>, 100>;
+
+// Where the surface at texel `q`, drawn at view depth `vd`, was by its own
+// motion: its previous position (pixels), its previous view depth, and 1 where
+// it moves by itself (else nothing: the reprojection's).
+fn own_motion(q: vec2<i32>, vd: f32) -> vec4<f32> {
+    if info.y == 0u { return vec4<f32>(0.0); }
+    let m = textureLoad(velocity_tex, q, 0);
+    // A non-finite vector (a writer's division by a zero w) is none.
+    let finite = all((bitcast<vec3<u32>>(m.xyz) & vec3<u32>(0x7f800000u)) != vec3<u32>(0x7f800000u));
+    if !finite || (u32(m.w) & 1u) == 0u { return vec4<f32>(0.0); }
+    return vec4<f32>(vec2<f32>(q) + 0.5 - m.xy, vd - m.z, 1.0);
+}
 
 fn tile_at(q: vec2<i32>, origin: vec2<i32>) -> u32 {
     let l = q - origin;
@@ -89,22 +97,21 @@ struct Axis {
     change: f32,
 }
 
-// Neighbour `q` as seen from the pixel (previous position `at`, previous
-// depth `expected`): its previous displacement and depth change, w 1 when it
-// counts (a surface, and with `same` this surface by its normal). A surface
-// that moves by itself has no reprojection of its neighbours: its current
-// depth change and no displacement (`axis_of` then takes the step as one
-// previous pixel).
-fn neighbour(q: vec2<i32>, origin: vec2<i32>, at: vec2<f32>, expected: f32, moves: bool, n: vec3<f32>, same: bool) -> vec4<f32> {
-    let i = tile_at(q, origin);
+// Neighbour `p + axis` as seen from the pixel `p` (previous position `at`,
+// previous depth `expected`): its previous displacement and depth change, w 1
+// when it counts (a surface, and with `same` this surface by its normal). One
+// that moves by itself where the pixel does not, or the other way round, went
+// elsewhere: its step says nothing of this surface's, which is taken as
+// unstretched.
+fn neighbour(p: vec2<i32>, axis: vec2<i32>, origin: vec2<i32>, at: vec2<f32>, expected: f32, moves: bool, n: vec3<f32>, same: bool) -> vec4<f32> {
+    let i = tile_at(p + axis, origin);
     let r = tile_previous[i];
-    if r.w <= 0.0 || (same && dot(n, tile_normal[i]) < CREASE) {
+    let m = tile_normal[i];
+    let together = (m.w != 0.0) == moves;
+    if r.w <= 0.0 || (same && (!together || dot(n, m.xyz) < CREASE)) {
         return vec4<f32>(0.0);
     }
-    if moves {
-        return vec4<f32>(0.0, 0.0, abs(r.w - expected), 1.0);
-    }
-    return vec4<f32>(r.xy - at, abs(r.z - expected), 1.0);
+    return vec4<f32>(select(vec2<f32>(axis), r.xy - at, together), abs(r.z - expected), 1.0);
 }
 
 // The axis `axis` of the pixel `p` (`Axis`): the same surface's neighbours
@@ -114,11 +121,11 @@ fn neighbour(q: vec2<i32>, origin: vec2<i32>, at: vec2<f32>, expected: f32, move
 // away by a factor of 1 + step / u, under 2 unless the horizon is within the
 // step.
 fn axis_of(p: vec2<i32>, axis: vec2<i32>, origin: vec2<i32>, at: vec2<f32>, expected: f32, moves: bool, n: vec3<f32>) -> Axis {
-    var minus = neighbour(p - axis, origin, at, expected, moves, n, true);
-    var plus = neighbour(p + axis, origin, at, expected, moves, n, true);
+    var minus = neighbour(p, -axis, origin, at, expected, moves, n, true);
+    var plus = neighbour(p, axis, origin, at, expected, moves, n, true);
     if minus.w + plus.w == 0.0 {
-        minus = neighbour(p - axis, origin, at, expected, moves, n, false);
-        plus = neighbour(p + axis, origin, at, expected, moves, n, false);
+        minus = neighbour(p, -axis, origin, at, expected, moves, n, false);
+        plus = neighbour(p, axis, origin, at, expected, moves, n, false);
     }
     var a: Axis;
     if minus.w + plus.w == 0.0 {
@@ -134,9 +141,6 @@ fn axis_of(p: vec2<i32>, axis: vec2<i32>, origin: vec2<i32>, at: vec2<f32>, expe
         minus.z *= 2.0;
     }
     a.step = 0.5 * (plus.xy - minus.xy);
-    if moves {
-        a.step = vec2<f32>(axis);
-    }
     a.change = min(max(minus.z, plus.z), 2.0 * min(minus.z, plus.z));
     return a;
 }
@@ -271,13 +275,15 @@ fn history_pixels(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgro
     for (var i = thread; i < 100u; i += 64u) {
         let q = origin + vec2<i32>(i32(i % 10u), i32(i / 10u));
         var r = vec4<f32>(0.0);
-        var m = vec3<f32>(0.0);
+        var m = vec4<f32>(0.0);
         if all(q >= vec2<i32>(0)) && all(q < size) {
             let d = textureLoad(depth_tex, q, 0);
             if !helio_is_sky(d) {
                 let h = history_reproject(history, (vec2<f32>(q) + 0.5) / vec2<f32>(size), d);
-                r = vec4<f32>(h.xy * vec2<f32>(size), h.w, helio_view_depth(cameras[0].proj, d));
-                m = helio_gbuffer_normal(textureLoad(normal_tex, q, 0));
+                let vd = helio_view_depth(cameras[0].proj, d);
+                let own = own_motion(q, vd);
+                r = vec4<f32>(select(vec3<f32>(h.xy * vec2<f32>(size), h.w), own.xyz, own.w != 0.0), vd);
+                m = vec4<f32>(helio_gbuffer_normal(textureLoad(normal_tex, q, 0)), own.w);
             }
         }
         tile_previous[i] = r;
@@ -318,16 +324,12 @@ fn history_pixels(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgro
     var expected = r.w;
     var flags = 0u;
     var in_front = r.z > 0.0;
-    if info.y != 0u && !sky {
-        let m = textureLoad(velocity_tex, p, 0);
-        // A non-finite vector (a writer's division by a zero w) is none.
-        let finite = all((bitcast<vec2<u32>>(m.xy) & vec2<u32>(0x7f800000u)) != vec2<u32>(0x7f800000u));
-        if finite && (u32(m.w) & 1u) != 0u {
-            previous = centre - m.xy;
-            expected = vd;
-            flags |= HISTORY_PIXEL_MOVES;
-            in_front = true;
-        }
+    if !sky && tile_normal[tile_at(p, origin)].w != 0.0 {
+        let own = tile_previous[tile_at(p, origin)];
+        previous = own.xy;
+        expected = own.z;
+        flags |= HISTORY_PIXEL_MOVES;
+        in_front = expected > 0.0;
     }
     var taps = 0u;
     if info.x != 0u && history.info.x != 0u && in_front {
@@ -349,7 +351,7 @@ fn history_pixels(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgro
             }
             floor_tolerance = ABSOLUTE_DEPTH + RELATIVE_DEPTH * expected;
             if moves {
-                floor_tolerance += MOVING_DEPTH * vd;
+                floor_tolerance += MOTION_ROUNDING * abs(vd - expected);
             }
         }
         // Where its history is: the position without the jitter's step, or

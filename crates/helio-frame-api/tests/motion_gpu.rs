@@ -10,29 +10,41 @@ const SCREEN: [f32; 2] = [1920.0, 1080.0];
 /// Where this frame draws every point.
 const PIXEL: [f32; 2] = [100.5, 700.5];
 
+/// The depth this frame draws every point at.
+const DEPTH: f32 = 0.01;
+/// The depth terms of a perspective with its near plane at 0.1 m: `DEPTH` is
+/// 10 m away.
+const PERSPECTIVE: &str = "mat4x4<f32>(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, -1.0), vec4<f32>(0.0, 0.0, 0.1, 0.0))";
+/// Those of an orthographic view from 1 m (depth 1) to 101 m (depth 0):
+/// `DEPTH` is 100 m away.
+const ORTHOGRAPHIC: &str = "mat4x4<f32>(vec4<f32>(1.0, 0.0, 0.0, 0.0), vec4<f32>(0.0, 1.0, 0.0, 0.0), vec4<f32>(0.0, 0.0, 0.01, 0.0), vec4<f32>(0.0, 0.0, 1.01, 1.0))";
+
 const KERNEL: &str = r#"//!use helio_prelude
 //!use frame_motion
 @group(0) @binding(0) var<storage, read_write> points: array<vec4<f32>>;
 
 @compute @workgroup_size(1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let none = mat4x4<f32>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
-    points[id.x] = gbuffer_motion(none, none, vec2<f32>(100.5, 700.5), 0.5, vec3<f32>(0.0), points[id.x], vec2<f32>(1920.0, 1080.0), 1u);
+    points[id.x] = gbuffer_motion(PROJ, vec2<f32>(100.5, 700.5), DEPTH, points[id.x], vec2<f32>(1920.0, 1080.0), 1u);
 }
 "#;
 
-/// Last frame's pixel of each previous clip position, from the motion written.
-fn previous_pixels(clips: &[[f32; 4]]) -> Option<Vec<[f32; 2]>> {
+/// The motion written of a point that moves by itself, for each previous clip
+/// position by `proj`.
+fn motions(proj: &str, clips: &[[f32; 4]]) -> Option<Vec<[f32; 4]>> {
     let (device, queue) = pollster::block_on(async {
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
         let adapter = instance.request_adapter(&Default::default()).await.ok()?;
         adapter.request_device(&Default::default()).await.ok()
     })?;
-    let source = helio_core::shader::resolve_with(KERNEL, &[MOTION_SNIPPET]);
+    let source = KERNEL
+        .replace("PROJ", proj)
+        .replace("DEPTH", &DEPTH.to_string());
+    let source = helio_core::shader::resolve_with(&source, &[MOTION_SNIPPET]);
     #[allow(clippy::disallowed_methods)] // a test's one-off module, not a pass's
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
-        source: wgpu::ShaderSource::Wgsl(source),
+        source: wgpu::ShaderSource::Wgsl(source.into_owned().into()),
     });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: None,
@@ -76,14 +88,62 @@ fn previous_pixels(clips: &[[f32; 4]]) -> Option<Vec<[f32; 2]>> {
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let mapped = read.slice(..).get_mapped_range().expect("mapped");
     let motion: Vec<[f32; 4]> = bytemuck::cast_slice(&mapped).to_vec();
-    // The mark of geometry that moves by itself is kept.
-    assert!(motion.iter().all(|m| m[3] == 1.0), "{motion:?}");
+    // Written, and moving by itself.
+    assert!(motion.iter().all(|m| m[3] == 3.0), "{motion:?}");
+    Some(motion)
+}
+
+/// Last frame's pixel of each previous clip position, from the motion written.
+fn previous_pixels(clips: &[[f32; 4]]) -> Option<Vec<[f32; 2]>> {
+    let motion = motions(PERSPECTIVE, clips)?;
     Some(
         motion
             .iter()
             .map(|m| [PIXEL[0] - m[0], PIXEL[1] - m[1]])
             .collect(),
     )
+}
+
+/// What the view depth grew by, less this frame's, is last frame's, whichever
+/// way the camera projects and on either side of it.
+#[test]
+fn a_point_s_previous_view_depth_is_in_its_motion() {
+    // (projection, this frame's view depth, (previous clip, its view depth))
+    let cases = [
+        (
+            PERSPECTIVE,
+            10.0,
+            vec![
+                ([0.0, 0.0, 0.1, 10.0], 10.0),
+                ([1.5, -0.6, 0.1, 2.0], 2.0),
+                ([0.0, 0.0, 0.1, 5000.0], 5000.0),
+                ([0.5, 0.25, 0.1, -1.0], -1.0),
+            ],
+        ),
+        (
+            ORTHOGRAPHIC,
+            100.0,
+            vec![
+                ([0.0, 0.0, 0.01, 1.0], 100.0),
+                ([0.3, 0.2, 0.5, 1.0], 51.0),
+                ([0.3, 0.2, 1.0, 1.0], 1.0),
+            ],
+        ),
+    ];
+    for (proj, now, points) in cases {
+        let clips: Vec<_> = points.iter().map(|p| p.0).collect();
+        let Some(motion) = motions(proj, &clips) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        for ((clip, before), m) in points.iter().zip(&motion) {
+            assert!(
+                (now - m[2] - before).abs() <= 1e-3 * (1.0 + before.abs()),
+                "{clip:?}: {} m, not {before}",
+                now - m[2]
+            );
+        }
+    }
 }
 
 #[test]
