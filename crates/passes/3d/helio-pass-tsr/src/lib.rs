@@ -95,7 +95,7 @@ struct TsrUniform {
     moving_history_frames: f32,
     filter_sigma: f32,
     sharpening: f32,
-    frame: u32, // what the stored colour's rounding is drawn from
+    frame: u32,         // what the stored colour's rounding is drawn from
     history_scale: f32, // this frame's pre-exposure over the history's
     input_size: [u32; 2],
     previous_input_size: [u32; 2],
