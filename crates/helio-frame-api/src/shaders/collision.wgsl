@@ -38,7 +38,8 @@ struct CollisionSource {
     kind: u32,
     // The axis a capsule, cylinder or cone runs along: 0 X, 1 Y, 2 Z.
     axis: u32,
-    // The shape's centre offset from the owner's origin (`w` 0).
+    // The shape's centre offset from the owner's origin. `w` is 0 when it and
+    // `dims` are metres, 1 when the owner's scale makes them so.
     center: vec4<f32>,
     // A box's half extents; a sphere's radius in `x`; a capsule's, cylinder's
     // or cone's radius in `x` and full length along its axis in `y`.
@@ -52,7 +53,8 @@ struct CollisionSource {
 // One collider placed in the frame's space by `collision::PLACEMENT`.
 struct PlacedCollider {
     // Three rows of the affine map taking a frame point into the shape's
-    // local space (origin at the shape's centre, the owner's unscaled units).
+    // local space (origin at the shape's centre, metres). For a cone on an
+    // owner mirrored along it, it is a mirror too.
     inv0: vec4<f32>,
     inv1: vec4<f32>,
     inv2: vec4<f32>,
@@ -78,6 +80,35 @@ fn collision_source_from_words(w: array<u32, 20>) -> CollisionSource {
     s.dims = vec4<f32>(bitcast<f32>(w[8]), bitcast<f32>(w[9]), bitcast<f32>(w[10]), bitcast<f32>(w[11]));
     s.linear_velocity = vec4<f32>(bitcast<f32>(w[12]), bitcast<f32>(w[13]), bitcast<f32>(w[14]), bitcast<f32>(w[15]));
     s.angular_velocity = vec4<f32>(bitcast<f32>(w[16]), bitcast<f32>(w[17]), bitcast<f32>(w[18]), bitcast<f32>(w[19]));
+    return s;
+}
+
+// `source` in metres, on an owner of this scale. Every shape stays the kind it
+// is: see `helio_frame_api::collision`.
+fn collision_source_scaled(source: CollisionSource, scale: vec3<f32>) -> CollisionSource {
+    var s = source;
+    if s.center.w == 0.0 {
+        return s;
+    }
+    s.center = vec4<f32>(s.center.xyz * scale, 0.0);
+    let grown = abs(scale);
+    if s.kind == COLLISION_SHAPE_BOX {
+        s.dims = vec4<f32>(s.dims.xyz * grown, s.dims.w);
+        return s;
+    }
+    if s.kind == COLLISION_SHAPE_SPHERE {
+        s.dims.x *= max(grown.x, max(grown.y, grown.z));
+        return s;
+    }
+    let along = collision_axis_vector(s.axis);
+    let across = grown * (vec3<f32>(1.0) - along);
+    let radius = s.dims.x * max(across.x, max(across.y, across.z));
+    if s.kind == COLLISION_SHAPE_CAPSULE {
+        s.dims.y = max((s.dims.y + 2.0 * s.dims.x) * dot(grown, along) - 2.0 * radius, 0.0);
+    } else {
+        s.dims.y *= dot(grown, along);
+    }
+    s.dims.x = radius;
     return s;
 }
 
