@@ -17,6 +17,10 @@ pub struct RenderFrameInputs<'a> {
     /// The host is rendering a view for an XR headset. Passes may use this to
     /// select stereo-friendly quality paths without depending on an XR crate.
     pub xr_mode: bool,
+    /// The host is drawing a still: the frames repeat one moment and only the
+    /// last one is kept ([`crate::RenderPass::capture_settling_frames`]).
+    /// What would follow the picture over time takes its final value.
+    pub still: bool,
 }
 
 /// Hands out slots in the coordinate-space table.

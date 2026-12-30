@@ -440,6 +440,9 @@ pub struct PostProcessPass {
     exposure_history: bool,
     /// The camera-cut count of the last frame prepared.
     cut_count: u32,
+    /// The host is drawing a still (`RenderFrameInputs::still`): every
+    /// frame's metering is taken as it is, as after a cut.
+    still: bool,
 
     /// Whether the last frame's exposure could be adapting (`settling_frames`).
     exposure_adapts: bool,
@@ -1078,6 +1081,7 @@ impl PostProcessPass {
             format,
             exposure_history: false,
             cut_count: 0,
+            still: false,
             exposure_adapts: false,
             bloom_active: true,
             noise_view,
@@ -1532,6 +1536,15 @@ impl RenderPass for PostProcessPass {
         }
     }
 
+    /// A still meters every frame as it is (`set_frame_inputs`).
+    fn capture_settling_frames(&self) -> u32 {
+        0
+    }
+
+    fn set_frame_inputs(&mut self, inputs: &helio_core::RenderFrameInputs<'_>) {
+        self.still = inputs.still;
+    }
+
     fn on_resize(&mut self, device: &wgpu::Device, size: helio_core::RenderSize) {
         let [width, height] = size.output;
         self.width = width;
@@ -1592,7 +1605,11 @@ impl PostProcessPass {
         // adapted value is valid history (otherwise the first meter snaps).
         let adaptation = [
             ctx.delta_time.max(0.0),
-            if self.exposure_history { 1.0 } else { 0.0 },
+            if self.exposure_history && !self.still {
+                1.0
+            } else {
+                0.0
+            },
         ];
         ctx.write_buffer(
             &self.avg_luminance_buf,
@@ -1934,5 +1951,24 @@ mod settling_tests {
         assert!(!exposure_adapts(Some(false), auto));
         assert!(exposure_adapts(None, auto));
         assert!(!exposure_adapts(None, manual));
+    }
+
+    /// A still takes each frame's metering as it is, so eye adaptation adds
+    /// no frames to a capture.
+    #[test]
+    fn eye_adaptation_adds_no_frames_to_a_still_capture() {
+        if crate::test_gpu::no_adapter("eye_adaptation_adds_no_frames_to_a_still_capture") {
+            return;
+        }
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
+        let (device, queue) = pollster::block_on(async {
+            let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+            adapter.request_device(&Default::default()).await.unwrap()
+        });
+        let mut pass =
+            PostProcessPass::new(&device, &queue, 64, 64, wgpu::TextureFormat::Rgba8Unorm);
+        pass.exposure_adapts = true;
+        assert_eq!(pass.settling_frames(), EXPOSURE_SETTLING_FRAMES);
+        assert_eq!(pass.capture_settling_frames(), 0);
     }
 }
