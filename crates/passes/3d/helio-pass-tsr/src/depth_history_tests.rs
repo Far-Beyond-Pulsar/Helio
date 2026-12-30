@@ -99,7 +99,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
         // Half-float 0.5 in history, while the current image is a gray ramp.
         // Neighborhood clamping still leaves an observable accepted history term.
         let history: Vec<u16> = (0..512)
-            .flat_map(|_| [0x3800, 0x3800, 0x3800, 0x3c00])
+            .flat_map(|_| [0x3800, 0x3800, 0x3800, SEEDED_WEIGHT])
             .collect();
         queue.write_texture(
             pass.histories[1].color.as_image_copy(),
@@ -174,9 +174,11 @@ fn run_depth_history_fixture(translated_origin: bool) {
                 r#"
             @group(0) @binding(0) var color: texture_2d<f32>;
             @group(0) @binding(1) var depth: texture_2d<f32>;
+            @group(0) @binding(3) var state: texture_2d<f32>;
             @group(0) @binding(2) var<storage,read_write> result: array<vec4<f32>,2>;
             @compute @workgroup_size(1) fn read_pixel() {
-                result[0]=textureLoad(color,vec2<i32>(32,4),0);
+                let coverage=textureLoad(state,vec2<i32>(32,4),0).z;
+                result[0]=vec4<f32>(textureLoad(color,vec2<i32>(32,4),0).rgb,coverage);
                 result[1]=vec4<f32>(textureLoad(depth,vec2<i32>(32,4),0).r);
             }
         "#
@@ -221,6 +223,10 @@ fn run_depth_history_fixture(translated_origin: bool) {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: output.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&pass.histories[0].noise_view),
                     },
                 ],
             })
@@ -291,7 +297,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
                     } else {
                         0x3800
                     };
-                    [shown, shown, shown, previous_coverage]
+                    [shown, shown, shown, SEEDED_WEIGHT]
                 })
                 .collect();
             queue.write_texture(
@@ -304,7 +310,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
                 },
                 extent,
             );
-            seed_history(&queue, &pass, stored_depth);
+            seed_history(&queue, &pass, stored_depth, previous_coverage);
             let uniform = TsrUniform {
                 jitter_offset: [0.0; 2],
                 reactivity,
@@ -316,6 +322,8 @@ fn run_depth_history_fixture(translated_origin: bool) {
                 sharpening: 1.0,
                 frame: 0,
                 history_scale: 1.0,
+                input_size: [64, 8],
+                previous_input_size: [64, 8],
             };
             queue.write_buffer(&pass.uniform_buf, 0, bytemuck::bytes_of(&uniform));
             let mut raster_depth = 0.5;
@@ -550,7 +558,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
                         },
                         extent,
                     );
-                    seed_history(&queue, &pass, stored_depth);
+                    seed_history(&queue, &pass, stored_depth, previous_coverage);
                     ({
                         let prepare = PrepareContext {
                             device: &device,
@@ -717,12 +725,15 @@ fn run_depth_history_fixture(translated_origin: bool) {
     });
 }
 
+/// The weight (8, as a half float) of the seeded history's colour.
+const SEEDED_WEIGHT: u16 = 0x4800;
+
 /// History of a settled pixel at `depth` (both view depths), as resolves of
 /// the fixture's gray ramp (luma (60 + 2x) / 255) over a 0.5 history would
 /// have left it: weight 8, no lock, change detectors at rest on this input.
 /// With no weight history would contribute nothing whatever its depth; with
 /// unsettled detectors any pixel would read as changed.
-fn seed_history(queue: &wgpu::Queue, pass: &TsrPass, depth: f32) {
+fn seed_history(queue: &wgpu::Queue, pass: &TsrPass, depth: f32, coverage: u16) {
     let half = |v: f32| half::f16::from_f32(v).to_bits();
     let tonemapped = |l: f32| l / (1.0 + l);
     let (mut state, mut noise, mut depth_coarse) = (Vec::new(), Vec::new(), Vec::new());
@@ -731,7 +742,7 @@ fn seed_history(queue: &wgpu::Queue, pass: &TsrPass, depth: f32) {
             let luma = (60 + 2 * x) as f32 / 255.0;
             let residual = tonemapped(luma) - tonemapped(0.5);
             state.extend([half(8.0), 0, half(residual), half(0.02)]);
-            noise.extend([half(0.05), half(0.1), half(residual), half(luma.ln())]);
+            noise.extend([half(0.05), half(0.1), coverage, half(luma.ln())]);
             depth_coarse.extend([half(depth), half(depth), half(luma.ln()), half(luma.ln())]);
         }
     }

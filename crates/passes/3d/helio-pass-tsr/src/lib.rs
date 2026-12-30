@@ -33,7 +33,8 @@
 //! 1. With motion vectors, one buffer clear and one compute dispatch over
 //!    the input texels (TSR reconstruct: where moving objects were last
 //!    frame, for disocclusion).
-//! 2. One compute dispatch over 8x8 tiles of output pixels (TSR resolve)
+//! 2. One compute dispatch over 8x8 tiles of input texels (TSR resolve):
+//!    history is checked once per texel, colour accumulated per output pixel,
 //!    into one of two ping-pong histories.
 //! 3. One fullscreen draw (RCAS sharpening of that resolve) into
 //!    `output_texture`, published as the next link of the scene colour chain
@@ -94,8 +95,10 @@ struct TsrUniform {
     moving_history_frames: f32,
     filter_sigma: f32,
     sharpening: f32,
-    frame: u32, // what the stored colour's rounding is drawn from
+    frame: u32,         // what the stored colour's rounding is drawn from
     history_scale: f32, // this frame's pre-exposure over the history's
+    input_size: [u32; 2],
+    previous_input_size: [u32; 2],
 }
 
 /// The snippets `tsr_main.wgsl` is built with.
@@ -283,6 +286,8 @@ pub struct TsrPass {
     history_key: Option<(u32, u32)>,
     /// The pre-exposure it was written with, as a power of two.
     history_ev: i32,
+    /// The part of the state textures last frame's resolve filled.
+    previous_input_size: Option<[u32; 2]>,
 }
 
 impl TsrPass {
@@ -519,6 +524,7 @@ impl TsrPass {
             previous_jitter_uv: [0.0; 2],
             history_key: None,
             history_ev: 0,
+            previous_input_size: None,
             seen_resets: control.resets(),
             control,
         }
@@ -803,10 +809,10 @@ fn make_reconstruct_bg(
 /// Input texels per reconstruction workgroup (`cs_reconstruct`).
 const RECONSTRUCT_GROUP: [u32; 2] = [8, 8];
 
-/// Output pixels per resolve workgroup (`TILE` in tsr_main.wgsl).
-const RESOLVE_TILE: [u32; 2] = [8, 8];
+/// Input texels per resolve workgroup and axis (`TILE` in tsr_main.wgsl).
+const RESOLVE_TILE: u32 = 8;
 
-/// The resolve over `width` x `height` output pixels, in tiles.
+/// The resolve over `width` x `height` input texels, in tiles.
 fn dispatch_resolve(
     cmds: &mut helio_core::CommandRecorder<'_>,
     pipeline: &wgpu::ComputePipeline,
@@ -821,8 +827,8 @@ fn dispatch_resolve(
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, bind_group, &[]);
     pass.dispatch_workgroups(
-        width.div_ceil(RESOLVE_TILE[0]),
-        height.div_ceil(RESOLVE_TILE[1]),
+        width.div_ceil(RESOLVE_TILE),
+        height.div_ceil(RESOLVE_TILE),
         1,
     );
 }
@@ -927,6 +933,7 @@ impl RenderPass for TsrPass {
         self.previous_jitter_uv = previous.previous_jitter_uv;
         self.history_key = previous.history_key;
         self.history_ev = previous.history_ev;
+        self.previous_input_size = previous.previous_input_size;
         true
     }
 
@@ -1009,6 +1016,7 @@ impl RenderPass for TsrPass {
         let coverage = ctx.written(self.io.reactive);
         self.first_frame = false;
         let tuning = self.control.tuning();
+        let input_size = [ctx.width, ctx.height];
         let ev = ctx.camera_data.pre_exposure_ev();
         let u = TsrUniform {
             jitter_offset: jitter,
@@ -1021,6 +1029,8 @@ impl RenderPass for TsrPass {
             sharpening: tuning[3],
             frame: ctx.frame_num as u32,
             history_scale: ((ev - self.history_ev) as f32).exp2(),
+            input_size,
+            previous_input_size: self.previous_input_size.unwrap_or(input_size),
         };
 
         ctx.queue
@@ -1029,6 +1039,7 @@ impl RenderPass for TsrPass {
         self.previous_jitter_uv = [ndc[0] * 0.5, -ndc[1] * 0.5];
         self.history_key = Some(key);
         self.history_ev = ev;
+        self.previous_input_size = Some(input_size);
         Ok(())
     }
 
@@ -1129,8 +1140,8 @@ impl RenderPass for TsrPass {
             &mut cmds,
             &self.pipeline,
             self.bind_groups[write].as_ref().unwrap(),
-            self.output_width,
-            self.output_height,
+            ctx.width,
+            ctx.height,
         );
         ctx.end_gpu_scope(&mut cmds, "TSR: resolve");
         if let Some(query) = &self.timing_query {
