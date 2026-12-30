@@ -235,8 +235,10 @@ fn surface_unpack_lobes(words: vec2<u32>) -> SurfaceLobes {
 //   emissive (R32Uint)     RGB9E5 (`scene_pack_radiance`)
 //   lobes    (Rg32Uint)    `surface_pack_lobes`; zero where no flag gives any
 //                          of it a meaning (`gbuffer_has_lobes`)
-//   specular (R32Uint)     F0 (`surface_pack_f0`), and in bit 30
-//                          `SURFACE_FLAG_NO_OVERLAYS`
+//   specular (R32Uint)     F0 (`surface_pack_f0`), and in its top two bits what
+//                          a pass that draws over the ORM, and so cannot read
+//                          the flags there, asks: `SURFACE_FLAG_NO_OVERLAYS` in
+//                          bit 30, `SURFACE_FLAG_TWO_SIDED` once more in bit 31
 // A plain surface is the first 16 bytes and its emission: a light reads
 // neither its lobes (the flags say so) nor its emission.
 struct GBufferSurfaceTexels {
@@ -249,6 +251,7 @@ struct GBufferSurfaceTexels {
 }
 
 const GBUFFER_SPECULAR_NO_OVERLAYS: u32 = 0x40000000u;
+const GBUFFER_SPECULAR_TWO_SIDED: u32 = 0x80000000u;
 
 fn gbuffer_surface_texels(s: SurfaceData) -> GBufferSurfaceTexels {
     let flags = s.flags & 0xffu;
@@ -261,7 +264,8 @@ fn gbuffer_surface_texels(s: SurfaceData) -> GBufferSurfaceTexels {
         scene_pack_radiance(s.emissive),
         lobes,
         surface_pack_f0(s.specular_f0)
-            | select(0u, GBUFFER_SPECULAR_NO_OVERLAYS, (s.flags & SURFACE_FLAG_NO_OVERLAYS) != 0u),
+            | select(0u, GBUFFER_SPECULAR_NO_OVERLAYS, (s.flags & SURFACE_FLAG_NO_OVERLAYS) != 0u)
+            | select(0u, GBUFFER_SPECULAR_TWO_SIDED, (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u),
     );
 }
 
