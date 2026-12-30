@@ -8,7 +8,7 @@
 //! and whoever shows progress (the status screen, a host's own UI) takes a
 //! [`BuildSnapshot`] from it.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The counters of one build.
@@ -127,10 +127,24 @@ impl BuildSnapshot {
     }
 }
 
+/// How the status screen shows a build while no pipeline draws.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BuildPresentation {
+    /// A card that names the pipeline and counts its passes: for whoever makes
+    /// the game.
+    #[default]
+    Details = 0,
+    /// A dark picture with a progress bar and no words: for whoever plays it.
+    Bar = 1,
+    /// Only the background: the host shows the build in its own UI.
+    Host = 2,
+}
+
 #[derive(Default)]
 struct Monitor {
     current: Mutex<Option<Current>>,
-    presented_by_host: AtomicBool,
+    presentation: AtomicU8,
 }
 
 struct Current {
@@ -181,16 +195,19 @@ impl BuildMonitor {
         })
     }
 
-    /// The host shows the build in its own UI: the status screen draws only
-    /// its background while a pipeline builds, so progress is shown once.
-    pub fn set_presented_by_host(&self, presented: bool) {
+    /// How the status screen shows the builds published here.
+    pub fn set_presentation(&self, presentation: BuildPresentation) {
         self.inner
-            .presented_by_host
-            .store(presented, Ordering::Release);
+            .presentation
+            .store(presentation as u8, Ordering::Release);
     }
 
-    pub fn presented_by_host(&self) -> bool {
-        self.inner.presented_by_host.load(Ordering::Acquire)
+    pub fn presentation(&self) -> BuildPresentation {
+        match self.inner.presentation.load(Ordering::Acquire) {
+            1 => BuildPresentation::Bar,
+            2 => BuildPresentation::Host,
+            _ => BuildPresentation::Details,
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Current>> {
@@ -236,6 +253,20 @@ mod tests {
         assert_eq!(monitor.snapshot().unwrap().pipeline, "b");
         drop(second);
         assert_eq!(monitor.snapshot(), None);
+    }
+
+    #[test]
+    fn every_presentation_reads_back() {
+        let monitor = BuildMonitor::default();
+        assert_eq!(monitor.presentation(), BuildPresentation::Details);
+        for presentation in [
+            BuildPresentation::Bar,
+            BuildPresentation::Host,
+            BuildPresentation::Details,
+        ] {
+            monitor.clone().set_presentation(presentation);
+            assert_eq!(monitor.presentation(), presentation);
+        }
     }
 
     #[test]
