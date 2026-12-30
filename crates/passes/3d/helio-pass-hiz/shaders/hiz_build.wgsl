@@ -1,7 +1,10 @@
 //!use helio_prelude
 // Hi-Z pyramid builder. Downsamples depth 2x2 -> 1 (3 at an odd size's end).
 //
-// Two entry points, two reductions, one file — because the *policy* (sizes, mip
+// `main_depth` seeds level 0 from the depth texture, bound as any texture of
+// floats: a compute shader reads it, where a copy costs some cards far more.
+//
+// Two more entry points, two reductions, one file — because the *policy* (sizes, mip
 // counts, dispatch) is identical and only the reduction operator differs:
 //
 //   main_farthest — farthest depth in the footprint. Conservative for
@@ -59,4 +62,10 @@ fn main_farthest(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn main_nearest(@builtin(global_invocation_id) gid: vec3<u32>) {
     if any(gid.xy >= params.dst_size) { return; }
     textureStore(dst_tex, vec2<i32>(gid.xy), vec4<f32>(reduce(gid.xy).y, 0.0, 0.0, 1.0));
+}
+
+@compute @workgroup_size(8, 8)
+fn main_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if any(gid.xy >= params.dst_size) { return; }
+    textureStore(dst_tex, vec2<i32>(gid.xy), vec4<f32>(textureLoad(src_tex, vec2<i32>(gid.xy), 0).r, 0.0, 0.0, 1.0));
 }
