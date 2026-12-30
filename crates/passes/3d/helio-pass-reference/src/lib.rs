@@ -409,6 +409,8 @@ impl Streams {
 struct Buffers {
     capacity: u32,
     size: [u32; 2],
+    /// Pixels the image has room for.
+    room: u32,
     paths: wgpu::Buffer,
     /// The two nearest streams the stages alternate, their rows' paths.
     rays: [StreamBuffers; 2],
@@ -434,6 +436,7 @@ impl Buffers {
         streams: &Streams,
         capacity: u32,
         size: [u32; 2],
+        room: u32,
         starts: u32,
     ) -> Self {
         let storage = |label: &str, bytes: u64, extra: wgpu::BufferUsages| {
@@ -445,11 +448,12 @@ impl Buffers {
             })
         };
         let rows = u64::from(capacity);
-        let pixels = u64::from(size[0]) * u64::from(size[1]);
+        let pixels = u64::from(room);
         let copy = wgpu::BufferUsages::COPY_SRC;
         Self {
             capacity,
             size,
+            room,
             paths: storage(
                 "Reference paths",
                 rows * PATH_BYTES,
@@ -1183,18 +1187,29 @@ impl RenderPass for ReferenceBegin {
             ],
         };
         let capacity = shared.settings.paths_per_frame;
-        if state
-            .buffers
-            .as_ref()
-            .is_none_or(|b| b.size != size || b.capacity != capacity)
-        {
-            state.buffers = Some(Arc::new(Buffers::new(
-                ctx.device,
-                &shared.streams,
-                capacity,
-                size,
-                starts.as_ref().map_or(0, |s| s.rows.len() as u32),
-            )));
+        let needed = size[0] * size[1];
+        // A host gives other starts every few frames: their image has room for
+        // the next. The camera's is as large as the frame.
+        let has_room = |b: &Buffers| match &starts {
+            Some(_) => needed <= b.room,
+            None => size == b.size,
+        };
+        // No stage holds them between frames.
+        let held = state.buffers.as_mut().and_then(Arc::get_mut);
+        if let Some(held) = held.filter(|b| b.capacity == capacity && has_room(b)) {
+            if held.size != size {
+                held.size = size;
+                state.key = None;
+            }
+        } else {
+            let room = if starts.is_some() {
+                needed.max(capacity)
+            } else {
+                needed
+            };
+            let starts = if starts.is_some() { room } else { 0 };
+            let buffers = Buffers::new(ctx.device, &shared.streams, capacity, size, room, starts);
+            state.buffers = Some(Arc::new(buffers));
             state.key = None;
         }
         let camera = ctx.camera_data;
