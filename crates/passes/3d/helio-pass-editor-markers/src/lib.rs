@@ -326,7 +326,7 @@ impl EditorMarkersPass {
             rows: Vec::new(),
             eye: [0.0; 3],
             uploaded_params: GpuParams::default(),
-            encode: !target_format.has_srgb_suffix(),
+            encode: !helio_core::output::takes_linear(target_format),
             output,
         }
     }
