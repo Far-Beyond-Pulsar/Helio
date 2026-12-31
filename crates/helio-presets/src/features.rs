@@ -31,6 +31,10 @@ pub use helio_feature_api::{pass_kind as kind, SceneColorFormat};
 /// An engine adds its features to this set ([`crate::Preset::with_features`]):
 /// the features of object kinds Helio does not know (meshes, a voxel world)
 /// come from the plugin that owns the kind.
+///
+/// No denoiser either: a host adds one (`helio_pass_denoise::DenoiseFeature`)
+/// beside the features that write signals for it. Without one their signals
+/// pass through unfiltered (`helio_frame_api::denoise`).
 pub fn default_features() -> FeatureSet {
     FeatureSet::new()
         .with(helio_spine::SpineFeature)
@@ -49,7 +53,6 @@ pub fn default_features() -> FeatureSet {
         .with(helio_pass_selection_outline::SelectionOutlineFeature)
         .with(helio_pass_editor_markers::EditorMarkersFeature)
         .with(helio_pass_reference::ReferenceFeature)
-        .with(helio_pass_denoise::DenoiseFeature)
         .with(helio_pass_light_tree::LightTreeFeature)
         .with(RendererNodes)
 }
