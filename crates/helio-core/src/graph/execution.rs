@@ -1587,6 +1587,8 @@ impl RenderGraph {
     ) -> Result<Option<wgpu::SubmissionIndex>> {
         #[cfg(not(target_arch = "wasm32"))]
         profiling::profile_scope!("RenderGraph::execute");
+        #[cfg(not(target_arch = "wasm32"))]
+        let setup_scope = profiling::ProfileScope::new_static("RenderGraph: frame setup");
         self.frame_storage.reset();
         for buffer in self.transient_buffers.begin_frame() {
             self.forget_buffer(&buffer);
@@ -1603,6 +1605,10 @@ impl RenderGraph {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .begin(scene.frame_count());
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(setup_scope);
+        #[cfg(not(target_arch = "wasm32"))]
+        let members_scope = profiling::ProfileScope::new_static("RenderGraph: update members");
         // The frame's members: passes join and leave with the scene's content
         // before anything of the frame is recorded.
         if self.update_membership(scene) {
@@ -1610,6 +1616,9 @@ impl RenderGraph {
             profiling::profile_scope!("RenderGraph: reschedule for new members");
             self.reschedule_members();
         }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(members_scope);
 
         // External device owners drive wgpu polling. Consume callbacks from
         // that host cadence before reserving a bounded readback slot for this
@@ -1647,9 +1656,21 @@ impl RenderGraph {
         // work duration.
         self.profiler
             .begin_gpu_pass(&mut compute_encoder, "__graph_compute");
+        #[cfg(not(target_arch = "wasm32"))]
+        let columns_scope = profiling::ProfileScope::new_static("RenderGraph: begin columns");
         self.begin_columns(scene.scene_buffers(), target, depth);
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(columns_scope);
+        #[cfg(not(target_arch = "wasm32"))]
+        let run_set_scope = profiling::ProfileScope::new_static("RenderGraph: decide run set");
         self.decide_run_set();
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(run_set_scope);
+        #[cfg(not(target_arch = "wasm32"))]
+        let signature_scope = profiling::ProfileScope::new_static("RenderGraph: scene signature");
         let scene_signature = scene.scene_buffers().content_signature();
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(signature_scope);
         let resized_this_frame = self.resize_pending;
 
         let mut chain_rp: Option<std::mem::ManuallyDrop<wgpu::RenderPass<'_>>> = None;
@@ -1769,6 +1790,8 @@ impl RenderGraph {
         self.profiler
             .begin_gpu_pass(&mut encoder, "__graph_graphics");
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let demands_scope = profiling::ProfileScope::new_static("RenderGraph: declare demands");
         // Every running pass says what it will use before any prepares.
         self.demanded.clear();
         for (i, pass) in self.passes.iter_mut().enumerate() {
@@ -1810,6 +1833,8 @@ impl RenderGraph {
         for &column in &self.demanded {
             self.slots[column].demanded = true;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(demands_scope);
         let pass_count = self.passes.len();
 
         {
