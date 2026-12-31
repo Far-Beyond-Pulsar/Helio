@@ -80,6 +80,7 @@ pub mod reservoir;
 pub mod sampling;
 pub mod selection;
 pub mod shelter;
+pub mod surface_route;
 pub mod upscale;
 pub mod view;
 pub mod wind;

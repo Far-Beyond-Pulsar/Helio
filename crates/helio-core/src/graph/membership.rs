@@ -14,7 +14,8 @@
 //! rows back whenever SceneDB reports new contents and answers whether any row
 //! is live. One reader per buffer key serves every pass that asks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Whether the passes added under it are members (see
@@ -53,6 +54,40 @@ impl SharedGate {
                 .iter()
                 .any(|gate| gate.as_ref().is_none_or(|open| open()))
         })
+    }
+}
+
+/// Whether any of some passes is a member of the frame: what another pass's
+/// membership follows (a clear and a resolve that only matter where one of them
+/// draws). Made by [`RenderGraph::member_group`](crate::graph::RenderGraph::member_group);
+/// read by a gate set with
+/// [`RenderGraph::set_follower_gate`](crate::graph::RenderGraph::set_follower_gate).
+#[derive(Clone, Default)]
+pub struct MemberGroup(Arc<GroupState>);
+
+#[derive(Default)]
+struct GroupState {
+    /// The passes in it, by their index as the graph is built.
+    passes: Mutex<Vec<usize>>,
+    active: AtomicBool,
+}
+
+impl MemberGroup {
+    /// Counts the pass at `index` of the graph being built.
+    pub fn count(&self, index: usize) {
+        self.0.passes.lock().unwrap().push(index);
+    }
+
+    /// Whether a pass in it is a member of this frame.
+    pub fn is_active(&self) -> bool {
+        self.0.active.load(Ordering::Relaxed)
+    }
+
+    /// `members`: the build-order indices of this frame's members.
+    pub(crate) fn settle(&self, members: &HashSet<usize>) {
+        let passes = self.0.passes.lock().unwrap();
+        let active = passes.iter().any(|index| members.contains(index));
+        self.0.active.store(active, Ordering::Relaxed);
     }
 }
 

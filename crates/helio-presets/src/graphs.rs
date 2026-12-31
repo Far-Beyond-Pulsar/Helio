@@ -23,7 +23,8 @@ pub fn registry_for(features: &helio_feature_api::FeatureSet) -> NodeRegistry {
         .into_iter()
         .cloned()
         .collect();
-    registry.register(features::frame_setup_node(models));
+    let stand_ins = helio_frame_api::surface_route::StandIns::of(&registry);
+    registry.register(features::frame_setup_node(models, stand_ins));
     registry
 }
 

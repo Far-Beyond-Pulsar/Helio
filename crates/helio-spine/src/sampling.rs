@@ -90,7 +90,9 @@ pub fn publisher() -> PublishBuild {
                 }
             }
         };
-        build.graph.add_pass(Box::new(FrameSamplingPass::new(masks)));
+        build
+            .graph
+            .add_pass(Box::new(FrameSamplingPass::new(masks)));
         Ok(())
     })
 }

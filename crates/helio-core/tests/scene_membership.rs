@@ -484,6 +484,55 @@ fn passes_under_a_gate_run_only_while_it_is_open() {
     assert_eq!(gated.prepared.load(Ordering::Relaxed), prepared);
 }
 
+/// A clear before some drawers and a resolve after them, which matter only
+/// where a drawer draws, and a pass that stands in for them where none does.
+#[test]
+fn passes_follow_whether_a_group_has_a_member_this_frame() {
+    let Some(gpu) = gpu() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: member groups");
+        return;
+    };
+    let mut scene = RowScene::new(Arc::clone(&gpu.device), Arc::clone(&gpu.queue));
+    let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
+    let drawers = graph.member_group();
+    let follows = |drawn: bool| -> Option<helio_core::MemberGate> {
+        let drawers = drawers.clone();
+        Some(Arc::new(move || drawers.is_active() == drawn))
+    };
+    let named = |name| Box::new(Named(name, Arc::default()));
+    let open = [false, false].map(|open| Arc::new(AtomicBool::new(open)));
+
+    graph.set_follower_gate(follows(true));
+    graph.add_pass(named("Clear"));
+    graph.set_follower_gate(None);
+    for (name, open) in ["Drawer A", "Drawer B"].into_iter().zip(&open) {
+        let open = Arc::clone(open);
+        graph.set_member_gate(Some(Arc::new(move || open.load(Ordering::Relaxed))));
+        drawers.count(graph.pass_count());
+        graph.add_pass(named(name));
+    }
+    graph.set_member_gate(None);
+    graph.set_follower_gate(follows(true));
+    graph.add_pass(named("Resolve"));
+    graph.set_follower_gate(follows(false));
+    graph.add_pass(named("Instead"));
+    graph.set_follower_gate(None);
+    graph.lock(16, 16);
+    assert_eq!(graph.member_names(), ["Instead"]);
+
+    // In the very frame a drawer joins, though the clear comes before it.
+    open[1].store(true, Ordering::Relaxed);
+    run(&mut graph, &mut scene, [16, 16], 1);
+    assert_eq!(graph.member_names(), ["Clear", "Drawer B", "Resolve"]);
+    open[0].store(true, Ordering::Relaxed);
+    open[1].store(false, Ordering::Relaxed);
+    run(&mut graph, &mut scene, [16, 16], 1);
+    assert_eq!(graph.member_names(), ["Clear", "Drawer A", "Resolve"]);
+    open[0].store(false, Ordering::Relaxed);
+    run(&mut graph, &mut scene, [16, 16], 1);
+    assert_eq!(graph.member_names(), ["Instead"]);
+}
+
 /// One of the writers of `shared` (as the reactive mask's writers are).
 struct SharedWriter {
     rows: Option<&'static str>,

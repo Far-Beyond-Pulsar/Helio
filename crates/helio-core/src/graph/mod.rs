@@ -30,7 +30,9 @@ pub use executor::{
 };
 pub use finish::{EncoderFinisher, FinishedCommands};
 pub(crate) use membership::SceneRows;
-pub use membership::{DisplayPixels, MemberGate, RenderSize, SceneContent, SharedGate};
+pub use membership::{
+    DisplayPixels, MemberGate, MemberGroup, RenderSize, SceneContent, SharedGate,
+};
 pub use pipeline_cache::{
     driver_cache_file, DriverCacheHold, PipelineFormatCache, PipelineFormatKey,
 };

@@ -5,7 +5,7 @@ use crate::{
     PassContext, PrepareContext, Profiler, RenderFrameStorage, RenderPass, Result, SceneInput,
 };
 use std::any::TypeId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use super::binding::SceneColumn;
@@ -84,6 +84,12 @@ pub struct RenderGraph {
     pass_owners: HashMap<usize, &'static str>,
     /// The gate passes added now are put under.
     current_gate: Option<crate::graph::MemberGate>,
+    /// Per build-order slot, the gate asked once the groups are settled
+    /// ([`Self::set_follower_gate`]).
+    follower_gates: Vec<Option<crate::graph::MemberGate>>,
+    current_follower_gate: Option<crate::graph::MemberGate>,
+    /// The groups follower gates read ([`Self::member_group`]).
+    member_groups: Vec<crate::graph::MemberGroup>,
     /// Per-frame membership answers, kept to avoid an allocation a frame.
     membership_scratch: Vec<bool>,
     /// The readers behind [`SceneContent`](crate::graph::SceneContent).
@@ -298,6 +304,9 @@ impl RenderGraph {
             dormant: Vec::new(),
             next_slot: 0,
             member_gates: Vec::new(),
+            follower_gates: Vec::new(),
+            current_follower_gate: None,
+            member_groups: Vec::new(),
             origins: Vec::new(),
             current_origin: None,
             pass_owners: HashMap::new(),
@@ -846,6 +855,7 @@ impl RenderGraph {
         self.passes.push(pass);
         self.member_slots.push(self.next_slot);
         self.member_gates.push(self.current_gate.clone());
+        self.follower_gates.push(self.current_follower_gate.clone());
         self.origins.push(self.current_origin.clone());
         self.next_slot += 1;
         self.gpu_render_bundles.push(None);
@@ -864,14 +874,31 @@ impl RenderGraph {
         std::mem::replace(&mut self.current_gate, gate)
     }
 
+    /// A group whose passes the graph tells apart from the rest: count the
+    /// passes in it as they are added ([`MemberGroup::count`]).
+    ///
+    /// [`MemberGroup::count`]: crate::graph::MemberGroup::count
+    pub fn member_group(&mut self) -> crate::graph::MemberGroup {
+        let group = crate::graph::MemberGroup::default();
+        self.member_groups.push(group.clone());
+        group
+    }
+
+    /// Puts the passes added from now on under `gate` beside their member gate
+    /// ([`Self::set_member_gate`]), and returns the one before. It is asked
+    /// after every pass without one was, so it may read this frame's
+    /// [`MemberGroup`](crate::graph::MemberGroup)s. A pass under one is counted
+    /// in no group.
+    pub fn set_follower_gate(
+        &mut self,
+        gate: Option<crate::graph::MemberGate>,
+    ) -> Option<crate::graph::MemberGate> {
+        std::mem::replace(&mut self.current_follower_gate, gate)
+    }
+
     /// The gate passes added now are put under ([`Self::set_member_gate`]).
     pub fn member_gate(&self) -> Option<crate::graph::MemberGate> {
         self.current_gate.clone()
-    }
-
-    /// Whether the gate of build-order slot `slot` (if any) is open.
-    fn gate_open(gates: &[Option<crate::graph::MemberGate>], slot: usize) -> bool {
-        gates.get(slot).and_then(|g| g.as_ref()).is_none_or(|g| g())
     }
 
     /// Append a pass to a graph that may already be locked, for passes that
@@ -2443,18 +2470,17 @@ impl RenderGraph {
         self.set_size(size);
         self.bind_columns();
         let mut content = self.scene_rows.content(None, None, None, self.frame_count);
-        let gates = &self.member_gates;
-        let stay: Vec<bool> = self
-            .passes
-            .iter_mut()
-            .zip(&self.member_slots)
-            .map(|(pass, &slot)| Self::gate_open(gates, slot) && pass.is_member(&mut content))
-            .collect();
-        let join: Vec<bool> = self
-            .dormant
-            .iter_mut()
-            .map(|(slot, pass)| Self::gate_open(gates, *slot) && pass.is_member(&mut content))
-            .collect();
+        let mut stay = Vec::new();
+        ask_members(
+            &mut self.passes,
+            &self.member_slots,
+            &mut self.dormant,
+            [&self.member_gates, &self.follower_gates],
+            &self.member_groups,
+            &mut content,
+            &mut stay,
+        );
+        let join = stay.split_off(self.passes.len());
         // Nothing has run yet, so nothing leaves.
         self.repartition(&stay, &join, false);
         self.schedule();
@@ -2507,20 +2533,18 @@ impl RenderGraph {
             Some(scene.scene_buffers()),
             self.frame_count,
         );
-        let mut changed = false;
-        self.membership_scratch.clear();
-        let gates = &self.member_gates;
-        for (pass, &slot) in self.passes.iter_mut().zip(&self.member_slots) {
-            let stays = Self::gate_open(gates, slot) && pass.is_member(&mut content);
-            changed |= !stays;
-            self.membership_scratch.push(stays);
-        }
+        ask_members(
+            &mut self.passes,
+            &self.member_slots,
+            &mut self.dormant,
+            [&self.member_gates, &self.follower_gates],
+            &self.member_groups,
+            &mut content,
+            &mut self.membership_scratch,
+        );
         let members = self.passes.len();
-        for (slot, pass) in self.dormant.iter_mut() {
-            let joins = Self::gate_open(gates, *slot) && pass.is_member(&mut content);
-            changed |= joins;
-            self.membership_scratch.push(joins);
-        }
+        let (stay, join) = self.membership_scratch.split_at(members);
+        let changed = stay.contains(&false) || join.contains(&true);
         if !changed {
             return false;
         }
@@ -3012,6 +3036,47 @@ impl RecordedStreams<'_> {
         }
         self.segment_passes.clear();
         *self.segment_recording = std::time::Duration::ZERO;
+    }
+}
+
+/// Asks every pass whether it is a member of the frame, into `out`: the
+/// scheduled ones, then the dormant ones. `gates` are the member gates and the
+/// follower gates by build-order slot; the passes under a follower gate are
+/// asked last, once `groups` say which of the others are members.
+fn ask_members(
+    passes: &mut [Box<dyn RenderPass>],
+    slots: &[usize],
+    dormant: &mut [(usize, Box<dyn RenderPass>)],
+    gates: [&[Option<crate::graph::MemberGate>]; 2],
+    groups: &[crate::graph::MemberGroup],
+    content: &mut crate::graph::SceneContent<'_>,
+    out: &mut Vec<bool>,
+) {
+    let gate = |which: usize, slot: usize| gates[which].get(slot).and_then(Option::as_ref);
+    let open = |which: usize, slot: usize| gate(which, slot).is_none_or(|gate| gate());
+    out.clear();
+    out.resize(passes.len() + dormant.len(), false);
+    let mut members = HashSet::new();
+    for following in [false, true] {
+        if following {
+            if gates[1].iter().all(Option::is_none) {
+                return;
+            }
+            for group in groups {
+                group.settle(&members);
+            }
+        }
+        let scheduled = slots.iter().copied().zip(passes.iter_mut());
+        let rest = dormant.iter_mut().map(|(slot, pass)| (*slot, pass));
+        for (member, (slot, pass)) in out.iter_mut().zip(scheduled.chain(rest)) {
+            if gate(1, slot).is_some() != following {
+                continue;
+            }
+            *member = open(0, slot) && open(1, slot) && pass.is_member(content);
+            if *member && !groups.is_empty() {
+                members.insert(slot);
+            }
+        }
     }
 }
 
