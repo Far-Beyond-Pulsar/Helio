@@ -319,3 +319,84 @@ impl RenderGraph {
         slot.view_2d = Some(texture.view_2d.clone());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// A few pseudo-random numbers, the same on every run.
+    struct Dice(u32);
+
+    impl Dice {
+        fn roll(&mut self, sides: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0 % sides
+        }
+    }
+
+    fn lifetime(name: usize, first: usize, last: usize, dice: &mut Dice) -> ResourceLifetime {
+        ResourceLifetime {
+            name: format!("column {name}"),
+            first_write_pass: first,
+            last_read_pass: last,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            // Two sizes and two uses: some may share and some never.
+            width: 8 << dice.roll(2),
+            height: 8,
+            depth_or_array_layers: 1,
+            mip_level_count: 1,
+            usage: if dice.roll(3) == 0 {
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING
+            } else {
+                wgpu::TextureUsages::TEXTURE_BINDING
+            },
+            retained: dice.roll(8) == 0,
+            alias_group: None,
+            chain_local: dice.roll(4) == 0,
+        }
+    }
+
+    /// Two columns that one pass may both touch are never one texture, and
+    /// neither is one that keeps its value for the next frame and any other;
+    /// those whose uses are apart do share.
+    #[test]
+    fn columns_in_use_at_the_same_time_never_share_a_texture() {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let mut dice = Dice(0x9e37_79b9);
+        let mut shared = 0;
+        for schedule in 0..200 {
+            let mut graph = RenderGraph::new(&Arc::new(device.clone()), &queue);
+            let resources: BTreeMap<ColumnId, ResourceLifetime> = (0..12)
+                .map(|column| {
+                    let first = dice.roll(10) as usize;
+                    let last = first + dice.roll(5) as usize;
+                    (column, lifetime(column, first, last, &mut dice))
+                })
+                .collect();
+            graph.resources = resources;
+            graph.assign_chain_aware_alias_groups();
+            graph.allocate_textures();
+            for (a, one) in &graph.resources {
+                for (b, other) in graph.resources.range(a + 1..) {
+                    if graph.pool.allocation_id(*a) != graph.pool.allocation_id(*b) {
+                        continue;
+                    }
+                    shared += 1;
+                    assert!(
+                        one.last_read_pass < other.first_write_pass
+                            || other.last_read_pass < one.first_write_pass,
+                        "schedule {schedule}: {one:?} and {other:?} are one texture"
+                    );
+                    assert!(
+                        !one.retained && !other.retained,
+                        "schedule {schedule}: {one:?} and {other:?}: one is read next frame"
+                    );
+                }
+            }
+        }
+        assert!(shared > 0, "nothing ever shared a texture");
+    }
+}
