@@ -141,17 +141,17 @@ fn sun_transmittance_low(p: vec3<f32>) -> f32 {
 }
 
 // How much higher than the camera camera-relative `p` (metres) is, over the
-// haze's planet: exact, without taking one large radius from another.
-fn sun_haze_rise(haze: SunHaze, p: vec3<f32>) -> f32 {
-    let twice = 2.0 * dot(p, haze.up.xyz) + haze.up.w * dot(p, p);
-    return twice / (1.0 + sqrt(max(1.0 + haze.up.w * twice, 0.0)));
+// haze's planet (`up`: `SunHaze::up`): exact, without taking one large radius from another.
+fn sun_haze_rise(up: vec4<f32>, p: vec3<f32>) -> f32 {
+    let twice = 2.0 * dot(p, up.xyz) + up.w * dot(p, p);
+    return twice / (1.0 + sqrt(max(1.0 + up.w * twice, 0.0)));
 }
 
 // The share of the sun the haze lets through to camera-relative `p` (metres):
 // 1 without any.
 fn sun_transmittance_haze(p: vec3<f32>) -> vec3<f32> {
     if sun_transmittance_frame.haze.toward.w <= 0.0 { return vec3<f32>(1.0); }
-    let away = sun_haze_rise(sun_transmittance_frame.haze, p) - sun_transmittance_frame.haze.middle.x;
+    let away = sun_haze_rise(sun_transmittance_frame.haze.up, p) - sun_transmittance_frame.haze.middle.x;
     let doublings = log2(1.0 + abs(away) / SUN_HAZE_METRES);
     let last = f32(SUN_HAZE_HEIGHTS - 1u);
     let at = clamp(SUN_HAZE_MIDDLE + sign(away) * doublings * SUN_HAZE_EACH_DOUBLING, 0.0, last);
