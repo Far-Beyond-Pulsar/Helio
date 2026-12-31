@@ -1488,6 +1488,20 @@ impl Renderer {
         }
     }
 
+    /// Move every line and triangle vertex drawn over the finished picture: a
+    /// host whose camera's optics bend the picture puts them where it shows
+    /// what they belong to.
+    pub fn debug_move_vertices(&mut self, place: impl Fn(glam::DVec3) -> glam::DVec3) {
+        if let Ok(mut state) = self.debug_state.lock() {
+            let state = &mut *state;
+            for vertex in state.user_lines.iter_mut().chain(&mut state.user_tris) {
+                vertex.position = place(vertex.position);
+            }
+            state.user_lines_generation = state.user_lines_generation.wrapping_add(1);
+            state.user_tris_generation = state.user_tris_generation.wrapping_add(1);
+        }
+    }
+
     pub fn debug_line(&mut self, from: impl WorldPoint, to: impl WorldPoint, color: [f32; 4]) {
         self.debug_batch(|b| b.line(from, to, color));
     }
