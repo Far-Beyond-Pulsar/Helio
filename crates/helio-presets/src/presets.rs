@@ -401,6 +401,9 @@ impl Nodes<'_> {
     /// lighting model, or unlit.
     fn geometry_and_lighting(&mut self, model: &LightingModel) {
         if model.shading == Shading::Forward {
+            // The surfaces are lit as they are drawn: what gathers the light
+            // round them comes first.
+            self.slot(Slot::Geometry);
             self.phase(Phase::Forward);
             self.slot(Slot::Feedback);
             self.slot(Slot::LightingInputs);

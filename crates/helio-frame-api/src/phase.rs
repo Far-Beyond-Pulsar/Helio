@@ -50,7 +50,9 @@ pub enum Slot {
     /// against it after (positive orders).
     Visibility,
     /// After the G-buffer phase, before decals: what reads the complete
-    /// G-buffer (GI's tracers).
+    /// G-buffer, and GI's tracers. In a forward graph before the forward phase,
+    /// whose surfaces read the probes' light as they are drawn: a node here must
+    /// do without this frame's depth there.
     Geometry,
     /// After the opaque geometry and what reads the complete G-buffer, before
     /// the lighting inputs: low-resolution re-draws of what is visible, for
