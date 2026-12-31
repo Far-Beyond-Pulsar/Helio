@@ -577,7 +577,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1166,6 +1166,7 @@ name = "helio-pass-postprocess"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "glam",
  "helio-core",
  "helio-feature-api",
  "helio-frame-api",
@@ -1666,9 +1667,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -2390,9 +2391,9 @@ dependencies = [
 
 [[package]]
 name = "pollster"
-version = "0.4.0"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
+checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
 
 [[package]]
 name = "portable-atomic"
@@ -2518,7 +2519,7 @@ dependencies = [
 [[package]]
 name = "pulsar_scenedb_derive"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=f57ebf1a2f709e1292be4b1a76faef11f35798c9#f57ebf1a2f709e1292be4b1a76faef11f35798c9"
+source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=b1b9c8fb163f4509c7be9b01c2848041d9b399b3#b1b9c8fb163f4509c7be9b01c2848041d9b399b3"
 dependencies = [
  "proc-macro2",
  "pulsar_reflection_codegen",
@@ -2728,7 +2729,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2763,7 +2764,7 @@ dependencies = [
 [[package]]
 name = "scenedb_api"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=f57ebf1a2f709e1292be4b1a76faef11f35798c9#f57ebf1a2f709e1292be4b1a76faef11f35798c9"
+source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=b1b9c8fb163f4509c7be9b01c2848041d9b399b3#b1b9c8fb163f4509c7be9b01c2848041d9b399b3"
 dependencies = [
  "ahash",
  "inventory",
@@ -2782,7 +2783,7 @@ dependencies = [
 [[package]]
 name = "scenedb_impl"
 version = "0.1.0"
-source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=f57ebf1a2f709e1292be4b1a76faef11f35798c9#f57ebf1a2f709e1292be4b1a76faef11f35798c9"
+source = "git+https://github.com/Far-Beyond-Pulsar/SceneDB?rev=b1b9c8fb163f4509c7be9b01c2848041d9b399b3#b1b9c8fb163f4509c7be9b01c2848041d9b399b3"
 dependencies = [
  "ahash",
  "inventory",
@@ -2944,12 +2945,12 @@ dependencies = [
 
 [[package]]
 name = "socket2"
-version = "0.5.10"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3549,7 +3550,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
