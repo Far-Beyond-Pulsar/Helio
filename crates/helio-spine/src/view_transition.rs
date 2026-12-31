@@ -48,7 +48,7 @@ pub struct ViewTransitionBlend {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
-    /// The target stores linear values as given (not an sRGB view).
+    /// The target is shown as it is written: the fade's colour is encoded here.
     encode: bool,
     /// Bound while nothing is held.
     empty: wgpu::TextureView,
@@ -147,11 +147,7 @@ impl ViewTransitionBlend {
             pipeline,
             layout,
             uniforms,
-            encode: !format.has_srgb_suffix()
-                && !matches!(
-                    format,
-                    wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rg11b10Ufloat
-                ),
+            encode: !helio_core::output::takes_linear(format),
             empty,
             held: None,
             held_for: None,

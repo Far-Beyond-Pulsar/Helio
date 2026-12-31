@@ -187,6 +187,10 @@ pub const QUERY_AT: u32 = 0x4000_0000;
 /// [`RECORD_DIRECT_INFINITE`] during light-tree selection (`direct`'s
 /// budgeted infinite lights are sampled directly instead of through ReSTIR).
 pub const QUERY_NO_DIRECT_INFINITE: u32 = 0x2000_0000;
+/// `LightQuery::space` bit: a point whose light goes on to other surfaces (a hit
+/// of global illumination's rays); a light may be authored to bounce more or less
+/// than it lights.
+pub const QUERY_BOUNCED: u32 = 0x0800_0000;
 
 /// How far a directional light is (`LightSample::distance`).
 pub const SAMPLE_FAR: f32 = 1e30;
@@ -221,7 +225,7 @@ pub struct LightQuery {
     pub pick: u32,
     /// Bits 0..16 its coordinate space (`SceneRay::space`'s encoding), bit
     /// 31 [`QUERY_ANY_SIDE`], bit 30 [`QUERY_AT`], bit 29
-    /// [`QUERY_NO_DIRECT_INFINITE`].
+    /// [`QUERY_NO_DIRECT_INFINITE`], bit 27 [`QUERY_BOUNCED`].
     pub space: u32,
 }
 

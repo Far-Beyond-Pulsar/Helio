@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use glam::Vec3;
-use helio::{required_wgpu_limits, Camera, RendererBuilder, RendererConfig};
+use helio::{
+    required_wgpu_limits, with_metal_stage_limits, Camera, RendererBuilder, RendererConfig,
+};
 use helio_core::TEXTURE_BINDING_ARRAYS;
 
 const PORTABLE_SAMPLED_TEXTURE_LIMIT: u32 = 16;
@@ -50,7 +52,8 @@ fn default_graph_renders_on_a_device_with_texture_binding_arrays() {
             eprintln!("GPU_VALIDATION_SKIPPED_NO_BINDLESS_TIER: bindless native default graph");
             return;
         }
-        let limits = required_wgpu_limits(adapter.limits());
+        // Every layout of the graph also fits a Mac's shader stages.
+        let limits = with_metal_stage_limits(required_wgpu_limits(adapter.limits()));
         run_default_graph(adapter, required_features, limits, "Bindless Native").await;
     });
 }

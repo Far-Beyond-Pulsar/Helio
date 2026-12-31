@@ -75,8 +75,9 @@ mod tests {
                 let is_default =
                     setting.default == helio_settings::Value::Text(option.value.into());
                 let unchanged = format!("{configured:?}") == format!("{default:?}");
-                // `tsr_quality` is applied by the host, not the config.
-                if setting.key != "tsr_quality" {
+                // `tsr_quality` is applied by the host, not the config, and
+                // the quality preset by the settings that follow it.
+                if !["tsr_quality", helio_settings::QUALITY_PRESET].contains(&setting.key) {
                     assert_eq!(unchanged, is_default, "{} = {}", setting.key, option.value);
                 }
             }

@@ -6436,7 +6436,11 @@ reflections on):
 - A viewport rested as soon as its camera stopped unless TSR was in the
   graph, so GI, the cache and both denoisers froze half built. Passes now
   say how many frames after a change their picture keeps improving
-  (`RenderPass::settling_frames`), and the host draws that many.
+  (`RenderPass::settling_frames`), and the host draws that many. A still
+  capture asks `RenderPass::capture_settling_frames` instead, with
+  `Renderer::set_still_capture` on: eye adaptation takes each frame's metering
+  as it is there, so it adds no frames (300 in a viewport, five seconds at
+  60 Hz).
 - A re-traced reservoir scaled its sample by the ratio of the cache's light
   at its hit now to then; a cell sampled while still nearly dark multiplied
   it without bound. It now adds the difference, which cannot exceed what
@@ -8674,9 +8678,8 @@ importer turns an area light into a rect light instead of a point.
 
 **IES profiles and light functions do not reach the row in Pulsar** (part 2
 says `to_helio_gpu_light` writes their indices): nothing in Pulsar has an
-index to write. The component has no IES property; its light function is a
-material path (`LightFunctionProps::light_function_material`) that nothing
-renders into a texture layer; `IesProfiles` (the texture array the indices
+index to write. The component has no setting for either (they did nothing and
+were removed); `IesProfiles` (the texture array the indices
 select) is set only by the lights' `ies_demo` example; the only IES parser
 is the meshes' `asset-compat` (`IesProfile::parse`). Uploading them needs an
 IES asset type, a light-function bake and a profile table owned by the

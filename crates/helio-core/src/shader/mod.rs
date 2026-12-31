@@ -224,7 +224,7 @@ pub use deferred::{
 pub use directives::{parse as parse_directives, PipelineDirectives};
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
 pub use hot::ShaderFile;
-pub use progress::{BuildCounts, BuildMonitor, BuildSnapshot, BuildTicket};
+pub use progress::{BuildCounts, BuildMonitor, BuildPresentation, BuildSnapshot, BuildTicket};
 pub use reflection::{
     create_bind_group_layouts, create_pipeline_layout, layout_entries, reflect, reflect_entry,
     verify_entry_layout, BindingKind, CachedBindGroup, ReflectedBinding, ReflectedLayout,
