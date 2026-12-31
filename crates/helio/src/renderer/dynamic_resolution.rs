@@ -1,6 +1,8 @@
 //! Dynamic resolution: the render scale that keeps the GPU inside the host's
 //! frame budget ([`Renderer::set_frame_budget`](super::Renderer::set_frame_budget)),
-//! for [`TsrQuality::Dynamic`](helio_settings::upscale::TsrQuality).
+//! for [`TsrQuality::Dynamic`], and for [`TsrQuality::Automatic`] between half
+//! and Balanced alone, against a frame of no less than
+//! [`TsrQuality::AUTOMATIC_FRAME`].
 //!
 //! The scale moves along a ladder of scales a fifth to a quarter of the
 //! pixels apart, not freely: the graph resizes in place and keeps drawing,
@@ -13,6 +15,8 @@
 //! left after a step down, which the next look corrects.
 
 use std::collections::VecDeque;
+
+use helio_settings::upscale::TsrQuality;
 
 /// The scales, by step. Next to each other they are 19 to 25 % of the pixels
 /// apart; the presets' are among them, but for Ultra Performance's third,
@@ -34,6 +38,10 @@ const SETTLE_FRAMES: usize = 8;
 #[derive(Debug, Clone)]
 pub(crate) struct DynamicResolution {
     step: usize,
+    /// The highest step it goes to.
+    top: usize,
+    /// The shortest frame it goes down for, milliseconds.
+    least_budget_ms: f32,
     /// GPU frame times at this step, milliseconds, oldest first; at most
     /// [`UP_FRAMES`].
     times: VecDeque<f32>,
@@ -43,14 +51,30 @@ pub(crate) struct DynamicResolution {
 }
 
 impl DynamicResolution {
-    /// Starting at the ladder's step nearest `scale`.
-    pub(crate) fn starting_at(scale: f32) -> Self {
+    /// The controller of a preset that moves its scale by itself.
+    pub(crate) fn of(quality: Option<TsrQuality>) -> Option<Self> {
+        let start = Self::starting_at(quality?.render_scale());
+        match quality? {
+            TsrQuality::Dynamic => Some(start),
+            TsrQuality::Automatic => Some(Self {
+                top: start.step,
+                least_budget_ms: TsrQuality::AUTOMATIC_FRAME.as_secs_f32() * 1000.0,
+                ..start
+            }),
+            _ => None,
+        }
+    }
+
+    /// Starting at the ladder's step nearest `scale`, free to take any.
+    fn starting_at(scale: f32) -> Self {
         let distance = |step: &usize| (SCALES[*step] - scale).abs();
         let step = (0..SCALES.len())
             .min_by(|a, b| distance(a).total_cmp(&distance(b)))
             .expect("the ladder has steps");
         Self {
             step,
+            top: SCALES.len() - 1,
+            least_budget_ms: 0.0,
             times: VecDeque::with_capacity(UP_FRAMES),
             settle: SETTLE_FRAMES,
             seen: None,
@@ -86,7 +110,7 @@ impl DynamicResolution {
             self.times.pop_front();
         }
         self.times.push_back(gpu_ms);
-        let step = self.next_step(budget_ms);
+        let step = self.next_step(budget_ms.max(self.least_budget_ms));
         if step == self.step {
             return None;
         }
@@ -112,7 +136,7 @@ impl DynamicResolution {
         }
         let above = self.step + 1;
         match self.typical(UP_FRAMES) {
-            Some(ms) if above < SCALES.len() && ms * pixels(above) <= budget_ms * FILL => above,
+            Some(ms) if above <= self.top && ms * pixels(above) <= budget_ms * FILL => above,
             _ => self.step,
         }
     }
@@ -167,6 +191,37 @@ mod tests {
         assert_eq!(steps, [0.82, 0.9, 1.0]);
     }
 
+    /// Automatic holds 60 frames a second and no more, whatever the display
+    /// asks for, and never draws more than Balanced.
+    #[test]
+    fn automatic_gives_up_pixels_for_60_frames_a_second_alone() {
+        let automatic = || DynamicResolution::of(Some(TsrQuality::Automatic)).unwrap();
+        let balanced = TsrQuality::Balanced.render_scale();
+
+        // 12 ms: too long for this display (`BUDGET`), and soon enough.
+        let mut d = automatic();
+        assert!(run(&mut d, 2000, |_, _| 12.0).is_empty());
+        // Nothing to draw takes it no higher.
+        assert!(run(&mut d, 2000, |_, _| 0.5).is_empty());
+        assert_eq!(d.scale(), balanced);
+
+        // Coin Run on an M4, about: 23 ms at Balanced.
+        let mut d = automatic();
+        run(&mut d, 2000, scene(7.0, 36.0));
+        assert_eq!(d.scale(), 0.5);
+        run(&mut d, 2000, scene(1.0, 4.0));
+        assert_eq!(d.scale(), balanced);
+    }
+
+    #[test]
+    fn only_automatic_and_dynamic_move() {
+        for quality in TsrQuality::ALL {
+            let moves = matches!(quality, TsrQuality::Automatic | TsrQuality::Dynamic);
+            assert_eq!(DynamicResolution::of(Some(quality)).is_some(), moves);
+        }
+        assert!(DynamicResolution::of(None).is_none());
+    }
+
     #[test]
     fn every_cost_settles_on_one_step() {
         // Four long looks: more than the steps up from the start. A
@@ -211,7 +266,6 @@ mod tests {
 
     #[test]
     fn the_presets_scales_are_steps() {
-        use helio_settings::upscale::TsrQuality;
         for quality in TsrQuality::ALL {
             if quality == TsrQuality::UltraPerformance {
                 continue;

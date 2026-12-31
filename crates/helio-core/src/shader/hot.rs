@@ -820,7 +820,10 @@ fn bases(manifest_dir: &str) -> Vec<PathBuf> {
     if let Some(root) = std::env::var_os("HELIO_SHADER_ROOT") {
         bases.push(PathBuf::from(root));
     }
-    bases.push(PathBuf::from(manifest_dir));
+    // Empty in a build that names no folder of its machine ([`crate::source_dir`]).
+    if !manifest_dir.is_empty() {
+        bases.push(PathBuf::from(manifest_dir));
+    }
     if let Ok(cwd) = std::env::current_dir() {
         bases.extend(cwd.ancestors().map(Path::to_path_buf));
     }
@@ -839,12 +842,17 @@ fn tree_root(source_file: &str) -> Option<PathBuf> {
     if Path::new(source_file).is_absolute() {
         return None;
     }
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = Path::new(crate::source_dir!());
     std::env::var_os("HELIO_SHADER_ROOT")
         .map(PathBuf::from)
         .into_iter()
-        .chain(manifest.ancestors().map(Path::to_path_buf))
-        .chain(bases(env!("CARGO_MANIFEST_DIR")))
+        .chain(
+            manifest
+                .ancestors()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(Path::to_path_buf),
+        )
+        .chain(bases(crate::source_dir!()))
         .find(|base| base.join(source_file).is_file())?
         .canonicalize()
         .ok()

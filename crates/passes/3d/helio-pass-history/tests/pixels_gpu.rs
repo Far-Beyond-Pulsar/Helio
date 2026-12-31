@@ -20,9 +20,13 @@ const SIZE: [u32; 2] = [96, 64];
 const BOUND: f64 = 0.02;
 
 fn fixture(gpu: &'static support::Gpu) -> Fixture {
+    fixture_of(gpu, SIZE)
+}
+
+fn fixture_of(gpu: &'static support::Gpu, size: [u32; 2]) -> Fixture {
     Fixture::new(
         gpu,
-        SIZE,
+        size,
         Vec::new(),
         |env| history::offer(env, helio_pass_history::publisher()),
         |build| {
@@ -542,6 +546,35 @@ fn a_camera_cut_has_no_history() {
     f.cuts += 1;
     assert!(!has_previous(&mut f), "a cut drops the history");
     assert!(has_previous(&mut f), "and the new shot builds its own");
+}
+
+/// Frames drawn at another size are no history: the first frame after a resize
+/// keeps nothing, larger or smaller, and the one after it has history of the
+/// new size again. A resize to the size a view has already changes nothing.
+#[test]
+fn a_resize_has_no_history() {
+    let Some(gpu) = support::gpu() else { return };
+    let mut f = fixture(gpu);
+    let view = camera(DVec3::new(0.3, 3.0, 2.0), DVec2::ZERO);
+    let kept = |f: &mut Fixture| {
+        f.draw(&scene(), &view, DVec3::ZERO);
+        f.run(&[]);
+        let pixels = pixels(f);
+        assert_eq!(pixels.len() as u32, f.size[0] * f.size[1]);
+        pixels
+            .iter()
+            .filter(|t| t[3] as u32 & pixel_flags::HAS_PREVIOUS != 0)
+            .count()
+    };
+    assert_eq!(kept(&mut f), 0);
+    assert!(kept(&mut f) > 0);
+    for size in [[144, 96], [48, 32]] {
+        f.resize_to(fixture_of(gpu, size));
+        assert_eq!(kept(&mut f), 0, "{size:?}: the old size's frame");
+        assert!(kept(&mut f) > 0, "{size:?}: its own history");
+    }
+    f.resize_to(fixture_of(gpu, [48, 32]));
+    assert!(kept(&mut f) > 0, "the same size keeps what there is");
 }
 
 /// The roughness a filter of reflected light keeps apart by is the sharpest

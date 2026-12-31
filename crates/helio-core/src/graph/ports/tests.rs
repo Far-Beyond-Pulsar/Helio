@@ -7,6 +7,7 @@ const DEPTH: Contract<Texture> = Contract::texture(
     "depth",
     TextureType::internal(F::Depth32Float).tag(Tag::Depth),
 );
+const TARGET: Contract<Texture> = Contract::texture("target", TextureType::internal(F::Rgba8Unorm));
 const PLAIN_DEPTH: Contract<Texture> =
     Contract::texture("depth", TextureType::internal(F::Depth32Float));
 const ROWS: Contract<Buffer> = Contract::buffer(
@@ -433,4 +434,36 @@ fn a_pass_does_not_read_its_own_output_unless_it_asks_for_last_frame() {
     assert_eq!(table.ports[0][0], None);
     assert!(table.ports[1][0].expect("its own last frame").previous);
     assert_eq!(check(&table, &nodes), []);
+}
+
+#[test]
+fn only_a_node_nobody_needs_can_be_done_without() {
+    let make = writer();
+    let draw_over = decal();
+    let show = ports(|io| {
+        io.read("albedo", ALBEDO);
+        io.host_write("target", TARGET);
+    });
+    let mark = ports(|io| {
+        io.read("depth", DEPTH);
+        io.host_target("target", TARGET);
+    });
+    let node = |id, ports| Node { id, ports };
+    let nodes = [
+        node("make", &make),
+        node("draw over", &draw_over),
+        node("show", &show),
+        node("mark", &mark),
+    ];
+    let mut table = Bindings::new(&nodes);
+    table.column("decals", ROWS.ty, Source::Scene("decals"));
+    table.column("target", TARGET.ty, Source::Host);
+    bind_defaults(&mut table, &nodes);
+    let present = vec![true; table.columns.len()];
+    let without = |n| can_do_without(&table, &nodes, &[true; 4], &present, n);
+    // "show" makes the picture; "mark" only adds to it.
+    assert_eq!([0, 1, 2, 3].map(without), [false, true, false, true]);
+    // With nothing before it, what "draw over" draws over is its own.
+    let alone = [false, true, true, true];
+    assert!(!can_do_without(&table, &nodes, &alone, &present, 1));
 }

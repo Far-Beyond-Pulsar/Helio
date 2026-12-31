@@ -2895,7 +2895,12 @@ records carried their samples' worth): 232 MB at
 sixteenth (216, 164 and 140 at 20 bytes) (the first version: 166 MB at any block).
 `denoise.visibility_passes` (2) at 1 leaves a visibility as its first spatial
 iteration has it, with the disc's grain; `denoise.reflection_roughness` (1)
-is the roughest surface whose drawn radiance is filtered.
+is the roughest surface whose drawn radiance is filtered. A producer that
+draws no sample past a roughness says so (`Signal::up_to_roughness`; the GI's
+reflections: `gi.reflection_max_roughness`), and the lower of the two holds:
+past it the reader takes the probes' light and never reads the denoiser's, so
+those pixels leave each stage at the guide and are not filtered with its
+widest kernel (they hold no sample, which is what widens it).
 
 **What the per-block design replaced, and what it loses.** The first version
 ran a 5x5 fix and four 3x3 a-trous iterations at steps of 1, 2, 4 and 8
@@ -12505,8 +12510,9 @@ short leans on the probes' irradiance, which has met none of the occluders finer
 than a probe's cell: gaps and creases glowed while the view moved. It is
 multiplied by the near field's own visibility there, as the gathered light is.
 
-**Automatic upscaling is one scale.** `render.tsr_quality = auto` is Balanced
-(67%) for every scene and every size. The editor used to turn TSR on by itself
+**Automatic upscaling starts at one scale.** `render.tsr_quality = auto` is Balanced
+(67%) for every scene and every size, and less only where a frame would take longer
+than a 60th of a second (r9, "As built"). The editor used to turn TSR on by itself
 for voxel worlds alone, and drew every other level at 75% with no temporal
 resolve. At 75% with one, the resolve and what runs at the display's size after
 it came on top of the same pixels; at 67% there are a fifth fewer of them.
@@ -12726,7 +12732,15 @@ render pixels are read by their old size.
   the host's, a preset's, or for `TsrQuality::Dynamic` that of
   `renderer/dynamic_resolution.rs`, which goes by the GPU time of the frames
   drawn against the host's `set_frame_budget` (the engine gives its output's
-  frame interval). Without a budget it stays at 67 %, what "Automatic" draws.
+  frame interval). Without a budget it stays at 67 %.
+- **"Automatic" holds 60 frames a second.** `TsrQuality::Automatic` starts at
+  Balanced, never goes above it, and goes down the same ladder, to 50 % at the
+  lowest, against the host's budget or a 60th of a second, whichever is longer.
+  So it goes by what the GPU does and not by its name or kind: an Apple M4
+  draws fewer pixels where it has to, a fast card draws Balanced as before,
+  also on a 165 Hz display. An M4 needs 23.1 ms for Coin Run at 1920x1080 at
+  Balanced, 9.2 of them bounced light and reflections, almost all of it per
+  internal pixel.
 - **A ladder, not a slider.** Histories in render pixels start again at a new
   scale, so a step has to be worth it. Eight scales from 50 to 100 %, 19 to
   25 % of the pixels apart. Down after 32 frames of which a quarter miss the
