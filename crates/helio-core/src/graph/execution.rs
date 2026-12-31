@@ -935,6 +935,11 @@ impl RenderGraph {
         self.all_passes().any(|(_, pass)| pass.needs_frame()) || self.awaits_view_graphs()
     }
 
+    pub fn why(&self) -> String {
+        let names: Vec<_> = self.all_passes().filter(|(_, p)| p.needs_frame()).map(|(_, p)| p.name()).collect();
+        format!("{names:?} views {}", self.awaits_view_graphs())
+    }
+
     /// Whether a view graph is being built, or is built and was asked for in
     /// the last frame: frames keep coming until it renders.
     fn awaits_view_graphs(&self) -> bool {

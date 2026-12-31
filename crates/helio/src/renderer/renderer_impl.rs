@@ -901,6 +901,10 @@ impl Renderer {
             || self.has_shader_edits()
     }
 
+    pub fn why(&self) -> String {
+        format!("{} rebuild {} build {} edits {}", self.graph.why(), self.pending_rebuild, self.pipeline_build.is_some(), self.has_shader_edits())
+    }
+
     /// Whether an edited shader waits for a frame to take it.
     fn has_shader_edits(&self) -> bool {
         #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
