@@ -109,6 +109,10 @@ struct Owner {
 }
 
 const REFERENCE_DIFFUSE_FIRST: u32 = 1u;
+// The least alpha of a lobe past a wide one, and the spread that is wide
+// (`settled`).
+const REFERENCE_SETTLED: f32 = 0.3;
+const REFERENCE_WIDE: f32 = 1.0;
 // The path's first ray met the inside of something solid (a start within it).
 const REFERENCE_FROM_INSIDE: u32 = 0x80000000u;
 // How far a ray goes: past the far side of an Earth-sized planet.
@@ -201,6 +205,28 @@ fn surfaces_left(depth: u32) -> u32 {
 fn query_bits(path: Path, depth: u32) -> u32 {
     let is_seen = depth == 0u && (path.flags & REFERENCE_DIFFUSE_FIRST) == 0u;
     return frame.casters.y | select(LIGHT_QUERY_BOUNCED, 0u, frame.start.w == 0.0 || is_seen);
+}
+
+// The surface as a host's paths meet it. A path that left a surface any way
+// finds what a mirror throws from a lamp about once in the lamp's share of the
+// sky, and is then as bright as all the others together: a caustic, which no
+// count of paths a host can wait for settles. Past such a surface (a path whose
+// cone is as wide) a lobe is at least REFERENCE_SETTLED wide, as what the point
+// gets of it is a mean over far more than the lobe (Kaplanyan and Dachsbacher
+// 2013, "Path Space Regularization for Holistic and Robust Light Transport").
+// The camera's paths meet surfaces as they are.
+fn settled(s: SurfaceData, cone: u32) -> SurfaceData {
+    if frame.start.w == 0.0 || scene_ray_spread(cone_ray(cone)) < REFERENCE_WIDE { return s; }
+    var out = s;
+    out.roughness = max(s.roughness, sqrt(REFERENCE_SETTLED));
+    if (s.flags & SURFACE_FLAG_ANISOTROPIC) != 0u {
+        out.roughness_aniso_x = max(s.roughness_aniso_x, REFERENCE_SETTLED);
+        out.roughness_aniso_y = max(s.roughness_aniso_y, REFERENCE_SETTLED);
+    }
+    if (s.flags & SURFACE_FLAG_CLEARCOAT) != 0u {
+        out.subsurface_radius = max(s.subsurface_radius, sqrt(REFERENCE_SETTLED));
+    }
+    return out;
 }
 
 // A ray of cone `cone`, for its footprint and spread.
@@ -408,7 +434,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             let wo = -ray.dir;
             // A two-sided surface met from behind is lit as its front seen
             // from that side, as a drawer turns it by `front_facing`.
-            let s = bsdf_facing(scene_surface_unpack(row), face, wo);
+            let s = settled(bsdf_facing(scene_surface_unpack(row), face, wo), path.cone);
             let at = ray.origin + ray.dir * hit.t;
             // Emission, found by the ray: take the light sampler's linear `f32`
             // radiance directly when it owns the hit light (never clamped by
@@ -578,7 +604,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
             } else {
                 let face = scene_surface_face(row);
                 let wo = -ray.dir;
-                let s = bsdf_facing(scene_surface_unpack(row), face, wo);
+                let s = settled(bsdf_facing(scene_surface_unpack(row), face, wo), o.cone);
                 let side_o = dot(face, wo);
                 let side_i = dot(face, dir);
                 let crosses = side_o * side_i < 0.0;
