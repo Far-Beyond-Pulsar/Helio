@@ -177,14 +177,12 @@ pub const TEXTURE_TABLE_RESERVED_SLOTS: u32 = 1;
 /// on wide binding arrays.
 #[cfg(not(any(
     target_arch = "wasm32",
-    target_os = "macos",
     target_os = "ios",
     target_os = "android"
 )))]
 pub const TEXTURE_TABLE_LIMIT: usize = 4096;
 #[cfg(any(
     target_arch = "wasm32",
-    target_os = "macos",
     target_os = "ios",
     target_os = "android"
 ))]
