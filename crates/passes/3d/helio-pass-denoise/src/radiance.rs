@@ -134,12 +134,8 @@ struct Kernels {
 
 impl Kernels {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, signal: &Signal) -> Self {
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
+        let entry =
+            |binding, ty| helio_core::bindings::entry(binding, wgpu::ShaderStages::COMPUTE, ty);
         let texture = |binding| {
             entry(
                 binding,
@@ -177,13 +173,12 @@ impl Kernels {
             })
         };
         // The drawn face (`history::FACE`).
-        let face = |binding| wgpu::BindGroupLayoutEntry {
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Uint,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            ..texture(binding)
+        let face = |binding| {
+            helio_core::bindings::texture(
+                binding,
+                wgpu::ShaderStages::COMPUTE,
+                wgpu::TextureSampleType::Uint,
+            )
         };
         let shared_layout = layout(
             "Denoise radiance shared",
