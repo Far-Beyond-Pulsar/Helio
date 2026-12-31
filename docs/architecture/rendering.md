@@ -584,6 +584,13 @@ culled skinned instance drops its BLAS. The standalone projection culls from
 the eye its host gives (`SceneDbRayTracing::set_view`) and traces everything
 without one.
 
+**Memory of the static BLASes**: the engine world's projection can drop those
+of culled meshes (`ray_tracing.stream_structures`) and hold all of them under a
+limit (`ray_tracing.structure_memory_mb`, 0: none), where the meshes that span
+the smallest angle are culled too (`meshes_component`'s `ray_budget`). The
+engine docs' page on video memory describes the rules. The standalone projection
+has neither.
+
 **Foliage**: the foliage plugin places no mesh instances. Its kinds are
 procedural blades and cards and voxel blocks expanded on the GPU each frame
 (`FoliageKind::Mesh` is declared and drawn by nothing), and its feature
