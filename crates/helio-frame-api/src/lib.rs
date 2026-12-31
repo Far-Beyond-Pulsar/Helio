@@ -8,6 +8,8 @@
 //! - [`gbuffer`]: the G-buffer layout every GBuffer drawer writes, its
 //!   surface tags, and the surface at a lit point (`SurfaceData`) that a
 //!   texel and a ray's hit both encode.
+//! - [`forward`]: what a drawer that lights its own surfaces writes, in a
+//!   pipeline without a G-buffer: the scene colour and its motion.
 //! - [`depth`]: the frame's depth resources (full-resolution depth, Hi-Z).
 //! - [`color`]: the scene colour chain post features read and write the next
 //!   link of.
@@ -67,6 +69,7 @@ pub mod denoise;
 pub mod depth;
 pub mod diagnostics;
 pub mod editor_markers;
+pub mod forward;
 pub mod gbuffer;
 pub mod history;
 pub mod lighting;

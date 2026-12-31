@@ -138,8 +138,8 @@ pub enum Phase {
     DepthPrepass,
     /// Opaque surfaces into the G-buffer and the scene depth.
     GBuffer,
-    /// Lit opaque surfaces straight into the scene colour (pipelines without
-    /// a G-buffer).
+    /// Lit opaque surfaces straight into the scene colour, with their motion
+    /// ([`crate::forward`]; pipelines without a G-buffer).
     Forward,
     /// Alpha-blended surfaces over the scene colour, depth-tested.
     Transparent,
@@ -229,12 +229,18 @@ impl Phase {
         }];
         const DEPTH: [Attachment; 1] = [attachment(gbuffer::DEPTH)];
         const COLOUR: [Attachment; 1] = [attachment(crate::color::SCENE_COLOR)];
+        const FORWARD: [Attachment; 3] = [
+            attachment(crate::color::SCENE_COLOR),
+            attachment(gbuffer::VELOCITY),
+            attachment(gbuffer::DEPTH),
+        ];
         const SELECTION: [Attachment; 1] = [attachment(crate::selection::MASK_DEPTH)];
         match self {
             Phase::ShadowCasters => &SHADOW,
             Phase::DepthPrepass => &DEPTH,
             Phase::GBuffer => &GBUFFER_ATTACHMENTS,
-            Phase::Forward | Phase::Overlay => &COLOUR,
+            Phase::Forward => &FORWARD,
+            Phase::Overlay => &COLOUR,
             Phase::Transparent => &[],
             Phase::SelectionMask => &SELECTION,
         }

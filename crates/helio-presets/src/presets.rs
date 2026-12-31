@@ -61,7 +61,7 @@ pub enum Preset {
     /// The `deferred` model with FXAA, never TSR.
     DeferredFxaa,
     /// The `forward` model: one forward pass for opaque geometry, no
-    /// G-buffer; FXAA.
+    /// G-buffer; TSR when the project enables it, FXAA otherwise.
     Forward,
     /// A 2D world: the frame, then what is placed at the canvas slot and the
     /// display slot (a 2D overlay), nothing lit and no tone map: the canvas
@@ -137,8 +137,8 @@ impl Preset {
 
     fn antialiasing(self) -> Antialiasing {
         match self {
-            Preset::Deferred => Antialiasing::TemporalOrFxaa,
-            Preset::DeferredFxaa | Preset::Forward => Antialiasing::Fxaa,
+            Preset::Deferred | Preset::Forward => Antialiasing::TemporalOrFxaa,
+            Preset::DeferredFxaa => Antialiasing::Fxaa,
             // No resolve to anti-alias: the canvas is drawn at the output's resolution.
             Preset::Canvas2D => Antialiasing::TemporalOrNone,
             Preset::Model(pipeline) => pipeline.aa,
