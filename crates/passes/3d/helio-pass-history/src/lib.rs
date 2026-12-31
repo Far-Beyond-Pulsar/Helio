@@ -468,36 +468,15 @@ pub const SNIPPETS: [helio_core::shader::ShaderSnippet; 2] =
 
 impl HistoryPixelsPass {
     fn new(device: &wgpu::Device, views: Shared) -> Self {
-        let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
+        let texture = |binding, sample_type| {
+            helio_core::bindings::texture(binding, wgpu::ShaderStages::COMPUTE, sample_type)
         };
         let float = wgpu::TextureSampleType::Float { filterable: false };
-        let storage = |binding, format| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::StorageTexture {
-                access: wgpu::StorageTextureAccess::WriteOnly,
-                format,
-                view_dimension: wgpu::TextureViewDimension::D2,
-            },
-            count: None,
+        let storage = |binding, format| {
+            helio_core::bindings::storage_texture(binding, wgpu::ShaderStages::COMPUTE, format)
         };
-        let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
+        let buffer = |binding, ty| {
+            helio_core::bindings::buffer(binding, wgpu::ShaderStages::COMPUTE, ty, false, 0)
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("History pixels"),

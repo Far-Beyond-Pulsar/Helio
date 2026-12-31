@@ -65,15 +65,8 @@ impl BufferViewPass {
             "Buffer View Shader",
             helio_core::include_wgsl!("../shaders/buffer_view.wgsl"),
         );
-        let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
+        let texture = |binding, sample_type| {
+            helio_core::bindings::texture(binding, wgpu::ShaderStages::FRAGMENT, sample_type)
         };
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Buffer View BGL"),
