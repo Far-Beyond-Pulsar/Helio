@@ -52,7 +52,7 @@ fn fs_display(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
         code = srgb_encode(shown);
     }
     if display.steps > 0.0 {
-        code = saturate(code + dither_offsets(at.xy) / display.steps);
+        code = saturate(dithered(code, at.xy, display.steps));
     }
     if display.encoding == SRGB_BY_FORMAT { code = srgb_decode(code); }
     return vec4<f32>(code, 1.0);
