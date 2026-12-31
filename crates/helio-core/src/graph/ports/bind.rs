@@ -433,6 +433,44 @@ pub fn needs_clear(table: &Bindings, nodes: &[Node<'_>], active: &[bool]) -> Vec
         .collect()
 }
 
+/// Whether the graph still draws without node `n`: what it writes of the
+/// host's (the picture is one such) another node drew before it, and no other
+/// node loses an input or a texture it goes on drawing over.
+pub fn can_do_without(
+    table: &Bindings,
+    nodes: &[Node<'_>],
+    member: &[bool],
+    present: &[bool],
+    n: usize,
+) -> bool {
+    let with = run_set(table, nodes, member, present);
+    let mut bound = nodes[n].ports.iter().zip(&table.ports[n]);
+    let makes_the_hosts = bound.any(|(port, binding)| {
+        let Some(column) = binding.map(|b| b.column) else {
+            return false;
+        };
+        let of_the_host = matches!(
+            table.columns[column].source,
+            Source::Host | Source::Requester
+        );
+        let drawn_before = port.direction == Direction::Modify
+            && (table.writers(nodes, column)).any(|w| w < n && with.active[w]);
+        of_the_host && port.direction != Direction::Input && !drawn_before
+    });
+    if makes_the_hosts {
+        return false;
+    }
+    let mut member = member.to_vec();
+    member[n] = false;
+    let without = run_set(table, nodes, &member, present);
+    let cleared = needs_clear(table, nodes, &with.active);
+    without.off.iter().all(|off| with.off.contains(off))
+        && without.blank.iter().all(|blank| with.blank.contains(blank))
+        && needs_clear(table, nodes, &without.active)
+            .iter()
+            .all(|column| cleared.contains(column))
+}
+
 /// Turns the per-frame warnings into changes, so a host publishes them only
 /// when they differ.
 #[derive(Default)]
