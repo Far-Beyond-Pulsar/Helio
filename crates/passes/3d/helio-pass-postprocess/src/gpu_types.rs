@@ -275,7 +275,7 @@ impl Default for GpuPostProcessUniforms {
             grain_size: 1.0,
             grain_enabled: 0,
 
-            motion_blur_amount: 0.0,
+            motion_blur_amount: 1.0,
             motion_blur_max: 64.0,
             motion_blur_enabled: 0,
             grain_scales_with_height: 0,
@@ -404,6 +404,8 @@ pub struct PostProcessSettings {
     pub grain_scales_with_height: bool,
 
     // Motion Blur
+    /// The share of the frame the shutter is open (0..=1): how much of a
+    /// pixel's motion is smeared.
     pub motion_blur_amount: f32,
     pub motion_blur_max: f32,
     pub motion_blur_enabled: bool,
@@ -593,7 +595,7 @@ impl Default for PostProcessSettings {
             grain_enabled: false,
             grain_scales_with_height: false,
 
-            motion_blur_amount: 0.0,
+            motion_blur_amount: 1.0,
             motion_blur_max: 64.0,
             motion_blur_enabled: false,
 
