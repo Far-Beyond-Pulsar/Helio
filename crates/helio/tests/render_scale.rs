@@ -361,4 +361,11 @@ fn the_dynamic_scale_follows_the_frame_budget() {
         frame(&gpu, &mut renderer, dynamic, 1.0);
     }
     assert_eq!(renderer.render_scale(), 0.5);
+    // Automatic goes down for 60 frames a second, not for this budget. The
+    // quickest software device draws an empty frame in time.
+    let automatic = Some(TsrQuality::Automatic);
+    for _ in 0..200 {
+        frame(&gpu, &mut renderer, automatic, 1.0);
+    }
+    assert_eq!(renderer.render_scale(), TsrQuality::Balanced.render_scale());
 }
