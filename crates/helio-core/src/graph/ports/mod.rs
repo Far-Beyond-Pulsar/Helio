@@ -10,7 +10,7 @@ mod ty;
 mod tests;
 
 pub use bind::{
-    accesses, apply_bypass, bind_defaults, check, needs_clear, retained, run_set, split_names,
+    accesses, apply_bypass, bind_defaults, can_do_without, check, needs_clear, retained, run_set, split_names,
     view_bindings, BindError, BindErrorKind, Binding, Bindings, Column, ColumnId, Node, RunSet,
     Source, StandIn, StandInReport, ViewGraph, ViewPolicy,
 };
