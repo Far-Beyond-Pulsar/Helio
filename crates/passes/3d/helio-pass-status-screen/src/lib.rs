@@ -82,16 +82,8 @@ impl StatusScreenPass {
             "StatusScreen Shader",
             helio_core::include_wgsl!("../shaders/status_screen.wgsl"),
         );
-        let storage = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
+        let storage =
+            |binding| helio_core::bindings::storage(binding, wgpu::ShaderStages::FRAGMENT, true);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("StatusScreen BGL"),
             entries: &[

@@ -69,12 +69,8 @@ impl AirLightPass {
     pub fn new(device: &wgpu::Device, readers: Readers, source: Option<Contract<Texture>>) -> Self {
         let mut declare = Io::default();
         let io = AirLightPorts::declare(&mut declare, source.unwrap_or(NO_SOURCE));
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
+        let entry =
+            |binding, ty| helio_core::bindings::entry(binding, wgpu::ShaderStages::COMPUTE, ty);
         let buffer_type = |ty, bytes| wgpu::BindingType::Buffer {
             ty,
             has_dynamic_offset: false,
