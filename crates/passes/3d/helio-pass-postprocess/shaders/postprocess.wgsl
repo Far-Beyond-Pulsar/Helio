@@ -1115,10 +1115,12 @@ fn apply_motion_blur(color: vec3<f32>, uv: vec2<f32>, dims: vec2<f32>) -> vec3<f
     if MOTION_BLUR_MAX_SAMPLES <= 0 || postprocess.motion_blur_enabled == 0u { return color; }
 
     // Velocity is at the internal resolution, which the colour input may not
-    // be (temporal upscaling), and in its own pixels.
+    // be (temporal upscaling), and in its own pixels. The amount is the share
+    // of the frame the shutter is open: how much of the motion is smeared.
     let velocity_dims = vec2<f32>(textureDimensions(velocity_tex));
     let velocity = textureLoad(velocity_tex, vec2<i32>(uv * velocity_dims), 0).rg
-        * (dims / velocity_dims);
+        * (dims / velocity_dims)
+        * clamp(postprocess.motion_blur_amount * postprocess.blend_weight_motion_blur, 0.0, 1.0);
     let vel_len = length(velocity);
     if vel_len < 0.5 { return color; }
 

@@ -19,6 +19,12 @@
 //! - **Zero allocations**: Query set is pre-allocated
 //! - **Zero cost when disabled**: Feature flag eliminates all queries
 //!
+//! # Apple's chips
+//!
+//! They take a timestamp only where a pass starts or ends (`TIMESTAMP_QUERY` without
+//! `TIMESTAMP_QUERY_INSIDE_ENCODERS`). There every render and compute pass writes its own times and a scope
+//! adds up what those of its passes took; copies and clears are not in them. See `profiling/boundary.rs`.
+//!
 //! # Async Readback (Future)
 //!
 //! Timestamp readback is asynchronous to avoid GPU stalls:
@@ -83,6 +89,8 @@ use std::{
     },
 };
 
+use super::boundary;
+
 /// Timestamps a frame can take, two per scope. A full graph with its passes'
 /// inner scopes takes several hundred.
 const QUERY_CAPACITY: u32 = wgpu::QUERY_SET_MAX_QUERIES;
@@ -94,7 +102,7 @@ const MAP_PENDING: u8 = 0;
 const MAP_SUCCEEDED: u8 = 1;
 const MAP_FAILED: u8 = 2;
 
-type QueryRange = (&'static str, u32, u32);
+pub(super) type QueryRange = (&'static str, u32, u32);
 
 enum ReadbackState {
     Idle,
@@ -115,6 +123,11 @@ pub struct GpuProfiler {
     query_buffer: Option<wgpu::Buffer>,
     readback_slots: Vec<ReadbackSlot>,
     pending_queries: VecDeque<QueryRange>,
+    /// Set where timestamps are only taken at the boundaries of passes: the
+    /// passes write them, not the scopes.
+    boundary: Option<boundary::PassTimes>,
+    /// When the last frame read back ended there, in ticks.
+    last_end: u64,
     next_index: u32,
     last_timings: Vec<GpuTimestamp>,
     /// The newest completed frames' scopes with their raw ticks, oldest
@@ -181,10 +194,11 @@ impl GpuProfiler {
         // write_timestamp on a command encoder requires BOTH TIMESTAMP_QUERY and
         // TIMESTAMP_QUERY_INSIDE_ENCODERS.  WebGPU browsers typically support neither;
         // guard both so we never call write_timestamp on an unsupported backend.
-        let has_timestamps = device.features().contains(wgpu::Features::TIMESTAMP_QUERY)
-            && device
-                .features()
-                .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        // With the first alone (Apple's chips) the passes write them.
+        let has_timestamps = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let inside_encoders = device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
 
         let query_set = if has_timestamps {
             Some(device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -195,6 +209,11 @@ impl GpuProfiler {
         } else {
             None
         };
+
+        let boundary = query_set
+            .as_ref()
+            .filter(|_| !inside_encoders)
+            .map(|set| boundary::PassTimes::new(set.clone(), QUERY_CAPACITY));
 
         let query_buffer = if has_timestamps {
             Some(device.create_buffer(&wgpu::BufferDescriptor {
@@ -234,6 +253,8 @@ impl GpuProfiler {
             query_buffer,
             readback_slots,
             pending_queries: VecDeque::new(),
+            boundary,
+            last_end: 0,
             next_index: 0,
             last_timings: Vec::new(),
             completed: VecDeque::with_capacity(COMPLETED_HISTORY),
@@ -274,6 +295,9 @@ impl GpuProfiler {
         encoder: &mut crate::cmd::CommandRecorder<'_>,
         name: &'static str,
     ) {
+        if let Some(times) = &self.boundary {
+            return times.begin(name, encoder.encoder());
+        }
         if let Some(ref query_set) = self.query_set {
             // Every scope that is open keeps a timestamp to end with, so past
             // the capacity a scope is left out whole, never cut.
@@ -315,6 +339,9 @@ impl GpuProfiler {
     /// # }
     /// ```
     pub fn end_pass(&mut self, encoder: &mut crate::cmd::CommandRecorder<'_>, name: &'static str) {
+        if let Some(times) = &self.boundary {
+            return times.end(name, encoder.encoder());
+        }
         if let Some(ref query_set) = self.query_set {
             // Match an unfinished scope by name so a whole-frame scope can
             // surround individual passes across both command encoders.
@@ -341,6 +368,12 @@ impl GpuProfiler {
         encoder: &mut crate::cmd::CommandRecorder<'_>,
         frame_index: u64,
     ) {
+        if let Some(times) = &self.boundary {
+            self.pending_queries.clear();
+            let (taken, overflows) = times.finish(&mut self.pending_queries);
+            self.next_index = taken;
+            self.query_overflows = self.query_overflows.saturating_add(overflows);
+        }
         if self.next_index == 0 {
             self.pending_queries.clear();
             return;
@@ -444,6 +477,7 @@ impl GpuProfiler {
     /// the last completed sample.
     fn invalidate_gpu_resources(&mut self) {
         self.query_set = None;
+        self.boundary = None;
         self.query_buffer = None;
         self.readback_slots.clear();
         self.pending_queries.clear();
@@ -513,38 +547,53 @@ impl GpuProfiler {
                 Vec::new()
             };
             spans.clear();
-            spans.extend(self.readback_slots[index].queries.iter().filter_map(
-                |&(name, begin, end)| {
-                    Some(GpuSpanTicks {
-                        name,
-                        begin: *timestamps.get(begin as usize)?,
-                        end: *timestamps.get(end as usize)?,
-                    })
-                    // A scope that never ended has no span.
-                    .filter(|_| end != 0)
-                },
-            ));
+            if self.boundary.is_some() {
+                let period = self.timestamp_period;
+                let scopes = boundary::scopes(
+                    &self.readback_slots[index].queries,
+                    timestamps,
+                    &mut self.last_end,
+                );
+                let samples = scopes.iter().map(|(span, covered)| GpuTimestamp {
+                    name: span.name,
+                    duration_ns: (*covered as f32 * period) as u64,
+                });
+                aggregate_timings_into(samples, &mut self.last_timings);
+                spans.extend(scopes.into_iter().map(|(span, _)| span));
+            } else {
+                spans.extend(self.readback_slots[index].queries.iter().filter_map(
+                    |&(name, begin, end)| {
+                        Some(GpuSpanTicks {
+                            name,
+                            begin: *timestamps.get(begin as usize)?,
+                            end: *timestamps.get(end as usize)?,
+                        })
+                        // A scope that never ended has no span.
+                        .filter(|_| end != 0)
+                    },
+                ));
+                let samples = self.readback_slots[index].queries.iter().filter_map(
+                    |&(name, start_index, end_index)| {
+                        // A scope that never ended has no time.
+                        if end_index != 0
+                            && (end_index as usize) < timestamps.len()
+                            && (start_index as usize) < timestamps.len()
+                        {
+                            let duration_ticks = timestamps[end_index as usize]
+                                .saturating_sub(timestamps[start_index as usize]);
+                            Some(GpuTimestamp {
+                                name,
+                                duration_ns: (duration_ticks as f32 * self.timestamp_period) as u64,
+                            })
+                        } else {
+                            None
+                        }
+                    },
+                );
+                aggregate_timings_into(samples, &mut self.last_timings);
+            }
             self.completed
                 .push_back(CompletedGpuFrame { frame_index, spans });
-            let samples = self.readback_slots[index].queries.iter().filter_map(
-                |&(name, start_index, end_index)| {
-                    // A scope that never ended has no time.
-                    if end_index != 0
-                        && (end_index as usize) < timestamps.len()
-                        && (start_index as usize) < timestamps.len()
-                    {
-                        let duration_ticks = timestamps[end_index as usize]
-                            .saturating_sub(timestamps[start_index as usize]);
-                        Some(GpuTimestamp {
-                            name,
-                            duration_ns: (duration_ticks as f32 * self.timestamp_period) as u64,
-                        })
-                    } else {
-                        None
-                    }
-                },
-            );
-            aggregate_timings_into(samples, &mut self.last_timings);
             self.last_completed_frame = Some(frame_index);
             drop(data);
 
@@ -569,6 +618,11 @@ impl GpuProfiler {
     /// Get last recorded timings (non-blocking)
     pub fn get_last_timings(&self) -> &[GpuTimestamp] {
         &self.last_timings
+    }
+
+    /// Where passes write their own times, when scopes cannot.
+    pub(crate) fn pass_times(&self) -> Option<&boundary::PassTimes> {
+        self.boundary.as_ref()
     }
 
     pub const fn supported(&self) -> bool {

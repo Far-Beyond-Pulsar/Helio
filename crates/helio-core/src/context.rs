@@ -102,6 +102,7 @@
 use crate::cmd::{CommandRecorder, ComputeCmds, RenderCmds};
 use crate::graph::ports::{Buffer, Port, Texture, Value};
 use crate::graph::{PassIo, PassRead, PortReads};
+use crate::profiling::boundary;
 use crate::GpuCameraUniforms;
 use crate::Profiler;
 
@@ -417,7 +418,11 @@ impl<'a> PassContext<'a> {
                  chain_transparent passes must only use the compute stream"
             );
         }
-        CommandRecorder::from_ptr(self.encoder_ptr, self.profiler.frame_stats().cloned())
+        CommandRecorder::from_ptr(
+            self.encoder_ptr,
+            self.profiler.frame_stats().cloned(),
+            self.profiler.pass_times().cloned(),
+        )
     }
 
     /// Submits commands the pass recorded itself: after what the graph and
@@ -443,6 +448,7 @@ impl<'a> PassContext<'a> {
         CommandRecorder::from_ptr(
             self.compute_encoder_ptr,
             self.profiler.frame_stats().cloned(),
+            self.profiler.pass_times().cloned(),
         )
     }
 }
@@ -506,7 +512,11 @@ impl<'a> PassContext<'a> {
             );
         }
         // SAFETY: the encoder lives until `execute()` returns.
-        RenderCmds::from_wgpu(unsafe { (*self.encoder_ptr).begin_render_pass(desc) })
+        RenderCmds::from_wgpu(boundary::begin_render_pass(
+            self.profiler.pass_times(),
+            unsafe { &mut *self.encoder_ptr },
+            desc,
+        ))
     }
 
     /// Begins a compute pass on the separate, pre-graphics command stream.
@@ -552,7 +562,11 @@ impl<'a> PassContext<'a> {
     ) -> ComputeCmds<'b> {
         // Uses the separate compute encoder so compute work never conflicts with
         // an active render pass on the render encoder (migrated path).
-        ComputeCmds::from_wgpu(unsafe { (*self.compute_encoder_ptr).begin_compute_pass(desc) })
+        ComputeCmds::from_wgpu(boundary::begin_compute_pass(
+            self.profiler.pass_times(),
+            unsafe { &mut *self.compute_encoder_ptr },
+            desc,
+        ))
     }
 
     /// Records compute in graph order on the graphics command stream.
@@ -571,7 +585,11 @@ impl<'a> PassContext<'a> {
             !self.chain_transparent,
             "chain-transparent passes cannot use graphics-stream compute"
         );
-        ComputeCmds::from_wgpu(unsafe { (*self.encoder_ptr).begin_compute_pass(desc) })
+        ComputeCmds::from_wgpu(boundary::begin_compute_pass(
+            self.profiler.pass_times(),
+            unsafe { &mut *self.encoder_ptr },
+            desc,
+        ))
     }
 }
 
