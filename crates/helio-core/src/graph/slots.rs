@@ -479,10 +479,7 @@ impl StandalonePorts {
             map: &self.map,
         });
         // Each port has the column of its own index.
-        columns
-            .into_iter()
-            .map(|c| self.map.decls[c].label)
-            .collect()
+        columns.into_iter().map(|c| self.map.decls[c].label).collect()
     }
 
     fn port(&self, label: &str) -> usize {

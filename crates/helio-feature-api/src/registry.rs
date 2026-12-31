@@ -447,6 +447,8 @@ pub struct NodeDescriptor {
     follower_gate: Option<GateFn>,
     /// The kinds it draws instead of ([`Self::stands_in_for`]).
     stands_in_for: Vec<String>,
+    /// Whether it only works on what other nodes drew ([`Self::draws_no_kind`]).
+    draws_no_kind: bool,
 }
 
 impl NodeDescriptor {
@@ -473,6 +475,7 @@ impl NodeDescriptor {
             checks: Vec::new(),
             follower_gate: None,
             stands_in_for: Vec::new(),
+            draws_no_kind: false,
         }
     }
 
@@ -500,6 +503,18 @@ impl NodeDescriptor {
     pub fn stands_in_for(mut self, kind: &str) -> Self {
         self.stands_in_for.push(kind.to_owned());
         self
+    }
+
+    /// The node only works on what the nodes of its phase drew (a clear, a
+    /// filter): it brings no kind of object into the picture.
+    pub fn draws_no_kind(mut self) -> Self {
+        self.draws_no_kind = true;
+        self
+    }
+
+    /// Whether the node brings no kind of object ([`Self::draws_no_kind`]).
+    pub fn is_without_kind(&self) -> bool {
+        self.draws_no_kind
     }
 
     /// The kinds the node draws instead of ([`Self::stands_in_for`]).

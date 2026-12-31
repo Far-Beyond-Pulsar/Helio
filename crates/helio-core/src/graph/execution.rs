@@ -5,7 +5,7 @@ use crate::{
     PassContext, PrepareContext, Profiler, RenderFrameStorage, RenderPass, Result, SceneInput,
 };
 use std::any::TypeId;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::binding::SceneColumn;
@@ -3042,7 +3042,8 @@ impl RecordedStreams<'_> {
 /// Asks every pass whether it is a member of the frame, into `out`: the
 /// scheduled ones, then the dormant ones. `gates` are the member gates and the
 /// follower gates by build-order slot; the passes under a follower gate are
-/// asked last, once `groups` say which of the others are members.
+/// asked last, once `groups` say which of the others are members. A pass in a
+/// group is a member only if it draws something.
 fn ask_members(
     passes: &mut [Box<dyn RenderPass>],
     slots: &[usize],
@@ -3056,7 +3057,7 @@ fn ask_members(
     let open = |which: usize, slot: usize| gate(which, slot).is_none_or(|gate| gate());
     out.clear();
     out.resize(passes.len() + dormant.len(), false);
-    let mut members = HashSet::new();
+    let mut members = HashMap::new();
     for following in [false, true] {
         if following {
             if gates[1].iter().all(Option::is_none) {
@@ -3072,9 +3073,12 @@ fn ask_members(
             if gate(1, slot).is_some() != following {
                 continue;
             }
-            *member = open(0, slot) && open(1, slot) && pass.is_member(content);
+            *member = open(0, slot)
+                && open(1, slot)
+                && pass.is_member(content)
+                && !(groups.iter().any(|group| group.counts(slot)) && pass.draws_nothing(content));
             if *member && !groups.is_empty() {
-                members.insert(slot);
+                members.insert(slot, pass.name());
             }
         }
     }

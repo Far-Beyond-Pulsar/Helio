@@ -14,7 +14,7 @@
 //! rows back whenever SceneDB reports new contents and answers whether any row
 //! is live. One reader per buffer key serves every pass that asks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -70,6 +70,8 @@ struct GroupState {
     /// The passes in it, by their index as the graph is built.
     passes: Mutex<Vec<usize>>,
     active: AtomicBool,
+    /// The names of those in this frame.
+    names: Mutex<Vec<&'static str>>,
 }
 
 impl MemberGroup {
@@ -78,16 +80,28 @@ impl MemberGroup {
         self.0.passes.lock().unwrap().push(index);
     }
 
+    /// Whether the pass at `index` is in it.
+    pub(crate) fn counts(&self, index: usize) -> bool {
+        self.0.passes.lock().unwrap().contains(&index)
+    }
+
     /// Whether a pass in it is a member of this frame.
     pub fn is_active(&self) -> bool {
         self.0.active.load(Ordering::Relaxed)
     }
 
-    /// `members`: the build-order indices of this frame's members.
-    pub(crate) fn settle(&self, members: &HashSet<usize>) {
+    /// The names of the passes in it that are members of this frame.
+    pub fn names(&self) -> Vec<&'static str> {
+        self.0.names.lock().unwrap().clone()
+    }
+
+    /// `members`: this frame's members by build-order index, with their names.
+    pub(crate) fn settle(&self, members: &HashMap<usize, &'static str>) {
         let passes = self.0.passes.lock().unwrap();
-        let active = passes.iter().any(|index| members.contains(index));
-        self.0.active.store(active, Ordering::Relaxed);
+        let mut names = self.0.names.lock().unwrap();
+        names.clear();
+        names.extend(passes.iter().filter_map(|index| members.get(index)));
+        self.0.active.store(!names.is_empty(), Ordering::Relaxed);
     }
 }
 

@@ -393,11 +393,9 @@ impl Io {
                 stride: BufferContract::<R>::ROW_BYTES,
             },
         );
-        if let Some(index) = self
-            .ports
-            .iter()
-            .position(|p| p.external == Some(Source::Scene(c.name())) && p.ty.ty == contract.ty)
-        {
+        if let Some(index) = self.ports.iter().position(|p| {
+            p.external == Some(Source::Scene(c.name())) && p.ty.ty == contract.ty
+        }) {
             return Port {
                 index: index as u16,
                 _kind: PhantomData,
@@ -488,12 +486,7 @@ impl Io {
         self
     }
 
-    pub fn text(
-        &mut self,
-        key: &'static str,
-        label: &'static str,
-        default: &'static str,
-    ) -> String {
+    pub fn text(&mut self, key: &'static str, label: &'static str, default: &'static str) -> String {
         match self.param(key, label, ParamValue::Text(default.to_string()), None, &[]) {
             ParamValue::Text(v) => v,
             _ => default.to_string(),

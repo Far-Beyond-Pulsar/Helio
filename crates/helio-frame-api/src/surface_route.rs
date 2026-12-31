@@ -80,6 +80,13 @@ impl SurfaceRoute {
         }
     }
 
+    /// The passes that put something into this frame's G-buffer, by name, and
+    /// whether any of them changes what others drew, so that every surface goes
+    /// through it.
+    pub fn through_gbuffer(&self) -> (Vec<&'static str>, bool) {
+        (self.drawn.names(), self.changed.is_active())
+    }
+
     /// When the passes of the node of `kind` are members: a stand-in while
     /// nothing changes the surfaces it draws, what it stands in for while
     /// something does. Any other node as its passes say.
@@ -145,4 +152,5 @@ pub(crate) fn over_the_gbuffer(node: NodeDescriptor) -> NodeDescriptor {
         let drawn = env.setting::<SurfaceRoute>()?.drawn.clone();
         Some(Arc::new(move || drawn.is_active()))
     }))
+    .draws_no_kind()
 }

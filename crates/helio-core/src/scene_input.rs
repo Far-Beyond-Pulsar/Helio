@@ -1,8 +1,8 @@
 //! Generic scene input boundary used by graph execution.
 
 use crate::GpuCameraUniforms;
-pub use pulsar_scenedb::gpu::{BufferHandle, BufferKey, FlushedRows};
 use pulsar_scenedb::gpu::{GpuMirrorHandle, SceneGpuStore};
+pub use pulsar_scenedb::gpu::{BufferHandle, BufferKey, FlushedRows};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
