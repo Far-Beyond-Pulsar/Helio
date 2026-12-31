@@ -493,9 +493,10 @@ pub static RENDERER: Group = Group {
             "auto",
             "Draw each frame smaller than the display and rebuild the full picture from the last \
              frames. A lower percentage is much faster, and softer while things move. Native draws \
-             every pixel and only smooths edges. Automatic is Balanced. Dynamic picks the percentage \
-             while it runs, so the graphics card keeps up with the display. Off uses Render Scale \
-             instead, with noisier light. Sizes given in display pixels stay the same \
+             every pixel and only smooths edges. Automatic is Balanced, and goes down to as little \
+             as 50 % where the graphics card would draw fewer than 60 frames a second. Dynamic picks \
+             the percentage while it runs, so the graphics card keeps up with the display. Off uses \
+             Render Scale instead, with noisier light. Sizes given in display pixels stay the same \
              on screen at every choice",
         )),
         only_when("tsr_quality", "off", live(number(

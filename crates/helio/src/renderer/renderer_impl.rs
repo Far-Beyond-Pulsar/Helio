@@ -130,7 +130,8 @@ pub struct Renderer {
     /// The scale asked for, which the next graph is built at
     /// ([`Renderer::choose_render_scale`]).
     pub(crate) next_render_scale: f32,
-    /// Moves the scale with the frame budget, under `TsrQuality::Dynamic`.
+    /// Moves the scale with the frame budget, under `TsrQuality::Automatic` and
+    /// `TsrQuality::Dynamic`.
     pub(crate) dynamic_resolution: Option<super::dynamic_resolution::DynamicResolution>,
     /// The host's scale for frames without temporal super resolution
     /// ([`Renderer::set_render_scale`]).
