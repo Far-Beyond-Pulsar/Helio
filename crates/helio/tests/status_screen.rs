@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use common::{gpu_serial, is_void, Frame, Gpu};
 use helio::{GraphRebuilder, NamedPipeline, PassBuildContext, PipelineFailure};
+use helio_core::shader::{BuildMonitor, BuildPresentation};
 use helio_core::RenderGraph;
 use helio_pass_status_screen::theme;
 
@@ -315,4 +316,43 @@ fn the_frame_is_drawn_whatever_was_in_the_target() {
         first.pixels, third.pixels,
         "none, then a pipeline, then none"
     );
+}
+
+#[test]
+fn a_player_sees_a_dark_picture_with_a_bar_while_the_pipeline_builds() {
+    let _serial = gpu_serial();
+    let gpu = gpu_or_skip!("status screen for a player");
+    let monitor = BuildMonitor::default();
+    monitor.set_presentation(BuildPresentation::Bar);
+    let mut renderer = gpu.renderer([1280, 720], None);
+    renderer.set_build_monitor(monitor);
+    // The build waits until the picture is taken.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    renderer.set_pipeline(Some(NamedPipeline::new(
+        "projects/game/post.rendergraph",
+        move |ctx: PassBuildContext<'_>| -> RenderGraph {
+            let _ = wait.recv();
+            let mut graph = RenderGraph::new_with_external_device(ctx.device, ctx.queue);
+            graph.lock(ctx.config.width, ctx.config.height);
+            graph
+        },
+    )));
+    let frame = gpu.frame_without_waiting(&mut renderer, common::FORMAT);
+    drop(go);
+    save(&frame, "player_building");
+
+    // Nothing but the bar's track, near the bottom, in the middle.
+    let mut lit: Option<[u32; 4]> = None;
+    for y in 0..frame.height {
+        for x in 0..frame.width {
+            if frame.at(x, y)[0] > 20 {
+                let [x0, y0, x1, y1] = lit.unwrap_or([x, y, x, y]);
+                lit = Some([x0.min(x), y0.min(y), x1.max(x), y1.max(y)]);
+            }
+        }
+    }
+    let [x0, y0, x1, y1] = lit.expect("the bar is there");
+    assert!((x0 + x1).abs_diff(frame.width) <= 2, "{x0}..{x1}");
+    assert!((360..=376).contains(&(x1 - x0)), "{x0}..{x1}");
+    assert!(y0 >= 625 && y1 <= 635, "{y0}..{y1}");
 }

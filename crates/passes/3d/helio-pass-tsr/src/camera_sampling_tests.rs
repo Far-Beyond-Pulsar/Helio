@@ -244,6 +244,7 @@ fn reprojection_removes_both_jitters_without_removing_camera_motion() {
                     usage: wgpu::BufferUsages::STORAGE,
                 });
                 let mut uniform = TsrUniform::zeroed();
+                uniform.history_scale = 1.0;
                 let mut previous_view = identity;
                 previous_view[14] = -2.0;
                 let mut view_proj = identity;

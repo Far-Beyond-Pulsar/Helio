@@ -2898,7 +2898,12 @@ records carried their samples' worth): 232 MB at
 sixteenth (216, 164 and 140 at 20 bytes) (the first version: 166 MB at any block).
 `denoise.visibility_passes` (2) at 1 leaves a visibility as its first spatial
 iteration has it, with the disc's grain; `denoise.reflection_roughness` (1)
-is the roughest surface whose drawn radiance is filtered.
+is the roughest surface whose drawn radiance is filtered. A producer that
+draws no sample past a roughness says so (`Signal::up_to_roughness`; the GI's
+reflections: `gi.reflection_max_roughness`), and the lower of the two holds:
+past it the reader takes the probes' light and never reads the denoiser's, so
+those pixels leave each stage at the guide and are not filtered with its
+widest kernel (they hold no sample, which is what widens it).
 
 **What the per-block design replaced, and what it loses.** The first version
 ran a 5x5 fix and four 3x3 a-trous iterations at steps of 1, 2, 4 and 8
@@ -6439,7 +6444,11 @@ reflections on):
 - A viewport rested as soon as its camera stopped unless TSR was in the
   graph, so GI, the cache and both denoisers froze half built. Passes now
   say how many frames after a change their picture keeps improving
-  (`RenderPass::settling_frames`), and the host draws that many.
+  (`RenderPass::settling_frames`), and the host draws that many. A still
+  capture asks `RenderPass::capture_settling_frames` instead, with
+  `Renderer::set_still_capture` on: eye adaptation takes each frame's metering
+  as it is there, so it adds no frames (300 in a viewport, five seconds at
+  60 Hz).
 - A re-traced reservoir scaled its sample by the ratio of the cache's light
   at its hit now to then; a cell sampled while still nearly dark multiplied
   it without bound. It now adds the difference, which cannot exceed what
@@ -8677,9 +8686,8 @@ importer turns an area light into a rect light instead of a point.
 
 **IES profiles and light functions do not reach the row in Pulsar** (part 2
 says `to_helio_gpu_light` writes their indices): nothing in Pulsar has an
-index to write. The component has no IES property; its light function is a
-material path (`LightFunctionProps::light_function_material`) that nothing
-renders into a texture layer; `IesProfiles` (the texture array the indices
+index to write. The component has no setting for either (they did nothing and
+were removed); `IesProfiles` (the texture array the indices
 select) is set only by the lights' `ies_demo` example; the only IES parser
 is the meshes' `asset-compat` (`IesProfile::parse`). Uploading them needs an
 IES asset type, a light-function bake and a profile table owned by the
@@ -12505,8 +12513,9 @@ short leans on the probes' irradiance, which has met none of the occluders finer
 than a probe's cell: gaps and creases glowed while the view moved. It is
 multiplied by the near field's own visibility there, as the gathered light is.
 
-**Automatic upscaling is one scale.** `render.tsr_quality = auto` is Balanced
-(67%) for every scene and every size. The editor used to turn TSR on by itself
+**Automatic upscaling starts at one scale.** `render.tsr_quality = auto` is Balanced
+(67%) for every scene and every size, and less only where a frame would take longer
+than a 60th of a second (r9, "As built"). The editor used to turn TSR on by itself
 for voxel worlds alone, and drew every other level at 75% with no temporal
 resolve. At 75% with one, the resolve and what runs at the display's size after
 it came on top of the same pixels; at 67% there are a fifth fewer of them.
@@ -12726,7 +12735,15 @@ render pixels are read by their old size.
   the host's, a preset's, or for `TsrQuality::Dynamic` that of
   `renderer/dynamic_resolution.rs`, which goes by the GPU time of the frames
   drawn against the host's `set_frame_budget` (the engine gives its output's
-  frame interval). Without a budget it stays at 67 %, what "Automatic" draws.
+  frame interval). Without a budget it stays at 67 %.
+- **"Automatic" holds 60 frames a second.** `TsrQuality::Automatic` starts at
+  Balanced, never goes above it, and goes down the same ladder, to 50 % at the
+  lowest, against the host's budget or a 60th of a second, whichever is longer.
+  So it goes by what the GPU does and not by its name or kind: an Apple M4
+  draws fewer pixels where it has to, a fast card draws Balanced as before,
+  also on a 165 Hz display. An M4 needs 23.1 ms for Coin Run at 1920x1080 at
+  Balanced, 9.2 of them bounced light and reflections, almost all of it per
+  internal pixel.
 - **A ladder, not a slider.** Histories in render pixels start again at a new
   scale, so a step has to be worth it. Eight scales from 50 to 100 %, 19 to
   25 % of the pixels apart. Down after 32 frames of which a quarter miss the
@@ -13336,11 +13353,6 @@ power of two near the exposure the tone map shows the frame with. Multiplying a
 float by a power of two loses nothing, so the picture is the same at every
 pre-exposure except where a half float would have rounded or overflowed.
 
-**It is held at 1 for now**, which is the light itself. TSR keeps colours, and
-the average and spread of their brightness, from frame to frame, and does not
-yet scale them when the pre-exposure changes. Letting go is one line,
-`pre_exposure.hold(Some(0))` in `helio-pass-postprocess/src/pre_exposure.rs`.
-
 - **The contract** is `helio_frame_api::color`: every link of the chain and
   `GLARE` hold light times the pre-exposure. All other light is in scene units:
   the G-buffer's emission, the lighting's inputs, media, probes, the lit colour
@@ -13355,11 +13367,20 @@ yet scale them when the pre-exposure changes. Letting go is one line,
   `helio_scene_light`. What only scales, blurs or bends the scene colour needs
   neither. `helio_scene_color` also stops at the largest half float, so a light
   that is too bright is stored as that and not as an infinity.
+- **A pass whose maths is for the picture as shown** goes by the prelude's
+  `HELIO_SCENE_COLOR_WHITE`: what the scene colour holds of what the exposure
+  shows as white, three stops below 1. TSR weighs, clamps and sharpens colours
+  by how bright they are shown, so its history leaves the same trail at every
+  exposure.
 - **The exposure** may be blended on the GPU, so the tone map reads its own back
   (`cs_pre_exposure`) without waiting. It arrives some frames late, which costs
   precision for those frames and never brightness. `PreExposure::follow` moves
   in whole stops and only when the exposure is more than three quarters of a
   stop away, so an exposure that hovers does not switch it.
+- **TSR** keeps colours, and the average and spread of their brightness, from
+  frame to frame. When the pre-exposure changes it takes them all to the new one
+  before it compares them with anything (`history_scale`), so that no change
+  detector takes the step for a change of the scene.
 - **An external upscaler** is told each frame's value (`Frame::pre_exposure`)
   and has to hand it to its library.
 - **A host** whose frames may not differ in their last bit can hold the value

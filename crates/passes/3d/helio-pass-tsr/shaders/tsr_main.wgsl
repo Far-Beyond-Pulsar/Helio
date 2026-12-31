@@ -212,6 +212,8 @@ const LOCK_FRAMES: f32 = 8.0;
 // Luminance ratio between neighbours treated as the same surface when
 // looking for thin ridges (FSR 2's 1.05).
 const RIDGE_SIMILARITY: f32 = 1.05;
+// The least log luminance of a texel, ln 1e-4 of white: black has one too.
+const LOG_LUMA_FLOOR: f32 = -9.2103404;
 // RCAS strength in stops below its maximum (0 = strongest).
 const SHARPEN_STOPS: f32 = 0.5;
 // RCAS lobe limit, 0.25 - 1/16.
@@ -236,7 +238,8 @@ struct TsrUniform {
     // Share of the sharpening's strength applied: 1 all, 0 none.
     sharpening: f32,
     frame: u32,
-    _pad: f32,
+    // This frame's pre-exposure over the one the history was written with.
+    history_scale: f32,
 }
 @group(0) @binding(6) var<uniform> tsr: TsrUniform;
 // The frame's reprojection of this view (`helio_frame_api::history`).
@@ -325,18 +328,43 @@ fn finite4(v: vec4<f32>) -> vec4<f32> {
     return select(v, vec4<f32>(0.0), exponent == vec4<u32>(0x7f800000u));
 }
 
-// Reversible max-channel Reinhard: [0, inf) -> [0, 1). Averaging here weights
-// each colour by 1 / (1 + max channel).
-fn tonemap(c: vec3<f32>) -> vec3<f32> { return c / (max3(c) + 1.0); }
+// Reversible max-channel Reinhard: [0, inf) -> [0, 1), white halfway. Averaging
+// here weights each colour by 1 / (white + max channel): by how bright it is
+// shown, so what is bright leaves no longer trail in a night than at noon.
+fn tonemap(c: vec3<f32>) -> vec3<f32> { return c / (max3(c) + HELIO_SCENE_COLOR_WHITE); }
 fn reverse_tonemap(c: vec3<f32>) -> vec3<f32> {
     // Half-float history holds at most 65504; keep the inverse finite.
     let t = min(c, vec3<f32>(0.9999));
-    return t / (1.0 - max3(t));
+    return t * (HELIO_SCENE_COLOR_WHITE / (1.0 - max3(t)));
 }
 
 fn perceptual(rgb: vec3<f32>) -> vec3<f32> { return rgb_to_ycocg(tonemap(max(rgb, vec3<f32>(0.0)))); }
 fn linear_rgb(ycocg: vec3<f32>) -> vec3<f32> {
     return reverse_tonemap(clamp(ycocg_to_rgb(ycocg), vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+// ── Pre-exposure ──────────────────────────────────────────────────────────────
+
+// The history and all it remembers are of the picture as last frame's
+// pre-exposure scaled it (`helio_scene_color`). Where that changed they are
+// taken to this frame's before anything compares them, so that no detector
+// mistakes the step for a change of the scene.
+
+// A stored mean of log luminances. One at the floor stays there, as what is
+// black does at any scale.
+fn rescaled_log(mean: f32) -> f32 {
+    if mean <= LOG_LUMA_FLOOR + 1.0 / 64.0 { return mean; }
+    return max(mean + log(tsr.history_scale), LOG_LUMA_FLOOR);
+}
+
+// What a small difference of tonemapped luma about `now` was a difference of
+// before the step, inverted: by how much `x / (1 + x)` is steeper at the
+// scaled luminance than it was at the stored one, the scale included.
+fn rescaled_difference(now: f32) -> f32 {
+    let s = tsr.history_scale;
+    let t = clamp(now, 0.0, 1.0);
+    let ratio = 1.0 - t + t / s;
+    return s * ratio * ratio;
 }
 
 // ── History sampling ──────────────────────────────────────────────────────────
@@ -524,12 +552,12 @@ fn load_tile(tile_origin: vec2<i32>, span: vec2<i32>, thread: u32) {
         let at = tile_origin + local;
         let p = clamp(at, vec2<i32>(0), dims - 1);
         let rgb = finite_rgb(textureLoad(current_frame, p, 0).rgb);
-        let l = log(max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1.0e-4));
+        let l = max(log(max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) / HELIO_SCENE_COLOR_WHITE, 1.0e-6)), LOG_LUMA_FLOOR);
         tile_colour[i] = vec4<f32>(perceptual(rgb), l);
         let d = textureLoad(depth_tex, p, 0);
         tile_depth[i] = vec2<f32>(d, view_depth(d));
         let before = history_uv_of((vec2<f32>(p) + 0.5) / vec2<f32>(dims), d, p).xy;
-        tile_shown[i] = perceptual(finite_rgb(textureSampleLevel(history_frame, linear_sampler, before, 0.0).rgb));
+        tile_shown[i] = perceptual(finite_rgb(textureSampleLevel(history_frame, linear_sampler, before, 0.0).rgb) * tsr.history_scale);
     }
 }
 
@@ -814,9 +842,15 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
         return fresh;
     }
 
-    let previous = finite4(textureSampleLevel(history_state, linear_sampler, history_uv, 0.0));
-    let moments = finite4(textureSampleLevel(history_noise, linear_sampler, history_uv, 0.0));
-    let means = finite4(textureSampleLevel(history_depth_coarse, linear_sampler, history_uv, 0.0)).zw;
+    // Deviations and the mean residual are of tonemapped luma, the means and
+    // the reference of log luminance.
+    let rescaled = rescaled_difference(n.shown.x);
+    let previous = finite4(textureSampleLevel(history_state, linear_sampler, history_uv, 0.0))
+        * vec4<f32>(1.0, 1.0, rescaled, rescaled);
+    let moments = finite4(textureSampleLevel(history_noise, linear_sampler, history_uv, 0.0))
+        * vec4<f32>(rescaled, 1.0, 1.0, 1.0);
+    let stored_means = finite4(textureSampleLevel(history_depth_coarse, linear_sampler, history_uv, 0.0)).zw;
+    let means = vec2<f32>(rescaled_log(stored_means.x), rescaled_log(stored_means.y));
     var history_weight = previous.x;
     var lock = previous.y;
     // Uncovered by a moving object (the reconstruction; only with motion
@@ -855,7 +889,7 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
         LEARN_SIGMAS * coarse_deviation + CHANGE_RELATIVE);
     let learnt_coarse_deviation = sqrt(mix(coarse_deviation * coarse_deviation, coarse_learnt * coarse_learnt,
         NOISE_RATE));
-    let reference = moments.w;
+    let reference = rescaled_log(moments.w);
     let change = shading_change(reference, fast);
     // Within the coarse luma's own noise, even 10 % is not evidence.
     let decisive = min(change / SHADING_CHANGE, abs(fast - reference) / coarse_tolerance);
@@ -917,7 +951,7 @@ fn resolve(pixel: vec2<u32>, tile_origin: vec2<i32>) -> TsrOutput {
     let protection = max(locked, agrees);
 
     // Rectification (step 6).
-    let history_colour = perceptual(sample_history(history_uv)) * relit;
+    let history_colour = perceptual(sample_history(history_uv) * tsr.history_scale) * relit;
     // A shading change short of decisive weakens the widening, as it does
     // FSR 2's lock protection.
     let widened = select(1.0 - change, 0.0, change > SHADING_CHANGE);

@@ -2264,14 +2264,15 @@ fn one_visibility_pass_keeps_the_mean_and_more_grain() {
     assert!(settled < grain && grain < 0.25, "{settled}, {grain}");
 }
 
-/// `denoise.reflection_roughness`: a surface past it holds no reflection (its
-/// reader takes the probes'), one under it holds what it held.
+/// `denoise.reflection_roughness`, and the roughness the producer stops at: a
+/// surface past either holds no reflection (its reader takes the probes'), one
+/// under it holds what it held.
 #[test]
 fn a_reflection_past_the_roughness_limit_is_not_filtered() {
     let Some(gpu) = support::gpu() else { return };
     let (scene, view) = (wall_scene(), front_view());
     let signal = Signal::radiance("test_reflection_limit", TraceBlock::One);
-    let run = |roughness: f32, reflection_roughness| {
+    let run_signal = |signal: Signal, roughness: f32, reflection_roughness| {
         let settings = DenoiseSettings {
             reflection_roughness,
             ..Default::default()
@@ -2293,7 +2294,11 @@ fn a_reflection_past_the_roughness_limit_is_not_filtered() {
         let pass = radiance(&f);
         support::read(gpu, &pass.textures().unwrap()[0])
     };
+    let run = |roughness, limit| run_signal(signal, roughness, limit);
     assert_eq!(run(0.4, 0.5), run(0.4, 1.0), "a surface under the limit");
+    let stops = |roughness| run_signal(signal.up_to_roughness(0.5), roughness, 1.0);
+    assert_eq!(stops(0.4), run(0.4, 1.0), "a surface the producer draws at");
+    assert_eq!(stops(0.8), run(0.8, 0.5), "one it does not");
     assert!(run(0.8, 1.0).iter().any(|t| t[3] > 0.0));
     assert!(run(0.8, 0.5).iter().all(|t| t[3] < 0.0));
 }

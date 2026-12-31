@@ -28,13 +28,8 @@ pub(crate) struct ExposureReadback {
 
 impl ExposureReadback {
     pub(crate) fn new() -> Self {
-        let pre_exposure = PreExposure::default();
-        // Held at 1 until the temporal resolve scales its history from one
-        // pre-exposure to the next: what it kept would be too bright or too
-        // dark by the difference.
-        pre_exposure.hold(Some(0));
         Self {
-            pre_exposure,
+            pre_exposure: PreExposure::default(),
             readbacks: ReadbackPool::new("PostProcess Exposure Readback"),
             pending: None,
         }

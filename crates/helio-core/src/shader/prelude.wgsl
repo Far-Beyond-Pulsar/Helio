@@ -45,6 +45,13 @@ struct Camera {
     view_info:      vec4<u32>,
 }
 
+/// The row of `cameras` what is drawn now is seen from. 0, the frame's own,
+/// unless an entry point sets it: a drawer that draws through portals binds
+/// their views as its cameras (`helio_portal_api::PORTAL_VIEWS`) and sets the
+/// one a vertex or fragment belongs to first. Shared functions that need the
+/// eye read `cameras[helio_view]`.
+var<private> helio_view: u32 = 0u;
+
 fn helio_camera_sees_space(camera: Camera, space: u32) -> bool {
     return camera.view_info.w == 0u || camera.view_info.w == space + 1u;
 }
@@ -77,6 +84,11 @@ fn helio_view_clipped(view_flags: u32, clip_plane: vec4<f32>, world_pos: vec3<f3
 // What writes the scene colour stores `helio_scene_color`, what reads it takes
 // `helio_scene_light`. `view_info_z` is the camera's `view_info.z`: like
 // `helio_view_clipped`, these do not take the whole `Camera`.
+
+/// What the scene colour holds of what the exposure shows as white, while the
+/// pre-exposure follows it (`helio_frame_api::color::PreExposure::HEADROOM_EV`).
+/// A pass whose maths is for the picture as shown goes by it.
+const HELIO_SCENE_COLOR_WHITE: f32 = 0.125;
 
 /// What the view's scene colour holds light times. Exact, unlike `exp2`.
 fn helio_pre_exposure(view_info_z: u32) -> f32 {

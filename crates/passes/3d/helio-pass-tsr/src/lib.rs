@@ -94,8 +94,8 @@ struct TsrUniform {
     moving_history_frames: f32,
     filter_sigma: f32,
     sharpening: f32,
-    frame: u32, // what the stored colour's rounding is drawn from
-    _pad: f32,
+    frame: u32,         // what the stored colour's rounding is drawn from
+    history_scale: f32, // this frame's pre-exposure over the history's
 }
 
 /// The snippets `tsr_main.wgsl` is built with.
@@ -281,6 +281,8 @@ pub struct TsrPass {
     previous_jitter_uv: [f32; 2],
     /// The view and camera cut the history was written for.
     history_key: Option<(u32, u32)>,
+    /// The pre-exposure it was written with, as a power of two.
+    history_ev: i32,
 }
 
 impl TsrPass {
@@ -516,6 +518,7 @@ impl TsrPass {
             first_frame: true,
             previous_jitter_uv: [0.0; 2],
             history_key: None,
+            history_ev: 0,
             seen_resets: control.resets(),
             control,
         }
@@ -923,6 +926,7 @@ impl RenderPass for TsrPass {
         self.first_frame = previous.first_frame;
         self.previous_jitter_uv = previous.previous_jitter_uv;
         self.history_key = previous.history_key;
+        self.history_ev = previous.history_ev;
         true
     }
 
@@ -1005,6 +1009,7 @@ impl RenderPass for TsrPass {
         let coverage = ctx.written(self.io.reactive);
         self.first_frame = false;
         let tuning = self.control.tuning();
+        let ev = ctx.camera_data.pre_exposure_ev();
         let u = TsrUniform {
             jitter_offset: jitter,
             reactivity: self.control.reactivity(),
@@ -1015,7 +1020,7 @@ impl RenderPass for TsrPass {
             filter_sigma: tuning[2],
             sharpening: tuning[3],
             frame: ctx.frame_num as u32,
-            _pad: 0.0,
+            history_scale: ((ev - self.history_ev) as f32).exp2(),
         };
 
         ctx.queue
@@ -1023,6 +1028,7 @@ impl RenderPass for TsrPass {
         self.flags = u.flags;
         self.previous_jitter_uv = [ndc[0] * 0.5, -ndc[1] * 0.5];
         self.history_key = Some(key);
+        self.history_ev = ev;
         Ok(())
     }
 

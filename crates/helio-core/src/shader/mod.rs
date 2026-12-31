@@ -224,7 +224,7 @@ pub use deferred::{
 pub use directives::{parse as parse_directives, PipelineDirectives};
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
 pub use hot::ShaderFile;
-pub use progress::{BuildCounts, BuildMonitor, BuildSnapshot, BuildTicket};
+pub use progress::{BuildCounts, BuildMonitor, BuildPresentation, BuildSnapshot, BuildTicket};
 pub use reflection::{
     create_bind_group_layouts, create_pipeline_layout, layout_entries, reflect, reflect_entry,
     verify_entry_layout, BindingKind, CachedBindGroup, ReflectedBinding, ReflectedLayout,
@@ -239,12 +239,27 @@ pub use value_arrays::value_array_copies;
 /// no specific pass (like `PassContext::camera` being a first-class field).
 pub const PRELUDE: &str = include_str!("prelude.wgsl");
 
+/// The calling crate's folder, where its shaders are read from their sources.
+///
+/// Empty when `PULSAR_NO_SOURCE_PATHS` is set while compiling: a program that is
+/// given to other people must not name a folder of the machine that built it.
+#[macro_export]
+macro_rules! source_dir {
+    () => {{
+        const DIR: &str = match option_env!("PULSAR_NO_SOURCE_PATHS") {
+            Some(_) => "",
+            None => env!("CARGO_MANIFEST_DIR"),
+        };
+        DIR
+    }};
+}
+
 /// [`PRELUDE`] with its on-disk identity, so hot reload can watch and
 /// override it like any other shader file.
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
 pub(crate) const PRELUDE_FILE: ShaderFile = ShaderFile {
     embedded: PRELUDE,
-    manifest_dir: env!("CARGO_MANIFEST_DIR"),
+    manifest_dir: crate::source_dir!(),
     module: module_path!(),
     file: file!(),
     rel: "prelude.wgsl",
@@ -287,7 +302,7 @@ macro_rules! include_wgsl {
     ($rel:expr) => {
         $crate::shader::ShaderFile {
             embedded: include_str!($rel),
-            manifest_dir: env!("CARGO_MANIFEST_DIR"),
+            manifest_dir: $crate::source_dir!(),
             module: module_path!(),
             file: file!(),
             rel: $rel,
