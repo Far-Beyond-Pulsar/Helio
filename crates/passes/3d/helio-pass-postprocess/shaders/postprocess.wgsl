@@ -1167,16 +1167,17 @@ fn sample_bspline(tex: texture_2d<f32>, uv: vec2<f32>) -> vec3<f32> {
 // What `color` is moved by, in steps of the output, before the output rounds it:
 // within half a step either way, evenly, so that pixels next to each other round
 // up as often as the colour lies towards the next step. A slow gradient (a clear
-// sky, fog, a dark wall) then has no bands, its mean is right, and a colour that
-// is a step already stays what it is: black stays black.
+// sky, fog, a dark wall) then has no bands and its mean is right. Black and white
+// stay what they are. Any other step does as far as the card rounds in the middle
+// between two steps: a tenth of its pixels may be one step off where it does not.
 fn dither(color: vec3<f32>, position: vec2<f32>) -> vec3<f32> {
     if OUTPUT_STEPS <= 0.0 { return color; }
-    let offset = dither_offsets(position) / OUTPUT_STEPS;
     let shown = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
     if OUTPUT_IS_SRGB {
-        return srgb_decode(max(srgb_encode(shown) + offset, vec3<f32>(0.0)));
+        let code = dithered(srgb_encode(shown), position, OUTPUT_STEPS);
+        return srgb_decode(max(code, vec3<f32>(0.0)));
     }
-    return shown + offset;
+    return dithered(shown, position, OUTPUT_STEPS);
 }
 
 // ── fs_uber ────────────────────────────────────────────────────────────────────
