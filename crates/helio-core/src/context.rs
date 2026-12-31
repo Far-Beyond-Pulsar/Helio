@@ -307,6 +307,22 @@ impl<'a> PassContext<'a> {
         )
     }
 
+    /// A transient texture for the column the pass publishes on `port`, held
+    /// until its last reader has recorded.
+    pub fn lease_texture(
+        &self,
+        port: Port<Texture>,
+        desc: crate::graph::TransientTextureDesc,
+    ) -> crate::graph::TransientTexture {
+        let column = self
+            .ports
+            .read()
+            .column(port)
+            .expect("a leased port is bound");
+        self.transient_buffers
+            .lease_texture(self.device, column, desc)
+    }
+
     pub fn publish_view(&mut self, port: Port<Texture>, view: &wgpu::TextureView) {
         self.ports.publish_view(port, view);
     }
