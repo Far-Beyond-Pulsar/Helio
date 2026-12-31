@@ -65,6 +65,8 @@ pub struct Placement {
     pub reads_lights: bool,
     /// Reads `owner_bounds` ([`RowJoinKeys::owner_bounds`]).
     pub reads_owner_bounds: bool,
+    /// Reads `owner_space` ([`crate::OBJECT_SPACE_KEY`]).
+    pub reads_owner_space: bool,
 }
 
 impl Placement {
@@ -77,6 +79,7 @@ impl Placement {
             follows_origin: false,
             reads_lights: false,
             reads_owner_bounds: false,
+            reads_owner_space: false,
         }
     }
 
@@ -109,6 +112,15 @@ impl Placement {
     pub const fn owner_bounded(self) -> Self {
         Self {
             reads_owner_bounds: true,
+            ..self
+        }
+    }
+
+    /// Reads the coordinate space its owner is authored in (`owner_space`),
+    /// for rows a view of another space must not take.
+    pub const fn spaced(self) -> Self {
+        Self {
+            reads_owner_space: true,
             ..self
         }
     }
@@ -341,6 +353,16 @@ impl RowTable {
             .is_some_and(|placement| placement.reads_owner_bounds)
     }
 
+    fn reads_owner_space(&self) -> bool {
+        self.placement
+            .is_some_and(|placement| placement.reads_owner_space)
+    }
+
+    /// Whether this table or a layer over it `reads` an input.
+    fn any_layer(&self, reads: fn(&Self) -> bool) -> bool {
+        reads(self) || self.layers.iter().any(reads)
+    }
+
     /// Whether this table holds positions, which follow the frame's world
     /// origin.
     fn follows_origin(&self) -> bool {
@@ -475,6 +497,36 @@ impl Pipelines {
     }
 }
 
+/// The inputs a join binds only if one of its placements reads them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OptionalInputs {
+    lights: bool,
+    owner_bounds: bool,
+    owner_space: bool,
+}
+
+impl OptionalInputs {
+    fn of(tables: &[RowTable]) -> Self {
+        let any = |reads: fn(&RowTable) -> bool| tables.iter().any(|t| t.any_layer(reads));
+        Self {
+            lights: any(RowTable::reads_lights),
+            owner_bounds: any(RowTable::reads_owner_bounds),
+            owner_space: any(RowTable::reads_owner_space),
+        }
+    }
+
+    /// The bindings of `row_join.wgsl` they are, those it has.
+    fn bindings(self) -> impl Iterator<Item = u32> {
+        [
+            (7, self.lights),
+            (8, self.owner_bounds),
+            (9, self.owner_space),
+        ]
+        .into_iter()
+        .filter_map(|(binding, bound)| bound.then_some(binding))
+    }
+}
+
 /// A kind's tables, derived from its component rows every frame one of
 /// their inputs changed (see the [module docs](self)).
 pub struct RowJoin {
@@ -483,9 +535,12 @@ pub struct RowJoin {
     /// Per placement (by name; `None`: the join's own): the in-place and
     /// packing pipelines.
     pipelines: Vec<(Option<&'static str>, Pipelines)>,
-    /// Every placement's bindings: one layout whatever a placement reads, so
-    /// one bind group serves any of them.
+    /// Every placement's bindings: one layout for the whole join, so one bind
+    /// group serves any of them. What only some placements read is in it when
+    /// one of this join's does: a stage has eight storage buffers on a device
+    /// with the default limits, and all of the join's together are more.
     bind_layout: wgpu::BindGroupLayout,
+    optional: OptionalInputs,
     empty: wgpu::Buffer,
     tables: Vec<Table>,
     /// What the tables' instances are placed by.
@@ -512,19 +567,20 @@ impl RowJoin {
             count: None,
         };
         let read = wgpu::BufferBindingType::Storage { read_only: true };
+        let optional = OptionalInputs::of(&tables);
+        let mut entries = vec![
+            entry(0, wgpu::BufferBindingType::Uniform),
+            entry(1, read),
+            entry(2, read),
+            entry(3, read),
+            entry(4, read),
+            entry(5, read),
+            entry(6, wgpu::BufferBindingType::Storage { read_only: false }),
+        ];
+        entries.extend(optional.bindings().map(|binding| entry(binding, read)));
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(name),
-            entries: &[
-                entry(0, wgpu::BufferBindingType::Uniform),
-                entry(1, read),
-                entry(2, read),
-                entry(3, read),
-                entry(4, read),
-                entry(5, read),
-                entry(6, wgpu::BufferBindingType::Storage { read_only: false }),
-                entry(7, read),
-                entry(8, read),
-            ],
+            entries: &entries,
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(name),
@@ -561,6 +617,7 @@ impl RowJoin {
             placed_by,
             pipelines,
             bind_layout,
+            optional,
             empty: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Row Join Empty Input"),
                 size: 256,
@@ -656,6 +713,7 @@ impl SceneDerivation for RowJoin {
             keys.owner_bounds,
             OWNER_BOUNDS_ROW_BYTES,
         );
+        let owner_spaces = Self::input(reported, name, inputs, crate::OBJECT_SPACE_KEY, 4);
         self.placed_by.follow(inputs);
         let owner_links = self.placed_by.links(owners);
         let visibility = self.placed_by.links(hidden);
@@ -695,6 +753,13 @@ impl SceneDerivation for RowJoin {
                         .iter()
                         .any(|(layer, _)| layer.reads_owner_bounds())
             });
+            let in_spaces = owner_spaces.filter(|_| {
+                spec.reads_owner_space()
+                    || table
+                        .layers
+                        .iter()
+                        .any(|(layer, _)| layer.reads_owner_space())
+            });
             let mut table_inputs = vec![
                 owner_links.as_ref(),
                 generations,
@@ -702,6 +767,7 @@ impl SceneDerivation for RowJoin {
                 placed_from,
                 lit_by,
                 bounded_by,
+                in_spaces,
                 source,
             ];
             for (layer, _) in &table.layers {
@@ -779,6 +845,14 @@ impl SceneDerivation for RowJoin {
                     Some(_) => (&pipelines.compact, 1),
                     None => (&pipelines.rows, rows.div_ceil(WORKGROUP).max(1)),
                 };
+                let optional = self.optional.bindings().map(|binding| {
+                    let input = match binding {
+                        7 => lights,
+                        8 => owner_bounds,
+                        _ => owner_spaces,
+                    };
+                    entry(binding, input.map_or(&self.empty, |h| &h.buffer))
+                });
                 let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(spec.label),
                     layout: &self.bind_layout,
@@ -790,9 +864,10 @@ impl SceneDerivation for RowJoin {
                         entry(4, transforms.map_or(&self.empty, |h| &h.buffer)),
                         entry(5, &source.buffer),
                         entry(6, &table.buffer),
-                        entry(7, lights.map_or(&self.empty, |h| &h.buffer)),
-                        entry(8, owner_bounds.map_or(&self.empty, |h| &h.buffer)),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(optional)
+                    .collect::<Vec<_>>(),
                 });
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some(spec.label),
@@ -832,6 +907,63 @@ mod tests {
         )
         .validate(&module)
         .expect("valid");
+    }
+
+    #[test]
+    fn a_join_binds_only_what_its_placements_read() {
+        let table = |placement: Option<Placement>| {
+            let key = BufferKey::of("rows");
+            let table = RowTable::new("Rows", key, BufferKey::of("sources"), 16, 4, 0);
+            match placement {
+                Some(placement) => table.placed_by(placement),
+                None => table,
+            }
+        };
+        let bindings =
+            |tables: &[RowTable]| -> Vec<u32> { OptionalInputs::of(tables).bindings().collect() };
+        let plain = Placement::new("plain", "");
+        assert!(bindings(&[table(None), table(Some(plain))]).is_empty());
+        assert_eq!(bindings(&[table(None), table(Some(plain.lit()))]), [7]);
+        let layered = table(None).over(table(Some(plain.spaced())));
+        assert_eq!(bindings(&[layered]), [9]);
+        assert_eq!(
+            bindings(&[table(Some(plain.lit())), table(Some(plain.owner_bounded()))]),
+            [7, 8]
+        );
+    }
+
+    /// A placement may read the space its owner is in, and the join's shader
+    /// with it uses no more storage buffers than the default limit.
+    #[test]
+    fn a_placement_reads_its_owners_space_within_the_default_limits() {
+        let placement = Placement::new(
+            "spaced",
+            "fn placement_write(row: u32, output: u32) { rows_out[output] = owner_space(row); }",
+        )
+        .spaced();
+        let source = placement_source(Some(&placement));
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("valid");
+        for (index, entry) in module.entry_points.iter().enumerate() {
+            let used: Vec<u32> = module
+                .global_variables
+                .iter()
+                .filter(|(handle, variable)| {
+                    matches!(variable.space, naga::AddressSpace::Storage { .. })
+                        && !info.get_entry_point(index)[*handle].is_empty()
+                })
+                .filter_map(|(_, variable)| variable.binding.map(|b| b.binding))
+                .collect();
+            assert!(used.contains(&9), "{}: {used:?}", entry.name);
+            assert!(!used.contains(&7) && !used.contains(&8), "{used:?}");
+            assert!(used.len() <= 8, "{used:?}");
+        }
     }
 
     #[test]
