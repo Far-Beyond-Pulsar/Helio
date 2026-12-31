@@ -307,6 +307,9 @@ pub struct Signal {
     /// light, whose edges (a lamp's range, its cone) are sharp and whose own
     /// samples settle it.
     pub filtered_history: bool,
+    /// The roughest surface a radiance signal's producer draws a sample at
+    /// ([`Signal::up_to_roughness`]), as its bits; 1 draws at all of them.
+    roughest_bits: u32,
     /// The columns' names: [`Signal::input`] and [`Signal::output`] are
     /// their contracts.
     inputs: [&'static str; 2],
@@ -324,6 +327,7 @@ impl Signal {
             confidence: false,
             change: false,
             filtered_history: false,
+            roughest_bits: 1.0_f32.to_bits(),
             inputs: [resource("signal0"), resource("signal1")],
             outputs: [resource("denoised0"), resource("denoised1")],
         }
@@ -397,6 +401,24 @@ impl Signal {
     pub fn with_filtered_history(mut self) -> Self {
         self.filtered_history = true;
         self
+    }
+
+    /// The radiance signal of a producer that draws no sample at a surface
+    /// rougher than `roughness` and reads no result there: the denoiser does
+    /// nothing at those pixels, and their output is as the sky's (-1 in w).
+    pub fn up_to_roughness(mut self, roughness: f32) -> Self {
+        assert!(
+            self.kind == SignalKind::Radiance(RadianceSample::Direction),
+            "{}: only drawn radiance stops at a roughness",
+            self.name
+        );
+        self.roughest_bits = roughness.to_bits();
+        self
+    }
+
+    /// The roughest surface the signal has light for.
+    pub fn roughest(&self) -> f32 {
+        f32::from_bits(self.roughest_bits)
     }
 
     /// The traced resolution of an internal `size`: a texel a block, the
