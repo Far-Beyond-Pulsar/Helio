@@ -45,8 +45,10 @@ pub const OWNER_BOUNDS_ROW_BYTES: u64 = 16;
 /// The shared join rows as a snippet (`//!use scene_join_common`) for a shader
 /// that is not a join but reads them (owner links, transforms), so it never
 /// declares a copy.
-pub const SCENE_JOIN_COMMON_SNIPPET: helio_core::shader::ShaderSnippet =
-    helio_core::wgsl_snippet!("//!use scene_join_common", "../shaders/scene_join_common.wgsl");
+pub const SCENE_JOIN_COMMON_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
+    "//!use scene_join_common",
+    "../shaders/scene_join_common.wgsl"
+);
 
 /// A join shader with the shared join WGSL (row layouts, transforms) before
 /// it.
