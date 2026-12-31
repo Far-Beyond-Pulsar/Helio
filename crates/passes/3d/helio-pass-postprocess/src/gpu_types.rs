@@ -183,10 +183,10 @@ pub struct GpuPostProcessUniforms {
     pub highlights_min: f32,           // 340 — luminance threshold for highlight region
     pub shadow_highlight_balance: f32, // 344 — 0-1 blend between shadow and highlight
     pub hue_shift: f32,                // 348 — global hue rotation (degrees)
-    pub lut_generation: u32,           // 352 — incremented when LUT needs rebuilding
+    pub lut_from: u32,                 // 352 — grading table faded from (`GradingTables`), 0 none
     pub lut_intensity: f32,            // 356 — blend 0-1 between graded and ungraded
-    pub lut_platform: u32,             // 360 — 0=none, 1=16x16x16, 2=32x32x32
-    pub pad_grading_end: f32,          // 364
+    pub lut_to: u32,                   // 360 — grading table faded to, 0 none
+    pub lut_mix: f32,                  // 364 — 0 all `lut_from`, 1 all `lut_to`
 
     // ── Film settings (48 bytes) ──
     pub shadows_gain: [f32; 3],         // 368
@@ -275,7 +275,7 @@ impl Default for GpuPostProcessUniforms {
             grain_size: 1.0,
             grain_enabled: 0,
 
-            motion_blur_amount: 0.0,
+            motion_blur_amount: 1.0,
             motion_blur_max: 64.0,
             motion_blur_enabled: 0,
             grain_scales_with_height: 0,
@@ -302,10 +302,10 @@ impl Default for GpuPostProcessUniforms {
             highlights_min: 0.7,
             shadow_highlight_balance: 0.5,
             hue_shift: 0.0,
-            lut_generation: 0,
+            lut_from: 0,
             lut_intensity: 1.0,
-            lut_platform: 0,
-            pad_grading_end: 0.0,
+            lut_to: 0,
+            lut_mix: 1.0,
 
             shadows_gain: [1.0; 3],
             vignette_model: VignetteModel::Radial as u32,
@@ -404,6 +404,8 @@ pub struct PostProcessSettings {
     pub grain_scales_with_height: bool,
 
     // Motion Blur
+    /// The share of the frame the shutter is open (0..=1): how much of a
+    /// pixel's motion is smeared.
     pub motion_blur_amount: f32,
     pub motion_blur_max: f32,
     pub motion_blur_enabled: bool,
@@ -429,9 +431,11 @@ pub struct PostProcessSettings {
     pub highlights_min: f32,
     pub shadow_highlight_balance: f32,
     pub hue_shift: f32,
-    pub lut_generation: u32,
+    /// The colour-grading table ([`crate::GradingTables`]) the picture is
+    /// looked up in, counted from 1; 0 for none.
+    pub lut_table: u32,
+    /// How much of the grade (the wheels and the table) shows: 0 none, 1 all.
     pub lut_intensity: f32,
-    pub lut_platform: u32,
 }
 
 impl PostProcessSettings {
@@ -515,10 +519,10 @@ impl PostProcessSettings {
             highlights_min: self.highlights_min,
             shadow_highlight_balance: self.shadow_highlight_balance,
             hue_shift: self.hue_shift,
-            lut_generation: self.lut_generation,
+            lut_from: self.lut_table,
             lut_intensity: self.lut_intensity,
-            lut_platform: self.lut_platform,
-            pad_grading_end: 0.0,
+            lut_to: self.lut_table,
+            lut_mix: 1.0,
 
             shadows_gain: self.shadows_gain,
             vignette_model: self.vignette_model as u32,
@@ -591,7 +595,7 @@ impl Default for PostProcessSettings {
             grain_enabled: false,
             grain_scales_with_height: false,
 
-            motion_blur_amount: 0.0,
+            motion_blur_amount: 1.0,
             motion_blur_max: 64.0,
             motion_blur_enabled: false,
 
@@ -610,9 +614,8 @@ impl Default for PostProcessSettings {
             highlights_min: 0.7,
             shadow_highlight_balance: 0.5,
             hue_shift: 0.0,
-            lut_generation: 0,
+            lut_table: 0,
             lut_intensity: 1.0,
-            lut_platform: 0,
         }
     }
 }
@@ -669,7 +672,7 @@ impl PostProcessProperty {
     // the numbers are not reused, so saved masks keep their meaning. 50..=52
     // were the HDR output's: what the display shows is the host's to say
     // (`PostProcessSettings::display_headroom`).
-    pub const RETIRED: [std::ops::RangeInclusive<usize>; 2] = [40..=52, 63..=83];
+    pub const RETIRED: [std::ops::RangeInclusive<usize>; 2] = [40..=52, 62..=83];
     pub const LIFT_COLOR: usize = 53;
     pub const GAMMA_COLOR: usize = 54;
     pub const GAIN_COLOR: usize = 55;
@@ -677,9 +680,8 @@ impl PostProcessProperty {
     pub const HIGHLIGHTS_MIN: usize = 57;
     pub const SHADOW_HIGHLIGHT_BALANCE: usize = 58;
     pub const HUE_SHIFT: usize = 59;
-    pub const LUT_GENERATION: usize = 60;
+    pub const LUT_TABLE: usize = 60;
     pub const LUT_INTENSITY: usize = 61;
-    pub const LUT_PLATFORM: usize = 62;
     // 63..=83 were the optics block's (retired with it: those settings are their
     // plugin's, and a volume reaches its blendable parameters through that
     // plugin's overrides contract); also in `RETIRED`.

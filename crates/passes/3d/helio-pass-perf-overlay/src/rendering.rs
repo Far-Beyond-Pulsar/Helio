@@ -716,10 +716,8 @@ impl RenderPass for PerfOverlayPass {
             return Ok(());
         }
 
-        let counts = self
-            .shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        // Read through the guard above: locking again would wait on this thread.
+        let counts = shared
             .tile_counter
             .is_some()
             .then(|| ctx.try_buffer(self.io.counter))

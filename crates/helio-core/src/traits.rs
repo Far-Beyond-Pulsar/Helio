@@ -572,6 +572,14 @@ pub trait RenderPass: AsAny + MaybeSend + MaybeSync {
         0
     }
 
+    /// The same for a still capture ([`crate::RenderFrameInputs::still`]):
+    /// the frames it draws before the one it keeps. A pass that reaches its
+    /// final picture at once in a still asks for fewer than
+    /// [`settling_frames`](Self::settling_frames). Default: the same.
+    fn capture_settling_frames(&self) -> u32 {
+        self.settling_frames()
+    }
+
     /// One line on the pass's state for a host's diagnostics log, if it
     /// keeps any (residency, timings).
     fn diagnostics(&self) -> Option<String> {

@@ -375,6 +375,9 @@ fn run(setup: Setup) -> Option<(Vec<String>, [[f32; 3]; 4])> {
             );
         }
         graph.execute(&scene, &colour, &depth).unwrap();
+        // The pass joins once a readback says that the smoke has a row
+        // (`SceneContent::holds_rows`), and a slow one would miss both frames.
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         scene.frame += 1;
     }
     let staging = device.create_buffer(&wgpu::BufferDescriptor {

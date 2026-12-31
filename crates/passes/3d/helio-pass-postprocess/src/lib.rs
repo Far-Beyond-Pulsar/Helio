@@ -44,11 +44,10 @@ pub mod gpu_types;
 pub use agx_lut::{agx_lut_f16, create_agx_lut_texture, AGX_LUT_HEIGHT, AGX_LUT_WIDTH};
 pub use gpu_types::*;
 
+mod grading_tables;
+pub use grading_tables::{GradingTables, GRADING_TABLES};
 mod display;
 pub use display::{DisplayEncoder, DisplayEncoding, DisplayOutput, HDR_TARGET, SCRGB_WHITE_NITS};
-
-mod lut_builder;
-pub use lut_builder::LutBuilder;
 
 #[cfg(test)]
 mod abi_tests;
@@ -99,6 +98,16 @@ fn exposure_partial_buffer(device: &wgpu::Device, width: u32, height: u32) -> wg
         mapped_at_creation: false,
     })
 }
+/// The frames after activity in which eye adaptation reaches the new view:
+/// five time constants of the default darkening speed (1 s) at 60 Hz.
+const EXPOSURE_SETTLING_FRAMES: u32 = 300;
+
+/// Whether eye adaptation may be reading the meter: the settings' publisher
+/// says (`maybe`); without one the baseline settings are the settings.
+fn exposure_adapts(maybe: Option<bool>, baseline_mode: u32) -> bool {
+    maybe.unwrap_or(baseline_mode == ExposureMode::Auto as u32)
+}
+
 /// Local exposure's bilateral grid: screen cells per column (rows follow the
 /// aspect ratio, so cells stay square at any resolution), luminance bins (1 EV
 /// each; `LE_BINS` in the shader) and the blur's workgroup size.
@@ -212,12 +221,6 @@ impl PostProcessControl {
 pub const POST_BASELINE: helio_core::PayloadContract<PostProcessSettings> =
     helio_core::PayloadContract::new("post_settings_baseline");
 
-/// The camera's 3D colour-grading LUT (a renderer config's `features`):
-/// `Rgba16Float`, `TextureDimension::D3`, more than one texel a side. Without
-/// it the grading settings are evaluated per pixel, whatever `lut_platform` says.
-#[derive(Clone, Debug)]
-pub struct ColorGradingLut(pub wgpu::TextureView);
-
 /// False only when no source the post settings' publisher blends from
 /// (defaults, camera rows, volumes) can enable bloom, so the resolved
 /// `bloom_enabled` is certainly 0 this frame and nothing samples the bloom
@@ -248,6 +251,8 @@ pub struct PostProcessPorts {
     baseline: Opt<Value<PostProcessSettings>>,
     bloom_maybe: Opt<Value<bool>>,
     exposure_maybe: Opt<Value<bool>>,
+    /// The tables the post settings name; none without a publisher.
+    tables: Opt<Value<GradingTables>>,
     control: Port<Value<PostProcessControl>>,
 }
 
@@ -270,6 +275,7 @@ impl Ports for PostProcessPorts {
             baseline: io.payload(POST_BASELINE),
             bloom_maybe: io.maybe("bloom_maybe_active", BLOOM_MAYBE_ACTIVE),
             exposure_maybe: io.maybe("auto_exposure_maybe_active", AUTO_EXPOSURE_MAYBE_ACTIVE),
+            tables: io.payload(GRADING_TABLES),
             control: io.offer("control", CONTROL),
         };
         io.host_write("target", host::TARGET);
@@ -281,13 +287,7 @@ impl Ports for PostProcessPorts {
 /// readers ([`with_post_settings`]).
 pub const POST_SETTINGS_WGSL: &str = include_str!("../shaders/post_settings.wgsl");
 
-/// The colour-grading LUT build shader as [`LutBuilder`] compiles it.
-pub fn lut_build_source() -> String {
-    with_grading(include_str!("../shaders/lut_build.wgsl"))
-}
-
-/// `source` with the post settings and the grade (`grading.wgsl`) that the
-/// tone map and the LUT build share.
+/// `source` with the post settings and the grade (`grading.wgsl`).
 fn with_grading(source: &str) -> String {
     format!(
         "{}\n{}",
@@ -317,10 +317,6 @@ pub fn validation_sources() -> Vec<(String, String)> {
         (
             concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/display_encode.wgsl").to_string(),
             display::source(),
-        ),
-        (
-            concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/lut_build.wgsl").to_string(),
-            lut_build_source(),
         ),
     ]
 }
@@ -448,6 +444,12 @@ pub struct PostProcessPass {
     exposure_history: bool,
     /// The camera-cut count of the last frame prepared.
     cut_count: u32,
+    /// The host is drawing a still (`RenderFrameInputs::still`): every
+    /// frame's metering is taken as it is, as after a cut.
+    still: bool,
+
+    /// Whether the last frame's exposure could be adapting (`settling_frames`).
+    exposure_adapts: bool,
 
     // ── Bloom gating ───────────────────────────────────────────────────────
     bloom_active: bool,
@@ -455,12 +457,10 @@ pub struct PostProcessPass {
     // ── Custom effect infrastructure ───────────────────────────────────────
     noise_view: wgpu::TextureView,
     noise_sampler: wgpu::Sampler,
-    /// Bound at b19 when no LUT is loaded; the shader takes it for none.
+    /// Bound at b19 while no grading tables are published.
     fallback_lut_view: wgpu::TextureView,
     /// Baked 1024x2 R16Float AgX contrast LUT bound at b27.
     agx_lut_view: wgpu::TextureView,
-    /// The grading LUT ([`ColorGradingLut`]).
-    color_grading_lut: Option<wgpu::TextureView>,
     custom_params_buf: wgpu::Buffer,
     custom_params: Vec<[f32; 4]>,
 
@@ -562,12 +562,6 @@ fn uber_pipelines(
 }
 
 impl PostProcessPass {
-    /// Grades with `lut` where the post settings ask for one.
-    pub fn with_color_grading_lut(mut self, lut: Option<wgpu::TextureView>) -> Self {
-        self.color_grading_lut = lut;
-        self
-    }
-
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -783,7 +777,7 @@ impl PostProcessPass {
                     },
                     count: None,
                 },
-                // 3D LUT texture for colour grading
+                // The colour-grading tables, a 3D texture
                 wgpu::BindGroupLayoutEntry {
                     binding: 19,
                     visibility: fv,
@@ -1017,7 +1011,7 @@ impl PostProcessPass {
             ..Default::default()
         });
 
-        let fallback_lut_view = lut_builder::no_lut(device);
+        let fallback_lut_view = grading_tables::no_grading_tables(device);
 
         let agx_lut_texture = agx_lut::create_agx_lut_texture(device, queue);
         let agx_lut_view = agx_lut_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1085,12 +1079,13 @@ impl PostProcessPass {
             format,
             exposure_history: false,
             cut_count: 0,
+            still: false,
+            exposure_adapts: false,
             bloom_active: true,
             noise_view,
             noise_sampler,
             fallback_lut_view,
             agx_lut_view,
-            color_grading_lut: None,
             custom_params_buf,
             custom_params: Vec::new(),
             user_shader_snippet: stored_snippet,
@@ -1528,6 +1523,25 @@ impl RenderPass for PostProcessPass {
         self.debug_view = mode != 0;
     }
 
+    /// Adaptation moves by each drawn frame's time: a view that stops would
+    /// keep the exposure half-way.
+    fn settling_frames(&self) -> u32 {
+        if self.exposure_adapts {
+            EXPOSURE_SETTLING_FRAMES
+        } else {
+            0
+        }
+    }
+
+    /// A still meters every frame as it is (`set_frame_inputs`).
+    fn capture_settling_frames(&self) -> u32 {
+        0
+    }
+
+    fn set_frame_inputs(&mut self, inputs: &helio_core::RenderFrameInputs<'_>) {
+        self.still = inputs.still;
+    }
+
     fn on_resize(&mut self, device: &wgpu::Device, size: helio_core::RenderSize) {
         let [width, height] = size.output;
         self.width = width;
@@ -1588,7 +1602,11 @@ impl PostProcessPass {
         // adapted value is valid history (otherwise the first meter snaps).
         let adaptation = [
             ctx.delta_time.max(0.0),
-            if self.exposure_history { 1.0 } else { 0.0 },
+            if self.exposure_history && !self.still {
+                1.0
+            } else {
+                0.0
+            },
         ];
         ctx.write_buffer(
             &self.avg_luminance_buf,
@@ -1662,7 +1680,7 @@ impl PostProcessPass {
         // rebuilds the group instead of leaving a binding stale.
         let glare_view = ctx.view(self.io.glare);
         let velocity_view = ctx.view(self.io.velocity);
-        let lut_view = self.color_grading_lut.clone();
+        let lut_view = ctx.try_value(self.io.tables).map(|tables| tables.0.clone());
         let lut_view = lut_view.as_ref();
 
         let bg_key = (
@@ -1730,6 +1748,10 @@ impl PostProcessPass {
         if !metering {
             self.exposure_history = false;
         }
+        self.exposure_adapts = exposure_adapts(
+            ctx.try_value(self.io.exposure_maybe).map(|maybe| *maybe),
+            self.baseline.exposure_mode,
+        );
         ctx.begin_gpu_scope(&mut cmds, SCOPE_EXPOSURE);
         if metering {
             let mut cpass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1911,5 +1933,39 @@ impl BloomSum {
             sampled_view,
             storage_view,
         }
+    }
+}
+
+#[cfg(test)]
+mod settling_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_view_that_can_adapt_asks_for_settling_frames() {
+        let auto = ExposureMode::Auto as u32;
+        let manual = ExposureMode::Manual as u32;
+        assert!(exposure_adapts(Some(true), manual));
+        assert!(!exposure_adapts(Some(false), auto));
+        assert!(exposure_adapts(None, auto));
+        assert!(!exposure_adapts(None, manual));
+    }
+
+    /// A still takes each frame's metering as it is, so eye adaptation adds
+    /// no frames to a capture.
+    #[test]
+    fn eye_adaptation_adds_no_frames_to_a_still_capture() {
+        if crate::test_gpu::no_adapter("eye_adaptation_adds_no_frames_to_a_still_capture") {
+            return;
+        }
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
+        let (device, queue) = pollster::block_on(async {
+            let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+            adapter.request_device(&Default::default()).await.unwrap()
+        });
+        let mut pass =
+            PostProcessPass::new(&device, &queue, 64, 64, wgpu::TextureFormat::Rgba8Unorm);
+        pass.exposure_adapts = true;
+        assert_eq!(pass.settling_frames(), EXPOSURE_SETTLING_FRAMES);
+        assert_eq!(pass.capture_settling_frames(), 0);
     }
 }

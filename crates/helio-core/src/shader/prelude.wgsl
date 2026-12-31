@@ -44,6 +44,13 @@ struct Camera {
     view_info:      vec4<u32>,
 }
 
+/// The row of `cameras` what is drawn now is seen from. 0, the frame's own,
+/// unless an entry point sets it: a drawer that draws through portals binds
+/// their views as its cameras (`helio_portal_api::PORTAL_VIEWS`) and sets the
+/// one a vertex or fragment belongs to first. Shared functions that need the
+/// eye read `cameras[helio_view]`.
+var<private> helio_view: u32 = 0u;
+
 fn helio_camera_sees_space(camera: Camera, space: u32) -> bool {
     return camera.view_info.w == 0u || camera.view_info.w == space + 1u;
 }

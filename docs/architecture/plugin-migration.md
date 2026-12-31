@@ -292,8 +292,9 @@ As built, A4 (2026-11-02):
   - `set_ies_texture_view` -> `helio_pass_deferred_light::IesProfiles`
     (handed to the lighting node; the renderer no longer publishes
     `ies_textures`).
-  - `set_color_grading_lut` -> `helio_pass_postprocess::ColorGradingLut`
-    (handed to the tone map node; no `color_grading_lut` resource).
+  - `set_color_grading_lut` -> `helio_pass_postprocess::GRADING_TABLES`, a
+    payload a host publishes each frame (the post plugin's, from the tables
+    its settings name); no `color_grading_lut` resource.
   - `set_material_sampler` -> `helio_mats::MaterialSampler` (the renderer's
     material bindings rebuild their sampler when it changes).
   - `template_registry_mut` / `transparent_template_registry_mut` ->
@@ -2712,7 +2713,7 @@ post-settings prefix); a `//!use` marker nobody provides passes
 `resolve_with` silently and fails later as an unknown identifier. Now each
 crate that composes shaders offers `validation_sources()` (the file's path
 and its source, built by the same function its pass compiles with:
-`lut_build_source`, `profile_source`, `row_join_source`), the test takes
+`profile_source`, `row_join_source`), the test takes
 those instead of re-implementing them, lists every snippet the repo
 declares, and fails on any marker its list does not provide.
 

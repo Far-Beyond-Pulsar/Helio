@@ -133,6 +133,20 @@ impl Gpu {
     /// [`frame`](Self::frame) for a renderer that draws to `format` (the
     /// pixels come back as RGBA whatever the channel order).
     pub fn frame_in(&self, renderer: &mut Renderer, format: wgpu::TextureFormat) -> Frame {
+        // A frame boundary starts a pipeline change and installs it once it has
+        // built, off this thread. These tests read the outcome of the frame they
+        // draw, so they wait for the build.
+        renderer.apply_pending_pipeline();
+        self.frame_without_waiting(renderer, format)
+    }
+
+    /// [`frame_in`](Self::frame_in) that leaves a pipeline that still builds to
+    /// build, as a game's frame does.
+    pub fn frame_without_waiting(
+        &self,
+        renderer: &mut Renderer,
+        format: wgpu::TextureFormat,
+    ) -> Frame {
         let (width, height) = (renderer.output_width(), renderer.output_height());
         let target = self.target(renderer, format);
         let view = target.create_view(&Default::default());
@@ -145,10 +159,6 @@ impl Gpu {
             0.1,
             100.0,
         );
-        // A frame boundary starts a pipeline change and installs it once it has
-        // built, off this thread. These tests read the outcome of the frame they
-        // draw, so they wait for the build.
-        renderer.apply_pending_pipeline();
         renderer.render(&camera, &view).expect("the frame renders");
 
         let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
