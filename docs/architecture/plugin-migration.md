@@ -2797,13 +2797,13 @@ kernel; `docs/public/docs/engine-dev/foundations/crates.md` there, "The layers")
   per texture: samplers are filter states, not per-texture resources, so the
   table's size never counts against a device's sampler limits. A table bound
   as a binding array is sized from `max_binding_array_elements_per_shader_stage`
-  alone, capped at `TEXTURE_TABLE_LIMIT` (4096 on desktop, 16 on
-  wasm/macOS/iOS/Android): D3D12 (2048-sampler shader-visible heap) and Vulkan
+  alone, capped at `TEXTURE_TABLE_LIMIT` (4096 on desktop, macOS
+  included, 16 on wasm/iOS/Android): D3D12 (2048-sampler shader-visible heap) and Vulkan
   with descriptor indexing both hold the cap. A table bound one binding per
   texture keeps the per-stage sampled-texture limit (one sampler binding,
   whatever its size), capped at `TEXTURE_TABLE_BINDINGS_LIMIT` (256 native,
   16 baseline). Hosts ask devices for `STAGE_TEXTURES_LIMIT` sampled textures
-  a stage: a Mac's table is small, but its passes bind up to the 96 it offers.
+  a stage: passes bind up to the 96 a Mac offers, beside its table.
   Per-texture sampler states (`TextureSamplerDesc` on an upload) do not
   reach the GPU table; when they do, they become a small indexed sampler set
   (a sampler index per slot in `MaterialTextureData`), still not one per
