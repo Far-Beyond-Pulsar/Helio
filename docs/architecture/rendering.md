@@ -2895,7 +2895,12 @@ records carried their samples' worth): 232 MB at
 sixteenth (216, 164 and 140 at 20 bytes) (the first version: 166 MB at any block).
 `denoise.visibility_passes` (2) at 1 leaves a visibility as its first spatial
 iteration has it, with the disc's grain; `denoise.reflection_roughness` (1)
-is the roughest surface whose drawn radiance is filtered.
+is the roughest surface whose drawn radiance is filtered. A producer that
+draws no sample past a roughness says so (`Signal::up_to_roughness`; the GI's
+reflections: `gi.reflection_max_roughness`), and the lower of the two holds:
+past it the reader takes the probes' light and never reads the denoiser's, so
+those pixels leave each stage at the guide and are not filtered with its
+widest kernel (they hold no sample, which is what widens it).
 
 **What the per-block design replaced, and what it loses.** The first version
 ran a 5x5 fix and four 3x3 a-trous iterations at steps of 1, 2, 4 and 8
