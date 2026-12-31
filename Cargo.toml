@@ -51,14 +51,14 @@ quark = { git = "https://github.com/Far-Beyond-Pulsar/Quark", package = "quark" 
 thiserror = "2.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1", features = ["derive"] }
-pollster = "0.4"
+pollster = "1.0"
 rusqlite = { version = "0.32", features = ["bundled"] }
 helio-core = { path = "crates/helio-core" }
 helio-scene-join = { path = "crates/helio-scene-join" }
 helio-settings = { path = "crates/helio-settings" }
 helio-tasks = { path = "crates/helio-tasks" }
-pulsar_scenedb = { package = "scenedb_api", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "f57ebf1a2f709e1292be4b1a76faef11f35798c9", features = ["gpu"] }
-pulsar_scenedb_derive = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "f57ebf1a2f709e1292be4b1a76faef11f35798c9" }
+pulsar_scenedb = { package = "scenedb_api", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "b1b9c8fb163f4509c7be9b01c2848041d9b399b3", features = ["gpu"] }
+pulsar_scenedb_derive = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "b1b9c8fb163f4509c7be9b01c2848041d9b399b3" }
 # Must stay pinned to the exact rev pulsar_scenedb's own Cargo.toml pins --
 # a different rev is a different SourceId and thus a second,
 # type-incompatible copy of this crate in the build (see helio-wasm's

@@ -223,6 +223,7 @@ pub struct RenderGraph {
     pub(crate) run: RunSet,
     /// `run` was decided from `external` for the current members.
     pub(crate) run_present: bool,
+    pub(crate) failing: super::failing::Failing,
     pub(crate) report: StandInReport,
     /// Per member, the columns to clear before it records.
     pub(crate) clears: Vec<Vec<ColumnId>>,
@@ -245,6 +246,8 @@ pub enum RunState {
     Running,
     /// Turned off: a required input has no producer and no blank.
     Off(super::ports::StandIn),
+    /// Left out: it failed frame after frame, with this error.
+    Failed(String),
     /// The frame has nothing for it ([`RenderPass::is_member`]).
     NotMember,
 }
@@ -375,6 +378,7 @@ impl RenderGraph {
             scene_columns: Vec::new(),
             run: Default::default(),
             run_present: false,
+            failing: Default::default(),
             report: Default::default(),
             clears: Vec::new(),
             demanded: Vec::new(),
@@ -655,6 +659,7 @@ impl RenderGraph {
         let old = self.render_size();
         let replaced = self.pool.textures();
         self.set_size(size);
+        self.retry_failed();
         self.resize_pending = true;
         if self.locked {
             self.reallocate_textures();
@@ -921,6 +926,15 @@ impl RenderGraph {
             .unwrap_or(0)
     }
 
+    /// The most frames a still capture draws before the one it keeps
+    /// ([`RenderPass::capture_settling_frames`]).
+    pub fn capture_settling_frames(&self) -> u32 {
+        self.all_passes()
+            .map(|(_, pass)| pass.capture_settling_frames())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Whether any pass needs more frames ([`RenderPass::needs_frame`]).
     pub fn needs_frame(&self) -> bool {
         self.all_passes().any(|(_, pass)| pass.needs_frame()) || self.awaits_view_graphs()
@@ -1008,12 +1022,15 @@ impl RenderGraph {
                 let slot = slot_of(place);
                 let state = match place {
                     PassPlace::Dormant(_) => RunState::NotMember,
-                    PassPlace::Member(_) => self
-                        .run
-                        .off
-                        .iter()
-                        .find(|off| self.node_ids.get(slot) == Some(&off.node))
-                        .map_or(RunState::Running, |off| RunState::Off(off.clone())),
+                    PassPlace::Member(_) => match self.failing.why(slot) {
+                        Some(why) => RunState::Failed(why.to_owned()),
+                        None => self
+                            .run
+                            .off
+                            .iter()
+                            .find(|off| self.node_ids.get(slot) == Some(&off.node))
+                            .map_or(RunState::Running, |off| RunState::Off(off.clone())),
+                    },
                 };
                 PassState {
                     origin: self.origins.get(slot).cloned().flatten(),
@@ -1548,7 +1565,21 @@ impl RenderGraph {
 
     /// Executes the graph with no host-provided resources. Returns what
     /// [`Self::execute_with_registry`] does.
+    ///
+    /// A pass's error ends the frame. After a few in a row from one pass, the
+    /// graph goes on without it where the others can (`graph::failing`).
     pub fn execute(
+        &mut self,
+        scene: &dyn SceneInput,
+        target: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+    ) -> Result<Option<wgpu::SubmissionIndex>> {
+        let frame = self.execute_frame(scene, target, depth);
+        self.note_frame_end(&frame);
+        frame
+    }
+
+    fn execute_frame(
         &mut self,
         scene: &dyn SceneInput,
         target: &wgpu::TextureView,
@@ -1822,7 +1853,8 @@ impl RenderGraph {
             #[cfg(not(target_arch = "wasm32"))]
             profiling::profile_scope!("RenderGraph: record passes");
             for (pass_index, pass) in self.passes.iter_mut().enumerate() {
-                // Turned off: a required input has no producer and no blank.
+                self.failing.now = Some(pass_index);
+                // Left out for its errors, or turned off: a required input has no producer and no blank.
                 if !self.run.active[pass_index] {
                     if self
                         .pass_cache
