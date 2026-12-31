@@ -7736,7 +7736,13 @@ which tracer answers for meshes, not the path.
      lose is the view dependence (the facets seen from the eye are not lit
      as the average): a term of a filtered surface's BSDF with mean 1 over
      views, not visibility; not built. One rule for every asker that names
-     its surface (the occlusion row's origin word, below). An earlier form
+     its surface (the occlusion row's origin word, below). It holds
+     whichever way the facet met is turned: a riser facing away from the
+     sun is part of the plane that n . l counts, so a tracer that lights
+     the facet by n lights it on n's side, not the facet's. The surface's
+     row says when its normal is of this kind (`scene_surface_filtered`);
+     a normal bent off a wall (a normal map, a bevel) is not, and brings no
+     light through the wall. An earlier form
      of this item multiplied by the staircase's V-cavity share and called
      the reference's exact walk of the steps the truth: both take the
      steps' shadows away a second time. Where it was measured the amount is
@@ -9654,6 +9660,14 @@ private sun path against its own tracer, the path step 8b deletes. Step 8b's
 gate (the ground's direct light within 2% of the reference with the pixels
 on rays) is the one run that confirms or refutes that; nothing is adjusted
 before it.
+
+Found later: the reference did miss half of the rule. Its rays passed the
+steps, but it threw away light arriving from behind the face a path had met
+(`crosses` in `reference.wgsl`, there to stop a bent normal's leak), so a
+riser turned from the sun stayed black where the slope it stands for is lit.
+A row now says when its normal is a filtered one
+(`scene_surface_filtered`), and the reference asks which side of that normal
+the light is on (`surface_side`).
 
 **Verified** (release, RTX 3060, the machine shared with the integration
 re-record). The rule's tests and the changed chunks tests (the surface
