@@ -17,7 +17,9 @@
 //!   others drew (decals, wet ground), so while it is a member **every** opaque
 //!   surface goes through the G-buffer: a forward node that says which G-buffer
 //!   nodes it draws instead of (`NodeDescriptor::stands_in_for`) leaves the
-//!   frame to them.
+//!   frame to them. A kind that hands its change to the surfaces' own shaders
+//!   ([`crate::surface_change`]) does not count: its G-buffer node changes
+//!   only what is in the G-buffer anyway.
 //!
 //! A pass that does not say when it has nothing to draw counts as drawing.
 //! A graph with no forward phase holds none of this ([`SurfaceRoute`] is not
@@ -32,6 +34,7 @@ use helio_feature_api::{BuildEnv, NodeDescriptor, NodeRegistry};
 
 use crate::gbuffer;
 use crate::phase::Phase;
+use crate::surface_change::SurfaceChanges;
 
 /// Which forward nodes draw instead of which G-buffer nodes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -63,6 +66,8 @@ impl StandIns {
 pub struct SurfaceRoute {
     /// The stand-ins the graph holds.
     stand_ins: StandIns,
+    /// The changes the surfaces' own shaders make.
+    in_shaders: SurfaceChanges,
     /// The passes that put anything into the G-buffer.
     drawn: MemberGroup,
     /// Those of them that change what others drew.
@@ -70,14 +75,40 @@ pub struct SurfaceRoute {
 }
 
 impl SurfaceRoute {
-    /// The route of `graph`, built with `env`, over the stand-ins it holds.
-    pub fn new(graph: &mut RenderGraph, env: &BuildEnv<'_>, stand_ins: &StandIns) -> Self {
-        let held = stand_ins.0.iter().filter(|(kind, _)| env.plans(kind));
+    /// The route of `graph`, built with `env`, over the stand-ins it holds and
+    /// those of `changes` its surface shaders can run.
+    pub fn new(
+        graph: &mut RenderGraph,
+        env: &BuildEnv<'_>,
+        stand_ins: &StandIns,
+        changes: &SurfaceChanges,
+    ) -> Self {
+        let in_shaders = changes.held(env);
+        // A change no shader makes keeps to its G-buffer node: nothing stands in.
+        let made = |kind: &String| {
+            changes.iter().all(|c| c.gbuffer_node != kind) || in_shaders.of_gbuffer_node(kind)
+        };
+        let held = stand_ins
+            .0
+            .iter()
+            .filter(|(kind, instead_of)| env.plans(kind) && instead_of.iter().all(made));
         Self {
             stand_ins: StandIns(held.cloned().collect()),
+            in_shaders,
             drawn: graph.member_group(),
             changed: graph.member_group(),
         }
+    }
+
+    /// The changes the graph's surface shaders make ([`SurfaceChanges::of`]).
+    pub fn in_shaders(&self) -> &SurfaceChanges {
+        &self.in_shaders
+    }
+
+    /// Whether the G-buffer node of `kind` makes a change the surfaces' own
+    /// shaders make too.
+    fn made_in_shaders(&self, kind: &str) -> bool {
+        self.in_shaders.of_gbuffer_node(kind)
     }
 
     /// The passes that put something into this frame's G-buffer, by name, and
@@ -89,9 +120,14 @@ impl SurfaceRoute {
 
     /// When the passes of the node of `kind` are members: a stand-in while
     /// nothing changes the surfaces it draws, what it stands in for while
-    /// something does. Any other node as its passes say.
+    /// something does. A change the shaders make is made in the G-buffer too
+    /// where something is drawn there. Any other node as its passes say.
     fn gate(&self, kind: &str) -> Option<MemberGate> {
         let changed = self.changed.clone();
+        if self.made_in_shaders(kind) {
+            let drawn = self.drawn.clone();
+            return Some(Arc::new(move || drawn.is_active()));
+        }
         if self.stand_ins.0.iter().any(|(own, _)| own == kind) {
             Some(Arc::new(move || !changed.is_active()))
         } else if self.stand_ins.replaces(kind) {
@@ -137,9 +173,12 @@ pub(crate) fn routed(node: NodeDescriptor) -> NodeDescriptor {
 
 /// [`routed`], for a drawer of the G-buffer phase: its passes count.
 pub(crate) fn routed_drawer(node: NodeDescriptor) -> NodeDescriptor {
-    routed(node).with_check(Arc::new(|env, graph, added| {
+    let kind = node.kind.clone();
+    routed(node).with_check(Arc::new(move |env, graph, added| {
         if let Some(route) = env.setting::<SurfaceRoute>() {
-            route.count(graph, added);
+            if !route.made_in_shaders(&kind) {
+                route.count(graph, added);
+            }
         }
         Ok(())
     }))

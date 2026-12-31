@@ -370,7 +370,12 @@ impl FrameNode for NodeDescriptor {
     }
 
     fn before_phase(self, phase: Phase, order: i32) -> Self {
-        of_phase(self.at(phase.before(), order), phase)
+        let node = self.at(phase.before(), order);
+        let node = match phase {
+            Phase::Forward => surface_route::routed(node),
+            _ => node,
+        };
+        of_phase(node, phase)
     }
 
     fn over_the_gbuffer(self) -> Self {

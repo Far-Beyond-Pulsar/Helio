@@ -21,6 +21,7 @@ use helio_feature_api::{
 };
 use helio_frame_api::color::{ReactiveMask, TemporalResolve};
 use helio_frame_api::lighting::{model as model_ids, LightingModel, LightingModelId};
+use helio_frame_api::surface_change::SurfaceChanges;
 use helio_frame_api::surface_route::{StandIns, SurfaceRoute};
 use helio_frame_api::upscale;
 use helio_frame_api::{FrameNode, Phase, PhaseList, Slot};
@@ -67,9 +68,14 @@ pub const FRAME_SETUP: &str = "helio.frame.setup";
 /// `models` are the lighting models the registry's features registered; a
 /// model nobody registered resolves to the spine's unlit stand-in, with one
 /// warning. `stand_ins` are the forward nodes that draw instead of G-buffer
-/// ones ([`SurfaceRoute`]). It adds no pass, so it is the same data in a
+/// ones ([`SurfaceRoute`]), and `changes` what the surfaces' own shaders do of
+/// what a kind changes on others. It adds no pass, so it is the same data in a
 /// `.rendergraph` as in a preset.
-pub(crate) fn frame_setup_node(models: Vec<LightingModel>, stand_ins: StandIns) -> NodeDescriptor {
+pub(crate) fn frame_setup_node(
+    models: Vec<LightingModel>,
+    stand_ins: StandIns,
+    changes: SurfaceChanges,
+) -> NodeDescriptor {
     NodeDescriptor::new(
         FRAME_SETUP,
         "Frame: Lighting Model",
@@ -90,7 +96,8 @@ pub(crate) fn frame_setup_node(models: Vec<LightingModel>, stand_ins: StandIns) 
                 .env
                 .insert_setting(PhaseList(crate::presets::phases_for(model)));
             if crate::presets::routes_surfaces(model) {
-                let route = SurfaceRoute::new(build.graph, build.env, &stand_ins);
+                let route = SurfaceRoute::new(build.graph, build.env, &stand_ins, &changes);
+                build.env.insert_setting(route.in_shaders().clone());
                 build.env.insert_setting(route);
             }
             build.env.insert_setting(model.specular_layers);
