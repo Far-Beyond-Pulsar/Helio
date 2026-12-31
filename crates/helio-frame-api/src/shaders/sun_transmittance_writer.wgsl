@@ -62,3 +62,14 @@ fn sun_low_texel(begin: f32, end: f32, depth: f32) -> vec4<f32> {
 fn sun_low_nothing() -> vec4<f32> {
     return vec4<f32>(-60000.0, -60000.0, 0.0, 0.0);
 }
+
+// ── The wide part's writer ───────────────────────────────────────────────────
+//
+// It stores `SunTransmittanceFrame.wide`, and for each place of each tile the
+// share of the sun's light (rgb) that comes down at `sun_wide_level(level)`
+// metres over the land there, and how high that land is (w).
+
+// How high over the land of a place the tile `level` is, metres.
+fn sun_wide_level(level: u32) -> f32 {
+    return SUN_WIDE_HEIGHT * (exp2(SUN_WIDE_GROWS * f32(level)) - 1.0);
+}

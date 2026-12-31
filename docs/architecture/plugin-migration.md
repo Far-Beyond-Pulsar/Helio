@@ -3933,6 +3933,15 @@ and smoke took it from nothing but itself.
 - **Readers** call `sun_transmittance_towards(toward, p)`, which answers 1 for
   any light the maps are not along. It replaces three copies of that test, and
   gives it to the fog, whose second sun took the first one's clouds.
+- **The weather's haze** is a third part, *wide*: what dust, rain, snow and mist
+  let come down of the sun, for tens of kilometres round the camera. The froxels
+  dimmed the air by them and nothing dimmed the ground, so a storm had a black
+  sky over a bright desert (Pulsar-Native#3867). It is 16 tiles of 64 x 64
+  texels beside the high part, a tile a height over the land of each place, and
+  a texel is a colour. It is the light that comes *down*, straight or scattered
+  on the way, not what is left of the beam. The fog writes it and does not read
+  it: a froxel takes the high and the low part by name, and counts its own media.
+  `sun_transmittance_at` and `sun_transmittance_towards` are colours for it.
 - **Neural Fluids** casts and reads. Its solvers and density moved out of the
   march into a pass at `Slot::Prepare`, once a frame however many views, since
   the shadow is wanted before anything is lit. A volume takes the clouds at the
@@ -3940,6 +3949,8 @@ and smoke took it from nothing but itself.
   it does not take its own shadow twice.
 - **What it is not**: two media on one line of light, with air between them, read
   as one spread from the first to the last; behind both, the light is exact.
-  Lamps are dimmed by no medium but the one that tests them. Fog casts on itself
-  alone. Surfaces read the maps through `SUN_VISIBILITY`, which the sky writes,
+  Lamps are dimmed by no medium but the one that tests them. Authored fog casts on
+  itself alone. The sun's light that a haze scatters down still comes from the
+  sun's direction, with shadows as sharp, and the sky's light on a surface is not
+  dimmed. Surfaces read the maps through `SUN_VISIBILITY`, which the sky writes,
   so without an atmosphere no medium shades the ground.
