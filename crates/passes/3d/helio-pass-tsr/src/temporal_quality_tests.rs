@@ -911,6 +911,11 @@ impl Fixture {
     fn reference(&self, content: Content) -> Vec<f32> {
         let proj = helio_core::depth::orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
         let view_proj = proj * Self::view(self.eye(content.pan, 0));
+        // As `read` takes it: the scene colour of an exposure of 1.
+        let content = Content {
+            brightness: content.brightness * (-PreExposure::HEADROOM_EV as f32).exp2(),
+            ..content
+        };
         self.draw_scene(
             &self.reference_view,
             &self.reference_depth_view,
@@ -925,7 +930,7 @@ impl Fixture {
         self.read(&self.reference).iter().map(luma).collect()
     }
 
-    /// A colour's texels as light, with an exposure of 1.
+    /// The light of a scene colour's texels, for an exposure of 1.
     fn read(&self, texture: &wgpu::Texture) -> Vec<[f32; 4]> {
         let size = texture.size();
         let stride = (size.width * 8).div_ceil(256) * 256;
