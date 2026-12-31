@@ -9667,7 +9667,11 @@ steps, but it threw away light arriving from behind the face a path had met
 riser turned from the sun stayed black where the slope it stands for is lit.
 A row now says when its normal is a filtered one
 (`scene_surface_filtered`), and the reference asks which side of that normal
-the light is on (`surface_side`).
+the light is on (`surface_side`). Measured (release, RTX 4090, DirectX 12, both
+references traced on one build; the image's light over the reference's, and
+the mean relative error): the ground 1.040 before and 0.994 after, its error
+0.267 and 0.097; the crowns 0.995 and 0.989, 0.171 and 0.167; the image 1.029
+and 0.998, 0.185 and 0.096. So this was the ground's other cause.
 
 **Verified** (release, RTX 3060, the machine shared with the integration
 re-record). The rule's tests and the changed chunks tests (the surface
