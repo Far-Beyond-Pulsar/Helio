@@ -50,8 +50,7 @@ impl XrInstance {
     /// graphics binding enabled, and pick the HMD system.
     ///
     /// The loader is loaded dynamically (`openxr_loader` on the dynamic
-    /// loader search path). With the crate's `linked` feature the entry points
-    /// are resolved at link time instead.
+    /// loader search path).
     pub fn create(application_name: &str) -> Result<Self> {
         let entry = load_entry()?;
         // An Android loader has to be told the process's Java VM and activity
@@ -239,7 +238,7 @@ impl Drop for XrInstance {
 /// found, with hints about `XR_RUNTIME_JSON` / installing a runtime.
 /// Load the OpenXR loader an Android application ships among its native
 /// libraries (`libopenxr_loader.so`, from Khronos's Android loader package).
-#[cfg(all(target_os = "android", not(feature = "linked")))]
+#[cfg(target_os = "android")]
 fn load_entry() -> Result<openxr::Entry> {
     // SAFETY: the loader is a library of the application's own package.
     unsafe { openxr::Entry::load() }.map_err(|error| {
@@ -250,7 +249,7 @@ fn load_entry() -> Result<openxr::Entry> {
     })
 }
 
-#[cfg(all(not(target_os = "android"), not(feature = "linked")))]
+#[cfg(not(target_os = "android"))]
 // Looks for this machine's OpenXR loader (std-fs-allowed.txt).
 #[allow(clippy::disallowed_methods)]
 fn load_entry() -> Result<openxr::Entry> {
@@ -319,9 +318,4 @@ fn load_entry() -> Result<openxr::Entry> {
          openxr_loader.dll is on PATH.",
         attempts.join("; ")
     )))
-}
-
-#[cfg(feature = "linked")]
-fn load_entry() -> Result<openxr::Entry> {
-    Ok(openxr::Entry::linked())
 }
