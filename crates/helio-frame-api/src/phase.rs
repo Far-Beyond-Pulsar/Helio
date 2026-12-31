@@ -32,7 +32,7 @@ use helio_core::graph::ports::{ColumnType, Contract, Direction, Format, Texture,
 use helio_core::RenderGraph;
 use helio_feature_api::{BuildEnv, ExtensionPoint, NodeDescriptor};
 
-use crate::gbuffer;
+use crate::{gbuffer, surface_route};
 
 /// Where in the frame a feature's node runs, outside the draw phases. A
 /// preset places the nodes registered at each slot there (by order, then
@@ -50,7 +50,9 @@ pub enum Slot {
     /// against it after (positive orders).
     Visibility,
     /// After the G-buffer phase, before decals: what reads the complete
-    /// G-buffer (GI's tracers).
+    /// G-buffer, and GI's tracers. In a forward graph before the forward phase,
+    /// whose surfaces read the probes' light as they are drawn: a node here must
+    /// do without this frame's depth there.
     Geometry,
     /// After the opaque geometry and what reads the complete G-buffer, before
     /// the lighting inputs: low-resolution re-draws of what is visible, for
@@ -138,8 +140,9 @@ pub enum Phase {
     DepthPrepass,
     /// Opaque surfaces into the G-buffer and the scene depth.
     GBuffer,
-    /// Lit opaque surfaces straight into the scene colour (pipelines without
-    /// a G-buffer).
+    /// Lit opaque surfaces straight into the scene colour, with their motion
+    /// ([`crate::forward`]), after what the frame still draws through the
+    /// G-buffer ([`crate::surface_route`]).
     Forward,
     /// Alpha-blended surfaces over the scene colour, depth-tested.
     Transparent,
@@ -229,12 +232,18 @@ impl Phase {
         }];
         const DEPTH: [Attachment; 1] = [attachment(gbuffer::DEPTH)];
         const COLOUR: [Attachment; 1] = [attachment(crate::color::SCENE_COLOR)];
+        const FORWARD: [Attachment; 3] = [
+            attachment(crate::color::SCENE_COLOR),
+            attachment(gbuffer::VELOCITY),
+            attachment(gbuffer::DEPTH),
+        ];
         const SELECTION: [Attachment; 1] = [attachment(crate::selection::MASK_DEPTH)];
         match self {
             Phase::ShadowCasters => &SHADOW,
             Phase::DepthPrepass => &DEPTH,
             Phase::GBuffer => &GBUFFER_ATTACHMENTS,
-            Phase::Forward | Phase::Overlay => &COLOUR,
+            Phase::Forward => &FORWARD,
+            Phase::Overlay => &COLOUR,
             Phase::Transparent => &[],
             Phase::SelectionMask => &SELECTION,
         }
@@ -307,8 +316,7 @@ impl Phase {
 }
 
 /// The phases a graph runs: a setting a preset supplies, so a drawer can tell
-/// what else the frame has (the forward drawer draws every opaque surface
-/// when there is no G-buffer phase).
+/// what else the frame has.
 #[derive(Clone, Debug, Default)]
 pub struct PhaseList(pub Vec<Phase>);
 
@@ -334,11 +342,16 @@ pub trait FrameNode: Sized {
     fn opens(self, phase: Phase, order: i32) -> Self;
     /// Compute run before `phase`'s render passes.
     fn before_phase(self, phase: Phase, order: i32) -> Self;
+    /// Its passes only work on what the frame has in its G-buffer and draw
+    /// nothing themselves: a frame that lights surfaces as it draws them has
+    /// them only where a kind draws into the G-buffer
+    /// ([`crate::surface_route`]). Call it after the node's place is given.
+    fn over_the_gbuffer(self) -> Self;
 }
 
 impl FrameNode for NodeDescriptor {
     fn in_slot(self, slot: Slot, order: i32) -> Self {
-        let node = self.at(slot.point(), order);
+        let node = surface_route::routed(self.at(slot.point(), order));
         if slot.is_screen_stage() {
             node.main_only()
         } else {
@@ -347,15 +360,35 @@ impl FrameNode for NodeDescriptor {
     }
 
     fn drawer(self, phase: Phase, order: i32) -> Self {
-        of_phase(self.at(phase.draw(), order), phase).with_check(contract_check(phase))
+        of_phase(drawing(self.at(phase.draw(), order), phase), phase)
+            .with_check(contract_check(phase))
     }
 
     fn opens(self, phase: Phase, order: i32) -> Self {
-        of_phase(self.at(phase.open(), order), phase).with_check(contract_check(phase))
+        of_phase(drawing(self.at(phase.open(), order), phase), phase)
+            .with_check(contract_check(phase))
     }
 
     fn before_phase(self, phase: Phase, order: i32) -> Self {
-        of_phase(self.at(phase.before(), order), phase)
+        let node = self.at(phase.before(), order);
+        let node = match phase {
+            Phase::Forward => surface_route::routed(node),
+            _ => node,
+        };
+        of_phase(node, phase)
+    }
+
+    fn over_the_gbuffer(self) -> Self {
+        surface_route::over_the_gbuffer(self)
+    }
+}
+
+/// `node`, which draws in `phase`, with what a forward frame makes of it.
+fn drawing(node: NodeDescriptor, phase: Phase) -> NodeDescriptor {
+    match phase {
+        Phase::GBuffer => surface_route::routed_drawer(node),
+        Phase::Forward => surface_route::routed(node),
+        _ => node,
     }
 }
 

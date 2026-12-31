@@ -60,8 +60,8 @@ pub enum Preset {
     Deferred,
     /// The `deferred` model with FXAA, never TSR.
     DeferredFxaa,
-    /// The `forward` model: one forward pass for opaque geometry, no
-    /// G-buffer; FXAA.
+    /// The `forward` model: opaque surfaces lit as they are drawn, and a
+    /// G-buffer only in a frame that shows a kind with no forward version; TSR when the project enables it, FXAA otherwise.
     Forward,
     /// A 2D world: the frame, then what is placed at the canvas slot and the
     /// display slot (a 2D overlay), nothing lit and no tone map: the canvas
@@ -73,11 +73,26 @@ pub enum Preset {
     Model(ModelPipeline),
 }
 
-/// The draw phases a frame runs for a lighting model that shades `shading`,
-/// in frame order. The frame setup node publishes them as the graph's
-/// [`PhaseList`].
-pub(crate) fn phases_for(shading: Shading) -> Vec<Phase> {
-    match shading {
+/// Whether a frame of `model` lights surfaces as it draws them and has a way
+/// for the kinds that only draw into the G-buffer
+/// ([`helio_frame_api::surface_route`]): the model's own node lights what they
+/// drew.
+pub(crate) fn routes_surfaces(model: &LightingModel) -> bool {
+    model.shading == Shading::Forward && model.point.is_some()
+}
+
+/// The draw phases a frame runs for `model`, in frame order. The frame setup
+/// node publishes them as the graph's [`PhaseList`].
+pub(crate) fn phases_for(model: &LightingModel) -> Vec<Phase> {
+    match model.shading {
+        Shading::Forward if routes_surfaces(model) => vec![
+            Phase::ShadowCasters,
+            Phase::GBuffer,
+            Phase::Forward,
+            Phase::Overlay,
+            Phase::Transparent,
+            Phase::SelectionMask,
+        ],
         Shading::Forward => vec![
             Phase::ShadowCasters,
             Phase::Forward,
@@ -137,8 +152,8 @@ impl Preset {
 
     fn antialiasing(self) -> Antialiasing {
         match self {
-            Preset::Deferred => Antialiasing::TemporalOrFxaa,
-            Preset::DeferredFxaa | Preset::Forward => Antialiasing::Fxaa,
+            Preset::Deferred | Preset::Forward => Antialiasing::TemporalOrFxaa,
+            Preset::DeferredFxaa => Antialiasing::Fxaa,
             // No resolve to anti-alias: the canvas is drawn at the output's resolution.
             Preset::Canvas2D => Antialiasing::TemporalOrNone,
             Preset::Model(pipeline) => pipeline.aa,
@@ -148,7 +163,7 @@ impl Preset {
     /// The draw phases the preset runs with `registry`'s models, in frame
     /// order.
     pub fn phases(self, registry: &NodeRegistry) -> Vec<Phase> {
-        phases_for(self.model(registry).shading)
+        phases_for(self.model(registry))
     }
 
     /// The preset's nodes, in execution order: the spine's passes it names,
@@ -401,6 +416,11 @@ impl Nodes<'_> {
     /// lighting model, or unlit.
     fn geometry_and_lighting(&mut self, model: &LightingModel) {
         if model.shading == Shading::Forward {
+            if let Some(point) = model.point {
+                self.gbuffer_part(point);
+            } else {
+                self.slot(Slot::Geometry);
+            }
             self.phase(Phase::Forward);
             self.slot(Slot::Feedback);
             self.slot(Slot::LightingInputs);
@@ -411,6 +431,20 @@ impl Nodes<'_> {
             self.slot(Slot::LightingInputs);
             self.lighting_model(model);
         }
+    }
+
+    /// The part of a forward frame that goes through the G-buffer
+    /// ([`helio_frame_api::surface_route`]), lit by the nodes at `point`. The
+    /// spine clears for it: the kind that opens the phase is most often one
+    /// that draws forward instead. What GI prepares at the geometry slot is
+    /// read by both parts.
+    fn gbuffer_part(&mut self, point: ExtensionPoint) {
+        self.at(Phase::GBuffer.before());
+        self.pass("gbuffer_clear");
+        self.at(Phase::GBuffer.open());
+        self.at(Phase::GBuffer.draw());
+        self.slot(Slot::Geometry);
+        self.at(point);
     }
 
     fn at(&mut self, point: ExtensionPoint) {

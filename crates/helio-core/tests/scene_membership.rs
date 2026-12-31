@@ -484,6 +484,108 @@ fn passes_under_a_gate_run_only_while_it_is_open() {
     assert_eq!(gated.prepared.load(Ordering::Relaxed), prepared);
 }
 
+/// A clear before some drawers and a resolve after them, which matter only
+/// where a drawer draws, and a pass that stands in for them where none does.
+#[test]
+fn passes_follow_whether_a_group_has_a_member_this_frame() {
+    let Some(gpu) = gpu() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: member groups");
+        return;
+    };
+    let mut scene = RowScene::new(Arc::clone(&gpu.device), Arc::clone(&gpu.queue));
+    let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
+    let drawers = graph.member_group();
+    let follows = |drawn: bool| -> Option<helio_core::MemberGate> {
+        let drawers = drawers.clone();
+        Some(Arc::new(move || drawers.is_active() == drawn))
+    };
+    let named = |name| Box::new(Named(name, Arc::default()));
+    let open = [false, false].map(|open| Arc::new(AtomicBool::new(open)));
+
+    graph.set_follower_gate(follows(true));
+    graph.add_pass(named("Clear"));
+    graph.set_follower_gate(None);
+    for (name, open) in ["Drawer A", "Drawer B"].into_iter().zip(&open) {
+        let open = Arc::clone(open);
+        graph.set_member_gate(Some(Arc::new(move || open.load(Ordering::Relaxed))));
+        drawers.count(graph.pass_count());
+        graph.add_pass(named(name));
+    }
+    graph.set_member_gate(None);
+    graph.set_follower_gate(follows(true));
+    graph.add_pass(named("Resolve"));
+    graph.set_follower_gate(follows(false));
+    graph.add_pass(named("Instead"));
+    graph.set_follower_gate(None);
+    graph.lock(16, 16);
+    assert_eq!(graph.member_names(), ["Instead"]);
+
+    // In the very frame a drawer joins, though the clear comes before it.
+    open[1].store(true, Ordering::Relaxed);
+    run(&mut graph, &mut scene, [16, 16], 1);
+    assert_eq!(graph.member_names(), ["Clear", "Drawer B", "Resolve"]);
+    open[0].store(true, Ordering::Relaxed);
+    open[1].store(false, Ordering::Relaxed);
+    run(&mut graph, &mut scene, [16, 16], 1);
+    assert_eq!(graph.member_names(), ["Clear", "Drawer A", "Resolve"]);
+    assert_eq!(drawers.names(), ["Drawer A"]);
+    open[0].store(false, Ordering::Relaxed);
+    run(&mut graph, &mut scene, [16, 16], 1);
+    assert_eq!(graph.member_names(), ["Instead"]);
+}
+
+/// A pass that is always a member, and may have nothing to draw.
+struct MayDraw(Arc<AtomicBool>);
+
+impl RenderPass for MayDraw {
+    fn name(&self) -> &'static str {
+        "May Draw"
+    }
+    fn draws_nothing(&mut self, _scene: &mut SceneContent<'_>) -> bool {
+        !self.0.load(Ordering::Relaxed)
+    }
+    fn execute(&mut self, _ctx: &mut PassContext) -> HelioResult<()> {
+        Ok(())
+    }
+}
+
+/// Only in a group does a pass with nothing to draw leave the frame, and there
+/// it brings nothing in.
+#[test]
+fn a_pass_with_nothing_to_draw_leaves_only_a_group() {
+    let Some(gpu) = gpu() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: nothing to draw");
+        return;
+    };
+    let mut scene = RowScene::new(Arc::clone(&gpu.device), Arc::clone(&gpu.queue));
+    let draws = Arc::new(AtomicBool::new(false));
+    for grouped in [false, true] {
+        draws.store(false, Ordering::Relaxed);
+        let mut graph = RenderGraph::new(&gpu.device, &gpu.queue);
+        let drawers = graph.member_group();
+        if grouped {
+            drawers.count(graph.pass_count());
+        }
+        graph.add_pass(Box::new(MayDraw(Arc::clone(&draws))));
+        graph.set_follower_gate(Some(Arc::new(move || drawers.is_active())));
+        graph.add_pass(Box::new(Named("Resolve", Arc::default())));
+        graph.set_follower_gate(None);
+        graph.lock(16, 16);
+        run(&mut graph, &mut scene, [16, 16], 1);
+        let alone: &[&str] = if grouped { &[] } else { &["May Draw"] };
+        assert_eq!(graph.member_names(), alone);
+
+        draws.store(true, Ordering::Relaxed);
+        run(&mut graph, &mut scene, [16, 16], 1);
+        let drawn: &[&str] = if grouped {
+            &["May Draw", "Resolve"]
+        } else {
+            &["May Draw"]
+        };
+        assert_eq!(graph.member_names(), drawn);
+    }
+}
+
 /// One of the writers of `shared` (as the reactive mask's writers are).
 struct SharedWriter {
     rows: Option<&'static str>,
