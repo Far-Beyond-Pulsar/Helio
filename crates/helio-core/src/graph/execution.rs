@@ -1015,6 +1015,33 @@ impl RenderGraph {
         }
     }
 
+    /// [`Self::forget_buffer`] for the textures the pool dropped.
+    fn forget_textures(&mut self, textures: &[wgpu::Texture]) {
+        for slot in &mut self.slots {
+            if slot.texture.as_ref().is_some_and(|t| textures.contains(t)) {
+                slot.forget_texture();
+            }
+        }
+        for view in self.views.values_mut() {
+            view.graph.forget_textures(textures);
+        }
+    }
+
+    /// Takes the textures a pass that left had published out of its columns:
+    /// it frees them in [`RenderPass::on_leave`], and the columns would keep
+    /// their memory. Offered columns stay, as they are offered only once.
+    fn forget_published(&mut self, columns: &[ColumnId]) {
+        let mut forgotten = Vec::new();
+        for &column in columns {
+            if self.table.columns[column].source == Source::Passes && !self.offered_columns[column]
+            {
+                forgotten.extend(self.slots[column].forget_texture());
+            }
+        }
+        // A bind group over one would keep it too.
+        crate::gpu_cache::release_replaced(&forgotten, &[]);
+    }
+
     /// Every pass's diagnostics line ([`RenderPass::diagnostics`]).
     pub fn diagnostics(&self) -> Vec<String> {
         let views = self.all_passes().flat_map(|(_, pass)| {
@@ -1617,8 +1644,12 @@ impl RenderGraph {
         #[cfg(not(target_arch = "wasm32"))]
         let setup_scope = profiling::ProfileScope::new_static("RenderGraph: frame setup");
         self.frame_storage.reset();
-        for buffer in self.transient_buffers.begin_frame() {
+        let (buffers, textures) = self.transient_buffers.begin_frame();
+        for buffer in buffers {
             self.forget_buffer(&buffer);
+        }
+        if !textures.is_empty() {
+            self.forget_textures(&textures);
         }
         assert!(
             self.locked,
@@ -2624,12 +2655,23 @@ impl RenderGraph {
         let dormant = std::mem::take(&mut self.dormant);
         let mut all: Vec<(usize, Box<dyn RenderPass>, bool)> =
             Vec::with_capacity(members.len() + dormant.len());
-        for ((slot, mut pass), &stays) in slots.into_iter().zip(members).zip(stay) {
+        let mut left = Vec::new();
+        for (i, ((slot, mut pass), &stays)) in slots.into_iter().zip(members).zip(stay).enumerate()
+        {
             if leave && !stays {
                 pass.on_leave(&self.device);
+                if let Some(map) = self.port_maps.get(i) {
+                    let outputs = map.decls.iter().zip(&map.bound);
+                    left.extend(outputs.filter_map(|(decl, binding)| {
+                        binding
+                            .filter(|_| decl.direction != Direction::Input)
+                            .map(|b| b.column)
+                    }));
+                }
             }
             all.push((slot, pass, stays));
         }
+        self.forget_published(&left);
         for ((slot, pass), &joins) in dormant.into_iter().zip(join) {
             all.push((slot, pass, joins));
         }

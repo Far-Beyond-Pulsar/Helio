@@ -5,7 +5,7 @@
 #[macro_use]
 mod common;
 
-use common::{gpu_serial, Gpu, FORMAT};
+use common::{gpu_serial, FORMAT};
 use helio::{NamedPipeline, PassBuildContext, PipelineStatus};
 use helio_core::RenderGraph;
 use helio_pass_perf_overlay::{PerfOverlayMode, PerfOverlayPass, PerfOverlayShared};
