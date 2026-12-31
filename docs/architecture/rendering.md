@@ -1234,8 +1234,9 @@ The table-driven program is built with the graph, as the trace kernels are.
 tangents and the bitangent's sign, turned with a two-sided back face as the
 G-buffer's fragment turns them; a skinned instance's normals and tangents
 from the skin cache; a proxy's tangent from its triangle's UV directions).
-Meshes carry no vertex colour (`PackedVertex` has none, and no drawer reads
-one), so neither does a hit.
+The vertex colours are blended across the triangle as the drawers blend them,
+and tint the base colour where the row has `FLAG_VERTEX_COLOR`. A proxy keeps
+none, so its hits read white.
 
 **Virtual-geometry proxies** (Pulsar-Native#1744). A proxy LOD keeps its
 triangles grouped by material section (`helio_vg_stream::ProxySection`: the
