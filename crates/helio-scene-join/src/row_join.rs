@@ -556,15 +556,8 @@ impl RowJoin {
         keys: RowJoinKeys,
         tables: Vec<RowTable>,
     ) -> Self {
-        let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
+        let entry = |binding: u32, ty: wgpu::BufferBindingType| {
+            helio_core::bindings::buffer(binding, wgpu::ShaderStages::COMPUTE, ty, false, 0)
         };
         let read = wgpu::BufferBindingType::Storage { read_only: true };
         let optional = OptionalInputs::of(&tables);

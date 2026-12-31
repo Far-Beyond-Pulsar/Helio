@@ -170,15 +170,12 @@ impl SelectionOutlinePass {
             "Selection Outline Shader",
             helio_core::include_wgsl!("../shaders/selection_outline.wgsl"),
         );
-        let depth_texture = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
+        let depth_texture = |binding| {
+            helio_core::bindings::texture(
+                binding,
+                wgpu::ShaderStages::FRAGMENT,
+                wgpu::TextureSampleType::Float { filterable: false },
+            )
         };
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Selection Outline BGL"),

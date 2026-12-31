@@ -282,16 +282,7 @@ impl ExternalUpscalerPass {
 }
 
 fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type,
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
+    helio_core::bindings::texture(binding, wgpu::ShaderStages::FRAGMENT, sample_type)
 }
 
 fn draw(
