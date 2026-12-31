@@ -19,6 +19,14 @@
 //!   ([`LOW_BLEND`]), so casters come in any order and none knows another.
 //!   Whoever owns the suns places its axes and clears it, before the casters.
 //!
+//! And in the frame alone, without a map:
+//!
+//! - **Haze** (`SunHaze`): the media that lie over the whole scene in layers,
+//!   whose share of the sun depends on the height. It has one writer, which
+//!   says the share at [`HAZE_HEIGHTS`] heights, by channel, of the light that
+//!   reaches level ground straight or scattered: under thick haze the ground
+//!   is dim, not black. A reader takes a height and a line between two of them.
+//!
 //! In the graph the maps are two columns, [`MAP`] and [`FRAME`], published by
 //! [`MapsPass`]. A writer draws into them (`Io::modify`), a reader takes them
 //! (`Io::optional`, after the writers); without a writer a reader gets the
@@ -49,9 +57,15 @@ pub const FRAME: Contract<Buffer> = super::words(
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Bytes of one part's axes (`SunMaps`).
 pub const MAPS_BYTES: u64 = 80;
-/// Bytes of `SunTransmittanceFrame`: the high part's axes, the low's, and the
-/// sphere that holds the high part's media.
-pub const FRAME_BYTES: u64 = 2 * MAPS_BYTES + 16;
+/// Heights the frame has the haze's share at (`SUN_HAZE_HEIGHTS`).
+pub const HAZE_HEIGHTS: u32 = 129;
+/// Where the haze (`SunHaze`) is in the frame, and its bytes. All zero, there
+/// is none.
+pub const HAZE_AT: u64 = 2 * MAPS_BYTES + 16;
+pub const HAZE_BYTES: u64 = 48 + 16 * HAZE_HEIGHTS as u64;
+/// Bytes of `SunTransmittanceFrame`: the high part's axes, the low's, the
+/// sphere that holds the high part's media, and the haze.
+pub const FRAME_BYTES: u64 = HAZE_AT + HAZE_BYTES;
 
 /// A cascade's side in texels, high and low.
 pub const HIGH_SIDE: u32 = 256;
@@ -71,7 +85,7 @@ pub const SNIPPET: ShaderSnippet =
 pub const WRITER_MARKER: &str = "//!use sun_transmittance_writer";
 /// For the maps' writers: `sun_maps_placed` (a part's axes round an eye) and,
 /// for the low part's casters, `sun_low_position`, `sun_low_point` and
-/// `sun_low_texel`.
+/// `sun_low_texel`; for the haze's, `sun_haze_height` and `sun_haze_share`.
 pub const WRITER_SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(WRITER_MARKER, "../shaders/sun_transmittance_writer.wgsl");
 
@@ -298,5 +312,7 @@ mod tests {
             let line = format!("const {name}: f32 = {value}.0;");
             assert!(source.contains(&line), "{line}");
         }
+        let line = format!("const SUN_HAZE_HEIGHTS: u32 = {HAZE_HEIGHTS}u;");
+        assert!(SNIPPET.source.contains(&line), "{line}");
     }
 }

@@ -29,6 +29,23 @@ fn the_sky_frame_has_its_contract_size() {
     assert_eq!(struct_size(&source, "SkyFrame"), SKY_FRAME_BYTES);
 }
 
+#[test]
+fn the_sun_transmittance_frame_has_its_contract_size() {
+    use helio_frame_api::lighting::sun_transmittance::{
+        FRAME_BYTES, HAZE_BYTES, MAPS_BYTES, SNIPPET, WRITER_SNIPPET,
+    };
+    // With the writers' part, which validates beside the readers'.
+    let source = helio_core::shader::resolve_with(
+        "//!use sun_transmittance\n//!use sun_transmittance_writer\n\
+         @group(0) @binding(0) var<uniform> sun_transmittance_frame: SunTransmittanceFrame;\n\
+         @group(0) @binding(1) var sun_transmittance_map: texture_2d<f32>;\n",
+        &[SNIPPET, WRITER_SNIPPET],
+    );
+    assert_eq!(struct_size(&source, "SunTransmittanceFrame"), FRAME_BYTES);
+    assert_eq!(struct_size(&source, "SunMaps"), MAPS_BYTES);
+    assert_eq!(struct_size(&source, "SunHaze"), HAZE_BYTES);
+}
+
 /// The sky tables' WGSL dimensions are the ones their Rust constants size
 /// the buffers and textures by.
 #[test]

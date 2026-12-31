@@ -3940,6 +3940,32 @@ and smoke took it from nothing but itself.
   it does not take its own shadow twice.
 - **What it is not**: two media on one line of light, with air between them, read
   as one spread from the first to the last; behind both, the light is exact.
-  Lamps are dimmed by no medium but the one that tests them. Fog casts on itself
-  alone. Surfaces read the maps through `SUN_VISIBILITY`, which the sky writes,
+  Lamps are dimmed by no medium but the one that tests them. Surfaces read the maps through `SUN_VISIBILITY`, which the sky writes,
   so without an atmosphere no medium shades the ground.
+
+## As built: the ground under haze
+
+Thick global fog dimmed the sun on its way into the fog, and not on its way to
+the ground: a dust storm was a black sky over a bright desert.
+
+- **Contract.** The frame of the sun's transmittance has a third part, the haze
+  (`SunHaze`): the share of the sun, by channel, at 129 heights. It has no map,
+  because media that lie in layers differ by height alone. The heights are
+  closest where the layers begin (five to a doubling of the way from there), so
+  mist of some metres and dust of some kilometres fit in one table.
+  `sun_transmittance_towards` and `sun_transmittance_at` return colours now, and
+  a reader pays a square root, a logarithm and two reads of a uniform. Without
+  haze it pays one comparison.
+- **The writer** is the fog (`FogHazePass`, `Slot::Prepare`): one workgroup a
+  frame, whatever the picture's size, and none without a global medium.
+- **How much** is what reaches level ground straight or scattered, the
+  delta-Eddington two-stream (`sun_haze_share`), as weather and climate models
+  take it. The straight light alone would be black under dust that in truth
+  leaves a dim red day. It is within 0.05 of a path tracer.
+- **Thin haze** changes nothing: up to an optical depth of 0.5 straight up the
+  share is 1, and from there to 2 it goes over to the two-stream's.
+- **Not twice.** The froxels march those media toward the sun themselves, and go
+  on reading the high and the low part alone.
+- **What it is not**: the media are those over the camera, also for ground far
+  off. A medium without a top (uniform fog) is no haze over a place. The sky's
+  own light on the ground is not dimmed, and the haze has only the sky's sun.
