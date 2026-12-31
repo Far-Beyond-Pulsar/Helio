@@ -53,6 +53,10 @@ const SURFACE_FLAG_CROWN_SHEEN: u32 = 128u;
 // The object takes no decals: the pass that projects them into the G-buffer leaves the pixel as it is. It says
 // nothing about how the surface shades, so a stored ray hit (which keeps the flags' low byte) does not hold it.
 const SURFACE_FLAG_NO_OVERLAYS: u32 = 256u;
+// The surface moves by itself (skinned, or its instance moved since the last
+// frame). A forward drawer sets it, for what lies on still things only
+// (snow cover); a G-buffer does not keep it.
+const SURFACE_FLAG_MOVES: u32 = 512u;
 // Roughness below which a crown's leaves are glossy (the reference's per-species glossy flag, here the
 // texel's own roughness).
 const CROWN_GLOSSY_MAX_ROUGHNESS: f32 = 0.5;
