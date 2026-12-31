@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use super::execution::{PassPlace, RenderGraph};
 use super::ports::{
-    apply_bypass, bind_defaults, check, needs_clear, run_set, Access, BindError, BindErrorKind, Bindings,
-    BoxedValue, Buffer, Column, ColumnId, ColumnType, Contract, Direction, Node, PortDecl, Source,
-    StandIn, Texture, TextureType, Value,
+    apply_bypass, bind_defaults, check, needs_clear, run_set, Access, BindError, BindErrorKind,
+    Bindings, BoxedValue, Buffer, Column, ColumnId, ColumnType, Contract, Direction, Node,
+    PortDecl, Source, StandIn, Texture, TextureType, Value,
 };
 use super::slots::{store, PassIo, PortMap, Slot};
 
@@ -66,6 +66,21 @@ pub(crate) struct SceneColumn {
     pub stride: u64,
     pub at: usize,
     warned: bool,
+}
+
+/// The members as the binding code takes them, in `passes` order.
+pub(crate) fn member_nodes<'a>(
+    member_slots: &[usize],
+    node_ids: &'a [String],
+    port_maps: &'a [PortMap],
+) -> Vec<Node<'a>> {
+    let members = member_slots.iter().zip(port_maps);
+    members
+        .map(|(&node, map)| Node {
+            id: &node_ids[node],
+            ports: &map.decls,
+        })
+        .collect()
 }
 
 impl RenderGraph {
@@ -532,16 +547,8 @@ impl RenderGraph {
         }
         self.external.clear();
         self.external.extend(now);
-        let nodes: Vec<Node<'_>> = self
-            .member_slots
-            .iter()
-            .zip(&self.port_maps)
-            .map(|(&node, map)| Node {
-                id: &self.node_ids[node],
-                ports: &map.decls,
-            })
-            .collect();
-        let member = vec![true; nodes.len()];
+        let nodes = member_nodes(&self.member_slots, &self.node_ids, &self.port_maps);
+        let member = self.wanted_members();
         self.run = run_set(&self.member_table, &nodes, &member, &self.external);
         let cleared = needs_clear(&self.member_table, &nodes, &self.run.active);
         // The first running writer of each column.
@@ -665,18 +672,24 @@ impl RenderGraph {
         match decl.ty.ty {
             ColumnType::Texture(t) => self.blank_texture(&t, decl.ty.access),
             ColumnType::Buffer(layout) => Slot {
-                buffer: Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("Blank column"),
-                    size: layout.stride.max(decl.blank_bytes).max(16).next_multiple_of(16),
-                    usage: wgpu::BufferUsages::STORAGE
-                        | wgpu::BufferUsages::UNIFORM
-                        | wgpu::BufferUsages::VERTEX
-                        | wgpu::BufferUsages::INDEX
-                        | wgpu::BufferUsages::INDIRECT
-                        | wgpu::BufferUsages::COPY_SRC
-                        | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })),
+                buffer: Some(
+                    self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Blank column"),
+                        size: layout
+                            .stride
+                            .max(decl.blank_bytes)
+                            .max(16)
+                            .next_multiple_of(16),
+                        usage: wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::UNIFORM
+                            | wgpu::BufferUsages::VERTEX
+                            | wgpu::BufferUsages::INDEX
+                            | wgpu::BufferUsages::INDIRECT
+                            | wgpu::BufferUsages::COPY_SRC
+                            | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                ),
                 ..Slot::default()
             },
             ColumnType::Value { .. } => Slot {

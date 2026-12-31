@@ -74,10 +74,10 @@ struct GpuPostProcessUniforms {
     highlights_min:            f32,   // 340
     shadow_highlight_balance:  f32,   // 344
     hue_shift:                 f32,   // 348
-    lut_generation:            u32,   // 352
+    lut_from:                  u32,   // 352 — grading tables, 0 none
     lut_intensity:             f32,   // 356
-    lut_platform:              u32,   // 360
-    _pad_grading_end:          f32,   // 364
+    lut_to:                    u32,   // 360
+    lut_mix:                   f32,   // 364 — from `lut_from` to `lut_to`
     // ── Film settings (48 bytes) ──
     shadows_gain:              vec3<f32>, // 368
     vignette_model:            u32,   // 380

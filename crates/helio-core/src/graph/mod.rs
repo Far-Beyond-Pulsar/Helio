@@ -2,6 +2,7 @@ mod attachments;
 mod barriers;
 mod binding;
 mod execution;
+mod failing;
 mod executor;
 mod finish;
 mod membership;
