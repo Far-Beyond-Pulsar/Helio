@@ -182,8 +182,9 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
                     .env
                     .setting::<helio_pass_postprocess::UserEffects>()
                     .map(|effects| effects.0);
-                build.graph.add_pass(Box::new(
-                    PostProcessPass::new_configured(
+                build
+                    .graph
+                    .add_pass(Box::new(PostProcessPass::new_configured(
                         build.env.device,
                         build.env.queue,
                         frame.width,
@@ -195,14 +196,7 @@ fn register_post(registry: &mut FeatureRegistrar<'_>) {
                             .setting::<helio_pass_postprocess::MotionBlurQuality>()
                             .copied()
                             .unwrap_or_default(),
-                    )
-                    .with_color_grading_lut(
-                        build
-                            .env
-                            .setting::<helio_pass_postprocess::ColorGradingLut>()
-                            .map(|lut| lut.0.clone()),
-                    ),
-                ));
+                    )));
                 Ok(())
             },
         )
