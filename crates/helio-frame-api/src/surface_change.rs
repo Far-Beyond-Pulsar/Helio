@@ -219,16 +219,18 @@ impl SurfaceChanges {
 mod tests {
     use super::*;
 
+    const WGSL: &[ShaderSnippet] = &[ShaderSnippet::new(
+        "//!use none",
+        "// the change's own text",
+    )];
+
     const fn change(id: &'static str, order: i32, node: &'static str) -> SurfaceChange {
         SurfaceChange {
             id,
             order,
             node,
             gbuffer_node: "over",
-            wgsl: &[ShaderSnippet::new(
-                "//!use none",
-                "// the change's own text",
-            )],
+            wgsl: WGSL,
             buffers: &[
                 ChangeBuffer {
                     name: "rows",
