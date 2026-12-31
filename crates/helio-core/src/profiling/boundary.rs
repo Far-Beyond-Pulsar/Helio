@@ -167,8 +167,11 @@ pub(super) fn scopes(
     // Where each pass had the chip, by its first index.
     let mut own: HashMap<u32, (u64, u64)> = HashMap::with_capacity(ends.len());
     for (end, begin, index) in ends {
-        own.insert(index, (begin.max(*last_end).min(end), end));
-        *last_end = end.max(*last_end);
+        // One that ended while the frame before was still drawn took nothing,
+        // and is no reason for this frame to start back there.
+        let until = end.max(*last_end);
+        own.insert(index, (begin.max(*last_end), until));
+        *last_end = until;
     }
     let mut scopes: Vec<(GpuSpanTicks, u64)> = Vec::new();
     for &(name, index, _) in passes {
@@ -189,6 +192,19 @@ pub(super) fn scopes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_starts_where_the_one_before_ended() {
+        // The first pass ran wholly beside the frame before, which ended at 30.
+        let passes = [("frame", 0, 1), ("early", 0, 1), ("frame", 2, 3)];
+        let mut last_end = 30;
+        let got = scopes(&passes, &[5, 10, 20, 50], &mut last_end);
+        let span = |name, begin, end| GpuSpanTicks { name, begin, end };
+        assert_eq!(
+            got,
+            [(span("frame", 30, 50), 20), (span("early", 30, 30), 0)]
+        );
+    }
 
     #[test]
     fn overlapping_passes_share_a_frame_without_counting_twice() {
