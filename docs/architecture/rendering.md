@@ -13346,6 +13346,11 @@ pre-exposure except where a half float would have rounded or overflowed.
   `helio_scene_light`. What only scales, blurs or bends the scene colour needs
   neither. `helio_scene_color` also stops at the largest half float, so a light
   that is too bright is stored as that and not as an infinity.
+- **A pass whose maths is for the picture as shown** goes by the prelude's
+  `HELIO_SCENE_COLOR_WHITE`: what the scene colour holds of what the exposure
+  shows as white, three stops below 1. TSR weighs, clamps and sharpens colours
+  by how bright they are shown, so its history leaves the same trail at every
+  exposure.
 - **The exposure** may be blended on the GPU, so the tone map reads its own back
   (`cs_pre_exposure`) without waiting. It arrives some frames late, which costs
   precision for those frames and never brightness. `PreExposure::follow` moves

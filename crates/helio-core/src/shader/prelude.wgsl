@@ -78,6 +78,11 @@ fn helio_view_clipped(view_flags: u32, clip_plane: vec4<f32>, world_pos: vec3<f3
 // `helio_scene_light`. `view_info_z` is the camera's `view_info.z`: like
 // `helio_view_clipped`, these do not take the whole `Camera`.
 
+/// What the scene colour holds of what the exposure shows as white, while the
+/// pre-exposure follows it (`helio_frame_api::color::PreExposure::HEADROOM_EV`).
+/// A pass whose maths is for the picture as shown goes by it.
+const HELIO_SCENE_COLOR_WHITE: f32 = 0.125;
+
 /// What the view's scene colour holds light times. Exact, unlike `exp2`.
 fn helio_pre_exposure(view_info_z: u32) -> f32 {
     return bitcast<f32>(u32((bitcast<i32>(view_info_z) >> 16u) + 127) << 23u);

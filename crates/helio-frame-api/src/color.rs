@@ -96,7 +96,7 @@ impl PreExposure {
     /// Stops of a half float's range kept above what the exposure alone would
     /// leave: a lamp in a night adapted to starlight is a million times its
     /// middle grey, and still has to bloom by how bright it is.
-    const HEADROOM_EV: f32 = 3.0;
+    pub const HEADROOM_EV: i32 = 3;
     /// How far the exposure has to be from the value held before it moves, in
     /// stops: more than half of one, so that an exposure that hovers between
     /// two does not switch them.
@@ -112,7 +112,7 @@ impl PreExposure {
 
     /// The image was last exposed by two to the power of `exposure_ev`.
     pub fn follow(&self, exposure_ev: f32) {
-        let wanted = exposure_ev - Self::HEADROOM_EV;
+        let wanted = exposure_ev - Self::HEADROOM_EV as f32;
         let current = self.0.ev.load(Ordering::Relaxed);
         // Not a number compares false: the value stays.
         if (wanted - current as f32).abs() > Self::SLACK_EV {
@@ -171,7 +171,7 @@ mod tests {
     fn the_pre_exposure_follows_in_whole_stops_and_does_not_hover() {
         let pre = PreExposure::default();
         let ev = |exposure: f32| {
-            pre.follow(exposure + PreExposure::HEADROOM_EV);
+            pre.follow(exposure + PreExposure::HEADROOM_EV as f32);
             pre.ev()
         };
         assert_eq!(ev(0.7), 0);
@@ -185,10 +185,17 @@ mod tests {
     }
 
     #[test]
+    fn shaders_know_what_the_chain_holds_of_white() {
+        let white = (-PreExposure::HEADROOM_EV as f32).exp2();
+        let line = format!("const HELIO_SCENE_COLOR_WHITE: f32 = {white};");
+        assert!(helio_core::shader::PRELUDE.contains(&line), "{line}");
+    }
+
+    #[test]
     fn a_held_pre_exposure_lets_go_to_where_the_exposure_is() {
         let pre = PreExposure::default();
         pre.hold(Some(4));
-        pre.follow(-10.0 + PreExposure::HEADROOM_EV);
+        pre.follow(-10.0 + PreExposure::HEADROOM_EV as f32);
         assert_eq!(pre.ev(), 4);
         pre.hold(None);
         assert_eq!(pre.ev(), -10);

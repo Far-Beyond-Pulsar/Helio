@@ -212,7 +212,7 @@ const LOCK_FRAMES: f32 = 8.0;
 // Luminance ratio between neighbours treated as the same surface when
 // looking for thin ridges (FSR 2's 1.05).
 const RIDGE_SIMILARITY: f32 = 1.05;
-// The least log luminance of a texel, ln 1e-4: black has one too.
+// The least log luminance of a texel, ln 1e-4 of white: black has one too.
 const LOG_LUMA_FLOOR: f32 = -9.2103404;
 // RCAS strength in stops below its maximum (0 = strongest).
 const SHARPEN_STOPS: f32 = 0.5;
@@ -328,13 +328,14 @@ fn finite4(v: vec4<f32>) -> vec4<f32> {
     return select(v, vec4<f32>(0.0), exponent == vec4<u32>(0x7f800000u));
 }
 
-// Reversible max-channel Reinhard: [0, inf) -> [0, 1). Averaging here weights
-// each colour by 1 / (1 + max channel).
-fn tonemap(c: vec3<f32>) -> vec3<f32> { return c / (max3(c) + 1.0); }
+// Reversible max-channel Reinhard: [0, inf) -> [0, 1), white halfway. Averaging
+// here weights each colour by 1 / (white + max channel): by how bright it is
+// shown, so what is bright leaves no longer trail in a night than at noon.
+fn tonemap(c: vec3<f32>) -> vec3<f32> { return c / (max3(c) + HELIO_SCENE_COLOR_WHITE); }
 fn reverse_tonemap(c: vec3<f32>) -> vec3<f32> {
     // Half-float history holds at most 65504; keep the inverse finite.
     let t = min(c, vec3<f32>(0.9999));
-    return t / (1.0 - max3(t));
+    return t * (HELIO_SCENE_COLOR_WHITE / (1.0 - max3(t)));
 }
 
 fn perceptual(rgb: vec3<f32>) -> vec3<f32> { return rgb_to_ycocg(tonemap(max(rgb, vec3<f32>(0.0)))); }
@@ -551,7 +552,7 @@ fn load_tile(tile_origin: vec2<i32>, span: vec2<i32>, thread: u32) {
         let at = tile_origin + local;
         let p = clamp(at, vec2<i32>(0), dims - 1);
         let rgb = finite_rgb(textureLoad(current_frame, p, 0).rgb);
-        let l = max(log(max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 1.0e-6)), LOG_LUMA_FLOOR);
+        let l = max(log(max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) / HELIO_SCENE_COLOR_WHITE, 1.0e-6)), LOG_LUMA_FLOOR);
         tile_colour[i] = vec4<f32>(perceptual(rgb), l);
         let d = textureLoad(depth_tex, p, 0);
         tile_depth[i] = vec2<f32>(d, view_depth(d));

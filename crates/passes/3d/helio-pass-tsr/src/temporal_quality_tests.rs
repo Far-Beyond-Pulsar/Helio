@@ -14,7 +14,10 @@
 use super::*;
 use glam::{Mat4, Vec3};
 use helio_core::graph::ports::{Io, Port, PortDecl, Texture};
-use helio_frame_api::{color, gbuffer};
+use helio_frame_api::{
+    color::{self, PreExposure},
+    gbuffer,
+};
 use std::sync::Arc;
 
 mod followed_objects;
@@ -503,9 +506,9 @@ struct Fixture {
     /// The bar's shift since last frame as its motion vectors say, for the
     /// next frame only (a writer's bad vectors).
     bar_shift_override: Option<f32>,
-    /// The camera's pre-exposure, as a power of two: what `step`'s content is
-    /// brighter by.
-    pre_exposure_ev: i32,
+    /// The stops the picture is exposed by, which the camera's pre-exposure
+    /// follows.
+    exposure_ev: i32,
 }
 
 /// One output pixel in world units: the camera spans world [-1, 1].
@@ -678,7 +681,7 @@ impl Fixture {
             previous_view_proj: None,
             previous_bar: None,
             bar_shift_override: None,
-            pre_exposure_ev: 0,
+            exposure_ev: 0,
         })
     }
 
@@ -859,7 +862,7 @@ impl Fixture {
             ndc,
             previous,
         )
-        .with_pre_exposure_ev(self.pre_exposure_ev);
+        .with_pre_exposure_ev(self.exposure_ev - PreExposure::HEADROOM_EV);
         let content = Content {
             brightness: content.brightness * camera.pre_exposure(),
             ..content
@@ -922,6 +925,7 @@ impl Fixture {
         self.read(&self.reference).iter().map(luma).collect()
     }
 
+    /// A colour's texels as light, with an exposure of 1.
     fn read(&self, texture: &wgpu::Texture) -> Vec<[f32; 4]> {
         let size = texture.size();
         let stride = (size.width * 8).div_ceil(256) * 256;
@@ -958,7 +962,9 @@ impl Fixture {
         for row in data.chunks(stride as usize) {
             for texel in row[..(size.width * 8) as usize].chunks(8) {
                 let h: [u16; 4] = bytemuck::pod_read_unaligned(texel);
-                texels.push(h.map(|v| half::f16::from_bits(v).to_f32()));
+                let [r, g, b, a] = h.map(|v| half::f16::from_bits(v).to_f32());
+                let white = (PreExposure::HEADROOM_EV as f32).exp2();
+                texels.push([r * white, g * white, b * white, a]);
             }
         }
         texels
@@ -1904,7 +1910,7 @@ fn a_step_of_the_pre_exposure_does_not_flicker() {
                 return;
             };
             let mut shown = |ev: i32| -> Vec<f32> {
-                fixture.pre_exposure_ev = ev;
+                fixture.exposure_ev = ev;
                 let scale = (ev as f32).exp2();
                 fixture
                     .frame(Content::DETAIL)

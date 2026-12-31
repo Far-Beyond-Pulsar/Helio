@@ -1,4 +1,5 @@
 use super::*;
+use helio_frame_api::color::PreExposure;
 use wgpu::util::DeviceExt;
 
 #[test]
@@ -9,6 +10,11 @@ fn resolve_rejects_wrong_surface_and_writes_current_linear_depth() {
 #[test]
 fn translated_origin_prepare_preserves_history_and_rejects_invalid_views() {
     run_depth_history_fixture(true);
+}
+
+/// `shown`, 1 for white, as the scene colour holds it.
+fn scene_color(shown: f32) -> u16 {
+    half::f16::from_f32(shown * (-PreExposure::HEADROOM_EV as f32).exp2()).to_bits()
 }
 
 fn run_depth_history_fixture(translated_origin: bool) {
@@ -31,7 +37,7 @@ fn run_depth_history_fixture(translated_origin: bool) {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -82,24 +88,24 @@ fn run_depth_history_fixture(translated_origin: bool) {
         let mut pixels = Vec::new();
         for _y in 0..8 {
             for x in 0..64 {
-                let v = 60 + x * 2;
-                pixels.extend_from_slice(&[v as u8, v as u8, v as u8, 255]);
+                let v = scene_color((60 + x * 2) as f32 / 255.0);
+                pixels.extend_from_slice(&[v, v, v, 0x3c00]);
             }
         }
         queue.write_texture(
             current.as_image_copy(),
-            &pixels,
+            bytemuck::cast_slice(&pixels),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(256),
+                bytes_per_row: Some(512),
                 rows_per_image: Some(8),
             },
             extent,
         );
-        // Half-float 0.5 in history, while the current image is a gray ramp.
+        // 0.5 in history, while the current image is a gray ramp.
         // Neighborhood clamping still leaves an observable accepted history term.
         let history: Vec<u16> = (0..512)
-            .flat_map(|_| [0x3800, 0x3800, 0x3800, 0x3c00])
+            .flat_map(|_| [scene_color(0.5), scene_color(0.5), scene_color(0.5), 0x3c00])
             .collect();
         queue.write_texture(
             pass.histories[1].color.as_image_copy(),
@@ -287,9 +293,9 @@ fn run_depth_history_fixture(translated_origin: bool) {
             let history: Vec<u16> = (0..512)
                 .flat_map(|_| {
                     let shown = if too_bright.contains(&case) {
-                        half::f16::from_f32(2.0).to_bits()
+                        scene_color(2.0)
                     } else {
-                        0x3800
+                        scene_color(0.5)
                     };
                     [shown, shown, shown, previous_coverage]
                 })
@@ -624,7 +630,11 @@ fn run_depth_history_fixture(translated_origin: bool) {
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             rx.recv().unwrap().unwrap();
             let data = read.slice(..).get_mapped_range().unwrap();
-            results.push(bytemuck::cast_slice::<u8, f32>(&data).to_vec());
+            let mut result = bytemuck::cast_slice::<u8, f32>(&data).to_vec();
+            for shown in &mut result[..3] {
+                *shown *= (PreExposure::HEADROOM_EV as f32).exp2();
+            }
+            results.push(result);
             drop(data);
             read.unmap();
         }
