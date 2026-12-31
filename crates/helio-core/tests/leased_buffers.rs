@@ -1,9 +1,12 @@
 //! A buffer a pass leases for a graph resource
 //! (`PassContext::lease_buffer`) is its readers' until the last pass that
 //! declares the name, then the next stage's, and nobody's once its passes have
-//! left the frame.
+//! left the frame. Its textures, and those a pass frees as it leaves, go too.
 
-use helio_core::graph::ports::{Buffer, Contract, Layout, Opt, Port, PortDecl};
+use helio_core::graph::ports::{
+    Buffer, Contract, Layout, Opt, Port, PortDecl, Texture, TextureType,
+};
+use helio_core::graph::{TransientTexture, TransientTextureDesc};
 use helio_core::{PassContext, PortReads, RenderGraph, RenderPass, Result, SceneContent};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -199,4 +202,135 @@ fn a_leased_buffer_goes_once_its_passes_have_left() {
     let last = seen.lock().unwrap().drain(..).last();
     assert_eq!(last, Some(("stays", None)), "nothing was written");
     assert_eq!(held(), Some(0));
+}
+
+const fn image(name: &'static str) -> Contract<Texture> {
+    Contract::texture(name, TextureType::internal(wgpu::TextureFormat::Rgba8Unorm))
+}
+
+fn image_desc(label: &'static str) -> TransientTextureDesc {
+    TransientTextureDesc {
+        label,
+        size: [64, 64],
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+    }
+}
+
+/// Publishes a texture: the pool's lease, or one of its own that it frees as
+/// it leaves.
+struct Draws {
+    ports: Vec<PortDecl>,
+    out: Port<Texture>,
+    leases: bool,
+    own: Option<TransientTexture>,
+    wanted: Arc<AtomicBool>,
+}
+
+impl RenderPass for Draws {
+    fn name(&self) -> &'static str {
+        "Draws"
+    }
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
+    }
+    fn is_member(&mut self, _scene: &mut SceneContent<'_>) -> bool {
+        self.wanted.load(Ordering::Relaxed)
+    }
+    fn on_leave(&mut self, _device: &wgpu::Device) {
+        self.own = None;
+    }
+    fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
+        let texture = if self.leases {
+            ctx.lease_texture(self.out, image_desc("left behind"))
+        } else {
+            let device = ctx.device;
+            self.own
+                .get_or_insert_with(|| image_desc("left behind").create(device))
+                .clone()
+        };
+        ctx.publish_view(self.out, &texture.view);
+        Ok(())
+    }
+}
+
+/// Stays when the drawer leaves, so the column stays bound.
+struct Shows {
+    ports: Vec<PortDecl>,
+    input: Opt<Texture>,
+    saw: Arc<AtomicBool>,
+}
+
+impl RenderPass for Shows {
+    fn name(&self) -> &'static str {
+        "Shows"
+    }
+    fn ports(&self) -> &[PortDecl] {
+        &self.ports
+    }
+    fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
+        self.saw
+            .store(ctx.try_view(self.input).is_some(), Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Runs a drawer until it leaves and `frames` more: its texture's memory goes.
+fn a_texture_goes_after(leases: bool, frames: u64) {
+    let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        return;
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let (device, queue) = (Arc::new(device), Arc::new(queue));
+    let held = || {
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let report = device.generate_allocator_report()?;
+        let names = report.allocations.iter().map(|a| &a.name);
+        Some(names.filter(|name| name.contains("left behind")).count())
+    };
+    if held().is_none() {
+        return; // This backend reports no allocations.
+    }
+    let wanted = Arc::new(AtomicBool::new(true));
+    let saw = Arc::new(AtomicBool::new(false));
+    let (ports, out) = support::declared(|io| io.publish("image", image("image")));
+    let mut graph = RenderGraph::new(&device, &queue);
+    graph.add_pass(Box::new(Draws {
+        ports,
+        out,
+        leases,
+        own: None,
+        wanted: wanted.clone(),
+    }));
+    let (ports, input) = support::declared(|io| io.maybe("image", image("image")));
+    graph.add_pass(Box::new(Shows {
+        ports,
+        input,
+        saw: saw.clone(),
+    }));
+    graph.lock(1, 1);
+    let view = target(&device);
+    let scene = support::SceneInputAdapter::new(device.clone(), queue.clone());
+    graph.execute(&scene, &view, &view).unwrap();
+    assert!(saw.load(Ordering::Relaxed));
+    assert_eq!(held(), Some(1));
+    wanted.store(false, Ordering::Relaxed);
+    for _ in 0..frames {
+        graph.execute(&scene, &view, &view).unwrap();
+    }
+    assert!(!saw.load(Ordering::Relaxed), "nothing was written");
+    assert_eq!(held(), Some(0));
+}
+
+#[test]
+fn a_leased_texture_goes_once_its_passes_have_left() {
+    a_texture_goes_after(true, helio_core::graph::TEXTURE_IDLE_FRAMES + 2);
+}
+
+#[test]
+fn a_texture_a_pass_frees_as_it_leaves_is_kept_by_no_column() {
+    a_texture_goes_after(false, 2);
 }

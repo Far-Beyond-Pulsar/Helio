@@ -196,10 +196,10 @@ impl TransientBufferPool {
 
     /// Advances the frame clock, reclaims any unreleased leases from the
     /// previous frame, and drops buffers idle longer than [`IDLE_FRAMES`].
-    /// Returns the ones it dropped: their memory goes once nothing else holds
-    /// them.
+    /// Returns the buffers and textures it dropped: their memory goes once
+    /// nothing else holds them.
     #[must_use]
-    pub fn begin_frame(&mut self) -> Vec<wgpu::Buffer> {
+    pub fn begin_frame(&mut self) -> (Vec<wgpu::Buffer>, Vec<wgpu::Texture>) {
         let inner = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
         inner.frame = inner.frame.wrapping_add(1);
         inner.leases.clear();
@@ -232,7 +232,7 @@ impl TransientBufferPool {
             // A bind group over it would keep its memory.
             crate::gpu_cache::release_replaced_buffer(buffer);
         }
-        idle
+        (idle, idle_textures)
     }
 
     /// The last scheduled pass that declares each resource name, from the
@@ -495,7 +495,7 @@ mod tests {
 
         // Idle eviction after IDLE_FRAMES frames without use.
         let dropped: Vec<_> = (0..=IDLE_FRAMES + 1)
-            .flat_map(|_| pool.begin_frame())
+            .flat_map(|_| pool.begin_frame().0)
             .collect();
         assert_eq!(dropped, [a], "what holds it is told once");
         assert_eq!(pool.allocation_count(), 0);
@@ -511,7 +511,7 @@ mod tests {
         pool.set_last_uses(HashMap::from([("rays".into(), 2), ("later".into(), 4)]));
         let bytes = 8 * 1024 * 1024;
         for _ in 0..3 {
-            assert!(pool.begin_frame().is_empty());
+            assert!(pool.begin_frame().0.is_empty());
             let rays = pool.lease(&device, "rays", "rays", bytes);
             pool.end_pass(0);
             pool.end_pass(1);
@@ -540,7 +540,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::STORAGE_BINDING,
         };
-        assert!(pool.begin_frame().is_empty());
+        assert!(pool.begin_frame().1.is_empty());
         let out = pool.lease_texture(&device, 7, desc);
         let a = pool.acquire_texture(&device, "a", desc);
         assert_ne!(out.texture, a.texture);
@@ -562,9 +562,10 @@ mod tests {
         };
         pool.acquire_texture(&device, "e", other);
         assert_eq!(pool.texture_count(), 4);
-        for _ in 0..=TEXTURE_IDLE_FRAMES {
-            let _ = pool.begin_frame();
-        }
+        let dropped: Vec<_> = (0..=TEXTURE_IDLE_FRAMES)
+            .flat_map(|_| pool.begin_frame().1)
+            .collect();
+        assert_eq!(dropped.len(), 4, "what holds them is told once");
         assert_eq!(pool.texture_count(), 0);
     }
 

@@ -35,6 +35,13 @@ impl Slot {
         self.written = offered;
         self.demanded = false;
     }
+
+    /// Drops the slot's texture and views, returning the texture.
+    pub(crate) fn forget_texture(&mut self) -> Option<wgpu::Texture> {
+        self.view = None;
+        self.view_2d = None;
+        self.texture.take()
+    }
 }
 
 /// What one pass's handles stand for, made when the graph is built.
