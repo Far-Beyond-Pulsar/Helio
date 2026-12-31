@@ -2,8 +2,8 @@ mod attachments;
 mod barriers;
 mod binding;
 mod execution;
-mod failing;
 mod executor;
+mod failing;
 mod finish;
 mod membership;
 mod pipeline_cache;
@@ -43,4 +43,7 @@ pub use swap::{
     align_pass_sequences, plan_selective_swap, type_in_crate, type_name_of, PassIdentity, SwapPlan,
     SwapPolicy,
 };
-pub use transient_pool::{TransientBufferDesc, TransientBufferPool, IDLE_FRAMES, LEASE_USAGE};
+pub use transient_pool::{
+    TransientBufferDesc, TransientBufferPool, TransientTexture, TransientTextureDesc, IDLE_FRAMES,
+    LEASE_USAGE, TEXTURE_IDLE_FRAMES,
+};

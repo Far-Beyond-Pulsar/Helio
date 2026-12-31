@@ -13337,3 +13337,16 @@ computed in closed form and shadowed by the atlas, so a lit surface carries no
 sampling noise. `resampled` (ReSTIR DI) remains a choice for scenes with more
 lamps than the closed form affords. Where an earlier section calls the
 resampled pass the default, it describes the state before this change.
+
+## As built: The denoiser shares what lives within a frame
+
+A view of a signal keeps only what its next frame reads: the two history
+lengths, and the two temporal results, or the outputs where those are the
+history (`Signal::filtered_history`); for a radiance, the history and the two
+hit distances. Records, tiles, a filtered history's temporal result, the other
+signals' outputs and a radiance's temporal result and ping are the graph's
+transient textures (`TransientBufferPool::acquire_texture`,
+`lease_texture`): signals use them one after another, an output is held until
+its last reader has recorded, and a free texture is dropped after
+`TEXTURE_IDLE_FRAMES`. Where an earlier section counts a signal's memory, those
+textures are now counted once for all the signals that do not overlap.
