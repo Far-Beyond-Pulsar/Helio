@@ -1929,7 +1929,11 @@ impl RenderGraph {
                         self.profiler.begin_gpu_pass(&mut encoder, pass_name);
                         self.profiler
                             .begin_gpu_pass(&mut compute_encoder, pass_name);
-                        let mut pass_encoder = encoder.begin_render_pass(&desc);
+                        let mut pass_encoder = crate::profiling::boundary::begin_render_pass(
+                            self.profiler.pass_times(),
+                            &mut encoder,
+                            &desc,
+                        );
                         pass_encoder.execute_bundles(std::iter::once(bundle));
                     } else {
                         self.profiler.begin_gpu_pass(&mut encoder, pass_name);
@@ -2126,7 +2130,11 @@ impl RenderGraph {
                             };
                             let rp = unsafe {
                                 let enc = &mut *std::ptr::addr_of_mut!(encoder);
-                                enc.begin_render_pass(&chain_desc)
+                                crate::profiling::boundary::begin_render_pass(
+                                    self.profiler.pass_times(),
+                                    enc,
+                                    &chain_desc,
+                                )
                             };
                             chain_rp = Some(std::mem::ManuallyDrop::new(rp));
                         }
@@ -2206,7 +2214,11 @@ impl RenderGraph {
 
                         let mut rp = unsafe {
                             let enc = &mut *std::ptr::addr_of_mut!(encoder);
-                            enc.begin_render_pass(&standalone_desc)
+                            crate::profiling::boundary::begin_render_pass(
+                                self.profiler.pass_times(),
+                                enc,
+                                &standalone_desc,
+                            )
                         };
                         // The views borrow the slots the pass publishes into.
                         drop(standalone_atts);
