@@ -58,11 +58,11 @@ struct GpuPostProcessUniforms {
     blend_weight_exposure:     f32,
     _pad14:                    f32,
     _pad15:                    f32,
-    // ── HDR Output (16 bytes) ──
-    hdr_output_mode:           u32,   // 272
-    hdr_max_nits:              f32,   // 276
-    hdr_ui_brightness:         f32,   // 280
-    _pad_hdr_end:              f32,   // 284
+    // ── Display (16 bytes) ──
+    display_headroom:          f32,   // 272
+    _pad_display0:             f32,   // 276
+    _pad_display1:             f32,   // 280
+    _pad_display2:             f32,   // 284
     // ── Advanced Color Grading (80 bytes) ──
     lift_color:                vec3<f32>, // 288
     _pad_lift:                 f32,   // 300
@@ -74,10 +74,10 @@ struct GpuPostProcessUniforms {
     highlights_min:            f32,   // 340
     shadow_highlight_balance:  f32,   // 344
     hue_shift:                 f32,   // 348
-    lut_generation:            u32,   // 352
+    lut_from:                  u32,   // 352 — grading tables, 0 none
     lut_intensity:             f32,   // 356
-    lut_platform:              u32,   // 360
-    _pad_grading_end:          f32,   // 364
+    lut_to:                    u32,   // 360
+    lut_mix:                   f32,   // 364 — from `lut_from` to `lut_to`
     // ── Film settings (48 bytes) ──
     shadows_gain:              vec3<f32>, // 368
     vignette_model:            u32,   // 380

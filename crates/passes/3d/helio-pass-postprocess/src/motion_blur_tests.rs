@@ -49,6 +49,20 @@ fn gpu() -> (wgpu::Device, wgpu::Queue) {
 /// with velocity `SPEED / reduced` in a velocity texture `reduced` times
 /// smaller than the image.
 fn blur(max_samples: u32, enabled: bool, image: fn(u32) -> u8, reduced: u32) -> Vec<f32> {
+    let settings = PostProcessSettings {
+        motion_blur_enabled: enabled,
+        ..Default::default()
+    };
+    blur_with(max_samples, &settings, image, reduced)
+}
+
+/// [`blur`] with these settings.
+fn blur_with(
+    max_samples: u32,
+    settings: &PostProcessSettings,
+    image: fn(u32) -> u8,
+    reduced: u32,
+) -> Vec<f32> {
     let (device, queue) = gpu();
     let texture = |width: u32, height: u32, format, bytes: &[u8]| {
         device
@@ -88,12 +102,7 @@ fn blur(max_samples: u32, enabled: bool, image: fn(u32) -> u8, reduced: u32) -> 
         wgpu::TextureFormat::Rgba16Float,
         bytemuck::cast_slice(&velocity),
     );
-    let settings = PostProcessSettings {
-        motion_blur_enabled: enabled,
-        motion_blur_max: 64.0,
-        ..Default::default()
-    }
-    .to_gpu();
+    let settings = settings.to_gpu();
     let settings = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         contents: bytemuck::bytes_of(&settings),
@@ -235,4 +244,31 @@ fn reduced_resolution_velocity_moves_the_same_distance() {
         return;
     }
     assert_eq!(blur(16, true, impulse, 1), blur(16, true, impulse, 2));
+}
+
+/// The amount is the share of the motion that is smeared, and the per-effect
+/// weight fades it: half of either is the whole blur of half the motion, and
+/// none leaves the image.
+#[test]
+fn the_amount_is_the_share_of_the_motion_smeared() {
+    if crate::test_gpu::no_adapter("the_amount_is_the_share_of_the_motion_smeared") {
+        return;
+    }
+    let row = |amount, weight| {
+        let settings = PostProcessSettings {
+            motion_blur_enabled: true,
+            motion_blur_amount: amount,
+            blend_weight_motion_blur: weight,
+            ..Default::default()
+        };
+        blur_with(8, &settings, impulse, 1)
+    };
+    let last = |row: &[f32]| row.iter().rposition(|v| *v > 1e-3).unwrap() as u32;
+    // 8 taps: over 32 pixels every fourth column, over 16 every second.
+    assert_eq!(last(&row(1.0, 1.0)), SPOT + 28);
+    let half = row(0.5, 1.0);
+    assert_eq!(last(&half), SPOT + 14, "{half:?}");
+    assert_eq!(half, row(1.0, 0.5));
+    let none = row(0.0, 1.0);
+    assert_eq!(lit(&none), 1, "{none:?}");
 }

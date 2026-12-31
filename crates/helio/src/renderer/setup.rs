@@ -138,8 +138,7 @@ impl Renderer {
             output_height: height,
             render_scale,
             next_render_scale: render_scale,
-            dynamic_resolution: (config.tsr_quality == Some(super::TsrQuality::Dynamic))
-                .then(|| DynamicResolution::starting_at(render_scale)),
+            dynamic_resolution: DynamicResolution::of(config.tsr_quality),
             // A config with temporal super resolution carries the preset's
             // scale, not the host's: the default until the host sets one.
             host_render_scale: if config.tsr_quality.is_some() {
@@ -150,6 +149,7 @@ impl Renderer {
             full_res_depth_texture,
             full_res_depth_view,
             surface_format,
+            target_format: surface_format,
             camera_buffer,
             camera_data: helio_core::GpuCameraUniforms::zeroed(),
             camera_generation: 0,
@@ -166,6 +166,7 @@ impl Renderer {
             coordinate_space_matrices: Vec::new(),
             coordinate_space_table,
             xr_mode: false,
+            still_capture: false,
             debug_mode: config.debug_mode,
             editor_mode: false,
             debug_state,

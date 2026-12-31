@@ -538,6 +538,21 @@ impl Fixture {
         }
     }
 
+    /// Resizes the graph in place to `other`'s size, as a renderer does when
+    /// its window changes, and draws into `other`'s surfaces from here on.
+    pub fn resize_to(&mut self, other: Fixture) {
+        self.size = other.size;
+        self.depth_texture = other.depth_texture;
+        self.depth_view = other.depth_view;
+        self.target_view = other.target_view;
+        self.depth_source = other.depth_source;
+        self.depth_pipeline = other.depth_pipeline;
+        self.depth_group = other.depth_group;
+        self.targets = other.targets;
+        self.views = other.views;
+        self.graph.set_render_size(self.size[0], self.size[1]);
+    }
+
     /// Casts `scene` from `view` with the frame origin at `origin` into the
     /// G-buffer and uploads the camera, as a renderer's frame does.
     pub fn draw(&mut self, scene: &Scene, view: &View, origin: DVec3) {
