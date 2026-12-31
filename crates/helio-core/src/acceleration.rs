@@ -889,6 +889,10 @@ impl BlasManager {
         }
         // Builds finish in submission order, and so do their readiness
         // reports: the first one not ready ends the scan.
+        // Temporary diagnosis for Plugin_GI#62 (not for merging).
+        if std::env::var_os("HELIO_DIAG_NO_COMPACT").is_some() {
+            return;
+        }
         let mut budget = self.policy.compaction_bytes_per_frame;
         let mut compacted_any = false;
         while let Some(next) = self.preparing.front() {
