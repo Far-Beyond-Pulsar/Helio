@@ -36,9 +36,10 @@
 ///
 /// Apple targets render them incorrectly, so the whole reflection group is
 /// compiled out there: `SsrPass` and `PlanarReflectionPass` are left out of the
-/// graph, and a lighting model reading this skips both composites and the
-/// reflection-capture cube array. Everything else it lights (direct light,
-/// ambient, indirect diffuse) is untouched.
+/// graph, and a lighting model reading this skips the reflection-capture cube
+/// array. An indirect-specular layer that is published is composited on every
+/// target: traced reflections render correctly there. Everything else it lights
+/// (direct light, ambient, indirect diffuse) is untouched.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const REFLECTIONS_SUPPORTED: bool = false;
 /// See the macOS/iOS variant above.
