@@ -155,7 +155,7 @@ fn card_steps(format: Format) -> Vec<f64> {
 
 /// How far the dither moves `value` at most, of `last` steps: as `dithered` does.
 fn reach(value: f64, last: usize) -> f64 {
-    (value.min(last as f64 - value) + 0.399).min(0.499)
+    (value.min(last as f64 - value) + 0.39).min(0.499)
 }
 
 /// The mean of a dithered `value` on a card that goes over at `steps`: how much
