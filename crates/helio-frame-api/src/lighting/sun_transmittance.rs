@@ -7,8 +7,7 @@
 //! One texture ([`FORMAT`]) of world-space maps along the sun round the
 //! camera, and one frame of their axes (`SunTransmittanceFrame`,
 //! [`FRAME_BYTES`]), so a reader binds two things however many media there
-//! are. Two parts, each a near and a far cascade side by side, and a third by
-//! place and height:
+//! are. Two parts, each a near and a far cascade side by side:
 //!
 //! - **High**: the medium above everything (clouds), out to the horizon,
 //!   [`HIGH_SIDE`] texels a cascade. It has one writer, which stores whole
@@ -19,14 +18,14 @@
 //!   their whole optical depth, blended by the largest and by the sum
 //!   ([`LOW_BLEND`]), so casters come in any order and none knows another.
 //!   Whoever owns the suns places its axes and clears it, before the casters.
-//! - **Wide**: what the weather holds up in the air (dust, rain, mist) for tens
-//!   of kilometres round the camera. It changes slowly along the land and fast
-//!   with height, so it is [`WIDE_LEVELS`] tiles of [`WIDE_SIDE`] texels, a tile
-//!   a height over the land. A texel is the share of the sun's light that still
-//!   comes *down* there, by channel: a thick haze scatters most of what it takes
-//!   from the beam on to the ground. It has one writer, which stores the texels,
-//!   the axes and the sun they are for. A medium that lights itself (the fog)
-//!   reads the other two parts alone, so it does not meet its own haze twice.
+//!
+//! And in the frame alone, without a map:
+//!
+//! - **Haze** (`SunHaze`): the media that lie over the whole scene in layers,
+//!   whose share of the sun depends on the height. It has one writer, which
+//!   says the share at [`HAZE_HEIGHTS`] heights, by channel, of the light that
+//!   reaches level ground straight or scattered: under thick haze the ground
+//!   is dim, not black. A reader takes a height and a line between two of them.
 //!
 //! In the graph the maps are two columns, [`MAP`] and [`FRAME`], published by
 //! [`MapsPass`]. A writer draws into them (`Io::modify`), a reader takes them
@@ -58,29 +57,26 @@ pub const FRAME: Contract<Buffer> = super::words(
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Bytes of one part's axes (`SunMaps`).
 pub const MAPS_BYTES: u64 = 80;
-/// Where the wide part's axes (`SunWide`) begin in `SunTransmittanceFrame`, and
-/// their bytes. All zero, the part is off.
-pub const WIDE_OFFSET: u64 = 2 * MAPS_BYTES + 16;
-pub const WIDE_BYTES: u64 = 64;
+/// Heights the frame has the haze's share at (`SUN_HAZE_HEIGHTS`).
+pub const HAZE_HEIGHTS: u32 = 129;
+/// Where the haze (`SunHaze`) is in the frame, and its bytes. All zero, there
+/// is none.
+pub const HAZE_AT: u64 = 2 * MAPS_BYTES + 16;
+pub const HAZE_BYTES: u64 = 48 + 16 * HAZE_HEIGHTS as u64;
 /// Bytes of `SunTransmittanceFrame`: the high part's axes, the low's, the
-/// sphere that holds the high part's media, and the wide part's axes.
-pub const FRAME_BYTES: u64 = WIDE_OFFSET + WIDE_BYTES;
+/// sphere that holds the high part's media, and the haze.
+pub const FRAME_BYTES: u64 = HAZE_AT + HAZE_BYTES;
 
 /// A cascade's side in texels, high and low.
 pub const HIGH_SIDE: u32 = 256;
 pub const LOW_SIDE: u32 = 512;
-/// A side of one of the wide part's tiles in texels, how many tiles it has, and
-/// how many are in a row. They are beside the high part.
-pub const WIDE_SIDE: u32 = 64;
-pub const WIDE_LEVELS: u32 = 16;
-pub const WIDE_ACROSS: u32 = 8;
 /// Half the extents of the low part's near and far cascade, metres.
 pub const LOW_HALF_METRES: [f32; 2] = [32.0, 256.0];
 
 /// Marker opting a shader into [`SNIPPET`].
 pub const MARKER: &str = "//!use sun_transmittance";
 /// `SunTransmittanceFrame`, `sun_transmittance_at` and
-/// `sun_transmittance_towards` (by channel), for a shader binding `sun_transmittance_map`
+/// `sun_transmittance_towards`, for a shader binding `sun_transmittance_map`
 /// and `sun_transmittance_frame`.
 pub const SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(MARKER, "../shaders/sun_transmittance.wgsl");
@@ -89,8 +85,7 @@ pub const SNIPPET: ShaderSnippet =
 pub const WRITER_MARKER: &str = "//!use sun_transmittance_writer";
 /// For the maps' writers: `sun_maps_placed` (a part's axes round an eye) and,
 /// for the low part's casters, `sun_low_position`, `sun_low_point` and
-/// `sun_low_texel`; for the wide part's writer, `sun_wide_tile`
-/// (with [`MARKER`]) and `sun_wide_level`.
+/// `sun_low_texel`; for the haze's, `sun_haze_height` and `sun_haze_share`.
 pub const WRITER_SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(WRITER_MARKER, "../shaders/sun_transmittance_writer.wgsl");
 
@@ -124,11 +119,11 @@ pub struct Maps {
 impl Maps {
     /// The maps of a graph whose low part's casters live in `casters`.
     pub fn new(device: &wgpu::Device, casters: Vec<&'static str>) -> Self {
-        // The high part and the wide one beside it, over the low one.
-        let width = 2 * HIGH_SIDE + WIDE_ACROSS * WIDE_SIDE;
-        const { assert!(2 * HIGH_SIDE + WIDE_ACROSS * WIDE_SIDE >= 2 * LOW_SIDE) };
-        const { assert!(WIDE_LEVELS / WIDE_ACROSS * WIDE_SIDE <= HIGH_SIDE) };
-        let height = HIGH_SIDE + if casters.is_empty() { 0 } else { LOW_SIDE };
+        let [width, height] = if casters.is_empty() {
+            [2 * HIGH_SIDE, HIGH_SIDE]
+        } else {
+            [2 * LOW_SIDE, HIGH_SIDE + LOW_SIDE]
+        };
         let map = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("Sun Transmittance"),
@@ -317,15 +312,7 @@ mod tests {
             let line = format!("const {name}: f32 = {value}.0;");
             assert!(source.contains(&line), "{line}");
         }
-        let source = include_str!("../shaders/sun_transmittance.wgsl");
-        for (name, value) in [
-            ("SUN_WIDE_COLUMN", 2 * HIGH_SIDE),
-            ("SUN_WIDE_SIDE", WIDE_SIDE),
-            ("SUN_WIDE_LEVELS", WIDE_LEVELS),
-            ("SUN_WIDE_ACROSS", WIDE_ACROSS),
-        ] {
-            let line = format!("const {name}: i32 = {value};");
-            assert!(source.contains(&line), "{line}");
-        }
+        let line = format!("const SUN_HAZE_HEIGHTS: u32 = {HAZE_HEIGHTS}u;");
+        assert!(SNIPPET.source.contains(&line), "{line}");
     }
 }

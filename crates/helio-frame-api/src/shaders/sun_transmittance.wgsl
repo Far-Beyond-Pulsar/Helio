@@ -3,8 +3,7 @@
 // the sun round the camera, each texel what the media on its line towards
 // the sun take from the light, as a Beer shadow map (Hillaire). Two parts of
 // one texture, the media above the scene (high) and those in it (low), each
-// with a near cascade and a far one to its right, and the weather's haze round
-// the camera (wide), by place and height. Bind
+// with a near cascade and a far one to its right. Bind
 // `sun_transmittance_frame` (a `SunTransmittanceFrame` uniform) and
 // `sun_transmittance_map` (texture_2d<f32>, Rgba16Float).
 //
@@ -17,6 +16,10 @@
 // its casters: minus where the media begin, where they end, nothing, and their
 // whole optical depth, spread evenly in between; its depths count from its
 // cascade's plane.
+//
+// The media that lie over the whole scene in layers (haze) need no map: what
+// they leave of the sun depends on the height alone, so the frame has it at
+// some heights (`SunHaze`).
 
 // One part's maps.
 struct SunMaps {
@@ -34,16 +37,26 @@ struct SunMaps {
     far: vec4<f32>,
 }
 
-// The wide part: a tile a height over the land, all of the same places.
-struct SunWide {
-    // From a point relative to the camera (m) to where in a tile it is, 0 to 1.
-    across: vec4<f32>,
-    along: vec4<f32>,
-    // What heights are over: a ball (its centre relative to the camera, m, and
-    // its radius), or with radius 0 the plane y = `ball.y`.
-    ball: vec4<f32>,
-    // To the sun it is for (unit). w: 0 when the part is off.
+// Heights the frame has the haze's share at, the one its other heights are
+// closest around, how many of them there are for each doubling of the way from
+// it, and the way (m) that the first doubling adds to.
+const SUN_HAZE_HEIGHTS: u32 = 129u;
+const SUN_HAZE_MIDDLE: f32 = 64.0;
+const SUN_HAZE_EACH_DOUBLING: f32 = 5.0;
+const SUN_HAZE_METRES: f32 = 10.0;
+
+// What the haze leaves of the sun, by height: of the light that reaches level
+// ground, however often it was scattered on its way down.
+struct SunHaze {
+    // The way to its light (unit); w: 0 without haze.
     toward: vec4<f32>,
+    // Up at the camera; w: one over how far the camera is from the middle of
+    // the planet that heights are measured over (1/m), 0 over a plane.
+    up: vec4<f32>,
+    // x: how much higher than the camera the middle height is (m).
+    middle: vec4<f32>,
+    // The share (rgb) at each height, the lowest first.
+    shares: array<vec4<f32>, SUN_HAZE_HEIGHTS>,
 }
 
 struct SunTransmittanceFrame {
@@ -51,19 +64,8 @@ struct SunTransmittanceFrame {
     low: SunMaps,
     // The high media's sphere: centre relative to the camera, w its radius (km).
     shell: vec4<f32>,
-    wide: SunWide,
+    haze: SunHaze,
 }
-
-// The wide part's first column in the texture, a tile's side in texels, how
-// many tiles there are and how many of them in a row.
-const SUN_WIDE_COLUMN: i32 = 512;
-const SUN_WIDE_SIDE: i32 = 64;
-const SUN_WIDE_LEVELS: i32 = 16;
-const SUN_WIDE_ACROSS: i32 = 8;
-// The tiles' heights over the land of a place: 0, then farther and farther
-// apart, 13.6 m over the first and 49 km at the last.
-const SUN_WIDE_HEIGHT: f32 = 20.0;
-const SUN_WIDE_GROWS: f32 = 0.75;
 
 // A cascade is whole this share of its width inside its edge: one in 16.
 const SUN_EDGE_FADE: f32 = 16.0;
@@ -138,67 +140,45 @@ fn sun_transmittance_low(p: vec3<f32>) -> f32 {
     return sun_transmittance_part(sun_transmittance_frame.low, p, true);
 }
 
-// How high camera-relative `p` (metres) is, as the wide part has it.
-fn sun_wide_height(p: vec3<f32>) -> f32 {
-    let ball = sun_transmittance_frame.wide.ball;
-    if ball.w > 0.0 { return length(p - ball.xyz) - ball.w; }
-    return p.y - ball.y;
+// How much higher than the camera camera-relative `p` (metres) is, over the
+// haze's planet (`up`: `SunHaze::up`): exact, without taking one large radius from another.
+fn sun_haze_rise(up: vec4<f32>, p: vec3<f32>) -> f32 {
+    let twice = 2.0 * dot(p, up.xyz) + up.w * dot(p, p);
+    return twice / (1.0 + sqrt(max(1.0 + up.w * twice, 0.0)));
 }
 
-// The first texel of the wide part's tile `level`.
-fn sun_wide_tile(level: i32) -> vec2<i32> {
-    return vec2<i32>(SUN_WIDE_COLUMN + level % SUN_WIDE_ACROSS * SUN_WIDE_SIDE, level / SUN_WIDE_ACROSS * SUN_WIDE_SIDE);
+// The share of the sun the haze lets through to camera-relative `p` (metres):
+// 1 without any.
+fn sun_transmittance_haze(p: vec3<f32>) -> vec3<f32> {
+    if sun_transmittance_frame.haze.toward.w <= 0.0 { return vec3<f32>(1.0); }
+    let away = sun_haze_rise(sun_transmittance_frame.haze.up, p) - sun_transmittance_frame.haze.middle.x;
+    let doublings = log2(1.0 + abs(away) / SUN_HAZE_METRES);
+    let last = f32(SUN_HAZE_HEIGHTS - 1u);
+    let at = clamp(SUN_HAZE_MIDDLE + sign(away) * doublings * SUN_HAZE_EACH_DOUBLING, 0.0, last);
+    let below = min(u32(at), SUN_HAZE_HEIGHTS - 2u);
+    return mix(sun_transmittance_frame.haze.shares[below].rgb,
+        sun_transmittance_frame.haze.shares[below + 1u].rgb, at - f32(below));
 }
 
-// A place of the wide part at `height`. Every tile says how high the land is
-// there (w), which the heights of its own tiles are over.
-fn sun_wide_place(q: vec2<i32>, height: f32) -> vec3<f32> {
-    let land = textureLoad(sun_transmittance_map, sun_wide_tile(0) + q, 0).w;
-    let level = clamp(log2(max(height - land, 0.0) / SUN_WIDE_HEIGHT + 1.0) / SUN_WIDE_GROWS, 0.0, f32(SUN_WIDE_LEVELS - 1));
-    let under = min(i32(level), SUN_WIDE_LEVELS - 2);
-    return mix(textureLoad(sun_transmittance_map, sun_wide_tile(under) + q, 0).rgb,
-        textureLoad(sun_transmittance_map, sun_wide_tile(under + 1) + q, 0).rgb, level - f32(under));
-}
-
-// The share of the sun's light that the weather's haze lets come down to `p`,
-// straight or scattered on the way, by channel. Past the tiles' edge it is as
-// at the edge.
-fn sun_transmittance_wide(p: vec3<f32>) -> vec3<f32> {
-    let wide = sun_transmittance_frame.wide;
-    if wide.toward.w <= 0.0 { return vec3<f32>(1.0); }
-    let uv = vec2<f32>(dot(wide.across, vec4<f32>(p, 1.0)), dot(wide.along, vec4<f32>(p, 1.0)));
-    let last = f32(SUN_WIDE_SIDE - 1);
-    let at = clamp(uv * f32(SUN_WIDE_SIDE) - 0.5, vec2<f32>(0.0), vec2<f32>(last));
-    let q = min(vec2<i32>(at), vec2<i32>(SUN_WIDE_SIDE - 2));
-    let f = at - vec2<f32>(q);
-    let height = sun_wide_height(p);
-    return mix(
-        mix(sun_wide_place(q, height), sun_wide_place(q + vec2<i32>(1, 0), height), f.x),
-        mix(sun_wide_place(q + vec2<i32>(0, 1), height), sun_wide_place(q + vec2<i32>(1, 1), height), f.x), f.y);
-}
-
-// The share of the sun every medium lets through to `p`, by channel.
+// The share of the sun every medium lets through to `p`.
 fn sun_transmittance_at(p: vec3<f32>) -> vec3<f32> {
-    return sun_transmittance_wide(p) * (sun_transmittance_high(p) * sun_transmittance_low(p));
+    return sun_transmittance_haze(p) * (sun_transmittance_high(p) * sun_transmittance_low(p));
 }
 
-// Whether maps whose light comes from `sun` are for the light from `toward`
-// (both unit, to the light): they hold one light, the sun.
-fn sun_transmittance_is_along(sun: vec3<f32>, toward: vec3<f32>) -> bool {
-    return dot(sun, toward) > 0.99999;
-}
-
-// Whether a part's maps are along the light from direction `toward`.
+// Whether a part's maps are along the light from direction `toward` (unit,
+// to the light): they hold one light, the sun.
 fn sun_transmittance_is_of(maps: SunMaps, toward: vec3<f32>) -> bool {
-    return sun_transmittance_is_along(-maps.forward.xyz, toward);
+    return dot(-maps.forward.xyz, toward) > 0.99999;
 }
 
 // The share of the directional light from `toward` (unit, to the light) the
-// media let through to `p`, by channel: 1 for any light but the sun.
+// media let through to `p`: 1 for any light but the sun. For what stands in
+// the media. A medium that is itself among the haze or in the low part counts
+// what is on its light's way by its own march, and reads the other parts alone.
 fn sun_transmittance_towards(toward: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
-    var share = vec3<f32>(1.0);
-    if sun_transmittance_is_along(sun_transmittance_frame.wide.toward.xyz, toward) { share = sun_transmittance_wide(p); }
+    var share = 1.0;
     if sun_transmittance_is_of(sun_transmittance_frame.high, toward) { share *= sun_transmittance_high(p); }
     if sun_transmittance_is_of(sun_transmittance_frame.low, toward) { share *= sun_transmittance_low(p); }
-    return share;
+    if dot(sun_transmittance_frame.haze.toward.xyz, toward) <= 0.99999 { return vec3<f32>(share); }
+    return share * sun_transmittance_haze(p);
 }

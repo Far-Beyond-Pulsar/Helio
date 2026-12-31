@@ -2797,13 +2797,13 @@ kernel; `docs/public/docs/engine-dev/foundations/crates.md` there, "The layers")
   per texture: samplers are filter states, not per-texture resources, so the
   table's size never counts against a device's sampler limits. A table bound
   as a binding array is sized from `max_binding_array_elements_per_shader_stage`
-  alone, capped at `TEXTURE_TABLE_LIMIT` (4096 on desktop, 16 on
-  wasm/macOS/iOS/Android): D3D12 (2048-sampler shader-visible heap) and Vulkan
+  alone, capped at `TEXTURE_TABLE_LIMIT` (4096 on desktop, macOS
+  included, 16 on wasm/iOS/Android): D3D12 (2048-sampler shader-visible heap) and Vulkan
   with descriptor indexing both hold the cap. A table bound one binding per
   texture keeps the per-stage sampled-texture limit (one sampler binding,
   whatever its size), capped at `TEXTURE_TABLE_BINDINGS_LIMIT` (256 native,
   16 baseline). Hosts ask devices for `STAGE_TEXTURES_LIMIT` sampled textures
-  a stage: a Mac's table is small, but its passes bind up to the 96 it offers.
+  a stage: passes bind up to the 96 a Mac offers, beside its table.
   Per-texture sampler states (`TextureSamplerDesc` on an upload) do not
   reach the GPU table; when they do, they become a small indexed sampler set
   (a sampler index per slot in `MaterialTextureData`), still not one per
@@ -3933,15 +3933,6 @@ and smoke took it from nothing but itself.
 - **Readers** call `sun_transmittance_towards(toward, p)`, which answers 1 for
   any light the maps are not along. It replaces three copies of that test, and
   gives it to the fog, whose second sun took the first one's clouds.
-- **The weather's haze** is a third part, *wide*: what dust, rain, snow and mist
-  let come down of the sun, for tens of kilometres round the camera. The froxels
-  dimmed the air by them and nothing dimmed the ground, so a storm had a black
-  sky over a bright desert (Pulsar-Native#3867). It is 16 tiles of 64 x 64
-  texels beside the high part, a tile a height over the land of each place, and
-  a texel is a colour. It is the light that comes *down*, straight or scattered
-  on the way, not what is left of the beam. The fog writes it and does not read
-  it: a froxel takes the high and the low part by name, and counts its own media.
-  `sun_transmittance_at` and `sun_transmittance_towards` are colours for it.
 - **Neural Fluids** casts and reads. Its solvers and density moved out of the
   march into a pass at `Slot::Prepare`, once a frame however many views, since
   the shadow is wanted before anything is lit. A volume takes the clouds at the
@@ -3949,8 +3940,32 @@ and smoke took it from nothing but itself.
   it does not take its own shadow twice.
 - **What it is not**: two media on one line of light, with air between them, read
   as one spread from the first to the last; behind both, the light is exact.
-  Lamps are dimmed by no medium but the one that tests them. Authored fog casts on
-  itself alone. The sun's light that a haze scatters down still comes from the
-  sun's direction, with shadows as sharp, and the sky's light on a surface is not
-  dimmed. Surfaces read the maps through `SUN_VISIBILITY`, which the sky writes,
+  Lamps are dimmed by no medium but the one that tests them. Surfaces read the maps through `SUN_VISIBILITY`, which the sky writes,
   so without an atmosphere no medium shades the ground.
+
+## As built: the ground under haze
+
+Thick global fog dimmed the sun on its way into the fog, and not on its way to
+the ground: a dust storm was a black sky over a bright desert.
+
+- **Contract.** The frame of the sun's transmittance has a third part, the haze
+  (`SunHaze`): the share of the sun, by channel, at 129 heights. It has no map,
+  because media that lie in layers differ by height alone. The heights are
+  closest where the layers begin (five to a doubling of the way from there), so
+  mist of some metres and dust of some kilometres fit in one table.
+  `sun_transmittance_towards` and `sun_transmittance_at` return colours now, and
+  a reader pays a square root, a logarithm and two reads of a uniform. Without
+  haze it pays one comparison.
+- **The writer** is the fog (`FogHazePass`, `Slot::Prepare`): one workgroup a
+  frame, whatever the picture's size, and none without a global medium.
+- **How much** is what reaches level ground straight or scattered, the
+  delta-Eddington two-stream (`sun_haze_share`), as weather and climate models
+  take it. The straight light alone would be black under dust that in truth
+  leaves a dim red day. It is within 0.05 of a path tracer.
+- **Thin haze** changes nothing: up to an optical depth of 0.5 straight up the
+  share is 1, and from there to 2 it goes over to the two-stream's.
+- **Not twice.** The froxels march those media toward the sun themselves, and go
+  on reading the high and the low part alone.
+- **What it is not**: the media are those over the camera, also for ground far
+  off. A medium without a top (uniform fog) is no haze over a place. The sky's
+  own light on the ground is not dimmed, and the haze has only the sky's sun.
