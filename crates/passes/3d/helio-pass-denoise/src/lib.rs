@@ -615,44 +615,24 @@ impl Kernels {
         tiles: bool,
     ) -> Self {
         let visibility = matches!(signal.kind, SignalKind::Visibility { .. });
-        let texture = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
+        let texture = |binding| {
+            helio_core::bindings::texture(
+                binding,
+                wgpu::ShaderStages::COMPUTE,
+                wgpu::TextureSampleType::Float { filterable: false },
+            )
         };
-        let tile = |binding| wgpu::BindGroupLayoutEntry {
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Uint,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            ..texture(binding)
+        let tile = |binding| {
+            helio_core::bindings::texture(
+                binding,
+                wgpu::ShaderStages::COMPUTE,
+                wgpu::TextureSampleType::Uint,
+            )
         };
-        let storage = |binding, format| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::StorageTexture {
-                access: wgpu::StorageTextureAccess::WriteOnly,
-                format,
-                view_dimension: wgpu::TextureViewDimension::D2,
-            },
-            count: None,
+        let storage = |binding, format| {
+            helio_core::bindings::storage_texture(binding, wgpu::ShaderStages::COMPUTE, format)
         };
-        let uniform = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
+        let uniform = |binding| helio_core::bindings::uniform(binding, wgpu::ShaderStages::COMPUTE);
         let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(label),
@@ -660,13 +640,12 @@ impl Kernels {
             })
         };
         // The drawn face (`history::FACE`).
-        let face = |binding| wgpu::BindGroupLayoutEntry {
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Uint,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            ..texture(binding)
+        let face = |binding| {
+            helio_core::bindings::texture(
+                binding,
+                wgpu::ShaderStages::COMPUTE,
+                wgpu::TextureSampleType::Uint,
+            )
         };
         let shared_layout = layout(
             "Denoise shared",

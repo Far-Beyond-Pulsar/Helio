@@ -428,8 +428,9 @@ mod driver_cache_tests {
         assert!(first.upgrade().is_none(), "the hold ends with its owner");
     }
 
-    /// The cache file outlives a change of card or graphics API. Neither may
-    /// raise an error, and pipelines must still build with the cache.
+    /// The cache file outlives a change of card, graphics API or engine
+    /// release, and may be damaged. None of that may raise an error, and
+    /// pipelines must still build with the cache.
     #[test]
     fn a_cache_saved_by_another_backend_is_started_empty() {
         let Some(device) = device() else {
@@ -445,7 +446,23 @@ mod driver_cache_tests {
         let mut foreign = own.clone();
         foreign[16] ^= 0xff;
 
-        for data in [own, foreign] {
+        // What another engine release's wgpu would have written (its header
+        // version), and a file cut short, overwritten or emptied.
+        let mut other_release = own.clone();
+        other_release[8] ^= 0xff;
+        let cut_in_the_header = own[..10.min(own.len())].to_vec();
+        let cut_in_the_data = own[..own.len() / 2].to_vec();
+        let garbage = (0..4096u32).map(|n| (n * 31 % 251) as u8).collect();
+
+        for data in [
+            own,
+            foreign,
+            other_release,
+            cut_in_the_header,
+            cut_in_the_data,
+            garbage,
+            Vec::new(),
+        ] {
             let cache = create_driver_cache(&device, Some(&data));
             compile(&device, &cache);
             assert!(cache.get_data().is_some());

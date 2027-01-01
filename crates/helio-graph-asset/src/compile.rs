@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use helio::{GraphRebuilder, IntoGraph, PassBuildContext, PipelineFailure};
-use helio_core::graph::ports::{apply_bypass, view_bindings, ColumnType, Node, Source, ViewPolicy};
+use helio_core::graph::host;
+use helio_core::graph::ports::{
+    apply_bypass, view_bindings, ColumnType, Direction, Node, Source, ViewPolicy,
+};
 use helio_core::RenderGraph;
 
 use crate::asset::GraphAsset;
@@ -43,6 +46,15 @@ enum Purpose {
     Pipeline,
     /// A secondary view's graph: it ends where its requester reads it.
     View,
+}
+
+/// What is reported when a node cannot build: whose it is, then why.
+fn node_failure(registry: &NodeRegistry, id: &str, kind: &str, message: &str) -> String {
+    let owner = match registry.feature_of(kind) {
+        Some(feature) => format!(" of feature `{feature}`"),
+        None => String::new(),
+    };
+    format!("node `{id}` (`{kind}`{owner}): {message}")
 }
 
 /// A node that takes this long to build is named in the log.
@@ -103,6 +115,32 @@ fn scope(flat: &GraphAsset, plan: &Plan, registry: &NodeRegistry, purpose: Purpo
     }
 }
 
+/// Where the presenter goes among the nodes built, each given as its ports'
+/// columns: nowhere when a node writes the target, or when none writes what the
+/// presenter `reads` (there is nothing to present, and the target stays as the
+/// host cleared it for whatever draws over it). Otherwise before the first node
+/// that draws over the target, else after the last.
+fn presenter_position(nodes: &[Vec<(&str, Direction)>], reads: &[&str]) -> Option<usize> {
+    let written = |column: &str| {
+        nodes
+            .iter()
+            .flatten()
+            .any(|&(c, direction)| c == column && direction != Direction::Input)
+    };
+    let target_initialised = nodes
+        .iter()
+        .flatten()
+        .any(|&(c, direction)| c == host::TARGET.name && direction == Direction::Output);
+    if target_initialised || !reads.iter().all(|&column| written(column)) {
+        return None;
+    }
+    let draws_over = |node: &Vec<(&str, Direction)>| {
+        node.iter()
+            .any(|&(c, direction)| c == host::TARGET.name && direction != Direction::Input)
+    };
+    Some(nodes.iter().position(draws_over).unwrap_or(nodes.len()))
+}
+
 fn build_graph(
     asset: &GraphAsset,
     registry: &NodeRegistry,
@@ -147,6 +185,45 @@ fn build_graph(
     for prepare in registry.preparers() {
         prepare(env);
     }
+    let mut present_before = None;
+    if let (Purpose::Pipeline, Some(presenter)) = (purpose, registry.presenter()) {
+        let columns: Vec<Vec<(&str, Direction)>> = scope
+            .build
+            .iter()
+            .map(|&index| {
+                let node = &flat.nodes[index];
+                registry
+                    .get(&node.kind)
+                    .map_or_else(Vec::new, |descriptor| {
+                        descriptor
+                            .ports(&node.params)
+                            .iter()
+                            .map(|port| (port.column, port.direction))
+                            .collect()
+                    })
+            })
+            .collect();
+        let reads: Vec<&str> = presenter
+            .ports
+            .iter()
+            .filter(|port| port.direction == Direction::Input)
+            .map(|port| port.column)
+            .collect();
+        present_before = presenter_position(&columns, &reads).map(|at| (at, presenter));
+    }
+    let present = |env: &mut BuildEnv<'_>, graph: &mut RenderGraph, at: usize| match present_before
+    {
+        Some((before, presenter)) if before == at => {
+            (presenter.build)(env, graph).map_err(|message| {
+                vec![Diagnostic {
+                    severity: Severity::Error,
+                    node: None,
+                    message,
+                }]
+            })
+        }
+        _ => Ok(()),
+    };
     // A secondary view's graph is not the build being counted.
     let counted = purpose == Purpose::Pipeline;
     for (built, &index) in scope.build.iter().enumerate() {
@@ -160,6 +237,7 @@ fn build_graph(
                 message: "the build was abandoned: the renderer's configuration changed".to_owned(),
             }]);
         }
+        present(env, &mut graph, built)?;
         let node = &flat.nodes[index];
         let descriptor = registry
             .get(&node.kind)
@@ -171,19 +249,23 @@ fn build_graph(
             // What the node's passes allocate, now and in every frame, is the node's.
             let _vram_owner = helio_core::vram::node(&node.kind);
             graph.set_origin(Some(&node.id));
+            let device = env.device;
             let mut build = NodeBuild {
                 graph: &mut graph,
                 env: &mut *env,
                 params: &params,
                 node_id: &node.id,
             };
-            descriptor.run(&mut build).map_err(|message| {
-                vec![Diagnostic {
-                    severity: Severity::Error,
-                    node: Some(node.id.clone()),
-                    message,
-                }]
-            })?;
+            // What the GPU rejects while the node builds is the node's error.
+            helio_core::shader::checked(device, || descriptor.run(&mut build))
+                .and_then(|built| built)
+                .map_err(|message| {
+                    vec![Diagnostic {
+                        severity: Severity::Error,
+                        node: Some(node.id.clone()),
+                        message: node_failure(registry, &node.id, &node.kind, &message),
+                    }]
+                })?;
             build.graph.set_origin(None);
             // Performance markers belong to the compiler, not to the graph: a node
             // that ends a phase asks for one, the registry says what it is.
@@ -217,6 +299,7 @@ fn build_graph(
     if counted {
         helio_core::shader::report_build_nodes(scope.build.len(), scope.build.len());
     }
+    present(env, &mut graph, scope.build.len())?;
     let nodes_ms = build_started.elapsed().as_secs_f64() * 1000.0;
     for finish in registry.finishers() {
         finish(env, &mut graph).map_err(|message| {
@@ -314,10 +397,10 @@ fn bind(
     let mut origin_of = HashMap::new();
     let mut absent = absent.into_iter().peekable();
     let push_absent = |index: usize,
-                           ids: &mut Vec<String>,
-                           ports: &mut Vec<_>,
-                           runs: &mut Vec<bool>,
-                           records: &mut BTreeMap<String, _>| {
+                       ids: &mut Vec<String>,
+                       ports: &mut Vec<_>,
+                       runs: &mut Vec<bool>,
+                       records: &mut BTreeMap<String, _>| {
         let node = &flat.nodes[index];
         let Some(descriptor) = registry.get(&node.kind) else {
             return;
@@ -470,13 +553,14 @@ impl helio_core::ViewGraphSource for AssetViews {
         .with_setting(self.debug_state.clone())
         .with_setting(self.scene_db.clone())
         .with_setting(build.description);
-        let mut graph = compile_view(&self.asset, &self.registry, &mut env).map_err(|diagnostics| {
-            diagnostics
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ")
-        })?;
+        let mut graph =
+            compile_view(&self.asset, &self.registry, &mut env).map_err(|diagnostics| {
+                diagnostics
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })?;
         graph.set_swap_policy(self.registry.swap_policy().clone());
         Ok(graph)
     }
@@ -603,5 +687,27 @@ fn build(
             Ok(graph)
         }
         Err(diagnostics) => Err(failure(&asset.name, &diagnostics, rebuilder)),
+    }
+}
+
+#[cfg(test)]
+mod presenter_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_chain_with_nothing_drawing_the_target_is_presented() {
+        use Direction::{Input, Modify, Output};
+        let target = host::TARGET.name;
+        let chain = vec![("color", Output)];
+        let overlay = vec![(target, Modify)];
+        let tone_map = vec![("color", Input), (target, Output)];
+        let at = |nodes: &[Vec<(&str, Direction)>]| presenter_position(nodes, &["color"]);
+
+        assert_eq!(at(&[chain.clone()]), Some(1));
+        assert_eq!(at(&[chain.clone(), overlay.clone()]), Some(1));
+        assert_eq!(at(&[chain, tone_map]), None);
+        // Nothing on the chain: what the host cleared the target to stays.
+        assert_eq!(at(&[overlay]), None);
+        assert_eq!(at(&[]), None);
     }
 }

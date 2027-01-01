@@ -40,6 +40,8 @@ use helio_core::{
 use std::sync::{Arc, Mutex};
 
 mod agx_lut;
+mod exposure_readback;
+use exposure_readback::ExposureReadback;
 pub mod gpu_types;
 pub use agx_lut::{agx_lut_f16, create_agx_lut_texture, AGX_LUT_HEIGHT, AGX_LUT_WIDTH};
 pub use gpu_types::*;
@@ -98,10 +100,6 @@ fn exposure_partial_buffer(device: &wgpu::Device, width: u32, height: u32) -> wg
         mapped_at_creation: false,
     })
 }
-/// The frames after activity in which eye adaptation reaches the new view:
-/// five time constants of the default darkening speed (1 s) at 60 Hz.
-const EXPOSURE_SETTLING_FRAMES: u32 = 300;
-
 /// Whether eye adaptation may be reading the meter: the settings' publisher
 /// says (`maybe`); without one the baseline settings are the settings.
 fn exposure_adapts(maybe: Option<bool>, baseline_mode: u32) -> bool {
@@ -450,6 +448,10 @@ pub struct PostProcessPass {
 
     /// Whether the last frame's exposure could be adapting (`settling_frames`).
     exposure_adapts: bool,
+    /// Frame time passes and the meter is not taken as it is: an adaptation
+    /// short of its target gets there by drawing on (`needs_frame`).
+    exposure_moves: bool,
+    exposure_readback: ExposureReadback,
 
     // ── Bloom gating ───────────────────────────────────────────────────────
     bloom_active: bool,
@@ -620,7 +622,9 @@ impl PostProcessPass {
             label: Some("PostProcess Avg Luminance"),
             // measured log2, adapted log2, delta seconds, history valid.
             size: 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let exposure_partials_buf = exposure_partial_buffer(device, width, height);
@@ -649,16 +653,8 @@ impl PostProcessPass {
 
         // ── Shared BGL entry helpers ────────────────────────────────────────
 
-        let uniform_entry = |binding: u32, vis: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: vis,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
+        let uniform_entry =
+            |binding: u32, vis: wgpu::ShaderStages| helio_core::bindings::uniform(binding, vis);
         let sampled_tex_entry =
             |binding: u32, vis: wgpu::ShaderStages, depth: bool| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -696,15 +692,8 @@ impl PostProcessPass {
                 },
                 count: None,
             };
-        let storage_ro_entry = |binding: u32, vis: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: vis,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
+        let storage_ro_entry = |binding: u32, vis: wgpu::ShaderStages| {
+            helio_core::bindings::storage(binding, vis, true)
         };
 
         let cv = wgpu::ShaderStages::COMPUTE;
@@ -1081,6 +1070,8 @@ impl PostProcessPass {
             cut_count: 0,
             still: false,
             exposure_adapts: false,
+            exposure_moves: false,
+            exposure_readback: ExposureReadback::new(device),
             bloom_active: true,
             noise_view,
             noise_sampler,
@@ -1524,13 +1515,18 @@ impl RenderPass for PostProcessPass {
     }
 
     /// Adaptation moves by each drawn frame's time: a view that stops would
-    /// keep the exposure half-way.
+    /// keep the exposure half-way. These frames bring back what the meter says
+    /// of the view it stopped at; `needs_frame` then lasts as long as it takes.
     fn settling_frames(&self) -> u32 {
         if self.exposure_adapts {
-            EXPOSURE_SETTLING_FRAMES
+            exposure_readback::READBACK_FRAMES
         } else {
             0
         }
+    }
+
+    fn needs_frame(&self) -> bool {
+        self.exposure_adapts && self.exposure_moves && self.exposure_readback.adapting()
     }
 
     /// A still meters every frame as it is (`set_frame_inputs`).
@@ -1542,8 +1538,14 @@ impl RenderPass for PostProcessPass {
         self.still = inputs.still;
     }
 
+    /// A step of the render scale alone keeps everything, the adapted exposure
+    /// included: what follows the input's size is remade when it arrives
+    /// (`execute_frame`).
     fn on_resize(&mut self, device: &wgpu::Device, size: helio_core::RenderSize) {
         let [width, height] = size.output;
+        if (width, height) == (self.width, self.height) {
+            return;
+        }
         self.width = width;
         self.height = height;
         self.resize_analysis(device, width, height);
@@ -1614,6 +1616,8 @@ impl PostProcessPass {
             bytemuck::cast_slice(&adaptation),
         );
         self.exposure_history = true;
+        self.exposure_moves = ctx.delta_time > 0.0 && !self.still;
+        self.exposure_readback.collect(ctx.frame_num);
 
         let baseline = ctx
             .ports
@@ -1780,6 +1784,10 @@ impl PostProcessPass {
             cpass.set_pipeline(&self.exposure_adapt_pipeline);
             cpass.set_bind_group(0, compute_bg, &[]);
             cpass.dispatch_workgroups(1, 1, 1);
+        }
+        if metering && self.exposure_adapts {
+            self.exposure_readback
+                .record(&mut cmds, &self.avg_luminance_buf, ctx.frame_num);
         }
 
         // 1b. Local exposure's bilateral grid, from this frame's input and
@@ -1965,7 +1973,7 @@ mod settling_tests {
         let mut pass =
             PostProcessPass::new(&device, &queue, 64, 64, wgpu::TextureFormat::Rgba8Unorm);
         pass.exposure_adapts = true;
-        assert_eq!(pass.settling_frames(), EXPOSURE_SETTLING_FRAMES);
+        assert_eq!(pass.settling_frames(), exposure_readback::READBACK_FRAMES);
         assert_eq!(pass.capture_settling_frames(), 0);
     }
 }

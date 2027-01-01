@@ -163,12 +163,7 @@ impl MediaCompositePass {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, media: Media) -> Self {
         assert!(media.layers.len() <= MAX_LAYERS);
         let both = wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
-        let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty,
-            count: None,
-        };
+        let entry = helio_core::bindings::entry;
         let texture = |sample_type, view_dimension| wgpu::BindingType::Texture {
             sample_type,
             view_dimension,

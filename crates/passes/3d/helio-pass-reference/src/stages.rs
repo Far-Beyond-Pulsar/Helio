@@ -275,16 +275,7 @@ fn buffer_entry(
     visibility: wgpu::ShaderStages,
     ty: wgpu::BufferBindingType,
 ) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: wgpu::BindingType::Buffer {
-            ty,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
+    helio_core::bindings::buffer(binding, visibility, ty, false, 0)
 }
 
 fn display_module(device: &wgpu::Device) -> wgpu::ShaderModule {

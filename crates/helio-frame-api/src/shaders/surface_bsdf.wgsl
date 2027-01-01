@@ -474,7 +474,11 @@ fn bsdf_layers_albedo(s: SurfaceData, cos_o: f32) -> vec3<f32> {
 // tint the base with its complement.
 fn bsdf_layers_keep(s: SurfaceData, cos_o: f32) -> f32 {
     if !bsdf_has_layers(s) { return 1.0; }
-    let taken = bsdf_layers_albedo(s, cos_o);
+    return bsdf_layers_leave(bsdf_layers_albedo(s, cos_o));
+}
+
+// The same, where what they reflect (`bsdf_layers_albedo`) is known.
+fn bsdf_layers_leave(taken: vec3<f32>) -> f32 {
     return max(1.0 - max(taken.x, max(taken.y, taken.z)), 0.0);
 }
 
@@ -605,8 +609,7 @@ fn bsdf_eval_base(p: BsdfPrepared, wi: vec3<f32>) -> vec3<f32> {
 // texture and has its reflectance back where it is shown, light that comes
 // through a leaf included.
 fn bsdf_body_reflectance(p: BsdfPrepared) -> vec3<f32> {
-    let e = bsdf_albedo_dir(p.lo, p.alpha);
-    return bsdf_diffuse_albedo(p.s) * (1.0 - bsdf_reflected(e, p.s.specular_f0)) * p.keep + p.through;
+    return p.diffuse * BSDF_PI + p.through;
 }
 
 // The share of light arriving from `wi` that `bsdf_body_reflectance` reflects

@@ -36,9 +36,10 @@
 ///
 /// Apple targets render them incorrectly, so the whole reflection group is
 /// compiled out there: `SsrPass` and `PlanarReflectionPass` are left out of the
-/// graph, and a lighting model reading this skips both composites and the
-/// reflection-capture cube array. Everything else it lights (direct light,
-/// ambient, indirect diffuse) is untouched.
+/// graph, and a lighting model reading this skips the reflection-capture cube
+/// array. An indirect-specular layer that is published is composited on every
+/// target: traced reflections render correctly there. Everything else it lights
+/// (direct light, ambient, indirect diffuse) is untouched.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const REFLECTIONS_SUPPORTED: bool = false;
 /// See the macOS/iOS variant above.
@@ -46,6 +47,7 @@ pub const REFLECTIONS_SUPPORTED: bool = false;
 pub const REFLECTIONS_SUPPORTED: bool = true;
 
 pub mod acceleration;
+pub mod bindings;
 pub mod camera;
 pub mod cmd;
 pub mod compile;
@@ -172,22 +174,13 @@ pub const TEXTURE_TABLE_RESERVED_SLOTS: u32 = 1;
 /// size and binds every slot), so its per-reader cost is a bind group of
 /// this many texture descriptors, rebuilt when a texture is added: the cap
 /// bounds that cost while holding a large level's textures (thousands).
-/// Mobile GPUs (Apple, Android/Adreno) and the browser keep the
-/// WebGPU baseline of 16: their shader compilers and descriptor limits choke
-/// on wide binding arrays.
-#[cfg(not(any(
-    target_arch = "wasm32",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "android"
-)))]
+/// A Mac takes the same cap as other desktops: Metal gives binding arrays
+/// only with tier 2 argument buffers, which hold far more textures than this.
+/// Mobile GPUs (iOS, Android) and the browser keep the WebGPU baseline of 16:
+/// their shader compilers and descriptor limits choke on wide binding arrays.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub const TEXTURE_TABLE_LIMIT: usize = 4096;
-#[cfg(any(
-    target_arch = "wasm32",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "android"
-))]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub const TEXTURE_TABLE_LIMIT: usize = 16;
 
 /// The buffers a shader stage of a Metal device takes, uniform and storage

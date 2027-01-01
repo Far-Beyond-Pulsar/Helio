@@ -134,12 +134,8 @@ struct Kernels {
 
 impl Kernels {
     fn new(device: &wgpu::Device) -> Self {
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
+        let entry =
+            |binding, ty| helio_core::bindings::entry(binding, wgpu::ShaderStages::COMPUTE, ty);
         let buffer = |ty, bytes| wgpu::BindingType::Buffer {
             ty,
             has_dynamic_offset: false,

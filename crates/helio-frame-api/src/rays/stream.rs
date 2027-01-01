@@ -75,8 +75,10 @@ pub const SURFACE_MARKER: &str = "//!use frame_ray_surface";
 /// [`crate::gbuffer::SURFACE_SNIPPET`]): `SceneSurface`,
 /// `scene_surface_pack(surface, face)`, `scene_surface_unpack(row)` and
 /// `scene_surface_face(row)`, the ray side's encode and decode of the
-/// frame's `SurfaceData`. Apart from [`SNIPPET`] so a shader reading rays or
-/// the packings alone needs no `SurfaceData`.
+/// frame's `SurfaceData`, and `scene_surface_filtered(row)`, what a tracer
+/// says of a normal that stands for geometry finer than its face. Apart from
+/// [`SNIPPET`] so a shader reading rays or the packings alone needs no
+/// `SurfaceData`.
 pub const SURFACE_SNIPPET: ShaderSnippet =
     helio_core::wgsl_snippet!(SURFACE_MARKER, "../shaders/ray_surface.wgsl");
 
@@ -466,6 +468,12 @@ impl SceneSurface {
     /// `SurfaceData::flags` ([`surface_flags`]).
     pub fn flags(&self) -> u32 {
         self.params >> 24
+    }
+
+    /// Whether the normal is a filtered one, the slope its face stands for
+    /// among finer geometry (`scene_surface_is_filtered`).
+    pub fn filtered(&self) -> bool {
+        self.params & 0x1_0000 != 0
     }
 
     /// Reflectance at normal incidence.
@@ -1177,6 +1185,20 @@ fn supported_all(env: &mut BuildEnv<'_>) -> Vec<(TracerId, Tracer, TracerKind)> 
         .filter(|(_, (tracer, _))| (tracer.supported)(env))
         .map(|(index, (tracer, kind))| (TracerId(index as u32 + 1), tracer, kind))
         .collect()
+}
+
+/// Whether a ray's miss in this graph may only be geometry it cannot see: the
+/// device traces no hardware rays and a registered geometry tracer cannot run
+/// without them. With hardware rays a tracer that stays out (the loose ground
+/// in a capture) leaves out what its view does not hold.
+pub fn geometry_unseen(env: &mut BuildEnv<'_>) -> bool {
+    !helio_feature_api::ray_queries_supported(env)
+        && env
+            .shared(Tracers::default)
+            .0
+            .clone()
+            .iter()
+            .any(|(tracer, kind)| *kind == TracerKind::Geometry && !(tracer.supported)(env))
 }
 
 /// The geometry's tracers that can run in this graph, each with its id.

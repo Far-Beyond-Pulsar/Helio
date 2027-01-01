@@ -7,11 +7,6 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = []
-# Statically link an OpenXR loader instead of loading `openxr_loader` at run
-# time. Requires a linker-visible OpenXR loader library (e.g. on Windows you
-# must link against an openxr_loader.lib that provides the core entry points).
-linked = ["openxr/linked"]
-static = ["openxr/static"]
 
 [dependencies]
 openxr = { version = "0.21", features = [] }

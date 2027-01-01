@@ -33,7 +33,11 @@
 //!   barrier for all of them, and the GPU works on them side by side.
 //!
 //! Memory is accounted from the sizes the backend gave each structure
-//! ([`BlasMemory`], [`TlasManager::memory`]), and both managers report their
+//! ([`BlasMemory`], [`TlasManager::memory`]). How much of it a kind may hold,
+//! and which structures it goes without, is the kind's decision: it knows what
+//! each one is for. What it needs for that is a structure's size once compacted
+//! ([`BlasManager::final_bytes`]) and whether some still shrink
+//! ([`BlasManager::is_compacting`]). Both managers report their
 //! frame into the renderer's named stats ([`BlasManager::report`],
 //! [`TlasManager::report`]) under the names in [`stat`].
 //!
@@ -488,6 +492,7 @@ struct Entry {
     /// Current bytes, and bytes as built.
     bytes: u64,
     built_bytes: u64,
+    compacted: bool,
 }
 
 /// A static BLAS waiting for compaction: its id and handle (a replaced
@@ -583,6 +588,24 @@ impl BlasManager {
 
     pub fn counters(&self) -> BlasCounters {
         self.counters
+    }
+
+    /// The bytes BLAS `geometry_id` keeps for as long as it is not built again: `None`
+    /// while a static one waits for its compaction, and for one that is not held.
+    pub fn final_bytes(&self, geometry_id: u64) -> Option<u64> {
+        self.entries
+            .get(&geometry_id)
+            .filter(|entry| entry.compacted || entry.deforming.is_some())
+            .map(|entry| entry.bytes)
+    }
+
+    /// Whether static BLASes wait for their compaction, so that [`Self::memory`] will
+    /// shrink by itself ([`Self::maintain`]).
+    pub fn is_compacting(&self) -> bool {
+        self.preparing
+            .iter()
+            .chain(&self.to_prepare)
+            .any(|waiting| self.current(waiting).is_some())
     }
 
     /// Record a build of BLAS `geometry_id` from `segments` (a mesh's
@@ -813,6 +836,7 @@ impl BlasManager {
             deforming,
             bytes: built.structure,
             built_bytes: built.structure,
+            compacted: false,
         };
         if let Some(old) = self.entries.insert(geometry_id, entry) {
             self.forget(&old);
@@ -910,6 +934,7 @@ impl BlasManager {
             entry.blas = compacted;
             entry.handle = handle;
             entry.bytes = bytes;
+            entry.compacted = true;
             self.counters.compactions += 1;
             self.revision = self.revision.wrapping_add(1);
             compacted_any = true;

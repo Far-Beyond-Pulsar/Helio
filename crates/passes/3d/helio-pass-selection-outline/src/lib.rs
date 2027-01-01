@@ -103,6 +103,13 @@ impl RenderPass for SelectionMaskClearPass {
         self.editor = enabled;
     }
 
+    /// A member only in the editor: outside it the selection mask phase
+    /// (the clear, every kind's mask drawer and the outline) records nothing,
+    /// and all of them leave together, so the mask has no reader left.
+    fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
+        self.editor
+    }
+
     fn render_pass_descriptor<'a>(
         &'a self,
         ctx: &DescriptorContext<'a>,
@@ -170,15 +177,12 @@ impl SelectionOutlinePass {
             "Selection Outline Shader",
             helio_core::include_wgsl!("../shaders/selection_outline.wgsl"),
         );
-        let depth_texture = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
+        let depth_texture = |binding| {
+            helio_core::bindings::texture(
+                binding,
+                wgpu::ShaderStages::FRAGMENT,
+                wgpu::TextureSampleType::Float { filterable: false },
+            )
         };
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Selection Outline BGL"),
@@ -276,6 +280,13 @@ impl RenderPass for SelectionOutlinePass {
 
     fn set_editor_mode(&mut self, enabled: bool) {
         self.editor = enabled;
+    }
+
+    /// A member only in the editor: outside it the selection mask phase
+    /// (the clear, every kind's mask drawer and the outline) records nothing,
+    /// and all of them leave together, so the mask has no reader left.
+    fn is_member(&mut self, _scene: &mut helio_core::SceneContent<'_>) -> bool {
+        self.editor
     }
 
     fn render_pass_descriptor<'a>(
