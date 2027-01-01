@@ -13338,3 +13338,54 @@ computed in closed form and shadowed by the atlas, so a lit surface carries no
 sampling noise. `resampled` (ReSTIR DI) remains a choice for scenes with more
 lamps than the closed form affords. Where an earlier section calls the
 resampled pass the default, it describes the state before this change.
+
+## As built: TSR checks its history once per input texel
+
+Whether history can be trusted is asked of this frame's input: motion,
+disocclusion, changes of the light, thin features, the reactive mask. TSR asked
+it once per output pixel, so upscaling from a quarter of the texels cost almost
+as much as resolving at native. The resolve now runs over 8x8 tiles of input
+texels (`tsr_main.wgsl`):
+
+- **`judge`**, once per input texel, returns a `Verdict`: where history is, how
+  much of its weight stays, how it is relit, how far the clip yields. What the
+  checks learn (depths, noise, locks) is kept at the input's resolution.
+- **`accumulate`**, once per output pixel, blends the four samples nearest the
+  pixel with history by the verdict of the texel under it, clipped to the box
+  around its nearest sample. Colour history stays at the output's resolution.
+
+**The nearest sample has a say too.** The jitter can make another texel's sample
+the nearest to a pixel than the one under it, and that texel may have seen a
+change which the other did not. A pixel keeps the smaller of the two shares of
+its history. With the texel under it alone, a bar passing an object the camera
+follows left 7.8 pixels of light a frame at Balanced; it leaves 4.9 (4.8 with a
+check per output pixel). Everything else stays with the texel under the pixel:
+its running means assume that its own relighting reached its own pixels, and
+taking the nearest sample's instead made still wires flicker three times as much
+and left steps in light that settles.
+
+**An input as large as the output has an entry point of its own**, `cs_native`,
+of the same `judge` and `accumulate`. There each texel has one pixel, so the
+thread that judged it goes on to that pixel, and the verdict and the box do not
+pass through workgroup memory or wait for the tile's other threads.
+`native_draws_what_the_general_resolve_draws` holds the two to one picture.
+
+**What it costs**, to 4K on an RTX 4090, in milliseconds. "Before" is main at
+a564a538, with a check per output pixel; "after" is 20fd89a7. Each is the mean
+of two runs in the order before, after, after, before. Moving pans 3.3 pixels a
+frame. Remote desktop was connected and took about a quarter of the card.
+
+| Quality | Vulkan still, before / after | Vulkan moving | DX12 still | DX12 moving |
+|---|---|---|---|---|
+| Native | 0.76 / 0.77 | 0.82 / 0.81 | 0.98 / 0.88 | 1.00 / 0.92 |
+| Quality | 0.68 / 0.65 | 0.71 / 0.69 | 0.84 / 0.69 | 0.88 / 0.73 |
+| Balanced | 0.65 / 0.56 | 0.68 / 0.60 | 0.82 / 0.62 | 0.86 / 0.66 |
+| Performance | 0.61 / 0.37 | 0.63 / 0.40 | 0.76 / 0.39 | 0.78 / 0.42 |
+| Ultra Performance | 0.58 / 0.25 | 0.59 / 0.30 | 0.71 / 0.26 | 0.72 / 0.30 |
+
+Two runs of one version differ by up to 0.03 ms, so Native on Vulkan is level.
+Without `cs_native` it was 1.03 ms on Vulkan and 1.11 ms on DX12. `cost_at_4k`
+in `helio-pass-tsr` measures this.
+
+FSR 2 computes its depth clip and locks at the input's resolution, and Unreal's
+TSR its history rejection; both accumulate at the output's.

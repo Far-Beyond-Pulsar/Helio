@@ -172,22 +172,13 @@ pub const TEXTURE_TABLE_RESERVED_SLOTS: u32 = 1;
 /// size and binds every slot), so its per-reader cost is a bind group of
 /// this many texture descriptors, rebuilt when a texture is added: the cap
 /// bounds that cost while holding a large level's textures (thousands).
-/// Mobile GPUs (Apple, Android/Adreno) and the browser keep the
-/// WebGPU baseline of 16: their shader compilers and descriptor limits choke
-/// on wide binding arrays.
-#[cfg(not(any(
-    target_arch = "wasm32",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "android"
-)))]
+/// A Mac takes the same cap as other desktops: Metal gives binding arrays
+/// only with tier 2 argument buffers, which hold far more textures than this.
+/// Mobile GPUs (iOS, Android) and the browser keep the WebGPU baseline of 16:
+/// their shader compilers and descriptor limits choke on wide binding arrays.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub const TEXTURE_TABLE_LIMIT: usize = 4096;
-#[cfg(any(
-    target_arch = "wasm32",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "android"
-))]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub const TEXTURE_TABLE_LIMIT: usize = 16;
 
 /// The buffers a shader stage of a Metal device takes, uniform and storage
