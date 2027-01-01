@@ -668,6 +668,34 @@ pub fn module_with<'a>(
     source: impl Into<ShaderSource<'a>>,
     snippets: &[ShaderSnippet],
 ) -> wgpu::ShaderModule {
+    build_module(device, label, source, snippets, RUNTIME_CHECKS)
+}
+
+/// [`module_with`] for a shader whose arithmetic must not be compiled with fast
+/// math, which the Metal backend turns on otherwise. Ask for it only where a
+/// kernel gives a wrong result without it: the kernel pays in time.
+#[track_caller]
+pub fn module_exact_with<'a>(
+    device: &wgpu::Device,
+    label: &str,
+    source: impl Into<ShaderSource<'a>>,
+    snippets: &[ShaderSnippet],
+) -> wgpu::ShaderModule {
+    let checks = wgpu::ShaderRuntimeChecks {
+        exact_math: true,
+        ..RUNTIME_CHECKS
+    };
+    build_module(device, label, source, snippets, checks)
+}
+
+#[track_caller]
+fn build_module<'a>(
+    device: &wgpu::Device,
+    label: &str,
+    source: impl Into<ShaderSource<'a>>,
+    snippets: &[ShaderSnippet],
+    checks: wgpu::ShaderRuntimeChecks,
+) -> wgpu::ShaderModule {
     let source = source.into();
     #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
     let text = hot::current_source(
@@ -683,12 +711,12 @@ pub fn module_with<'a>(
     #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
     {
         reuse::module(label, &text, std::panic::Location::caller(), || {
-            compile_module(device, label, &text)
+            compile_module(device, label, &text, checks)
         })
     }
     #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
     {
-        compile_module(device, label, &text)
+        compile_module(device, label, &text, checks)
     }
 }
 
@@ -701,7 +729,12 @@ const RUNTIME_CHECKS: wgpu::ShaderRuntimeChecks = wgpu::ShaderRuntimeChecks {
     ..wgpu::ShaderRuntimeChecks::checked()
 };
 
-fn compile_module(device: &wgpu::Device, label: &str, text: &str) -> wgpu::ShaderModule {
+fn compile_module(
+    device: &wgpu::Device,
+    label: &str,
+    text: &str,
+    checks: wgpu::ShaderRuntimeChecks,
+) -> wgpu::ShaderModule {
     // The one sanctioned call: every other site goes through here so the
     // shader is hot reloadable (see clippy.toml).
     let started = std::time::Instant::now();
@@ -713,7 +746,7 @@ fn compile_module(device: &wgpu::Device, label: &str, text: &str) -> wgpu::Shade
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(text)),
             },
-            RUNTIME_CHECKS,
+            checks,
         )
     };
     in_flight::note_module(&module, text);
