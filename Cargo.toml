@@ -57,8 +57,8 @@ helio-core = { path = "crates/helio-core" }
 helio-scene-join = { path = "crates/helio-scene-join" }
 helio-settings = { path = "crates/helio-settings" }
 helio-tasks = { path = "crates/helio-tasks" }
-pulsar_scenedb = { package = "scenedb_api", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "33fd220c46925e7fcb6e4ced9c38a03bc5adf294", features = ["gpu"] }
-pulsar_scenedb_derive = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "33fd220c46925e7fcb6e4ced9c38a03bc5adf294" }
+pulsar_scenedb = { package = "scenedb_api", git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "f2bd4f1a323e39f45d2bd22a4cc415ee4505c1cc", features = ["gpu"] }
+pulsar_scenedb_derive = { git = "https://github.com/Far-Beyond-Pulsar/SceneDB", rev = "f2bd4f1a323e39f45d2bd22a4cc415ee4505c1cc" }
 # Must stay pinned to the exact rev pulsar_scenedb's own Cargo.toml pins --
 # a different rev is a different SourceId and thus a second,
 # type-incompatible copy of this crate in the build (see helio-wasm's
