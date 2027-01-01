@@ -1179,6 +1179,20 @@ fn supported_all(env: &mut BuildEnv<'_>) -> Vec<(TracerId, Tracer, TracerKind)> 
         .collect()
 }
 
+/// Whether a ray's miss in this graph may only be geometry it cannot see: the
+/// device traces no hardware rays and a registered geometry tracer cannot run
+/// without them. With hardware rays a tracer that stays out (the loose ground
+/// in a capture) leaves out what its view does not hold.
+pub fn geometry_unseen(env: &mut BuildEnv<'_>) -> bool {
+    !helio_feature_api::ray_queries_supported(env)
+        && env
+            .shared(Tracers::default)
+            .0
+            .clone()
+            .iter()
+            .any(|(tracer, kind)| *kind == TracerKind::Geometry && !(tracer.supported)(env))
+}
+
 /// The geometry's tracers that can run in this graph, each with its id.
 fn supported(env: &mut BuildEnv<'_>) -> Vec<(TracerId, Tracer)> {
     supported_all(env)

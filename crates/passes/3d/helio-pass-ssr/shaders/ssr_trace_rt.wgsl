@@ -2,6 +2,8 @@
 // SSR, and the same shared Hi-Z march.
 //!use helio_prelude
 //!use helio_hiz
+//!use frame_history
+//!use ssr_radiance
 //!use frame_ray_transmission
 enable wgpu_ray_query;
 
@@ -82,7 +84,7 @@ fn projected_hit_color(hit: vec4<f32>, direction: vec3<f32>) -> vec4<f32> {
     if abs(hit_z-visible_z)>max(0.02,0.005*hit_z) { return vec4<f32>(0.0); }
     let normal=helio_gbuffer_normal(textureLoad(gbuf_normal,px,0));
     if dot(normal,-direction)<=0.0 { return vec4<f32>(0.0); }
-    return vec4<f32>(textureLoad(scene_color,px,0).rgb,1.0);
+    return ssr_radiance((vec2<f32>(px)+0.5)/vec2<f32>(textureDimensions(gbuf_depth)));
 }
 
 @compute @workgroup_size(8, 8)
@@ -167,7 +169,9 @@ fn cs_rt(@builtin(global_invocation_id) gid: vec3<u32>) {
             final_confidence=clamp(smoothstep(-0.15,0.15,-dot(R2,n_hit))
                 *smoothstep(0.0,0.1,border)*(1.0-smoothstep(0.26,0.5,dot(R2,V)))
                 *(1.0-smoothstep(FADE_START,1.0,travelled))*roughness_fade,0.0,1.0);
-            final_color=textureSampleLevel(scene_color,linear_sampler,hit_uv,0.0).rgb;
+            let radiance=ssr_radiance(hit_uv);
+            final_color=radiance.rgb;
+            final_confidence*=radiance.a;
         }
     }
     // Screen-space traversal cannot see panes absent from the opaque G-buffer.
@@ -177,7 +181,7 @@ fn cs_rt(@builtin(global_invocation_id) gid: vec3<u32>) {
         let radiance=projected_hit_color(hit.position,R2);
         if radiance.a>0.0 {
             final_color=radiance.rgb*hit.throughput;
-            final_confidence=roughness_fade;
+            final_confidence=roughness_fade*radiance.a;
         } else if ray_transmission.header.y!=0u {
             // Do not keep an unfiltered Hi-Z hit when hardware found a different
             // endpoint. Offscreen hit shading remains a separate missing path.

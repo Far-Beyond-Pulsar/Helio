@@ -247,8 +247,15 @@ impl FrameUploads {
     }
 
     /// The deferred writes' copies, in one encoder to submit before the
-    /// submission's others (none: no encoder), their bytes flushed.
-    pub fn record_deferred(&self, device: &wgpu::Device) -> Option<wgpu::CommandBuffer> {
+    /// submission's others (none: no encoder), their bytes flushed. With a
+    /// `profiler`, the copies' GPU time is its
+    /// [`UPLOADS_SCOPE`](crate::profiling::UPLOADS_SCOPE): record them before
+    /// the frame's queries are resolved.
+    pub fn record_deferred(
+        &self,
+        device: &wgpu::Device,
+        mut profiler: Option<&mut crate::Profiler>,
+    ) -> Option<wgpu::CommandBuffer> {
         let mut ring = self.ring();
         if ring.deferred.is_empty() {
             return None;
@@ -256,8 +263,14 @@ impl FrameUploads {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some(self.label),
         });
+        if let Some(profiler) = profiler.as_deref_mut() {
+            profiler.begin_gpu_pass(&mut encoder, crate::profiling::UPLOADS_SCOPE);
+        }
         for (source, at, target, offset, size) in ring.deferred.drain(..) {
             encoder.copy_buffer_to_buffer(&source, at, &target, offset, size);
+        }
+        if let Some(profiler) = profiler {
+            profiler.end_gpu_pass(&mut encoder, crate::profiling::UPLOADS_SCOPE);
         }
         ring.flush(&self.queue);
         Some(encoder.finish())
@@ -396,8 +409,8 @@ mod tests {
             uploads.defer(&target, 4, bytemuck::cast_slice(&[frame + 10]));
             let big: Vec<u32> = (0..(1u32 << 16)).map(|i| i ^ frame).collect();
             uploads.defer(&target, 16, bytemuck::cast_slice(&big));
-            let first = uploads.record_deferred(&device).unwrap();
-            assert!(uploads.record_deferred(&device).is_none());
+            let first = uploads.record_deferred(&device, None).unwrap();
+            assert!(uploads.record_deferred(&device, None).is_none());
             queue.submit([first, encoder.finish()]);
             uploads.end_frame();
             assert_eq!(read(&device, &queue, &seen), vec![frame, frame + 10, 2, 3]);

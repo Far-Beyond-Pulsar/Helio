@@ -158,5 +158,8 @@ pub fn write_records(asset: &mut GraphAsset, wiring: &Wiring) {
         node.inputs = record.inputs;
         node.outputs = record.outputs;
     }
-    asset.columns = columns.into_iter().filter(|c| used.contains(&c.id)).collect();
+    asset.columns = columns
+        .into_iter()
+        .filter(|c| used.contains(&c.id))
+        .collect();
 }

@@ -67,9 +67,18 @@ impl Renderer {
         let size = self.render_size();
         let ([internal_w, internal_h], [width, height]) = (size.internal, size.output);
         let depth_start = Instant::now();
+        // A step of the render scale leaves the output's size, and the depth
+        // at it, as they were.
+        let keeps_full_res = self.render_scale < 1.0
+            && self
+                .full_res_depth_texture
+                .as_ref()
+                .is_some_and(|depth| [depth.width(), depth.height()] == [width, height]);
         // The depth targets replaced below, which passes' caches bind.
         let mut replaced = vec![self.depth_texture.clone()];
-        replaced.extend(self.full_res_depth_texture.clone());
+        if !keeps_full_res {
+            replaced.extend(self.full_res_depth_texture.clone());
+        }
         let old_sizes: Vec<[u32; 2]> = replaced
             .iter()
             .map(|depth| [depth.width(), depth.height()])
@@ -86,13 +95,13 @@ impl Renderer {
             depth_start.elapsed().as_secs_f64() * 1000.0
         );
 
-        if self.render_scale < 1.0 {
+        if self.render_scale >= 1.0 {
+            self.full_res_depth_texture = None;
+            self.full_res_depth_view = None;
+        } else if !keeps_full_res {
             let (t, v) = Self::create_depth_resources(&self.device, width, height);
             self.full_res_depth_texture = Some(t);
             self.full_res_depth_view = Some(v);
-        } else {
-            self.full_res_depth_texture = None;
-            self.full_res_depth_view = None;
         }
 
         helio_core::gpu_cache::release_replaced(&replaced, &old_sizes);

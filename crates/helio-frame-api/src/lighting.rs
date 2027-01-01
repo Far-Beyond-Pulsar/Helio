@@ -402,6 +402,7 @@ pub mod indirect_occlusion {
 /// BLEND_FROM, limit, roughness)`), so direct light scales the specular light
 /// of such a light by `1 - share`.
 pub mod traced_specular {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
 
     use helio_feature_api::BuildEnv;
@@ -415,12 +416,25 @@ pub mod traced_specular {
     /// have taken the last layer), so a reader keeps this and reads it while
     /// the frame runs.
     #[derive(Clone, Debug, Default)]
-    pub struct TracedSpecular(Arc<OnceLock<f32>>);
+    pub struct TracedSpecular(Arc<OnceLock<f32>>, Arc<AtomicBool>);
 
     impl TracedSpecular {
         /// The graph has a layer tracing up to `roughness`.
         pub fn set(&self, roughness: f32) {
             let _ = self.0.set(roughness);
+        }
+
+        /// The traced layer, the last claimed, goes under the others instead
+        /// of over them: its misses may be geometry it cannot see
+        /// ([`crate::rays::stream::geometry_unseen`]), which the screen's own
+        /// reflections do see.
+        pub fn set_under(&self) {
+            self.1.store(true, Ordering::Relaxed);
+        }
+
+        /// Whether [`Self::set_under`] was called for this graph.
+        pub fn under(&self) -> bool {
+            self.1.load(Ordering::Relaxed)
         }
 
         /// The roughness, or 0 where no layer is traced.

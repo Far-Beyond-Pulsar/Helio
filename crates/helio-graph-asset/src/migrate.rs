@@ -222,12 +222,10 @@ mod tests {
     #[test]
     fn data_wires_become_bindings_and_a_flow_chain() {
         let mut registry = crate::core_registry();
-        registry.register(
-            NodeDescriptor::new("t.draw", "D", "T", "", |_| Ok(())).with_ports::<Draw>(),
-        );
-        registry.register(
-            NodeDescriptor::new("t.read", "R", "T", "", |_| Ok(())).with_ports::<Read>(),
-        );
+        registry
+            .register(NodeDescriptor::new("t.draw", "D", "T", "", |_| Ok(())).with_ports::<Draw>());
+        registry
+            .register(NodeDescriptor::new("t.read", "R", "T", "", |_| Ok(())).with_ports::<Read>());
         // The reader is authored first; only the data wire orders it.
         let text = r#"{"format_version":1,"name":"old","space_pins":true,"pins":{},
             "nodes":[{"id":"start","kind":"core.on_frame_start"},
@@ -251,7 +249,10 @@ mod tests {
                 other => panic!("{other:?}"),
             })
         );
-        assert!(migrate_v1(&asset.to_json(), &registry).unwrap().1.is_empty());
+        assert!(migrate_v1(&asset.to_json(), &registry)
+            .unwrap()
+            .1
+            .is_empty());
         assert!(migrate_v1(
             r#"{"format_version":1,"nodes":[{"id":"x","kind":"gone"}]}"#,
             &registry
