@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use helio::{GraphRebuilder, IntoGraph, PassBuildContext, PipelineFailure};
-use helio_core::graph::ports::{apply_bypass, view_bindings, ColumnType, Node, Source, ViewPolicy};
+use helio_core::graph::host;
+use helio_core::graph::ports::{
+    apply_bypass, view_bindings, ColumnType, Direction, Node, Source, ViewPolicy,
+};
 use helio_core::RenderGraph;
 
 use crate::asset::GraphAsset;
@@ -147,6 +150,45 @@ fn build_graph(
     for prepare in registry.preparers() {
         prepare(env);
     }
+    // Where the presenter goes, when no node built writes the target: before
+    // the first that draws over it, else after the last.
+    let mut present_before = None;
+    if let (Purpose::Pipeline, Some(presenter)) = (purpose, registry.presenter()) {
+        let target: Vec<Vec<Direction>> = scope
+            .build
+            .iter()
+            .map(|&index| {
+                let node = &flat.nodes[index];
+                registry.get(&node.kind).map_or_else(Vec::new, |descriptor| {
+                    descriptor
+                        .ports(&node.params)
+                        .iter()
+                        .filter(|port| port.column == host::TARGET.name)
+                        .map(|port| port.direction)
+                        .collect()
+                })
+            })
+            .collect();
+        if !target.iter().flatten().any(|d| *d == Direction::Output) {
+            let at = target
+                .iter()
+                .position(|node| node.iter().any(|d| *d != Direction::Input))
+                .unwrap_or(scope.build.len());
+            present_before = Some((at, presenter));
+        }
+    }
+    let present = |env: &mut BuildEnv<'_>, graph: &mut RenderGraph, at: usize| match present_before {
+        Some((before, presenter)) if before == at => {
+            (presenter.build)(env, graph).map_err(|message| {
+                vec![Diagnostic {
+                    severity: Severity::Error,
+                    node: None,
+                    message,
+                }]
+            })
+        }
+        _ => Ok(()),
+    };
     // A secondary view's graph is not the build being counted.
     let counted = purpose == Purpose::Pipeline;
     for (built, &index) in scope.build.iter().enumerate() {
@@ -160,6 +202,7 @@ fn build_graph(
                 message: "the build was abandoned: the renderer's configuration changed".to_owned(),
             }]);
         }
+        present(env, &mut graph, built)?;
         let node = &flat.nodes[index];
         let descriptor = registry
             .get(&node.kind)
@@ -217,6 +260,7 @@ fn build_graph(
     if counted {
         helio_core::shader::report_build_nodes(scope.build.len(), scope.build.len());
     }
+    present(env, &mut graph, scope.build.len())?;
     let nodes_ms = build_started.elapsed().as_secs_f64() * 1000.0;
     for finish in registry.finishers() {
         finish(env, &mut graph).map_err(|message| {

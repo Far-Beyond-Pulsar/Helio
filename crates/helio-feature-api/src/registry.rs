@@ -653,6 +653,9 @@ pub struct NodeRegistry {
     marker: Option<MarkerFn>,
     preparers: Vec<PrepareFn>,
     finishers: Vec<FinishFn>,
+    presenter: Option<Presenter>,
+    /// Columns passes added on request write ([`NodeRegistry::supplies`]).
+    supplied: Vec<&'static str>,
     scene_derivations: Vec<helio_core::SceneDerivationFactory>,
     swap_policy: helio_core::SwapPolicy,
     untraced_geometry: Vec<&'static str>,
@@ -673,6 +676,15 @@ pub type PrepareFn = Arc<dyn Fn(&mut BuildEnv<'_>) + Send + Sync>;
 /// node only sees the graph built before it.
 pub type FinishFn =
     Arc<dyn Fn(&mut BuildEnv<'_>, &mut RenderGraph) -> Result<(), String> + Send + Sync>;
+
+/// What adds the pass presenting a graph no node of which writes the target:
+/// run at build where that pass belongs, before whatever draws over the target.
+/// `ports` are the pass's, so a checker knows what it needs.
+#[derive(Clone)]
+pub struct Presenter {
+    pub ports: Vec<PortDecl>,
+    pub build: FinishFn,
+}
 
 impl NodeRegistry {
     /// An empty registry (`helio_graph_asset::core_registry` adds the
@@ -740,6 +752,25 @@ impl NodeRegistry {
 
     pub fn marker(&self) -> Option<&MarkerFn> {
         self.marker.as_ref()
+    }
+
+    /// Names columns that passes added at build, on a reader's request, write
+    /// (no node has a port for them), so a checker of a graph's asset does not
+    /// report their readers as unconnected.
+    pub fn supplies(&mut self, columns: &[&'static str]) {
+        self.supplied.extend_from_slice(columns);
+    }
+
+    pub fn supplied(&self) -> &[&'static str] {
+        &self.supplied
+    }
+
+    pub fn set_presenter(&mut self, presenter: Presenter) {
+        self.presenter = Some(presenter);
+    }
+
+    pub fn presenter(&self) -> Option<&Presenter> {
+        self.presenter.as_ref()
     }
 
     /// Adds a step run after every node of a graph is built.
