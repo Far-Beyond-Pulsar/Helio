@@ -1,4 +1,7 @@
-use helio_core::Profiler;
+use helio_core::profiling::{FINISH_SCOPE, SUBMIT_SCOPE, UPLOADS_SCOPE};
+use helio_core::{PassContext, PassIo, Profiler, RenderGraph, RenderPass, Result};
+use std::sync::Arc;
+mod support;
 
 /// An outer timing scope must include work submitted on the graphics encoder
 /// after the nested compute scope. This is a scope/ordering regression, not a
@@ -170,5 +173,84 @@ fn passes_time_their_scopes_without_timestamps_between_commands() {
         assert!(ns("__graph_graphics") >= ns("one"), "{timings:?}");
         profiler.update_snapshot(3, ["one", "two"].into_iter());
         assert!(profiler.gpu_frame_ms().is_some_and(|ms| ms > 0.0));
+    });
+}
+
+/// Copies and queue work have their own entries: the deferred uploads' GPU
+/// time, and the CPU time of finishing the encoders and of submitting.
+#[test]
+fn a_graph_frame_times_its_uploads_finish_and_submit() {
+    struct Upload(wgpu::Buffer);
+    impl RenderPass for Upload {
+        fn name(&self) -> &'static str {
+            "upload"
+        }
+        fn execute(&mut self, ctx: &mut PassContext) -> Result<()> {
+            ctx.write_buffer(&self.0, 0, &vec![7; 4 * 1024 * 1024]);
+            Ok(())
+        }
+        fn publish(&self, _ports: &mut PassIo<'_>) {}
+    }
+    pollster::block_on(async {
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor());
+        let Ok(adapter) = instance.request_adapter(&Default::default()).await else {
+            eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: upload timing");
+            return;
+        };
+        let features =
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        assert!(
+            adapter.features().contains(features),
+            "timestamp-capable GPU required"
+        );
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                required_features: features,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (device, queue) = (Arc::new(device), Arc::new(queue));
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("uploaded"),
+            size: 4 * 1024 * 1024,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&Default::default());
+        let mut graph = RenderGraph::new(&device, &queue);
+        graph.add_pass(Box::new(Upload(buffer)));
+        graph.lock(1, 1);
+        let scene = support::SceneInputAdapter::new(device.clone(), queue.clone());
+        // The second frame reads the first's timestamps.
+        for _ in 0..2 {
+            graph.execute(&scene, &view, &view).unwrap();
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let snapshot = graph.profiler().timing_snapshot();
+        let entry = |name: &str| {
+            let pass = snapshot.passes.iter().find(|p| p.name == name);
+            *pass.unwrap_or_else(|| panic!("{name}: {:?}", snapshot.passes))
+        };
+        assert!(entry(UPLOADS_SCOPE).gpu_ms.is_some_and(|ms| ms > 0.0));
+        assert!(entry(FINISH_SCOPE).cpu_ms.is_some());
+        assert!(entry(SUBMIT_SCOPE).cpu_ms.is_some());
+        let passes_cpu = entry("upload").cpu_ms.unwrap();
+        assert_eq!(snapshot.total_cpu_ms, Some(passes_cpu));
     });
 }
