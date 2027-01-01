@@ -30,14 +30,10 @@ struct LightBottomTransform {
     rows: array<vec4<f32>, 3>,
 }
 
-// A point and a vector taken to the frame.
+// A point taken to the frame.
 fn light_bottom_point(x: LightBottomTransform, p: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(dot(x.rows[0].xyz, p), dot(x.rows[1].xyz, p), dot(x.rows[2].xyz, p))
         + vec3<f32>(x.rows[0].w, x.rows[1].w, x.rows[2].w);
-}
-
-fn light_bottom_vector(x: LightBottomTransform, v: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(dot(x.rows[0].xyz, v), dot(x.rows[1].xyz, v), dot(x.rows[2].xyz, v));
 }
 
 // An object-space normal taken to the frame (the inverse transpose: a
