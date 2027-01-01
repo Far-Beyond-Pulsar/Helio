@@ -36,6 +36,9 @@ pub(crate) struct Shared {
     /// Every [`BindGroupSlot`](crate::gpu_cache::BindGroupSlot)'s bind group,
     /// for the same reason.
     pub(crate) bind_group_slots: Mutex<Vec<Weak<Mutex<Option<crate::gpu_cache::HeldGroup>>>>>,
+    /// The buffers replaced lately, for a frame that bound one after the
+    /// replacement to let go of it.
+    pub(crate) replaced: crate::gpu_cache::ReplacedLog,
     /// The driver pipeline caches, by device address.
     pub(crate) driver_caches: Mutex<HashMap<usize, DriverCacheRecord>>,
     /// The pipelines being compiled now, for builds that name the same ones.

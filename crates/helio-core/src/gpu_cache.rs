@@ -40,8 +40,9 @@
 //! [`ReadbackPool`]: `MAP_READ` buffers handed out by size and returned when
 //! dropped, for readbacks consumed in order.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Frames an unused entry is kept: longer than anything bound periodically
@@ -173,16 +174,40 @@ pub fn release_replaced(replaced: &[wgpu::Texture], old_sizes: &[[u32; 2]]) {
 /// [`BindGroupSlot`] of the process. An owner that draws nothing for a while
 /// would keep it otherwise, a whole scene pool for each such pass and growth.
 ///
+/// A thread that looked the buffer up just before it was replaced can still
+/// bind it after this; the buffer is noted, and that thread's frame end
+/// ([`release_late_binds`]) drops the group.
+///
 /// Work recorded with it is not touched: wgpu keeps the buffer until the GPU is
 /// done.
 pub fn release_replaced_buffer(buffer: &wgpu::Buffer) {
     let shared = crate::runtime::shared();
+    // Noted before the sweep: a bind the sweep misses is made after this, so
+    // its frame ends after this too and reads the note.
+    shared.replaced.note(identity(buffer));
+    drop_groups_over(shared, |held| held == buffer);
+}
+
+/// Drops the bind groups made over a replaced buffer since `seen`, and moves
+/// `seen` up to now. Each render graph calls it as its frame ends, with its own
+/// `seen`: whatever the frame looked up before a growth and bound after it is
+/// let go of here, so an idle owner keeps no old buffer.
+pub(crate) fn release_late_binds(seen: &mut u64) {
+    let shared = crate::runtime::shared();
+    let Some(replaced) = shared.replaced.since(seen) else {
+        return;
+    };
+    drop_groups_over(shared, |held| replaced.contains(&identity(held)));
+}
+
+/// Drops the bind groups over a buffer `gone` names, in every cache and slot.
+fn drop_groups_over(shared: &crate::runtime::Shared, gone: impl Fn(&wgpu::Buffer) -> bool) {
     let caches: Vec<_> = lock(&shared.gpu_caches)
         .iter()
         .filter_map(std::sync::Weak::upgrade)
         .collect();
     for cache in caches {
-        lock(&cache).groups.retain(|_, e| !e.value.0.binds(buffer));
+        lock(&cache).groups.retain(|_, e| !e.value.0.binds(&gone));
     }
     let slots: Vec<_> = lock(&shared.bind_group_slots)
         .iter()
@@ -190,9 +215,57 @@ pub fn release_replaced_buffer(buffer: &wgpu::Buffer) {
         .collect();
     for slot in slots {
         let mut held = lock(&slot);
-        if held.as_ref().is_some_and(|(key, _)| key.binds(buffer)) {
+        if held.as_ref().is_some_and(|(key, _)| key.binds(&gone)) {
             *held = None;
         }
+    }
+}
+
+/// A buffer's identity without a reference to it, so noting a replaced one
+/// does not keep it. A later buffer can only have the same one after this one
+/// is freed, and then all it costs is a bind group made again.
+fn identity(buffer: &wgpu::Buffer) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    buffer.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Replacements noted; older ones than this are forgotten. Far more than a
+/// level load makes between two frames.
+const REPLACED_KEPT: usize = 1024;
+
+/// The identities of the buffers replaced lately, for the frames that were
+/// being drawn when they were.
+#[derive(Default)]
+pub(crate) struct ReplacedLog {
+    /// Replacements noted since the process started, for a frame end with
+    /// nothing new to do without a lock.
+    count: AtomicU64,
+    /// The latest of them, oldest first.
+    latest: Mutex<VecDeque<u64>>,
+}
+
+impl ReplacedLog {
+    fn note(&self, identity: u64) {
+        let mut latest = lock(&self.latest);
+        if latest.len() == REPLACED_KEPT {
+            latest.pop_front();
+        }
+        latest.push_back(identity);
+        self.count.fetch_add(1, Ordering::Release);
+    }
+
+    /// Those noted since `seen`, which moves up to now; `None` when there are
+    /// none.
+    fn since(&self, seen: &mut u64) -> Option<HashSet<u64>> {
+        if self.count.load(Ordering::Acquire) == *seen {
+            return None;
+        }
+        let latest = lock(&self.latest);
+        let count = self.count.load(Ordering::Acquire);
+        let new = (count - *seen).min(latest.len() as u64) as usize;
+        *seen = count;
+        Some(latest.iter().rev().take(new).copied().collect())
     }
 }
 
@@ -235,10 +308,11 @@ impl GroupKey {
                 .all(|((binding, bound), e)| *binding == e.binding && bound.is(&e.resource))
     }
 
-    fn binds(&self, buffer: &wgpu::Buffer) -> bool {
+    /// Whether it binds a buffer `gone` names.
+    fn binds(&self, gone: &impl Fn(&wgpu::Buffer) -> bool) -> bool {
         self.entries.iter().any(|(_, bound)| match bound {
-            Bound::Buffer(binding) => binding.buffer == *buffer,
-            Bound::Buffers(bindings) => bindings.iter().any(|b| b.buffer == *buffer),
+            Bound::Buffer(binding) => gone(&binding.buffer),
+            Bound::Buffers(bindings) => bindings.iter().any(|b| gone(&b.buffer)),
             _ => false,
         })
     }
@@ -384,7 +458,7 @@ pub(crate) type HeldGroup = (GroupKey, wgpu::BindGroup);
 /// ([`release_replaced_buffer`]).
 pub struct BindGroupSlot {
     held: Arc<Mutex<Option<HeldGroup>>>,
-    created: std::sync::atomic::AtomicU64,
+    created: AtomicU64,
 }
 
 impl Default for BindGroupSlot {
@@ -416,8 +490,7 @@ impl BindGroupSlot {
         };
         *held = None;
         let group = device.create_bind_group(desc);
-        self.created
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.created.fetch_add(1, Ordering::Relaxed);
         *held = Some((key, group.clone()));
         group
     }
@@ -456,7 +529,7 @@ impl BindGroupSlot {
 
     /// Bind groups made so far.
     pub fn created(&self) -> u64 {
-        self.created.load(std::sync::atomic::Ordering::Relaxed)
+        self.created.load(Ordering::Relaxed)
     }
 
     /// Whether it holds one now.
@@ -658,7 +731,6 @@ const MAPPED: u8 = 2;
 impl PooledBuffer {
     /// Map the whole buffer for reading; `ready` is set once it is mapped.
     pub fn map_read(&self, ready: Arc<std::sync::atomic::AtomicBool>) {
-        use std::sync::atomic::Ordering;
         self.state.store(PENDING, Ordering::Release);
         let state = self.state.clone();
         self.slice(..)
@@ -674,7 +746,6 @@ impl PooledBuffer {
     /// Unmap it if mapped (shadows `wgpu::Buffer::unmap`, which errors on an
     /// unmapped buffer).
     pub fn unmap(&self) {
-        use std::sync::atomic::Ordering;
         if self
             .state
             .compare_exchange(MAPPED, IDLE, Ordering::AcqRel, Ordering::Acquire)
@@ -771,6 +842,51 @@ mod tests {
         device
             .generate_allocator_report()
             .map(|r| r.total_allocated_bytes)
+    }
+
+    /// A thread looks a pool up, another grows it, then the first binds what it
+    /// looked up: its frame end lets that group go.
+    #[test]
+    fn a_group_bound_after_its_buffer_was_replaced_goes_at_the_frame_end() {
+        let Some((device, _queue)) = gpu() else {
+            return;
+        };
+        let (cache, slot) = (GpuCache::new(), BindGroupSlot::default());
+        let layout = layout(&device);
+        let (old, kept) = (storage(&device, 64), storage(&device, 64));
+        let mut seen = 0;
+        release_late_binds(&mut seen);
+
+        group(&cache, &device, &layout, &kept);
+        release_replaced_buffer(&old);
+        // The late bind: the notice has already gone out.
+        group(&cache, &device, &layout, &old);
+        slot.buffers(&device, &layout, "late", &[&old]);
+        assert_eq!(cache.len(), 2);
+        assert!(!slot.is_empty());
+
+        release_late_binds(&mut seen);
+        assert_eq!(cache.len(), 1, "only the group over the old buffer goes");
+        assert!(slot.is_empty());
+        // Nothing new: nothing is looked at.
+        release_late_binds(&mut seen);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn the_replaced_log_forgets_the_oldest_and_answers_once() {
+        let log = ReplacedLog::default();
+        let mut seen = 0;
+        assert!(log.since(&mut seen).is_none());
+        for identity in 0..REPLACED_KEPT as u64 + 3 {
+            log.note(identity);
+        }
+        let new = log.since(&mut seen).unwrap();
+        assert_eq!(new.len(), REPLACED_KEPT);
+        assert!(!new.contains(&2) && new.contains(&3));
+        assert!(log.since(&mut seen).is_none());
+        log.note(7);
+        assert_eq!(log.since(&mut seen).unwrap(), HashSet::from([7]));
     }
 
     #[test]

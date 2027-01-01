@@ -170,7 +170,7 @@ pub(crate) fn validate_with(
     let mut validation = validate_flat(&expanded.asset, registry);
     if let Some(plan) = &validation.plan {
         let wiring = wiring(&expanded.asset, &plan.all, registry);
-        let found = check_wiring(&expanded.asset, plan, &wiring, output);
+        let found = check_wiring(&expanded.asset, plan, &wiring, registry, output);
         validation.diagnostics.extend(found);
     }
     validation.diagnostics.splice(0..0, expanded.diagnostics);
@@ -186,6 +186,7 @@ fn check_wiring(
     asset: &GraphAsset,
     plan: &Plan,
     wiring: &Wiring,
+    registry: &NodeRegistry,
     output: bool,
 ) -> Vec<Diagnostic> {
     let mut found = Vec::new();
@@ -232,6 +233,17 @@ fn check_wiring(
     let run = run_set(table, &nodes, &member, &present);
     for (standins, what) in [(&run.off, "the pass is off"), (&run.blank, "it reads a blank")] {
         for s in standins.iter() {
+            // What a pass added on request writes is connected in the built
+            // graph, though no node here has a port for it.
+            let on_request = wiring
+                .ids
+                .iter()
+                .position(|id| *id == s.node)
+                .and_then(|n| wiring.ports[n].iter().find(|p| p.label == s.port))
+                .is_some_and(|port| registry.supplied().contains(&port.column));
+            if on_request {
+                continue;
+            }
             let column = if s.column.is_empty() {
                 "nothing is connected".to_owned()
             } else {
@@ -255,7 +267,22 @@ fn check_wiring(
             p.direction != Direction::Input
                 && b.is_some_and(|b| table.columns[b.column].name == host::TARGET.name)
         });
-    if output && has_ports && !draws {
+    // Or the presenter shows what the nodes made of the chain it reads.
+    let presented = registry.presenter().is_some_and(|presenter| {
+        presenter
+            .ports
+            .iter()
+            .filter(|p| p.direction == Direction::Input && p.chain)
+            .all(|read| {
+                wiring.ports.iter().enumerate().any(|(n, ports)| {
+                    member[n]
+                        && ports.iter().any(|p| {
+                            p.direction != Direction::Input && p.chain && p.column == read.column
+                        })
+                })
+            })
+    });
+    if output && has_ports && !draws && !presented {
         found.push(Diagnostic::error(
             None,
             "the final output is never written: no node writes `target`",

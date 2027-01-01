@@ -193,6 +193,8 @@ pub struct RenderGraph {
     /// (`PrepareContext::write_buffer`), one upload copied ahead of the
     /// frame's work (`FrameUploads::defer`).
     pub(crate) uploads: crate::upload::FrameUploads,
+    /// How far [`crate::gpu_cache::release_late_binds`] has read.
+    replaced_seen: u64,
 
     /// Textures the graph allocated, by column.
     pub(crate) resources: std::collections::BTreeMap<ColumnId, ResourceLifetime>,
@@ -359,6 +361,7 @@ impl RenderGraph {
             frame_input_publishers: Vec::new(),
             frame_storage: RenderFrameStorage::new(),
             uploads: crate::upload::FrameUploads::new(device, queue, "graph uploads"),
+            replaced_seen: 0,
             resources: Default::default(),
             table: Default::default(),
             node_ids: Vec::new(),
@@ -659,7 +662,11 @@ impl RenderGraph {
         let old = self.render_size();
         let replaced = self.pool.textures();
         self.set_size(size);
-        self.retry_failed();
+        // Not for a step of the render scale alone: a pass that cannot run
+        // would fail anew, and freeze the picture, at every step.
+        if old.output != size.output {
+            self.retry_failed();
+        }
         self.resize_pending = true;
         if self.locked {
             self.reallocate_textures();
@@ -1576,6 +1583,7 @@ impl RenderGraph {
     ) -> Result<Option<wgpu::SubmissionIndex>> {
         let frame = self.execute_frame(scene, target, depth);
         self.note_frame_end(&frame);
+        crate::gpu_cache::release_late_binds(&mut self.replaced_seen);
         frame
     }
 
@@ -2034,6 +2042,7 @@ impl RenderGraph {
                             split_submissions,
                             finish_breakdown: &self.finish_breakdown,
                             submitted_segments: &mut submitted_segments,
+                            profiler: &mut self.profiler,
                         },
                     };
                     let mut views = crate::ViewContext {
@@ -2056,8 +2065,15 @@ impl RenderGraph {
                         description: self.view_description,
                         runner: &mut runner,
                     };
-                    let _scope = self.profiler.scope(pass.name());
-                    pass.render_views(&mut views)?;
+                    // Timed by hand: `runner` holds the profiler, which
+                    // times the flush of a view that renders.
+                    let views_start = std::time::Instant::now();
+                    let rendered = pass.render_views(&mut views);
+                    runner
+                        .recorded
+                        .profiler
+                        .record_external_cpu_timing(pass.name(), views_start.elapsed());
+                    rendered?;
                 }
 
                 // execute()
@@ -2372,6 +2388,14 @@ impl RenderGraph {
         self.profiler.end_gpu_pass(&mut encoder, "__graph_graphics");
         self.profiler
             .end_gpu_pass(&mut compute_encoder, "__graph_compute");
+        // The passes' writes, copied ahead of everything (as queue writes).
+        // Recorded before the resolve, which takes their timestamps too.
+        let deferred = {
+            #[cfg(not(target_arch = "wasm32"))]
+            profiling::profile_scope!("RenderGraph: record deferred uploads");
+            self.uploads
+                .record_deferred(scene.device(), Some(&mut self.profiler))
+        };
         // Resolve after the final graphics timestamp, not before graphics runs.
         self.profiler
             .resolve_gpu_queries(&mut encoder, self.frame_count);
@@ -2380,6 +2404,7 @@ impl RenderGraph {
         if finish_breakdown {
             cut_segment!();
         }
+        let finish_start = std::time::Instant::now();
         let command_buffers = {
             // Finishing runs wgpu's full command validation and encoding.
             #[cfg(not(target_arch = "wasm32"))]
@@ -2400,20 +2425,17 @@ impl RenderGraph {
             command_buffers.push(graphics_last);
             command_buffers
         };
+        self.profiler
+            .record_external_cpu_timing(crate::profiling::FINISH_SCOPE, finish_start.elapsed());
         let mut command_buffers = command_buffers;
-        // The passes' writes, copied ahead of everything (as queue writes).
         let mut uploads_recorded = false;
-        let deferred = {
-            #[cfg(not(target_arch = "wasm32"))]
-            profiling::profile_scope!("RenderGraph: record deferred uploads");
-            self.uploads.record_deferred(scene.device())
-        };
         if let Some(uploads) = deferred {
             command_buffers.insert(0, uploads);
             uploads_recorded = true;
         }
         let host_buffers = self.host_work.len();
         command_buffers.splice(0..0, self.host_work.drain(..).map(FinishedCommands::wait));
+        let submit_start = std::time::Instant::now();
         let submission_index = {
             #[cfg(not(target_arch = "wasm32"))]
             profiling::profile_scope!("RenderGraph: queue.submit (graph)");
@@ -2441,6 +2463,8 @@ impl RenderGraph {
                 submit_buffers(scene.queue(), split_submissions, &mut command_buffers)
             }
         };
+        self.profiler
+            .record_external_cpu_timing(crate::profiling::SUBMIT_SCOPE, submit_start.elapsed());
         segment_passes.clear();
         self.frame_scratch = FrameScratch {
             compute: command_buffers,
@@ -3035,6 +3059,8 @@ struct RecordedStreams<'g> {
     split_submissions: bool,
     finish_breakdown: &'g [FinishSegment],
     submitted_segments: &'g mut usize,
+    /// Times the uploads, finish and submit of a flush, as the frame's own.
+    profiler: &'g mut crate::Profiler,
 }
 
 impl RecordedStreams<'_> {
@@ -3050,12 +3076,16 @@ impl RecordedStreams<'_> {
             .map(FinishedCommands::wait)
             .collect();
         let host_buffers = recorded.len();
-        recorded.extend(self.uploads.record_deferred(device));
+        recorded.extend(self.uploads.record_deferred(device, Some(self.profiler)));
         let uploads_recorded = recorded.len() != host_buffers;
+        let finish_start = std::time::Instant::now();
         recorded.append(self.compute_segments);
         recorded.push(done_compute.finish());
         recorded.extend(self.graphics_segments.drain(..).map(FinishedCommands::wait));
         recorded.push(done_graphics.finish());
+        self.profiler
+            .record_external_cpu_timing(crate::profiling::FINISH_SCOPE, finish_start.elapsed());
+        let submit_start = std::time::Instant::now();
         if let Some(stepping) = self.pass_stepping.as_mut() {
             let segments = &self.finish_breakdown[*self.submitted_segments..];
             let open = format!("{requester} before its views");
@@ -3070,6 +3100,8 @@ impl RecordedStreams<'_> {
         } else {
             submit_buffers(queue, self.split_submissions, &mut recorded);
         }
+        self.profiler
+            .record_external_cpu_timing(crate::profiling::SUBMIT_SCOPE, submit_start.elapsed());
         self.segment_passes.clear();
         *self.segment_recording = std::time::Duration::ZERO;
     }

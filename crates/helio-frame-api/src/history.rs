@@ -350,6 +350,15 @@ pub trait RegisterHistory {
 impl RegisterHistory for FeatureRegistrar<'_> {
     fn history(&mut self, publisher: HistoryPublisher) {
         self.prepare(Arc::new(move |env| offer(env, publisher.clone())));
+        self.supplies(&[
+            REPROJECTION.name,
+            DEPTH.name,
+            NORMAL.name,
+            PREVIOUS_DEPTH.name,
+            PREVIOUS_NORMAL.name,
+            PIXELS.name,
+            PREVIOUS_LIT.name,
+        ]);
         self.node(
             pass_node(
                 "history_keep_lit",
