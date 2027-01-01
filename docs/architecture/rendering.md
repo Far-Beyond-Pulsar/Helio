@@ -793,7 +793,7 @@ table (a plain-coloured voxel) writes one: the frame owns it.
   | `gbuffer_surface` | `Rg16Float` | 4 | The surface's tag |
   | `gbuffer_lobes` | `Rg32Uint` | 8 | Subsurface, sheen, clear coat or anisotropy (`surface_pack_lobes`, the ray streams' own); zero where the flags are |
   | `gbuffer_specular` | `R32Uint` | 4 | The reflectance at normal incidence, 10 bits a channel, and the bit that keeps decals off |
-  | `gbuffer_velocity` | `Rgba16Float` | 8 | Motion, the depth's residual and the motion's flags |
+  | `gbuffer_velocity` | `Rgba16Float` | 8 | Motion on the screen and in view depth, and its flags |
 
   A light reads albedo, normal, ORM and specular, 16 bytes, and the lobes only
   where `gbuffer_has_lobes(orm)`. No light reads emission. The packed targets
@@ -2723,9 +2723,12 @@ crate the spine registers through `RegisterHistory`).
   unless its horizon is within three pixels; a depth step before a parallel
   surface is far more); one side alone counts twice (along a plane the
   slope at the pixel exceeds the chord to a neighbour a step away by
-  1 + step / distance to the horizon). A surface that moves by itself uses its current
-  depth changes and may change its depth by 1/32 a frame (20 m/s at 10 m
-  and 60 Hz). Floor: 1 mm plus 2^-12 of the depth (an order above the f32
+  1 + step / distance to the horizon). A surface that moves by itself is tested the
+  same way: its velocity holds how much its view depth grew as well as its
+  pixels, so its previous depth and its neighbours' are known, however fast it
+  comes or goes, and only what the half float rounds of that change is added.
+  A neighbour that moves by itself beside one that does not gives no slope.
+  Floor: 1 mm plus 2^-12 of the depth (an order above the f32
   rounding of depth, positions and the reprojection). Earlier versions of
   this test (the smaller side's slope alone, a slope per previous pixel
   along each axis, one side at its own value) rejected valid taps on

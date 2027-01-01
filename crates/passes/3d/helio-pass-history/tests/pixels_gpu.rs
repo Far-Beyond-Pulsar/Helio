@@ -463,6 +463,73 @@ fn an_object_that_moves_by_itself_is_found_by_its_motion_and_uncovers_what_it_hi
     assert!(worst < BOUND, "{worst}");
 }
 
+/// For each pixel of what moves by itself in `after`: where its point was, and
+/// the taps of the 2x2 that held it in `before`.
+fn taps_of_the_moving(f: &mut Fixture, before: Vec<Quad>, after: Vec<Quad>) -> Vec<(DVec3, u32)> {
+    let view = View::looking(DVec3::new(0.0, 1.0, 4.0), DVec3::new(0.0, 0.0, -1.0));
+    f.draw(&Scene::new(before), &view, DVec3::ZERO);
+    f.run(&[]);
+    f.draw(&Scene::new(after), &view, DVec3::ZERO);
+    f.run(&[]);
+    pixels(f)
+        .iter()
+        .zip(&f.texels)
+        .filter_map(|(t, texel)| Some((texel.hit?.previous?, t[2] as u32)))
+        .collect()
+}
+
+/// A surface that comes at the camera or leaves it keeps its history however
+/// fast: its motion says how deep it was.
+#[test]
+fn a_surface_that_changes_its_depth_fast_keeps_its_history() {
+    let Some(gpu) = support::gpu() else { return };
+    let wall = Quad::wall(DVec3::new(0.0, 1.0, -30.0), DVec2::new(60.0, 40.0));
+    let plate = |z: f64, moved: DVec3| Quad {
+        moved,
+        ..Quad::wall(DVec3::new(0.0, 1.0, z), DVec2::new(0.6, 0.6))
+    };
+    // It is four metres away, and was up to six and as little as one.
+    for step in [0.5, 2.0, -2.0, -3.0] {
+        let mut f = fixture(gpu);
+        let taps = taps_of_the_moving(
+            &mut f,
+            vec![wall, plate(-step, DVec3::ZERO)],
+            vec![wall, plate(0.0, DVec3::new(0.0, 0.0, step))],
+        );
+        // Away from its edges, where the 2x2 reaches past it.
+        let inner: Vec<_> = taps
+            .iter()
+            .filter(|(p, _)| p.x.abs() < 0.3 && (p.y - 1.0).abs() < 0.3)
+            .collect();
+        assert!(inner.len() > 20, "{} pixels", inner.len());
+        let found = inner.iter().filter(|(_, taps)| *taps == 0xf).count();
+        assert_eq!(found, inner.len(), "at {step} m a frame");
+    }
+}
+
+/// What a moving surface was hidden behind is not its history, though it stood
+/// only a fiftieth of the distance before it.
+#[test]
+fn a_moving_surface_takes_no_history_from_what_hid_it() {
+    let Some(gpu) = support::gpu() else { return };
+    let mut f = fixture(gpu);
+    let post = Quad::wall(DVec3::new(-0.6, 1.0, 0.08), DVec2::new(0.5, 2.0));
+    let plate = |x: f64, moved: DVec3| Quad {
+        moved,
+        ..Quad::wall(DVec3::new(x, 1.0, 0.0), DVec2::new(0.4, 0.6))
+    };
+    let step = DVec3::new(0.7, 0.0, 0.0);
+    let taps = taps_of_the_moving(
+        &mut f,
+        vec![post, plate(-0.4, DVec3::ZERO)],
+        vec![post, plate(-0.4 + step.x, step)],
+    );
+    // Seen now, behind the post before (well inside its edge).
+    let hidden: Vec<_> = taps.iter().filter(|(p, _)| p.x < -0.35).collect();
+    assert!(hidden.len() > 20, "{} pixels", hidden.len());
+    assert!(hidden.iter().all(|(_, taps)| *taps == 0), "{hidden:?}");
+}
+
 #[test]
 fn a_frame_origin_change_moves_no_pixel() {
     let Some(gpu) = support::gpu() else { return };

@@ -14,7 +14,7 @@ struct GBufferOutput {
     @location(4) surface:     vec2<f32>,
     @location(5) lobes:       vec2<u32>,
     @location(6) specular:    u32,
-    // Motion vectors: motion.xy, view-depth residual z, flags w
+    // Motion vectors: motion.xy, the view depth's change z, flags w
     // (`helio_frame_api::gbuffer::VELOCITY`).
     @location(7) velocity:    vec4<f32>,
 }

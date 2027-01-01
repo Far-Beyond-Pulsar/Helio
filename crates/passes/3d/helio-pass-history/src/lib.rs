@@ -18,8 +18,8 @@
 //!
 //! **Cost.** The reprojection is a 128-byte upload a frame. The pixels pass
 //! is one dispatch over the internal pixels: a depth, normal, roughness (and
-//! the two surface extension targets, whose clear coat is sharper) and
-//! velocity read, the neighbours' depth, normal and reprojection once a
+//! the two surface extension targets, whose clear coat is sharper)
+//! read, the neighbours' depth, normal, velocity and reprojection once a
 //! texel into workgroup memory (an 8x8 tile and its ring), four reads of each
 //! previous guide, four writes. Memory: 4 + 8 bytes a pixel of guides,
 //! twice (this frame's and the previous), 4 of faces and 8 of pixels: 36 bytes

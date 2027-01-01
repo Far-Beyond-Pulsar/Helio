@@ -580,8 +580,9 @@ impl Fixture {
                 if let Some(before) = hit.previous {
                     let (now, _) = project(view, size, hit.point);
                     let (then, _) = project(&previous, size, before);
+                    let was_deep = (before - previous.eye).dot(previous.forward);
                     let m = now - then;
-                    velocity[i] = [m.x as f32, m.y as f32, 0.0, 1.0];
+                    velocity[i] = [m.x as f32, m.y as f32, (view_depth - was_deep) as f32, 3.0];
                 }
                 texels[i] = Texel { hit: Some(hit) };
             }

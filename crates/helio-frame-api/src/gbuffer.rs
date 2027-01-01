@@ -46,13 +46,14 @@ pub const SPECULAR: Contract<Texture> = target("gbuffer_specular", SPECULAR_FORM
 /// frame's camera jitter (fragment position minus the point projected by the
 /// previous, jittered view-projection and its previous transform or
 /// animation; a point behind the previous camera moved from off the target).
-/// Bit 0 of `w` (as an integer) is set for geometry that moves
-/// by itself: a moving or skinned instance, animated foliage. Elsewhere
+/// `z` is how much its view depth grew over the same time, in metres: with the
+/// world's origin and the previous transform taken as `xy` takes them, so the
+/// pair is the point's whole motion, and this frame's less it is where the
+/// point was. `w` holds flags as an integer: bit 1 where a drawer wrote the
+/// texel, bit 0 for geometry that moves by itself: a moving or skinned instance, animated foliage. Elsewhere
 /// (static geometry, drawers that write none, the cleared target) a reader
 /// (TSR) derives the camera's motion from depth, which is exact where a
-/// writer's camera-relative matrices round (UE's velocity buffer holds only
-/// dynamic geometry the same way). `z` is the FP16 view-depth residual and
-/// `w` = 2 marks a valid correction for precise ray-query receiver origins.
+/// writer's camera-relative matrices round.
 pub const VELOCITY: Contract<Texture> = Contract::texture(
     "gbuffer_velocity",
     TextureType::internal(VELOCITY_FORMAT).tag(Tag::Velocity),
