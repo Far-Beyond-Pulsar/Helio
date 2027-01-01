@@ -668,11 +668,15 @@ impl RenderGraph {
             self.retry_failed();
         }
         self.resize_pending = true;
+        // What keeps its shape (the targets at the output's size, on a step of
+        // the render scale) keeps its texture and views.
+        self.pool.retire();
         if self.locked {
             self.reallocate_textures();
         } else {
             self.allocate_transients();
         }
+        self.pool.drop_retired();
         let textures = started.elapsed();
         let device = self.device.clone();
         for pass in self.all_passes_mut() {
@@ -682,6 +686,11 @@ impl RenderGraph {
         let old_sizes: Vec<[u32; 2]> = [old.internal, old.output]
             .into_iter()
             .filter(|was| *was != size.internal && *was != size.output)
+            .collect();
+        let kept = self.pool.textures();
+        let replaced: Vec<_> = replaced
+            .into_iter()
+            .filter(|was| !kept.contains(was))
             .collect();
         crate::gpu_cache::release_replaced(&replaced, &old_sizes);
         let passes = started.elapsed() - textures;

@@ -6444,8 +6444,10 @@ reflections on):
   (`RenderPass::settling_frames`), and the host draws that many. A still
   capture asks `RenderPass::capture_settling_frames` instead, with
   `Renderer::set_still_capture` on: eye adaptation takes each frame's metering
-  as it is there, so it adds no frames (300 in a viewport, five seconds at
-  60 Hz).
+  as it is there, so it adds no frames. In a viewport it asks for the frames
+  that bring back its meter's reading (8), then `RenderPass::needs_frame`
+  holds until the adapted exposure is within 1/64 EV of the metered one, read
+  back without waiting (`helio-pass-postprocess` `exposure_readback.rs`).
 - A re-traced reservoir scaled its sample by the ratio of the cache's light
   at its hit now to then; a cell sampled while still nearly dark multiplied
   it without bound. It now adds the difference, which cannot exceed what
@@ -12763,15 +12765,20 @@ render pixels are read by their old size.
   constant in display pixels times a uniform, so one that is 0 still compiles
   away. What a shadow map holds does not depend on the scale: its drawer
   compares in display pixels, and a step redraws no cached face.
-- **The picture stays.** TSR's histories are in output pixels and stay, and so
-  do the views history is reprojected with. Histories in render pixels (the
-  direct light's and the gather's reservoirs, the denoiser's) start again: the
-  first frames after a step are noisier, under TSR's history.
+- **The picture stays.** What is at the output's size keeps its texture and
+  views through a step: the graph's targets (`TexturePool::retire`), the
+  full-size depth, TSR's histories, the post pass's bloom chain and its adapted
+  exposure. So do the views history is reprojected with. Histories in render
+  pixels (the direct light's and the gather's reservoirs, the denoiser's) start
+  again: the first frames after a step are noisier, under TSR's history.
 
 ### What is open
 
 - Carrying the reservoirs and the denoiser's histories to another size.
-- Drawing into a part of larger targets, so a step also makes no textures.
+- Drawing into a part of larger targets, so a step also makes nothing at the
+  render size. It needs `RenderSize` to tell a target's size from the part
+  drawn, and every screen pass and shader, the plugins' included, to keep to
+  that part. A step's hitch has not been measured.
 
 ## As built: No sample passes between pixels
 
