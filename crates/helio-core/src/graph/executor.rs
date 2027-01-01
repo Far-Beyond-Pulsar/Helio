@@ -18,6 +18,8 @@ pub struct DebugResourceInfo {
     pub first_write_pass: usize,
     /// Index of the last pass that reads it.
     pub last_read_pass: usize,
+    /// Read as last frame's value, so it shares memory with nothing.
+    pub kept: bool,
 }
 
 /// Owned per-pass data for debug overlays and inspectors.
@@ -32,6 +34,9 @@ pub struct DebugPassInfo {
     /// Topological command-recording layer. Passes with the same value are
     /// independent according to declared resource dependencies.
     pub parallel_layer: usize,
+    /// The earlier passes (by index) that last wrote something this one
+    /// reads. A read of last frame's value waits for none.
+    pub after: Vec<usize>,
 }
 
 /// All owned debug data for a single frame.
@@ -71,6 +76,9 @@ pub struct GraphTimelinePass {
     pub gpu_ms: Option<f32>,
     pub parallel_layer: usize,
     pub chain_marker: String,
+    /// The earlier passes (by index) that last wrote something this one
+    /// reads. A read of last frame's value waits for none.
+    pub after: Vec<usize>,
 }
 
 pub(crate) fn format_bpp(fmt: wgpu::TextureFormat) -> u32 {

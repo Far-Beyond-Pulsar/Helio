@@ -213,3 +213,39 @@ fn a_rebuilt_graph_starts_its_own_history() {
     assert_eq!(stage.frame(&mut rebuilt), ([32, 24], BLANK));
     assert_eq!(stage.frame(&mut rebuilt), ([32, 24], RED));
 }
+
+/// The timeline names what each pass writes, and what it waits for: a read of
+/// this frame waits for its writer, a read of last frame for nothing.
+#[test]
+fn a_timeline_lists_dependencies_and_lifetimes() {
+    let Some(stage) = Stage::new() else { return };
+    let mut graph = RenderGraph::new(&stage.device, &stage.queue);
+    let reader = |graph: &mut RenderGraph, label| {
+        let (ports, last) = support::declared(|io| io.read_as(label, KEPT, Access::CopySrc));
+        graph.add_pass(Box::new(Reader {
+            ports,
+            last,
+            texel: stage.texel.clone(),
+            size: Arc::clone(&stage.size),
+        }));
+    };
+    reader(&mut graph, "last");
+    let (ports, out) = support::declared(|io| io.write("out", KEPT, Access::ColorAttachment));
+    graph.add_pass(Box::new(Writer { ports, out }));
+    reader(&mut graph, "now");
+    graph.lock(64, 32);
+
+    let timeline = graph.collect_graph_timeline();
+    let [before, writer, after] = &timeline.passes[..] else {
+        panic!("three passes: {timeline:?}");
+    };
+    assert_eq!(before.after, [0usize; 0], "{timeline:?}");
+    assert_eq!(writer.writes, ["kept"]);
+    assert_eq!(after.reads, ["kept"]);
+    assert_eq!(after.after, [1]);
+    let [kept] = &timeline.resources[..] else {
+        panic!("one texture: {timeline:?}");
+    };
+    assert_eq!((kept.first_write_pass, kept.last_read_pass), (1, 2));
+    assert!(kept.kept);
+}

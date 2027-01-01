@@ -209,13 +209,10 @@ fn check_wiring(
                         .iter()
                         .position(|p| p.label == error.port)
                         .and_then(|p| table.ports[n][p]);
-                    wiring.ports[n]
-                        .iter()
-                        .zip(&table.ports[n])
-                        .any(|(p, b)| {
-                            p.direction != Direction::Input
-                                && b.zip(bound).is_some_and(|(a, b)| a.column == b.column)
-                        })
+                    wiring.ports[n].iter().zip(&table.ports[n]).any(|(p, b)| {
+                        p.direction != Direction::Input
+                            && b.zip(bound).is_some_and(|(a, b)| a.column == b.column)
+                    })
                 });
                 if own {
                     continue;
@@ -231,7 +228,10 @@ fn check_wiring(
     let member: Vec<bool> = plan.all.iter().map(|i| !disabled.contains(i)).collect();
     let present = vec![true; table.columns.len()];
     let run = run_set(table, &nodes, &member, &present);
-    for (standins, what) in [(&run.off, "the pass is off"), (&run.blank, "it reads a blank")] {
+    for (standins, what) in [
+        (&run.off, "the pass is off"),
+        (&run.blank, "it reads a blank"),
+    ] {
         for s in standins.iter() {
             // What a pass added on request writes is connected in the built
             // graph, though no node here has a port for it.
@@ -297,7 +297,10 @@ fn validate_flat(asset: &GraphAsset, registry: &NodeRegistry) -> Validation {
     let mut index_of: HashMap<&str, usize> = HashMap::new();
     for (index, node) in asset.nodes.iter().enumerate() {
         if index_of.insert(node.id.as_str(), index).is_some() {
-            diagnostics.push(Diagnostic::error(Some(&node.id), "node id is used more than once"));
+            diagnostics.push(Diagnostic::error(
+                Some(&node.id),
+                "node id is used more than once",
+            ));
         }
     }
     let mut columns = HashSet::new();
@@ -383,7 +386,10 @@ fn validate_flat(asset: &GraphAsset, registry: &NodeRegistry) -> Validation {
         }
     }
     if let Some(node) = find_cycle(asset.nodes.len(), &edges) {
-        diagnostics.push(Diagnostic::error(Some(&asset.nodes[node].id), "is part of a cycle"));
+        diagnostics.push(Diagnostic::error(
+            Some(&asset.nodes[node].id),
+            "is part of a cycle",
+        ));
     }
     if diagnostics.iter().any(|d| d.severity == Severity::Error) {
         return Validation {
@@ -545,7 +551,9 @@ mod tests {
     #[test]
     fn a_node_of_an_absent_kind_names_why_it_is_missing() {
         let mut asset = graph();
-        asset.nodes.push(NodeInstance::new("gone", "plugin.pass.gone"));
+        asset
+            .nodes
+            .push(NodeInstance::new("gone", "plugin.pass.gone"));
         let mut registry = registry();
         registry.mark_absent("plugin.pass.gone", "plugin pulsar.x disabled");
         let result = validate(&asset, &registry);

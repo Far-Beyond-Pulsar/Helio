@@ -48,6 +48,15 @@ enum Purpose {
     View,
 }
 
+/// What is reported when a node cannot build: whose it is, then why.
+fn node_failure(registry: &NodeRegistry, id: &str, kind: &str, message: &str) -> String {
+    let owner = match registry.feature_of(kind) {
+        Some(feature) => format!(" of feature `{feature}`"),
+        None => String::new(),
+    };
+    format!("node `{id}` (`{kind}`{owner}): {message}")
+}
+
 /// A node that takes this long to build is named in the log.
 const SLOW_NODE_MS: f64 = 150.0;
 
@@ -183,13 +192,15 @@ fn build_graph(
             .iter()
             .map(|&index| {
                 let node = &flat.nodes[index];
-                registry.get(&node.kind).map_or_else(Vec::new, |descriptor| {
-                    descriptor
-                        .ports(&node.params)
-                        .iter()
-                        .map(|port| (port.column, port.direction))
-                        .collect()
-                })
+                registry
+                    .get(&node.kind)
+                    .map_or_else(Vec::new, |descriptor| {
+                        descriptor
+                            .ports(&node.params)
+                            .iter()
+                            .map(|port| (port.column, port.direction))
+                            .collect()
+                    })
             })
             .collect();
         let reads: Vec<&str> = presenter
@@ -200,7 +211,8 @@ fn build_graph(
             .collect();
         present_before = presenter_position(&columns, &reads).map(|at| (at, presenter));
     }
-    let present = |env: &mut BuildEnv<'_>, graph: &mut RenderGraph, at: usize| match present_before {
+    let present = |env: &mut BuildEnv<'_>, graph: &mut RenderGraph, at: usize| match present_before
+    {
         Some((before, presenter)) if before == at => {
             (presenter.build)(env, graph).map_err(|message| {
                 vec![Diagnostic {
@@ -237,19 +249,23 @@ fn build_graph(
             // What the node's passes allocate, now and in every frame, is the node's.
             let _vram_owner = helio_core::vram::node(&node.kind);
             graph.set_origin(Some(&node.id));
+            let device = env.device;
             let mut build = NodeBuild {
                 graph: &mut graph,
                 env: &mut *env,
                 params: &params,
                 node_id: &node.id,
             };
-            descriptor.run(&mut build).map_err(|message| {
-                vec![Diagnostic {
-                    severity: Severity::Error,
-                    node: Some(node.id.clone()),
-                    message,
-                }]
-            })?;
+            // What the GPU rejects while the node builds is the node's error.
+            helio_core::shader::checked(device, || descriptor.run(&mut build))
+                .and_then(|built| built)
+                .map_err(|message| {
+                    vec![Diagnostic {
+                        severity: Severity::Error,
+                        node: Some(node.id.clone()),
+                        message: node_failure(registry, &node.id, &node.kind, &message),
+                    }]
+                })?;
             build.graph.set_origin(None);
             // Performance markers belong to the compiler, not to the graph: a node
             // that ends a phase asks for one, the registry says what it is.
@@ -381,10 +397,10 @@ fn bind(
     let mut origin_of = HashMap::new();
     let mut absent = absent.into_iter().peekable();
     let push_absent = |index: usize,
-                           ids: &mut Vec<String>,
-                           ports: &mut Vec<_>,
-                           runs: &mut Vec<bool>,
-                           records: &mut BTreeMap<String, _>| {
+                       ids: &mut Vec<String>,
+                       ports: &mut Vec<_>,
+                       runs: &mut Vec<bool>,
+                       records: &mut BTreeMap<String, _>| {
         let node = &flat.nodes[index];
         let Some(descriptor) = registry.get(&node.kind) else {
             return;
@@ -537,13 +553,14 @@ impl helio_core::ViewGraphSource for AssetViews {
         .with_setting(self.debug_state.clone())
         .with_setting(self.scene_db.clone())
         .with_setting(build.description);
-        let mut graph = compile_view(&self.asset, &self.registry, &mut env).map_err(|diagnostics| {
-            diagnostics
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ")
-        })?;
+        let mut graph =
+            compile_view(&self.asset, &self.registry, &mut env).map_err(|diagnostics| {
+                diagnostics
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })?;
         graph.set_swap_policy(self.registry.swap_policy().clone());
         Ok(graph)
     }
