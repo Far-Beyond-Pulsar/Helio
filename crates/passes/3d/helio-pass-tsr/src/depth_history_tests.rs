@@ -593,6 +593,14 @@ fn run_depth_history_fixture(translated_origin: bool) {
                         })
                     })
                     .unwrap();
+                    // The stored colour is rounded by a draw from the frame
+                    // number. Draw as the reset it is compared with (frame 1)
+                    // did, or the two differ by that rounding alone.
+                    queue.write_buffer(
+                        &pass.uniform_buf,
+                        std::mem::offset_of!(TsrUniform, frame) as u64,
+                        bytemuck::bytes_of(&1u32),
+                    );
                 }
                 queue.write_buffer(&cameras, 0, bytemuck::cast_slice(&[current, current]));
                 bind = create_bind(&pass, &reprojection_pass.buffer().unwrap());
