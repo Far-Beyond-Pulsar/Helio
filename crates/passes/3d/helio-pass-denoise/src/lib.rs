@@ -982,6 +982,16 @@ impl RenderPass for DenoisePass {
         }
     }
 
+    /// Its signal stopped: `prepare` and `execute` no longer run to age
+    /// anything out, so every view's textures go now. It joins again with a
+    /// history that starts over.
+    fn on_leave(&mut self, _device: &wgpu::Device) {
+        *self.probe.textures.lock().unwrap() = None;
+        self.views.get_mut().unwrap().clear();
+        self.active = None;
+        self.cache = helio_core::gpu_cache::GpuCache::new();
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let id = ctx.camera_data.jitter_frame[3].to_bits();
         let size = [ctx.width.max(1), ctx.height.max(1)];
@@ -1368,6 +1378,32 @@ mod tests {
     fn host_defaults_are_the_default_settings() {
         let host = DenoiseSettings::from_settings(&DENOISE.defaults());
         assert_eq!(host, DenoiseSettings::default());
+    }
+
+    #[test]
+    fn a_pass_that_leaves_keeps_no_view_and_no_probe_texture() {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let signal =
+            Signal::visibility("test_vis", helio_frame_api::denoise::TraceBlock::Four, 0.01);
+        let mut pass = DenoisePass::new(&device, &queue, signal, Default::default(), true);
+        let targets = Targets::new(&device, [64, 64], &signal, false);
+        let t = &targets.textures;
+        *pass.probe.textures.lock().unwrap() = Some((
+            [t[0].clone(), t[1].clone(), t[2].clone()],
+            [t[0].clone(), t[1].clone()],
+        ));
+        pass.views.get_mut().unwrap().push(View {
+            id: 0,
+            used: 1,
+            frame: Some(1),
+            size: [64, 64],
+            targets: Some(targets),
+        });
+        pass.active = Some(0);
+        pass.on_leave(&device);
+        assert!(pass.views.get_mut().unwrap().is_empty());
+        assert!(pass.active.is_none());
+        assert!(pass.probe.textures().is_none());
     }
 
     #[test]

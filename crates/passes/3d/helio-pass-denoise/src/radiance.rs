@@ -391,6 +391,14 @@ impl RenderPass for RadianceDenoisePass {
         }
     }
 
+    /// As an irradiance signal's: every view's textures go with the signal.
+    fn on_leave(&mut self, _device: &wgpu::Device) {
+        *self.probe.0.lock().unwrap() = None;
+        self.views.get_mut().unwrap().clear();
+        self.active = None;
+        self.cache = helio_core::gpu_cache::GpuCache::new();
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let id = ctx.camera_data.jitter_frame[3].to_bits();
         let size = [ctx.width.max(1), ctx.height.max(1)];
