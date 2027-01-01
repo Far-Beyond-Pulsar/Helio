@@ -11,7 +11,8 @@
 //   normal      the shading normal (`scene_pack_unit`, on the side the ray met)
 //   face        the face's normal (the same)
 //   base_color  RGBA8: albedo rgb, metallic
-//   params      RGBA8: roughness, ao, zero, flags
+//   params      RGBA8: roughness, ao, whether the normal is a filtered one
+//               (`scene_surface_filtered`; as packed, it is not), flags
 //   emissive    RGB9E5 (`scene_pack_radiance`)
 //   specular    F0 (`surface_pack_f0`)
 //   subsurface, anisotropy  the lobes' two words (`surface_pack_lobes`, as in
@@ -32,6 +33,8 @@ struct SceneSurface {
     way: u32,
 }
 
+const SCENE_SURFACE_FILTERED: u32 = 0x10000u;
+
 fn scene_surface_pack(s: SurfaceData, face: vec3<f32>) -> SceneSurface {
     let lobes = surface_pack_lobes(s);
     return SceneSurface(
@@ -45,6 +48,24 @@ fn scene_surface_pack(s: SurfaceData, face: vec3<f32>) -> SceneSurface {
         lobes.y,
         0u,
     );
+}
+
+// `row`, its shading normal a filtered one: the slope a face stands for among
+// finer geometry (a terrain's steps), not that face's own normal bent (a
+// normal map, a bevel, an interpolated vertex normal). A tracer says so of the
+// surfaces whose own geometry it lets a ray leaving them pass (`SceneSurface`'s
+// normal holds that geometry's shadowing of itself, `SCENE_ORIGIN_SURFACE`),
+// and of no others. The surface takes light as the slope does, whichever way
+// the face it was met on is turned: a step's riser turned from the sun is lit
+// by the slope's cosine, where a wall's stays dark.
+fn scene_surface_filtered(row: SceneSurface) -> SceneSurface {
+    var out = row;
+    out.params |= SCENE_SURFACE_FILTERED;
+    return out;
+}
+
+fn scene_surface_is_filtered(row: SceneSurface) -> bool {
+    return (row.params & SCENE_SURFACE_FILTERED) != 0u;
 }
 
 fn scene_surface_unpack(row: SceneSurface) -> SurfaceData {
