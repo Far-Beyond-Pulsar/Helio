@@ -76,7 +76,7 @@ pub struct RenderGraph {
     /// ([`Self::set_member_gate`]).
     member_gates: Vec<Option<crate::graph::MemberGate>>,
     /// Per build-order slot, what added the pass ([`Self::set_origin`]).
-    origins: Vec<Option<Arc<str>>>,
+    pub(crate) origins: Vec<Option<Arc<str>>>,
     current_origin: Option<Arc<str>>,
     /// The video-memory owner each pass was built under (`crate::vram`), by
     /// the pass's address, which stays put while the box moves between
