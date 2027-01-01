@@ -117,26 +117,10 @@ fn gpu() -> Option<Gpu> {
         let adapter = instance.request_adapter(&Default::default()).await.ok()?;
         adapter.request_device(&Default::default()).await.ok()
     })?;
-    let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
+    let storage = |binding, read_only| {
+        helio_core::bindings::storage(binding, wgpu::ShaderStages::COMPUTE, read_only)
     };
-    let uniform = |binding| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    };
+    let uniform = |binding| helio_core::bindings::uniform(binding, wgpu::ShaderStages::COMPUTE);
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
         entries: &[
