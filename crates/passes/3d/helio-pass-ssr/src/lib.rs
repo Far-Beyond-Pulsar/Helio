@@ -32,7 +32,7 @@ use helio_frame_api::{color, depth, gbuffer, history, lighting};
 
 /// The marker and source of what both traces read at a hit.
 pub const RADIANCE_SNIPPET: ShaderSnippet =
-    helio_core::wgsl_snippet!("ssr_radiance", "../shaders/ssr_radiance.wgsl");
+    helio_core::wgsl_snippet!("//!use ssr_radiance", "../shaders/ssr_radiance.wgsl");
 
 /// What the trace reads of the frame, and the indirect-specular layer it
 /// adds to the frame's list.
