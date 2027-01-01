@@ -592,6 +592,16 @@ pub trait RenderPass: AsAny + MaybeSend + MaybeSync {
         true
     }
 
+    /// Whether this pass would draw nothing in this frame. Asked only of the
+    /// passes whose drawing brings others in
+    /// ([`MemberGroup`](crate::graph::MemberGroup)): one that answers `true`
+    /// is not a member of the frame, and does not bring them in. A pass that
+    /// holds something for its content lets it go here, as its `prepare`
+    /// would have. Default: it may draw.
+    fn draws_nothing(&mut self, _scene: &mut crate::graph::SceneContent<'_>) -> bool {
+        false
+    }
+
     /// Called when this pass leaves the frame's schedule (see
     /// [`is_member`](Self::is_member)), after the last frame it ran in.
     /// Release what was allocated for content that is gone; the pass may

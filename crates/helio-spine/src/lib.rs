@@ -104,13 +104,14 @@ fn register_scene_prep(registry: &mut FeatureRegistrar<'_>) {
         "gbuffer_clear",
         "Scene: Clear G-Buffer",
         CATEGORY,
-        "Clears the frame's G-buffer and depth when no object kind installed opens the G-buffer phase.",
+        "Clears the frame's G-buffer and depth: when no object kind installed opens the G-buffer phase, and in a forward frame, where the ones that open it seldom draw there.",
         |build| {
             build.graph.add_pass(Box::new(GBufferClearPass::default()));
             Ok(())
         },
     )
-    .with_ports::<GBufferClearPorts>());
+    .with_ports::<GBufferClearPorts>()
+    .over_the_gbuffer());
 
     registry.node(
         pass_node(

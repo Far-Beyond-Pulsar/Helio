@@ -99,8 +99,10 @@ pub struct LightingModel {
     /// How it shades.
     pub shading: Shading,
     /// Where its passes are placed (the nodes the registrar placed there with
-    /// [`helio_feature_api::NodeDescriptor::at`]). Forward models have none:
-    /// their drawers light as they draw.
+    /// [`helio_feature_api::NodeDescriptor::at`]). A forward model's drawers
+    /// light as they draw: its nodes here light what the kinds with no forward
+    /// version drew into the G-buffer ([`crate::surface_route`]). With none,
+    /// the frame goes without those kinds.
     pub point: Option<ExtensionPoint>,
     /// How it takes the indirect-specular layers.
     pub specular_layers: SpecularLayers,

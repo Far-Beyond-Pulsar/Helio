@@ -409,6 +409,10 @@ pub type CheckFn = Arc<
     dyn Fn(&BuildEnv<'_>, &RenderGraph, std::ops::Range<usize>) -> Result<(), String> + Send + Sync,
 >;
 
+/// The follower gate of a node's passes in the graph being built
+/// ([`RenderGraph::set_follower_gate`]); none where they follow nothing.
+pub type GateFn = Arc<dyn Fn(&BuildEnv<'_>) -> Option<helio_core::MemberGate> + Send + Sync>;
+
 /// A node type.
 #[derive(Clone)]
 pub struct NodeDescriptor {
@@ -439,6 +443,12 @@ pub struct NodeDescriptor {
     declares: Vec<DeclareFn>,
     build: BuildFn,
     checks: Vec<CheckFn>,
+    /// When its passes are members ([`Self::with_follower_gate`]).
+    follower_gate: Option<GateFn>,
+    /// The kinds it draws instead of ([`Self::stands_in_for`]).
+    stands_in_for: Vec<String>,
+    /// Whether it only works on what other nodes drew ([`Self::draws_no_kind`]).
+    draws_no_kind: bool,
 }
 
 impl NodeDescriptor {
@@ -463,6 +473,9 @@ impl NodeDescriptor {
             declares: Vec::new(),
             build: Arc::new(build),
             checks: Vec::new(),
+            follower_gate: None,
+            stands_in_for: Vec::new(),
+            draws_no_kind: false,
         }
     }
 
@@ -476,6 +489,37 @@ impl NodeDescriptor {
     pub fn with_check(mut self, check: CheckFn) -> Self {
         self.checks.push(check);
         self
+    }
+
+    /// The node's passes are members only while the gate `gate` gives is open,
+    /// besides what each says itself. A later one replaces it.
+    pub fn with_follower_gate(mut self, gate: GateFn) -> Self {
+        self.follower_gate = Some(gate);
+        self
+    }
+
+    /// The node draws what the node of `kind` draws, another way. Which of the
+    /// two a graph that holds both runs is the frame's to say.
+    pub fn stands_in_for(mut self, kind: &str) -> Self {
+        self.stands_in_for.push(kind.to_owned());
+        self
+    }
+
+    /// The node only works on what the nodes of its phase drew (a clear, a
+    /// filter): it brings no kind of object into the picture.
+    pub fn draws_no_kind(mut self) -> Self {
+        self.draws_no_kind = true;
+        self
+    }
+
+    /// Whether the node brings no kind of object ([`Self::draws_no_kind`]).
+    pub fn is_without_kind(&self) -> bool {
+        self.draws_no_kind
+    }
+
+    /// The kinds the node draws instead of ([`Self::stands_in_for`]).
+    pub fn stood_in_for(&self) -> &[String] {
+        &self.stands_in_for
     }
 
     pub fn with_param(mut self, param: ParamDesc) -> Self {
@@ -586,7 +630,16 @@ impl NodeDescriptor {
     /// a [`NodeBuild::hidden`] service aside), and then runs its checks.
     pub fn run(&self, build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
         let first = build.graph.pass_count();
-        (self.build)(build)?;
+        let gate = self.follower_gate.as_ref().and_then(|gate| gate(build.env));
+        let outer = match gate {
+            Some(gate) => Some(build.graph.set_follower_gate(Some(gate))),
+            None => None,
+        };
+        let built = (self.build)(build);
+        if let Some(outer) = outer {
+            build.graph.set_follower_gate(outer);
+        }
+        built?;
         let added = first..build.graph.pass_count();
         self.check_pins(build, added.clone())?;
         for check in &self.checks {
