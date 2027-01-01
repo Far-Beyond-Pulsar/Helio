@@ -32,11 +32,13 @@ use helio_pass_tsr::TsrPass;
 
 mod background;
 mod gbuffer_clear;
+mod present;
 pub mod sampling;
 mod unlit;
 pub mod view_transition;
 pub use background::{BackgroundPass, BackgroundPorts};
 pub use gbuffer_clear::{GBufferClearPass, GBufferClearPorts};
+pub use present::{PresentPass, PresentPorts};
 pub use unlit::{UnlitPass, UnlitPorts};
 
 /// What the spine's nodes read that is not the frame: a graph's builder sets
@@ -77,6 +79,14 @@ impl Feature for SpineFeature {
         registrar.swappable::<TsrPass>();
         registrar.swappable::<PostProcessPass>();
         registrar.swappable::<view_transition::ViewTransitionPass>();
+        registrar.swappable::<PresentPass>();
+        registrar.presenter::<PresentPorts>(std::sync::Arc::new(|env, graph| {
+            graph.add_pass(Box::new(PresentPass::new(
+                env.device,
+                env.frame.surface_format,
+            )));
+            Ok(())
+        }));
         registrar.history(helio_pass_history::publisher());
         registrar.sampling(sampling::publisher());
         registrar.upscaler(helio_pass_tsr::upscaler());

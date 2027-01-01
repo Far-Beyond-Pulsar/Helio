@@ -461,6 +461,13 @@ pub fn batched<R>(build: impl FnOnce() -> R) -> R {
 /// Queues `job` in this thread's batch. `key`: what it compiles, where another
 /// build may be compiling the same.
 fn defer<T: Send + Sync + 'static>(label: String, key: Option<u64>, job: Job<T>) -> Deferred<T> {
+    // A failure names whose pipeline it is (`crate::vram`'s owner: the graph
+    // node or derivation being built), which the worker that compiles it does
+    // not know.
+    let label = match crate::vram::current() {
+        Some(owner) => format!("{label} [{owner}]"),
+        None => label,
+    };
     let batch = CURRENT.with(|current| current.borrow().clone());
     let Some(batch) = batch else {
         // Not in a build: compile now, as the immediate helpers do.
@@ -501,8 +508,8 @@ fn defer<T: Send + Sync + 'static>(label: String, key: Option<u64>, job: Job<T>)
 }
 
 /// Runs `create` inside a validation error scope of the thread it runs on, so
-/// a pipeline the backend rejects is that pipeline's failure.
-fn checked<T>(device: &wgpu::Device, create: impl FnOnce() -> T) -> Result<T, String> {
+/// what the backend rejects in it is its failure, not a later frame's.
+pub fn checked<T>(device: &wgpu::Device, create: impl FnOnce() -> T) -> Result<T, String> {
     #[cfg(not(target_arch = "wasm32"))]
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let created = create();
@@ -1083,5 +1090,31 @@ mod tests {
         let reason = result.expect_err("the batch fails");
         let reason = reason.downcast_ref::<String>().cloned().unwrap_or_default();
         assert!(reason.contains("no such entry point"), "{reason}");
+    }
+
+    /// A node's rejected pipeline names the node, whichever thread compiles it.
+    #[test]
+    fn a_rejected_pipeline_names_its_owner() {
+        let Some(device) = device() else { return };
+        let module = module(&device, KERNEL);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            batched(|| {
+                let _owner = crate::vram::node("the.node");
+                drop(create_compute_pipeline_deferred(
+                    &device,
+                    wgpu::ComputePipelineDescriptor {
+                        label: Some("no such entry point"),
+                        layout: None,
+                        module: &module,
+                        entry_point: Some("does_not_exist"),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    },
+                ));
+            })
+        }));
+        let reason = result.expect_err("the batch fails");
+        let reason = reason.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(reason.contains("[Helio/the.node]"), "{reason}");
     }
 }

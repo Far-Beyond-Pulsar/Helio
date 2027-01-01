@@ -465,6 +465,15 @@ impl Profiler {
                 });
             }
         }
+        for name in GRAPH_CPU_SCOPES {
+            if let Some(duration) = self.cpu.get_timings().get(name) {
+                self.snapshot.passes.push(RenderPassTiming {
+                    name,
+                    cpu_ms: Some(duration.as_secs_f64() as f32 * 1_000.0),
+                    gpu_ms: None,
+                });
+            }
+        }
         self.snapshot.total_cpu_ms = has_cpu.then_some(total_cpu_ms);
         self.gpu_frame_ms = gpu_timings
             .iter()
@@ -640,7 +649,9 @@ impl Profiler {
                 gpu_ms,
             });
 
-            total_cpu_ms += cpu_ms as f32;
+            if !GRAPH_CPU_SCOPES.contains(name) {
+                total_cpu_ms += cpu_ms as f32;
+            }
         }
 
         // Add any GPU-only passes that don't have CPU timings (shouldn't happen in practice)
@@ -664,6 +675,19 @@ impl Profiler {
         )
     }
 }
+
+/// GPU scope around the copies of the writes the graph defers
+/// (`FrameUploads::record_deferred`), which run ahead of every pass.
+pub const UPLOADS_SCOPE: &str = "__graph_uploads";
+/// CPU scope of finishing the graph's encoders, waits for finish threads
+/// included.
+pub const FINISH_SCOPE: &str = "__graph_finish";
+/// CPU scope of handing the graph's command buffers to the queue.
+pub const SUBMIT_SCOPE: &str = "__graph_submit";
+
+/// Graph-level CPU scopes: exported by name, and left out of the CPU total,
+/// which is the passes'.
+const GRAPH_CPU_SCOPES: [&str; 2] = [FINISH_SCOPE, SUBMIT_SCOPE];
 
 /// Pass timing data for export to external debug overlays or telemetry systems.
 #[derive(Clone, Debug)]

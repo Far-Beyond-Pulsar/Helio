@@ -175,6 +175,7 @@ pub trait RegisterSampling {
 impl RegisterSampling for FeatureRegistrar<'_> {
     fn sampling(&mut self, publish: PublishBuild) {
         self.prepare(Arc::new(move |env| offer(env, publish.clone())));
+        self.supplies(&[SCALAR.name, VECTOR.name]);
     }
 }
 

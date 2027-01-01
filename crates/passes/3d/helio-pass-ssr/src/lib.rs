@@ -23,10 +23,16 @@ mod compose;
 pub use compose::{SsrCompositePass, SsrCompositePorts};
 
 use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Texture, Value};
+use helio_core::gpu_cache::GpuCache;
 use helio_core::graph::Demands;
+use helio_core::shader::ShaderSnippet;
 use helio_core::render_environment::{RenderEnvironment, ENVIRONMENT};
 use helio_core::{PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult};
-use helio_frame_api::{color, depth, gbuffer, lighting};
+use helio_frame_api::{color, depth, gbuffer, history, lighting};
+
+/// The marker and source of what both traces read at a hit.
+pub const RADIANCE_SNIPPET: ShaderSnippet =
+    helio_core::wgsl_snippet!("//!use ssr_radiance", "../shaders/ssr_radiance.wgsl");
 
 /// What the trace reads of the frame, and the indirect-specular layer it
 /// adds to the frame's list.
@@ -36,6 +42,10 @@ pub struct SsrPorts {
     orm: Port<Texture>,
     depth: Port<Texture>,
     color: Port<Texture>,
+    /// The view's last lit frame and where each pixel was in it: what a trace
+    /// before the lighting reads at a hit.
+    previous_lit: Opt<Texture>,
+    history_pixels: Opt<Texture>,
     hiz_nearest: Port<Texture>,
     environment: Port<Value<RenderEnvironment>>,
     /// Per-instance thin-sheet transmission of the TLAS; without it every
@@ -51,6 +61,8 @@ impl Ports for SsrPorts {
             orm: io.read("gbuffer_orm", gbuffer::ORM),
             depth: io.read("depth", gbuffer::DEPTH),
             color: io.read("pre_aa", color::SCENE_COLOR),
+            previous_lit: io.maybe("history_previous_lit", history::PREVIOUS_LIT),
+            history_pixels: io.maybe("history_pixels", history::PIXELS),
             hiz_nearest: io.read("hiz_nearest", depth::HIZ_NEAREST),
             environment: io.host("render_environment", ENVIRONMENT),
             transmission: io.maybe("ray_transmission", helio_frame_api::rays::RAY_TRANSMISSION),
@@ -80,6 +92,16 @@ fn trace_target(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture
         .create_view(&Default::default())
 }
 
+/// The colour a trace reads at a hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Radiance {
+    /// This frame's, lit: a trace that runs after the lighting.
+    Current,
+    /// The view's last lit frame: a trace the lighting composites, which runs
+    /// before this frame has a lit colour.
+    LastFrame,
+}
+
 pub struct SsrPass {
     decls: Vec<PortDecl>,
     io: SsrPorts,
@@ -93,8 +115,10 @@ pub struct SsrPass {
     bgl_2: Option<wgpu::BindGroupLayout>,
 
     bg_0: wgpu::BindGroup,
-    bg_1: Option<wgpu::BindGroup>,
-    bg_1_key: Option<[wgpu::TextureView; 6]>,
+    /// BG1 by what it binds: the history's textures trade places each frame.
+    groups: GpuCache,
+    /// One texel of zero: what is bound while no history is published.
+    no_history: wgpu::TextureView,
     bg_2: Option<wgpu::BindGroup>,
     bg_2_key: Option<(std::sync::Arc<wgpu::Tlas>, wgpu::Buffer)>,
 
@@ -121,7 +145,15 @@ impl SsrPass {
         let use_rt = device
             .features()
             .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
-        Self::new_with_ray_queries(device, queue, camera_buf, width, height, use_rt)
+        Self::new_with_ray_queries(
+            device,
+            queue,
+            camera_buf,
+            width,
+            height,
+            use_rt,
+            Radiance::Current,
+        )
     }
 
     pub fn new_with_ray_queries(
@@ -131,7 +163,12 @@ impl SsrPass {
         width: u32,
         height: u32,
         hardware_ray_queries: bool,
+        radiance: Radiance,
     ) -> Self {
+        let constants = [(
+            "FROM_HISTORY",
+            f64::from(u8::from(radiance == Radiance::LastFrame)),
+        )];
         let (decls, io) = SsrPorts::declared(Vec::new());
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("SSR Linear Sampler"),
@@ -160,7 +197,11 @@ impl SsrPass {
             device,
             "SSR Trace Shader",
             helio_core::include_wgsl!("../shaders/ssr_trace.wgsl"),
-            &[helio_pass_hiz::HIZ_SNIPPET],
+            &[
+                helio_pass_hiz::HIZ_SNIPPET,
+                history::SNIPPET,
+                RADIANCE_SNIPPET,
+            ],
         );
 
         let bgl_0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -181,6 +222,8 @@ impl SsrPass {
                 texture_unfiltered_entry(4), // hiz_nearest (R32Float, not filterable)
                 sampler_entry(5),
                 storage_entry(6),
+                texture_float_entry(7), // previous_lit
+                texture_float_entry(8), // history_pixels
             ],
         });
 
@@ -225,7 +268,10 @@ impl SsrPass {
                 layout: Some(&default_pl),
                 module: &shader,
                 entry_point: Some("main"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    ..Default::default()
+                },
                 cache: None,
             },
         );
@@ -241,6 +287,8 @@ impl SsrPass {
                 &[
                     helio_pass_hiz::HIZ_SNIPPET,
                     helio_frame_api::rays::RAY_TRANSMISSION_SNIPPET,
+                    history::SNIPPET,
+                    RADIANCE_SNIPPET,
                 ],
             );
 
@@ -256,7 +304,10 @@ impl SsrPass {
                     layout: Some(&rt_pl),
                     module: &rt_shader,
                     entry_point: Some("cs_rt"),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    ..Default::default()
+                },
                     cache: None,
                 },
             )
@@ -279,8 +330,24 @@ impl SsrPass {
             bgl_1,
             bgl_2,
             bg_0,
-            bg_1: None,
-            bg_1_key: None,
+            groups: GpuCache::new(),
+            no_history: device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("SSR no history"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: history::PREVIOUS_LIT_FORMAT,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+                .create_view(&Default::default()),
             bg_2: None,
             bg_2_key: None,
             linear_sampler,
@@ -312,8 +379,7 @@ impl RenderPass for SsrPass {
         self.width = width.div_ceil(2);
         self.height = height.div_ceil(2);
         self.target = trace_target(device, self.width, self.height);
-        self.bg_1 = None;
-        self.bg_1_key = None;
+        self.groups.clear();
         self.bg_2 = None;
         self.bg_2_key = None;
     }
@@ -328,40 +394,34 @@ impl RenderPass for SsrPass {
         ctx.publish_view(self.io.layer, &ssr_trace);
 
         // ── BG1: always bound ───────────────────────────────────────────
-        let key = [
-            normal_view.clone(),
-            orm_view.clone(),
-            depth_view.clone(),
-            pre_aa_view.clone(),
-            hiz_nearest_view.clone(),
-            ssr_trace.clone(),
-        ];
-
-        if self.bg_1_key.as_ref() != Some(&key) {
-            self.bg_1 = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let previous_lit = ctx
+            .try_view(self.io.previous_lit)
+            .unwrap_or_else(|| self.no_history.clone());
+        let history_pixels = ctx
+            .try_view(self.io.history_pixels)
+            .unwrap_or_else(|| self.no_history.clone());
+        self.groups.end_frame();
+        let bg_1 = self.groups.bind_group(
+            ctx.device,
+            &wgpu::BindGroupDescriptor {
                 label: Some("SSR BG1"),
                 layout: &self.bgl_1,
                 entries: &[
                     texture_view_entry(0, &normal_view),
                     texture_view_entry(1, &orm_view),
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&depth_view),
-                    },
+                    texture_view_entry(2, &depth_view),
                     texture_view_entry(3, &pre_aa_view),
                     texture_view_entry(4, &hiz_nearest_view),
                     wgpu::BindGroupEntry {
                         binding: 5,
                         resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(&ssr_trace),
-                    },
+                    texture_view_entry(6, &ssr_trace),
+                    texture_view_entry(7, &previous_lit),
+                    texture_view_entry(8, &history_pixels),
                 ],
-            }));
-            self.bg_1_key = Some(key);
-        }
+            },
+        );
 
         // ── Decide between default and RT path ──────────────────────────
         if self.use_rt {
@@ -399,7 +459,7 @@ impl RenderPass for SsrPass {
                 });
                 pass.set_pipeline(self.rt_pipeline.as_ref().unwrap());
                 pass.set_bind_group(0, &self.bg_0, &[]);
-                pass.set_bind_group(1, self.bg_1.as_ref().unwrap(), &[]);
+                pass.set_bind_group(1, &bg_1, &[]);
                 pass.set_bind_group(2, self.bg_2.as_ref().unwrap(), &[]);
                 pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
 
@@ -415,7 +475,7 @@ impl RenderPass for SsrPass {
         });
         pass.set_pipeline(&self.default_pipeline);
         pass.set_bind_group(0, &self.bg_0, &[]);
-        pass.set_bind_group(1, self.bg_1.as_ref().unwrap(), &[]);
+        pass.set_bind_group(1, &bg_1, &[]);
         pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
 
         Ok(())

@@ -315,6 +315,69 @@ impl SurfaceCapture {
     }
 }
 
+/// The frames in a row [`settle`] wants drawn with everything they asked for.
+/// What a scene needs drawn can reach the frame a few frames late (the GPU
+/// reads back which material pipelines the objects want), so one quiet frame
+/// says nothing.
+const SETTLED_IN_A_ROW: u32 = 4;
+
+/// How long [`settle`] waits before it calls the renderer stuck: a software
+/// driver on a loaded machine takes minutes for its first pipelines.
+const SETTLE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Draws with `draw` until the picture has everything it shows, for a host
+/// that renders offscreen and judges a picture: a pipeline compiles off the
+/// frame, and until it is ready what it draws is left out, which on a first
+/// run (an empty driver cache) is the whole scene for as long as the compiles
+/// take. A fixed number of frames measures the machine, not the scene.
+///
+/// Waits for the compiles and for the GPU around every frame, and returns
+/// after [`SETTLED_IN_A_ROW`] frames in a row that started no compile, left
+/// none in flight and asked for no further frame
+/// (`Renderer::needs_frame`). The frames a temporal filter needs after that
+/// are the caller's to draw.
+pub fn settle(
+    renderer: &mut helio::Renderer,
+    mut draw: impl FnMut(&mut helio::Renderer) -> helio_core::Result<()>,
+) -> Result<(), String> {
+    let begun = std::time::Instant::now();
+    let stuck = |what: &str| {
+        (begun.elapsed() > SETTLE_PATIENCE)
+            .then(|| format!("{what} after {} s", SETTLE_PATIENCE.as_secs()))
+    };
+    let mut in_a_row = 0;
+    while in_a_row < SETTLED_IN_A_ROW {
+        while helio_core::compile::in_flight() > 0 {
+            if let Some(stuck) = stuck("pipelines still compile") {
+                return Err(stuck);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut settling = Settling::from_now();
+        draw(renderer).map_err(|error| format!("a frame did not render: {error}"))?;
+        renderer
+            .device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| format!("the GPU stopped answering: {error}"))?;
+        match renderer.pipeline_status() {
+            helio::PipelineStatus::Invalid { reason, .. } => {
+                return Err(format!("the pipeline did not build: {reason}"));
+            }
+            helio::PipelineStatus::None => return Err("the renderer has no pipeline".into()),
+            _ => {}
+        }
+        let quiet = settling.settled(
+            helio_core::compile::started(),
+            helio_core::compile::in_flight(),
+        ) && !renderer.needs_frame();
+        in_a_row = if quiet { in_a_row + 1 } else { 0 };
+        if let Some(stuck) = stuck("frames still ask for more") {
+            return Err(stuck);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::Settling;

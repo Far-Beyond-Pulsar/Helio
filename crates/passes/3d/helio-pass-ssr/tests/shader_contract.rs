@@ -9,6 +9,8 @@ fn raster_and_ray_query_sources_validate_with_shared_gbuffer_contract() {
             source,
             &[
                 helio_pass_hiz::HIZ_SNIPPET,
+                helio_pass_ssr::RADIANCE_SNIPPET,
+                helio_frame_api::history::SNIPPET,
                 helio_frame_api::rays::RAY_TRANSMISSION_SNIPPET,
                 helio_frame_api::lighting::INDIRECT_SPECULAR_SNIPPET,
                 helio_frame_api::gbuffer::SURFACE_SNIPPET,

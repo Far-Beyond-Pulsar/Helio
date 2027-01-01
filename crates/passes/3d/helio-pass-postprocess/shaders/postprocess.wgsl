@@ -279,7 +279,7 @@ fn exposure_scale() -> f32 {
     return exp2(ev);
 }
 
-// ── cs_pre_exposure: the exposure for the CPU (src/pre_exposure.rs) ───────────
+// ── cs_pre_exposure: the exposure for the CPU (src/exposure_readback.rs) ───────────
 @compute @workgroup_size(1)
 fn cs_pre_exposure() {
     avg_luminance[4] = log2(exposure_scale());

@@ -21,11 +21,12 @@ use helio_frame_api::{
 use std::sync::Arc;
 
 mod followed_objects;
+mod thin_bevels;
 
 const SCENE_WGSL: &str = r#"
 struct Scene {
     inv_view_proj: mat4x4<f32>,
-    // brightness, bar left edge (world x; the plaster's spots: how bright, in log), scene id (0 detail, 1 bar, 2 foliage, 3 bricks, 4 plaster), supersampling
+    // brightness, bar left edge (world x; the plaster's spots: how bright, in log), scene id (0 detail, 1 bar, 2 foliage, 3 bricks, 4 plaster, 5 bevels), supersampling
     params: vec4<f32>,
     // target size in pixels, world units per output pixel, bar width in output pixels
     frame_size: vec4<f32>,
@@ -133,8 +134,21 @@ fn spots(p: vec2<f32>) -> f32 {
     return 0.25 * quarter * exp(-dot(d, d) / (2.0 * 0.15 * 0.15));
 }
 
+// Lit bevels on dark metal: a sheaf of lines a fraction of an output pixel wide,
+// many times as bright as what they lie on, in all directions.
+fn bevels(p: vec2<f32>) -> vec3<f32> {
+    let px = s.frame_size.z;
+    for (var i = 0; i < 12; i++) {
+        let o = vec2<f32>(-0.8 + 0.27 * f32(i % 6), 0.35 - 0.7 * f32(i / 6));
+        let width = select(0.1, 0.25, i % 2 == 1) * px;
+        if wire(p, o, 4.0 + 14.0 * f32(i), width) { return vec3<f32>(6.0); }
+    }
+    return vec3<f32>(0.02);
+}
+
 fn scene(p: vec2<f32>) -> vec3<f32> {
     let px = s.frame_size.z;
+    if s.params.z > 4.5 { return bevels(p) * s.params.x; }
     if s.params.z > 3.5 { return vec3<f32>(0.5 * s.params.x * wall_light(p)); }
     if s.params.z > 2.5 { return wall(p) * s.params.x; }
     var c = vec3<f32>(0.05);
@@ -295,6 +309,8 @@ struct Content {
     /// first of these, ripples by the second and holds spots of the third
     /// (all in log).
     plaster: Option<[f32; 3]>,
+    /// Lit bevels thinner than a pixel on dark metal instead.
+    bevels: bool,
 }
 
 impl Content {
@@ -307,6 +323,7 @@ impl Content {
         wall: false,
         motion_vectors: false,
         plaster: None,
+        bevels: false,
     };
     const FOLIAGE: Self = Self {
         foliage: true,
@@ -509,6 +526,9 @@ struct Fixture {
     /// The stops the picture is exposed by, which the camera's pre-exposure
     /// follows.
     exposure_ev: i32,
+    adapter: wgpu::AdapterInfo,
+    /// The pass's timestamps (`TsrPass::enable_timing`), where the adapter has them.
+    timing: Option<wgpu::QuerySet>,
 }
 
 /// One output pixel in world units: the camera spans world [-1, 1].
@@ -522,14 +542,25 @@ fn luma(rgba: &[f32; 4]) -> f32 {
 
 impl Fixture {
     fn new(quality: TsrQuality, output: [u32; 2]) -> Option<Self> {
+        Self::build(quality, output, false)
+    }
+
+    /// `never_native`: resolved as an input smaller than the output is, whatever
+    /// its size.
+    fn build(quality: TsrQuality, output: [u32; 2], never_native: bool) -> Option<Self> {
         let serial = Serial::take();
         let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             eprintln!("SKIP: no GPU adapter for TSR quality metrics");
             return None;
         };
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let timed =
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: adapter.features() & timed,
+            ..Default::default()
+        }))
+        .unwrap();
         let device = Arc::new(device);
         let queue = Arc::new(queue);
         let scale = quality.render_scale();
@@ -641,9 +672,11 @@ impl Fixture {
         graph.add_pass(Box::new(
             helio_pass_history::HistoryReprojectionPass::standalone(),
         ));
-        graph.add_pass(Box::new(
-            TsrPass::new(&device, output[0], output[1]).with_motion_vectors(),
-        ));
+        let mut tsr = TsrPass::new(&device, output[0], output[1]).with_motion_vectors();
+        tsr.never_native = never_native;
+        tsr.enable_timing(&device);
+        let timing = tsr.timing_query().cloned();
+        graph.add_pass(Box::new(tsr));
         graph.add_pass(Box::new(Sink::new(output_texture.clone())));
         graph.lock(internal[0], internal[1]);
         graph.set_delta_time(1.0 / 60.0);
@@ -682,6 +715,8 @@ impl Fixture {
             previous_bar: None,
             bar_shift_override: None,
             exposure_ev: 0,
+            adapter: adapter.get_info(),
+            timing,
         })
     }
 
@@ -761,7 +796,9 @@ impl Fixture {
         samples: f32,
     ) {
         let [slope, ripple, spots] = content.plaster.unwrap_or_default();
-        let scene = if content.plaster.is_some() {
+        let scene = if content.bevels {
+            5.0
+        } else if content.plaster.is_some() {
             4.0
         } else if content.wall {
             3.0
@@ -838,6 +875,12 @@ impl Fixture {
     /// Render one jittered frame of `content` and resolve it; returns the
     /// luminance of the pass's published output.
     fn frame(&mut self, content: Content) -> Vec<f32> {
+        self.step(content);
+        self.output_rgba().iter().map(luma).collect()
+    }
+
+    /// Render one jittered frame of `content` and resolve it.
+    fn step(&mut self, content: Content) {
         let frame = self.input.frame;
         // The renderer's own sequence, starting where its frame cursor does.
         let jitter = helio_core::temporal::r1_r2_jitter(frame + 1);
@@ -900,17 +943,64 @@ impl Fixture {
             .execute(&self.input, &self.target_view, &self.depth_view)
             .unwrap();
         self.input.frame += 1;
-        let output = self.output_texture.lock().unwrap().clone();
-        self.read(&output.expect("a frame ran"))
-            .iter()
-            .map(luma)
-            .collect()
+    }
+
+    /// The median milliseconds of the resolve and of the sharpening over
+    /// `frames` frames, none of which waits for the one before it.
+    fn milliseconds(&mut self, frames: u32, content: impl Fn(u32) -> Content) -> Option<[f32; 2]> {
+        const SLOT: u64 = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
+        let query = self.timing.clone()?;
+        let size = SLOT * u64::from(frames);
+        let buffer = |usage| {
+            self.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("TSR fixture timestamps"),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let resolved = buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+        let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        for frame in 0..frames {
+            self.step(content(frame));
+            let mut encoder = self.device().create_command_encoder(&Default::default());
+            encoder.resolve_query_set(&query, 0..3, &resolved, SLOT * u64::from(frame));
+            self.queue().submit([encoder.finish()]);
+        }
+        let mut encoder = self.device().create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&resolved, 0, &read, 0, size);
+        self.queue().submit([encoder.finish()]);
+        read.slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        self.device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let data = read.slice(..).get_mapped_range().unwrap();
+        let period = self.queue().get_timestamp_period() * 1e-6;
+        let mut spans = [Vec::new(), Vec::new()];
+        for slot in data.chunks_exact(SLOT as usize).skip(frames as usize / 4) {
+            let at: [u64; 3] = bytemuck::pod_read_unaligned(&slot[..24]);
+            for (span, pair) in spans.iter_mut().zip(at.windows(2)) {
+                span.push(pair[1].saturating_sub(pair[0]) as f32 * period);
+            }
+        }
+        Some(spans.map(|mut span| {
+            span.sort_by(f32::total_cmp);
+            span[span.len() / 2]
+        }))
     }
 
     /// Box-filtered ground truth of `content` at output resolution.
     fn reference(&self, content: Content) -> Vec<f32> {
+        // 8 samples a pixel and axis step over a line a tenth of a pixel wide.
+        let samples = if content.bevels { 40.0 } else { 8.0 };
         let proj = helio_core::depth::orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
         let view_proj = proj * Self::view(self.eye(content.pan, 0));
+        // As `read` takes it: the scene colour of an exposure of 1.
+        let content = Content {
+            brightness: content.brightness * (-PreExposure::HEADROOM_EV as f32).exp2(),
+            ..content
+        };
         self.draw_scene(
             &self.reference_view,
             &self.reference_depth_view,
@@ -920,12 +1010,12 @@ impl Fixture {
             0.0,
             content,
             self.output,
-            8.0,
+            samples,
         );
         self.read(&self.reference).iter().map(luma).collect()
     }
 
-    /// A colour's texels as light, with an exposure of 1.
+    /// The light of a scene colour's texels, for an exposure of 1.
     fn read(&self, texture: &wgpu::Texture) -> Vec<[f32; 4]> {
         let size = texture.size();
         let stride = (size.width * 8).div_ceil(256) * 256;
@@ -2009,6 +2099,74 @@ fn a_wave_leaves_less_behind_than_unmarked_motion() {
             assert!(
                 marked < 0.99 * unmarked,
                 "{quality:?} at {speed} px a frame: {marked} against {unmarked} unmarked"
+            );
+        }
+    }
+}
+
+/// At the output's own size the resolve has an entry point of its own
+/// (`cs_native`): it must draw what the one for all sizes draws, at rest, while
+/// the view pans and where something passes.
+#[test]
+fn native_draws_what_the_general_resolve_draws() {
+    let output = [128, 120];
+    let mut runs = Vec::new();
+    for never_native in [false, true] {
+        let Some(mut fixture) = Fixture::build(TsrQuality::Native, output, never_native) else {
+            return;
+        };
+        let px = world_per_pixel(output);
+        let mut frames = Vec::new();
+        for frame in 0..40u32 {
+            let passed = frame.saturating_sub(16) as f32;
+            frames.push(fixture.frame(Content {
+                pan: passed.min(12.0) * 1.3 * px,
+                bar: Some(-0.8 + passed * 3.0 * px),
+                bar_width: 6.0,
+                motion_vectors: true,
+                ..Content::FOLIAGE
+            }));
+        }
+        runs.push(frames);
+    }
+    for (frame, (native, general)) in runs[0].iter().zip(&runs[1]).enumerate() {
+        let most = native
+            .iter()
+            .zip(general)
+            .map(|(a, b)| (display(*a) - display(*b)).abs())
+            .fold(0.0, f32::max);
+        assert!(most < 1.0 / 255.0, "frame {frame}: {most} apart");
+    }
+}
+
+/// Prints what the pass costs at 4K output, on foliage: standing still, and
+/// panning at 3.3 pixels a frame. `TSR_COST_FRAMES` frames of each, 128
+/// unless set.
+#[test]
+#[ignore = "a measurement for a graphics card"]
+fn cost_at_4k() {
+    let frames = std::env::var("TSR_COST_FRAMES").map_or(128, |v| v.parse().unwrap());
+    for quality in [
+        TsrQuality::Native,
+        TsrQuality::Quality,
+        TsrQuality::Balanced,
+        TsrQuality::Performance,
+        TsrQuality::UltraPerformance,
+    ] {
+        for speed in [0.0, 3.3] {
+            let Some(mut fixture) = Fixture::new(quality, [3840, 2160]) else {
+                return;
+            };
+            let px = world_per_pixel(fixture.output);
+            let [resolve, sharpen] = fixture
+                .milliseconds(frames, |frame| Content {
+                    pan: frame as f32 * speed * px,
+                    ..Content::FOLIAGE
+                })
+                .expect("timestamps");
+            eprintln!(
+                "TSR {quality:?} to 4K at {speed} px a frame: resolve {resolve:.3} ms, sharpen {sharpen:.3} ms ({}, {:?})",
+                fixture.adapter.name, fixture.adapter.backend
             );
         }
     }

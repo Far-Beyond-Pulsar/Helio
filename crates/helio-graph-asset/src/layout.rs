@@ -67,7 +67,11 @@ fn order(asset: &GraphAsset) -> Vec<usize> {
     }
     let mut order = crate::validate::topological_order(asset.nodes.len(), &edges);
     // A cycle leaves nodes out; they follow, so every node is placed.
-    order.extend((0..asset.nodes.len()).filter(|i| !order.contains(i)).collect::<Vec<_>>());
+    order.extend(
+        (0..asset.nodes.len())
+            .filter(|i| !order.contains(i))
+            .collect::<Vec<_>>(),
+    );
     order
 }
 
