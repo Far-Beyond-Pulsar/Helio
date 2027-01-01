@@ -193,6 +193,8 @@ pub struct RenderGraph {
     /// (`PrepareContext::write_buffer`), one upload copied ahead of the
     /// frame's work (`FrameUploads::defer`).
     pub(crate) uploads: crate::upload::FrameUploads,
+    /// How far [`crate::gpu_cache::release_late_binds`] has read.
+    replaced_seen: u64,
 
     /// Textures the graph allocated, by column.
     pub(crate) resources: std::collections::BTreeMap<ColumnId, ResourceLifetime>,
@@ -359,6 +361,7 @@ impl RenderGraph {
             frame_input_publishers: Vec::new(),
             frame_storage: RenderFrameStorage::new(),
             uploads: crate::upload::FrameUploads::new(device, queue, "graph uploads"),
+            replaced_seen: 0,
             resources: Default::default(),
             table: Default::default(),
             node_ids: Vec::new(),
@@ -1580,6 +1583,7 @@ impl RenderGraph {
     ) -> Result<Option<wgpu::SubmissionIndex>> {
         let frame = self.execute_frame(scene, target, depth);
         self.note_frame_end(&frame);
+        crate::gpu_cache::release_late_binds(&mut self.replaced_seen);
         frame
     }
 
