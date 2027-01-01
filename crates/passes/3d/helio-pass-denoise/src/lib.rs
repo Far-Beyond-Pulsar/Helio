@@ -137,6 +137,12 @@
 //! stages' time is mostly these bytes' (rendering.md, "What the denoiser
 //! moves"): a value one texel holds is not kept in a second.
 //!
+//! **Sharing.** A view keeps only what its next frame reads: the history's
+//! pairs, or the outputs where they are the history. The rest (records, tiles,
+//! the temporal result of a filtered history, the other signals' outputs) comes
+//! from the graph's transient textures, which signals use one after another;
+//! an output is held until its last reader has recorded.
+//!
 //! Pixels side by side read the same few blocks. For an irradiance traced in
 //! blocks of 4 or 16 pixels, an 8x8 workgroup of the two pixel stages loads
 //! the blocks nearest any of its pixels once into workgroup memory (36, or 16)
@@ -164,6 +170,7 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use helio_core::graph::ports::{Contract, Io, Opt, Port, PortDecl, Texture, Value};
+use helio_core::graph::{TransientTexture, TransientTextureDesc};
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
@@ -305,7 +312,8 @@ pub struct DenoiseProbe {
 impl DenoiseProbe {
     /// `[A, B, M]` (A and B are the outputs; M, or the temporal result's A
     /// (`Rgba16Float`), holds the history's length: [`Self::length`]) and the
-    /// outputs `[out0, out1]`.
+    /// outputs `[out0, out1]`. Outputs that are not the history are shared
+    /// (module docs): a pass after their last reader may write over them.
     pub fn textures(&self) -> Option<([wgpu::Texture; 3], [wgpu::Texture; 2])> {
         self.textures.lock().unwrap().clone()
     }
@@ -455,113 +463,101 @@ const LENGTHS: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const LENGTH: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
 const TILE: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
-/// One view's textures.
+/// The shape of every texture of the denoiser, so that any signal's can serve
+/// any other's (copies: tests read the outputs and lengths back).
+fn texture_desc(
+    label: &'static str,
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+) -> TransientTextureDesc {
+    TransientTextureDesc {
+        label,
+        size: size.map(|s| s.max(1)),
+        format,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+    }
+}
+
+/// The keys of the textures that live within one signal's pass: the outputs' B
+/// of a visibility, the temporal A and B of a filtered history, the records
+/// (A, B, N) and the tiles.
+const SCRATCH_OUTPUT_B: &str = "denoise.output_b";
+const SCRATCH_TEMPORAL: [&str; 2] = ["denoise.temporal_a", "denoise.temporal_b"];
+const SCRATCH_RECORDS: [[&str; 3]; 3] = [
+    [
+        "denoise.records0_a",
+        "denoise.records0_b",
+        "denoise.records0_n",
+    ],
+    [
+        "denoise.records1_a",
+        "denoise.records1_b",
+        "denoise.records1_n",
+    ],
+    [
+        "denoise.records2_a",
+        "denoise.records2_b",
+        "denoise.records2_n",
+    ],
+];
+const SCRATCH_TILES: [&str; 2] = ["denoise.tiles", "denoise.tiles_around"];
+
+/// What one view keeps for its next frame.
 struct Targets {
     size: [u32; 2],
-    /// The signal's outputs (internal size): A (a, Co / Y, Cg / Y, samples'
-    /// worth), B (b, 1 / hit).
-    outputs: [wgpu::TextureView; 2],
-    /// The temporal result, the same layout: two, of which the temporal
-    /// stage reads the last frame's and writes the other, or one where the
-    /// outputs are the history (`Signal::filtered_history`).
-    temporal: Vec<[wgpu::TextureView; 2]>,
+    /// The signal's outputs (internal size) where they are its history
+    /// (`Signal::filtered_history`): A (a, Co / Y, Cg / Y, samples' worth), B
+    /// (b, 1 / hit).
+    outputs: Option<[TransientTexture; 2]>,
+    /// Otherwise the temporal result, the same layout: two, of which the
+    /// temporal stage reads the last frame's and writes the other.
+    temporal: Option<[[TransientTexture; 2]; 2]>,
     /// M (length), two, one read and the other written (1x1 where A holds it,
     /// [`holds_lengths`]).
-    lengths: [wgpu::TextureView; 2],
-    /// The one of `lengths` (and of two `temporal`s) the last frame wrote.
+    lengths: [TransientTexture; 2],
+    /// The one of `lengths` (and of `temporal`) the last frame wrote.
     latest: usize,
-    /// Records (traced size): A, B and a visibility's N (length, samples). The blocks' records first
-    /// (none for a signal traced at every pixel: its pixels are its
-    /// records), then the spatial stage's ping-pong.
-    records: Vec<[wgpu::TextureView; 3]>,
-    /// What each tile holds, and the tiles around it (1x1 for a signal
-    /// without tiles).
-    tiles: [wgpu::TextureView; 2],
     /// The frame the history was written in.
     written: Option<u64>,
-    /// The textures behind the views (tests read them back).
-    textures: Vec<wgpu::Texture>,
 }
 
 impl Targets {
-    fn new(device: &wgpu::Device, size: [u32; 2], signal: &Signal, tiles: bool) -> Self {
-        let (traced, side) = (signal.traced_size(size), signal.block.side());
+    fn new(device: &wgpu::Device, size: [u32; 2], signal: &Signal) -> Self {
         let visibility = matches!(signal.kind, SignalKind::Visibility { .. });
-        let made = std::cell::RefCell::new(Vec::new());
-        let texture = |label: &str, size: [u32; 2], format: wgpu::TextureFormat| {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: size[0].max(1),
-                    height: size[1].max(1),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                // Copies: tests read the outputs and lengths back.
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            let view = texture.create_view(&Default::default());
-            made.borrow_mut().push(texture);
-            view
-        };
+        let texture = |label, size, format| texture_desc(label, size, format).create(device);
         // Visibility signals carry their colour and `1 / blocker distance` in A alone;
         // allocate 1x1 dummy B textures (~8 B each) so unused B bindings never
         // alias `dummy_half` across read and write usages in the same pass.
         let b_size = if visibility { [1, 1] } else { size };
-        let b_traced = if visibility { [1, 1] } else { traced };
         // Nor do lengths that A holds already (irradiance.wgsl, "Layouts").
         let m_size = if holds_lengths(signal) { size } else { [1, 1] };
-        let n_traced = if visibility { traced } else { [1, 1] };
-        let outputs = [
-            texture("Denoise output A", size, HALF),
-            texture("Denoise output B", b_size, HALF),
-        ];
-        let lengths = [
-            texture("Denoise lengths A", m_size, LENGTHS),
-            texture("Denoise lengths B", m_size, LENGTHS),
-        ];
-        let temporal = (0..if signal.filtered_history { 1 } else { 2 })
-            .map(|_| {
+        let outputs = signal.filtered_history.then(|| {
+            [
+                texture("Denoise output A", size, HALF),
+                texture("Denoise output B", b_size, HALF),
+            ]
+        });
+        let temporal = (!signal.filtered_history).then(|| {
+            std::array::from_fn(|_| {
                 [
                     texture("Denoise temporal A", size, HALF),
                     texture("Denoise temporal B", b_size, HALF),
                 ]
             })
-            .collect();
-        let sets = if side == 1 { 2 } else { 3 };
-        let records = (0..sets)
-            .map(|_| {
-                [
-                    texture("Denoise records A", traced, HALF),
-                    texture("Denoise records B", b_traced, HALF),
-                    texture("Denoise records length", n_traced, LENGTH),
-                ]
-            })
-            .collect();
-        let textures = made.take();
-        let tile_size = if tiles {
-            size.map(|s| s.div_ceil(8))
-        } else {
-            [1, 1]
-        };
-        let tiles = ["Denoise tiles", "Denoise tiles around"].map(|l| texture(l, tile_size, TILE));
+        });
+        let lengths = [
+            texture("Denoise lengths A", m_size, LENGTHS),
+            texture("Denoise lengths B", m_size, LENGTHS),
+        ];
         Self {
             size,
             outputs,
             temporal,
             lengths,
             latest: 0,
-            records,
-            tiles,
             written: None,
-            textures,
         }
     }
 }
@@ -1052,7 +1048,59 @@ impl RenderPass for DenoisePass {
         let size = entry.size;
         let targets = entry
             .targets
-            .get_or_insert_with(|| Targets::new(ctx.device, size, &self.signal, k.tiles.is_some()));
+            .get_or_insert_with(|| Targets::new(ctx.device, size, &self.signal));
+        // What lives only within the frame, shared between the signals.
+        let traced = self.signal.traced_size(targets.size);
+        let visibility = self.visibility;
+        let pool = ctx.transient_buffers;
+        let take = |key: &'static str, size: [u32; 2], format| {
+            pool.acquire_texture(ctx.device, key, texture_desc("Denoise", size, format))
+        };
+        let b_size = if visibility { [1, 1] } else { targets.size };
+        let outputs = match &targets.outputs {
+            Some(history) => history.clone(),
+            None => {
+                let lease = |port, size| {
+                    ctx.lease_texture(port, texture_desc("Denoise output", size, HALF))
+                };
+                [
+                    lease(self.io.out0, targets.size),
+                    match self.io.out1 {
+                        Some(out1) => lease(out1, targets.size),
+                        None => take(SCRATCH_OUTPUT_B, b_size, HALF),
+                    },
+                ]
+            }
+        };
+        let temporal_scratch = targets.temporal.is_none().then(|| {
+            [
+                take(SCRATCH_TEMPORAL[0], targets.size, HALF),
+                take(SCRATCH_TEMPORAL[1], b_size, HALF),
+            ]
+        });
+        // The blocks' records first (none for a signal traced at every pixel:
+        // its pixels are its records), then the spatial stage's ping-pong.
+        let b_traced = if visibility { [1, 1] } else { traced };
+        let n_traced = if visibility { traced } else { [1, 1] };
+        let sets = if self.signal.block.side() == 1 { 2 } else { 3 };
+        let record_sets: Vec<[TransientTexture; 3]> = SCRATCH_RECORDS[..sets]
+            .iter()
+            .map(|[a, b, n]| {
+                [
+                    take(a, traced, HALF),
+                    take(b, b_traced, HALF),
+                    take(n, n_traced, LENGTH),
+                ]
+            })
+            .collect();
+        // What each tile holds, and the tiles around it (1x1 for a signal
+        // without tiles).
+        let tile_size = if k.tiles.is_some() {
+            targets.size.map(|s| s.div_ceil(8))
+        } else {
+            [1, 1]
+        };
+        let tile_textures = SCRATCH_TILES.map(|key| take(key, tile_size, TILE));
         self.cache.end_frame();
         let device = ctx.device;
         let group = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry<'_>]| {
@@ -1079,12 +1127,17 @@ impl RenderPass for DenoisePass {
         // What the next frame reads: the temporal result, or the outputs
         // (module docs, stage 4).
         let latest = targets.latest;
-        let ([ha, hb], [ta, tb]) = match &targets.temporal[..] {
-            [one] => (&targets.outputs, one),
-            two => (&two[latest], &two[latest ^ 1]),
+        let ([ha, hb], [ta, tb]) = match (&targets.temporal, &temporal_scratch) {
+            (Some(two), _) => (&two[latest], &two[latest ^ 1]),
+            (None, Some(one)) => (&outputs, one),
+            (None, None) => unreachable!("taken above where the view keeps none"),
         };
-        let (hm, tm) = (&targets.lengths[latest], &targets.lengths[latest ^ 1]);
-        let [oa, ob] = &targets.outputs;
+        let [ha, hb, ta, tb] = [ha, hb, ta, tb].map(|t| &t.view);
+        let (hm, tm) = (
+            &targets.lengths[latest].view,
+            &targets.lengths[latest ^ 1].view,
+        );
+        let [oa, ob] = [&outputs[0].view, &outputs[1].view];
         let temporal = group(
             &k.temporal_layout,
             &[
@@ -1096,18 +1149,22 @@ impl RenderPass for DenoisePass {
                 texture_entry(5, ta),
                 texture_entry(6, tb),
                 texture_entry(7, tm),
-                texture_entry(29, &targets.tiles[0]),
+                texture_entry(29, &tile_textures[0].view),
             ],
         );
-        let [holds, around] = &targets.tiles;
+        let [holds, around] = [&tile_textures[0].view, &tile_textures[1].view];
+        let record_views: Vec<[&wgpu::TextureView; 3]> = record_sets
+            .iter()
+            .map(|set| [&set[0].view, &set[1].view, &set[2].view])
+            .collect();
         let tiles = k.tiles.as_ref().map(|pipeline| {
             let entries = [texture_entry(29, around), texture_entry(30, holds)];
             (pipeline, group(&k.tiles_layout, &entries))
         });
         // The records: the blocks' (a pass of their own), or the pixels'
         // temporal result itself.
-        let (records, ping, pong) = if targets.records.len() == 3 {
-            let [ra, rb, rn] = &targets.records[0];
+        let (records, ping, pong) = if record_views.len() == 3 {
+            let [ra, rb, rn] = record_views[0];
             let g = group(
                 &k.records_layout,
                 &[
@@ -1124,8 +1181,7 @@ impl RenderPass for DenoisePass {
             (None, 0, 1)
         };
         let first: [&wgpu::TextureView; 3] = if records.is_some() {
-            let [a, b, n] = &targets.records[0];
-            [a, b, n]
+            record_views[0]
         } else {
             [ta, tb, tm]
         };
@@ -1133,30 +1189,30 @@ impl RenderPass for DenoisePass {
         // result's A at the records.
         let lengths = |n| if self.visibility { n } else { first[0] };
         let iteration =
-            |i: usize, input: [&wgpu::TextureView; 3], output: &[wgpu::TextureView; 3]| {
+            |i: usize, input: [&wgpu::TextureView; 3], output: [&wgpu::TextureView; 3]| {
                 group(
                     &k.spatial_layout,
                     &[
                         texture_entry(14, input[0]),
                         texture_entry(15, input[1]),
                         texture_entry(16, input[2]),
-                        texture_entry(17, &output[0]),
-                        texture_entry(18, &output[1]),
-                        texture_entry(19, &output[2]),
+                        texture_entry(17, output[0]),
+                        texture_entry(18, output[1]),
+                        texture_entry(19, output[2]),
                         buffer_entry(20, &k.iterations[i]),
                         texture_entry(30, around),
                         texture_entry(31, tm),
                     ],
                 )
             };
-        let [pa, pb, pn] = &targets.records[ping];
+        let [pa, pb, pn] = record_views[ping];
         let spatial = [
             iteration(
                 0,
                 [first[0], first[1], lengths(first[2])],
-                &targets.records[ping],
+                record_views[ping],
             ),
-            iteration(1, [pa, pb, lengths(pn)], &targets.records[pong]),
+            iteration(1, [pa, pb, lengths(pn)], record_views[pong]),
         ];
         // A visibility may be left as the first iteration has it.
         let passes = if self.visibility {
@@ -1164,7 +1220,7 @@ impl RenderPass for DenoisePass {
         } else {
             SPATIAL_ITERATIONS
         };
-        let [fa, fb, fn_] = &targets.records[if passes == 1 { ping } else { pong }];
+        let [fa, fb, fn_] = record_views[if passes == 1 { ping } else { pong }];
         let reconstruct = group(
             &k.reconstruct_layout,
             &[
@@ -1244,22 +1300,28 @@ impl RenderPass for DenoisePass {
         );
         targets.written = Some(ctx.frame_num);
         targets.latest = latest ^ 1;
-        // Made in order: output A, B, two lengths, the temporal A and B ...
-        let t = &targets.textures;
-        let length = if holds_lengths(&self.signal) {
-            2 + targets.latest
-        } else {
-            4 + 2 * targets.latest
+        let length = match &targets.temporal {
+            Some(two) if !holds_lengths(&self.signal) => &two[targets.latest][0],
+            _ => &targets.lengths[targets.latest],
         };
+        let out = [&outputs[0].texture, &outputs[1].texture].map(Clone::clone);
         let textures = (
-            [t[0].clone(), t[1].clone(), t[length].clone()],
-            [t[0].clone(), t[1].clone()],
+            [out[0].clone(), out[1].clone(), length.texture.clone()],
+            out,
         );
-        let outputs = targets.outputs.clone();
+        // All of it is recorded: the next signal may write over the rest.
+        for key in [SCRATCH_OUTPUT_B]
+            .iter()
+            .chain(&SCRATCH_TEMPORAL)
+            .chain(SCRATCH_RECORDS.iter().flatten())
+            .chain(&SCRATCH_TILES)
+        {
+            pool.release_texture(*key);
+        }
         drop(views);
-        ctx.publish_view(self.io.out0, &outputs[0]);
+        ctx.publish_view(self.io.out0, &outputs[0].view);
         if let Some(out1) = self.io.out1 {
-            ctx.publish_view(out1, &outputs[1]);
+            ctx.publish_view(out1, &outputs[1].view);
         }
         *self.probe.textures.lock().unwrap() = Some(textures);
         Ok(())
@@ -1365,12 +1427,10 @@ mod tests {
         let signal =
             Signal::visibility("test_vis", helio_frame_api::denoise::TraceBlock::Four, 0.01);
         let mut pass = DenoisePass::new(&device, &queue, signal, Default::default(), true);
-        let targets = Targets::new(&device, [64, 64], &signal, false);
-        let t = &targets.textures;
-        *pass.probe.textures.lock().unwrap() = Some((
-            [t[0].clone(), t[1].clone(), t[2].clone()],
-            [t[0].clone(), t[1].clone()],
-        ));
+        let targets = Targets::new(&device, [64, 64], &signal);
+        let t = targets.lengths[0].texture.clone();
+        *pass.probe.textures.lock().unwrap() =
+            Some(([t.clone(), t.clone(), t.clone()], [t.clone(), t]));
         pass.views.get_mut().unwrap().push(View {
             id: 0,
             used: 1,
@@ -1390,21 +1450,16 @@ mod tests {
         let (device, _queue) = wgpu::Device::noop(&Default::default());
         let signal =
             Signal::visibility("test_vis", helio_frame_api::denoise::TraceBlock::Four, 0.01);
-        let targets = Targets::new(&device, [64, 64], &signal, false);
-        // Output A+B + 2 lengths + 2 * (temporal A+B) + 3 * (records A+B +
-        // length) = 17 textures, where all 6 unused B textures are 1x1
-        // dummies (~8 B each).
-        assert_eq!(targets.textures.len(), 17);
-        let small_b = targets
-            .textures
-            .iter()
-            .filter(|t| t.width() == 1 && t.height() == 1)
-            .count();
-        assert_eq!(small_b, 6);
-        // One temporal result where the outputs are the history.
+        // Only the history stays with the view: two lengths and the temporal
+        // result's two A and B, where a visibility's B are 1x1 dummies.
+        let targets = Targets::new(&device, [64, 64], &signal);
+        assert!(targets.outputs.is_none());
+        let temporal = targets.temporal.as_ref().unwrap();
+        assert!(temporal.iter().all(|[_, b]| b.texture.width() == 1));
+        // The outputs where they are the history.
         let signal = Signal::irradiance("test_gi", helio_frame_api::denoise::TraceBlock::Four)
             .with_filtered_history();
-        let targets = Targets::new(&device, [64, 64], &signal, false);
-        assert_eq!(targets.textures.len(), 15);
+        let targets = Targets::new(&device, [64, 64], &signal);
+        assert!(targets.outputs.is_some() && targets.temporal.is_none());
     }
 }
