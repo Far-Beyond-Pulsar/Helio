@@ -51,7 +51,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     s.aniso_rotation = h(r + 21u) * 20.0 - 10.0;
     let base = i * 3u * 25u;
     write(base, s);
-    write(base + 25u, scene_surface_unpack(scene_surface_pack(s, n)));
+    let packed = scene_surface_pack(s, n);
+    // Every second row said to have a filtered normal: read back as said, and
+    // nothing else of the surface moves.
+    var row = packed;
+    if (i & 1u) == 1u { row = scene_surface_filtered(packed); }
+    write(base + 25u, scene_surface_unpack(row));
+    if scene_surface_is_filtered(packed) || scene_surface_is_filtered(row) != ((i & 1u) == 1u) { out[base + 25u + 17u] = -1.0; }
     write(base + 50u, gbuffer_surface_at(gbuffer_surface_texels(s)));
 }
 "#;
