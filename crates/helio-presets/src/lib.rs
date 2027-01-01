@@ -30,8 +30,6 @@ struct PassGuideDoctests;
 pub mod features;
 pub mod graphs;
 pub mod presets;
-/// The denoiser's settings, for a host's `RendererConfig::with_feature`.
-pub use helio_pass_denoise::DenoiseSettings;
 /// The ambient occlusion feature's settings, for a host's `RendererConfig::with_feature`.
 pub use helio_pass_gtao::AoSettings;
 pub use presets::{deferred, deferred_fxaa, forward, registry, Preset, PresetGraph};
