@@ -213,3 +213,44 @@ fn a_rebuilt_graph_starts_its_own_history() {
     assert_eq!(stage.frame(&mut rebuilt), ([32, 24], BLANK));
     assert_eq!(stage.frame(&mut rebuilt), ([32, 24], RED));
 }
+
+/// The capture says what the schedule does: a read of last frame waits for no
+/// pass, a read of this frame waits for its writer, and the texture lives from
+/// its writer to its last reader.
+#[test]
+fn a_capture_lists_passes_dependencies_and_lifetimes() {
+    let Some(stage) = Stage::new() else { return };
+    let mut graph = RenderGraph::new(&stage.device, &stage.queue);
+    let reader = |graph: &mut RenderGraph, label| {
+        let (ports, last) = support::declared(|io| io.read_as(label, KEPT, Access::CopySrc));
+        graph.add_pass(Box::new(Reader {
+            ports,
+            last,
+            texel: stage.texel.clone(),
+            size: Arc::clone(&stage.size),
+        }));
+    };
+    reader(&mut graph, "last");
+    let (ports, out) = support::declared(|io| io.write("out", KEPT, Access::ColorAttachment));
+    graph.set_origin(Some("the writer's node"));
+    graph.add_pass(Box::new(Writer { ports, out }));
+    graph.set_origin(None);
+    reader(&mut graph, "now");
+    graph.lock(64, 32);
+
+    let capture = graph.capture();
+    let [before, writer, after] = &capture.passes[..] else {
+        panic!("three passes: {capture}");
+    };
+    assert!(before.after.is_empty(), "{capture}");
+    assert_eq!(writer.writes, ["kept"]);
+    assert_eq!(writer.node.as_deref(), Some("the writer's node"));
+    assert_eq!(after.reads, ["kept"]);
+    assert_eq!(after.after, [1]);
+    let [kept] = &capture.resources[..] else {
+        panic!("one texture: {capture}");
+    };
+    assert_eq!((kept.first_pass, kept.last_pass), (1, 2), "{capture}");
+    assert_eq!((kept.width, kept.height), (64, 32));
+    println!("{capture}");
+}

@@ -144,6 +144,7 @@ pub use graph::{
     host, DebugPassInfo, DebugResourceInfo, Demands, DisplayPixels, EncoderFinisher, FinishSegment,
     FinishedCommands, FrameDebugData, GraphTimelineData, GraphTimelinePass, HostColumn, MemberGate,
     PassIdentity, PassIo, PassRead, PassState, PipelineFormatCache, PipelineFormatKey, PortReads,
+    CapturedPass, CapturedResource, GraphCapture,
     RenderGraph, RenderSize, RunState, SceneContent, SharedGate, StandalonePorts, SwapPlan,
     SwapPolicy,
 };

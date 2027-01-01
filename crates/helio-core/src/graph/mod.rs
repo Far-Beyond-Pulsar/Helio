@@ -1,6 +1,7 @@
 mod attachments;
 mod barriers;
 mod binding;
+mod capture;
 mod execution;
 mod executor;
 mod failing;
@@ -24,6 +25,7 @@ pub use attachments::{
     DepthAttachmentIntent,
 };
 pub use binding::{host, HostColumn};
+pub use capture::{CapturedPass, CapturedResource, GraphCapture};
 pub use execution::{PassState, RunState};
 pub use executor::{
     DebugPassInfo, DebugResourceInfo, FinishSegment, FrameDebugData, GraphTimelineData,
