@@ -13,7 +13,7 @@ use super::finish::{EncoderFinisher, FinishedCommands};
 use super::ports::{
     BindError, Bindings, ColumnId, ColumnType, Direction, PortDecl, RunSet, Source, StandInReport,
 };
-use super::resource_lifetime::ResourceLifetime;
+use super::resource_lifetime::{pass_uses, ResourceLifetime};
 use super::scheduling::{compute_parallel_layers, CachedPass};
 use super::slots::{Demands, PassIo, PassRead, PortMap, Slot};
 use super::stepping;
@@ -1440,6 +1440,7 @@ impl RenderGraph {
                 chain_local: rl.chain_local,
                 first_write_pass: rl.first_write_pass,
                 last_read_pass: rl.last_read_pass,
+                kept: rl.retained,
             });
         }
         data.total_vram_kb = total_bytes / 1024;
@@ -1473,6 +1474,7 @@ impl RenderGraph {
                 reads: Vec::new(),
                 chain_marker: String::new(),
                 parallel_layer: 0,
+                after: Vec::new(),
             });
         }
 
@@ -1483,21 +1485,28 @@ impl RenderGraph {
             }
         }
 
+        // The last pass so far to write each column.
+        let mut writers: HashMap<ColumnId, usize> = HashMap::new();
         for (i, pass) in self.passes.iter().enumerate() {
-            let writes: Vec<String> = self
-                .resources
-                .values()
-                .filter(|rl| rl.first_write_pass == i)
-                .map(|rl| rl.name.clone())
-                .collect();
             let map = &self.port_maps[i];
-            let reads: Vec<String> = map
-                .decls
-                .iter()
-                .zip(&map.bound)
-                .filter(|(d, _)| d.direction != Direction::Output)
-                .filter_map(|(_, b)| b.map(|b| self.table.columns[b.column].name.clone()))
-                .collect();
+            let (mut reads, mut writes) = (Vec::new(), Vec::new());
+            let (mut written, mut after) = (Vec::new(), Vec::new());
+            for (column, decl, previous) in pass_uses(&map.decls, &map.bound, &map.lists) {
+                let name = &self.table.columns[column].name;
+                if decl.direction != Direction::Output {
+                    reads.push(name.clone());
+                    if !previous {
+                        after.extend(writers.get(&column).copied());
+                    }
+                }
+                if decl.direction != Direction::Input {
+                    writes.push(name.clone());
+                    written.push(column);
+                }
+            }
+            writers.extend(written.into_iter().map(|column| (column, i)));
+            after.sort_unstable();
+            after.dedup();
             let r_or_c = if writes.is_empty() { "C" } else { "R" };
             let marker = match pass_chain[i] {
                 Some(ci) => {
@@ -1522,6 +1531,7 @@ impl RenderGraph {
                     .iter()
                     .position(|layer| layer.contains(&i))
                     .unwrap_or(0),
+                after,
             });
         }
 
@@ -1567,6 +1577,7 @@ impl RenderGraph {
                     gpu_ms,
                     parallel_layer: pass.parallel_layer,
                     chain_marker: pass.chain_marker,
+                    after: pass.after,
                 }
             })
             .collect();

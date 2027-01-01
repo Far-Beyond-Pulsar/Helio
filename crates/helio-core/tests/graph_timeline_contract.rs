@@ -21,6 +21,7 @@ fn graph_timeline_payload_is_owned_and_cloneable() {
             gpu_ms: None,
             parallel_layer: 1,
             chain_marker: "[0.1]".to_owned(),
+            after: Vec::new(),
         }],
         resources: vec![DebugResourceInfo {
             name: "scene_color".to_owned(),
@@ -33,6 +34,7 @@ fn graph_timeline_payload_is_owned_and_cloneable() {
             chain_local: false,
             first_write_pass: 0,
             last_read_pass: 0,
+            kept: false,
         }],
     };
 
