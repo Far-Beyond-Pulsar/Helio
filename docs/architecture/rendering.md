@@ -6380,7 +6380,11 @@ radiance cache.
   the layer empty there. A trace that runs after the lighting
   (`SpecularLayers::CompositedAfter`) reads this frame's colour. It read this
   frame's colour before the lighting too, until 1 January 2027, and so showed
-  black. Traced reflections, where on, composite over it.
+  black. Traced reflections, where on, composite over it, except on a device
+  without hardware ray queries, where a geometry tracer is absent
+  (`rays::stream::geometry_unseen`) and a traced miss may be a mesh: there the
+  traced layer goes under the others (`TracedSpecular::set_under`), so what
+  the screen reflects shows and the sky fills only the rest.
 - **Hits elsewhere**: the cache's direct and indirect light on the side the ray met,
   as the hit's diffuse lobe reflects it (none for a metal), plus its
   emission and its specular lobe's light (the split sum, as a pixel's):
