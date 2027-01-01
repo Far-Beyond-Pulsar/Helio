@@ -668,7 +668,11 @@ impl RenderGraph {
         let old = self.render_size();
         let replaced = self.pool.textures();
         self.set_size(size);
-        self.retry_failed();
+        // Not for a step of the render scale alone: a pass that cannot run
+        // would fail anew, and freeze the picture, at every step.
+        if old.output != size.output {
+            self.retry_failed();
+        }
         self.resize_pending = true;
         if self.locked {
             self.reallocate_textures();
