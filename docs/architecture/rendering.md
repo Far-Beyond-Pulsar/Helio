@@ -6373,6 +6373,18 @@ radiance cache.
   As Lumen reflections' screen traces and hit-lighting reuse of the last
   frame's scene colour, and UE's and HDRP's screen-space reflections, which
   read the same.
+- **The screen-space trace's hits**: `SsrPass` runs before the lighting, so it
+  reads the same kept colour, found through `PIXELS`
+  (`ssr_radiance.wgsl`): the surface's own previous position, so a moved
+  object's reflection follows it and what the last frame did not show leaves
+  the layer empty there. A trace that runs after the lighting
+  (`SpecularLayers::CompositedAfter`) reads this frame's colour. It read this
+  frame's colour before the lighting too, until 1 January 2027, and so showed
+  black. Traced reflections, where on, composite over it, except on a device
+  without hardware ray queries, where a geometry tracer is absent
+  (`rays::stream::geometry_unseen`) and a traced miss may be a mesh: there the
+  traced layer goes under the others (`TracedSpecular::set_under`), so what
+  the screen reflects shows and the sky fills only the rest.
 - **Hits elsewhere**: the cache's direct and indirect light on the side the ray met,
   as the hit's diffuse lobe reflects it (none for a metal), plus its
   emission and its specular lobe's light (the split sum, as a pixel's):
@@ -6444,8 +6456,10 @@ reflections on):
   (`RenderPass::settling_frames`), and the host draws that many. A still
   capture asks `RenderPass::capture_settling_frames` instead, with
   `Renderer::set_still_capture` on: eye adaptation takes each frame's metering
-  as it is there, so it adds no frames (300 in a viewport, five seconds at
-  60 Hz).
+  as it is there, so it adds no frames. In a viewport it asks for the frames
+  that bring back its meter's reading (8), then `RenderPass::needs_frame`
+  holds until the adapted exposure is within 1/64 EV of the metered one, read
+  back without waiting (`helio-pass-postprocess` `exposure_readback.rs`).
 - A re-traced reservoir scaled its sample by the ratio of the cache's light
   at its hit now to then; a cell sampled while still nearly dark multiplied
   it without bound. It now adds the difference, which cannot exceed what
@@ -12767,15 +12781,20 @@ render pixels are read by their old size.
   constant in display pixels times a uniform, so one that is 0 still compiles
   away. What a shadow map holds does not depend on the scale: its drawer
   compares in display pixels, and a step redraws no cached face.
-- **The picture stays.** TSR's histories are in output pixels and stay, and so
-  do the views history is reprojected with. Histories in render pixels (the
-  direct light's and the gather's reservoirs, the denoiser's) start again: the
-  first frames after a step are noisier, under TSR's history.
+- **The picture stays.** What is at the output's size keeps its texture and
+  views through a step: the graph's targets (`TexturePool::retire`), the
+  full-size depth, TSR's histories, the post pass's bloom chain and its adapted
+  exposure. So do the views history is reprojected with. Histories in render
+  pixels (the direct light's and the gather's reservoirs, the denoiser's) start
+  again: the first frames after a step are noisier, under TSR's history.
 
 ### What is open
 
 - Carrying the reservoirs and the denoiser's histories to another size.
-- Drawing into a part of larger targets, so a step also makes no textures.
+- Drawing into a part of larger targets, so a step also makes nothing at the
+  render size. It needs `RenderSize` to tell a target's size from the part
+  drawn, and every screen pass and shader, the plugins' included, to keep to
+  that part. A step's hitch has not been measured.
 
 ## As built: No sample passes between pixels
 
