@@ -753,3 +753,60 @@ fn a_graph_ending_on_the_chain_is_presented() {
     assert!(has::<helio_spine::PresentPass>(&graph));
     assert!(graph.bind_errors().is_empty());
 }
+
+/// A node the GPU rejects fails its graph naming the node and the feature that
+/// registered it.
+#[test]
+fn a_node_the_gpu_rejects_is_named_with_its_feature() {
+    struct Broken;
+    impl helio_feature_api::Feature for Broken {
+        fn id(&self) -> &'static str {
+            "test.broken"
+        }
+        fn register(&self, registrar: &mut helio_feature_api::FeatureRegistrar<'_>) {
+            registrar.node(helio_feature_api::NodeDescriptor::new(
+                "test.broken.node",
+                "Broken",
+                "Test",
+                "",
+                |build| {
+                    // A buffer may not be mapped for reading and bound as storage.
+                    let _buffer = build.env.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("broken"),
+                        size: 16,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::STORAGE,
+                        mapped_at_creation: false,
+                    });
+                    Ok(())
+                },
+            ));
+        }
+    }
+
+    let _gpu = gpu_serial();
+    let Some(fixtures) = fixtures() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: node failure");
+        return;
+    };
+    let ctx = fixtures.context();
+    let mut env = helio_graph_asset::build_env(&ctx);
+    let mut registry = graphs::base_registry();
+    helio_feature_api::FeatureSet::default()
+        .with(Broken)
+        .register_into(&mut registry);
+    let mut asset = GraphAsset::default();
+    asset.nodes.push(chain("broken"));
+    asset.nodes.last_mut().unwrap().kind = "test.broken.node".into();
+    start_and_output(&mut asset);
+    wire(&mut asset, "start", "broken");
+    wire(&mut asset, "broken", "out");
+
+    let Err(errors) = helio_graph_asset::compile(&asset, &registry, &mut env) else {
+        panic!("the graph compiled");
+    };
+    let message = &errors[0].message;
+    assert!(
+        message.contains("`test.broken.node` of feature `test.broken`"),
+        "{message}"
+    );
+}
