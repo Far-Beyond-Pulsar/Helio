@@ -2,12 +2,13 @@ name: Comment Guard
 
 # Hides comments by outsiders that contain a command which downloads and runs code, and warns the
 # owners. How it works: https://github.com/Far-Beyond-Pulsar/comment-guard
-# jactionlint ignore=concurrency-limits
+# The job is in Pulsar-Native's comment-guard.yml.
+# arbitre ignore=concurrency-limits
 on:
   issues:
     types: [opened, edited]
   # Safe here: nothing of the repository is checked out, and the action checks who wrote the comment.
-  # jactionlint ignore=dangerous-triggers
+  # arbitre ignore=dangerous-triggers
   issue_comment:
     types: [created, edited]
   discussion:
@@ -20,7 +21,7 @@ on:
     types: [created, edited]
   # Finds reviews of pull requests from forks, whose events can't hide anything.
   schedule:
-    - cron: "7,22,37,52 * * * *"
+    - cron: "19 * * * *"
   workflow_dispatch:
     inputs:
       discord-test:
@@ -33,16 +34,13 @@ permissions: {}
 jobs:
   guard:
     name: comment guard
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
     permissions:
       issues: write # hide comments on issues, post the notice
       pull-requests: write # the same on pull requests
       discussions: write # the same on discussions
-    steps:
-      # Our own action. It follows `main`, so that a new rule protects every repository at once.
-      # jactionlint ignore=unpinned-uses
-      - uses: Far-Beyond-Pulsar/comment-guard@main
-        with:
-          discord-webhook: ${{ secrets.COMMENT_GUARD_DISCORD_WEBHOOK }}
-          discord-test: ${{ inputs.discord-test }}
+    # This runs with write access on events that anyone can trigger, so it is pinned to a commit.
+    uses: Far-Beyond-Pulsar/Pulsar-Native/.github/workflows/comment-guard.yml@2cf513275332d4d6ffd17a5385f6ca68fc7ec17c
+    with:
+      discord-test: ${{ inputs.discord-test == true }}
+    secrets:
+      COMMENT_GUARD_DISCORD_WEBHOOK: ${{ secrets.COMMENT_GUARD_DISCORD_WEBHOOK }}
