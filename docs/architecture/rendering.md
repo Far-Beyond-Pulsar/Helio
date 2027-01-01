@@ -8278,7 +8278,11 @@ bless and gate run held the build slot). No renderer behaviour changed.
   `Group::choices` (`ReferenceSettings::with_choices`, through the one place a
   key meets its field, which `from_settings` now uses too). `MAX_DEPTH=1` is a
   direct-light reference: a hit's light sample and its shadow ray, nothing
-  bounced.
+  bounced. A host that renders offscreen and judges a picture (the lens
+  reference) draws through `helio_capture::settle` first: it returns once a few
+  frames in a row started no compile and asked for nothing more. Before it,
+  the lens reference drew a fixed count of frames, and a run on an empty driver
+  cache saved black pictures while the material pipelines were still compiling.
 - The regression tool's `path_traced` metric measures regions of the image
   (`regions`): masks another case stores, by a channel's level or excess
   (Pulsar `docs/public/docs/engine-dev/rendering/render-regression.md`).
