@@ -41,6 +41,8 @@ use helio_frame_api::color::PreExposure;
 use std::sync::{Arc, Mutex};
 
 mod agx_lut;
+mod exposure_readback;
+use exposure_readback::ExposureReadback;
 pub mod gpu_types;
 pub use agx_lut::{agx_lut_f16, create_agx_lut_texture, AGX_LUT_HEIGHT, AGX_LUT_WIDTH};
 pub use gpu_types::*;
@@ -50,8 +52,6 @@ pub use grading_tables::{GradingTables, GRADING_TABLES};
 mod display;
 pub use display::{DisplayEncoder, DisplayEncoding, DisplayOutput, HDR_TARGET, SCRGB_WHITE_NITS};
 
-mod pre_exposure;
-use pre_exposure::ExposureReadback;
 
 #[cfg(test)]
 mod abi_tests;
@@ -102,10 +102,6 @@ fn exposure_partial_buffer(device: &wgpu::Device, width: u32, height: u32) -> wg
         mapped_at_creation: false,
     })
 }
-/// The frames after activity in which eye adaptation reaches the new view:
-/// five time constants of the default darkening speed (1 s) at 60 Hz.
-const EXPOSURE_SETTLING_FRAMES: u32 = 300;
-
 /// Whether eye adaptation may be reading the meter: the settings' publisher
 /// says (`maybe`); without one the baseline settings are the settings.
 fn exposure_adapts(maybe: Option<bool>, baseline_mode: u32) -> bool {
@@ -458,6 +454,9 @@ pub struct PostProcessPass {
 
     /// Whether the last frame's exposure could be adapting (`settling_frames`).
     exposure_adapts: bool,
+    /// Frame time passes and the meter is not taken as it is: an adaptation
+    /// short of its target gets there by drawing on (`needs_frame`).
+    exposure_moves: bool,
 
     // ── Bloom gating ───────────────────────────────────────────────────────
     bloom_active: bool,
@@ -1058,7 +1057,6 @@ impl PostProcessPass {
             baseline: PostProcessSettings::default().to_gpu(),
             avg_luminance_buf,
             exposure_partials_buf,
-            exposure_readback: ExposureReadback::new(),
             exposure_pipeline,
             exposure_reduce_pipeline,
             exposure_adapt_pipeline,
@@ -1096,6 +1094,8 @@ impl PostProcessPass {
             cut_count: 0,
             still: false,
             exposure_adapts: false,
+            exposure_moves: false,
+            exposure_readback: ExposureReadback::new(device),
             bloom_active: true,
             noise_view,
             noise_sampler,
@@ -1543,13 +1543,18 @@ impl RenderPass for PostProcessPass {
     }
 
     /// Adaptation moves by each drawn frame's time: a view that stops would
-    /// keep the exposure half-way.
+    /// keep the exposure half-way. These frames bring back what the meter says
+    /// of the view it stopped at; `needs_frame` then lasts as long as it takes.
     fn settling_frames(&self) -> u32 {
         if self.exposure_adapts {
-            EXPOSURE_SETTLING_FRAMES
+            exposure_readback::READBACK_FRAMES
         } else {
             0
         }
+    }
+
+    fn needs_frame(&self) -> bool {
+        self.exposure_adapts && self.exposure_moves && self.exposure_readback.adapting()
     }
 
     /// A still meters every frame as it is (`set_frame_inputs`).
@@ -1561,8 +1566,14 @@ impl RenderPass for PostProcessPass {
         self.still = inputs.still;
     }
 
+    /// A step of the render scale alone keeps everything, the adapted exposure
+    /// included: what follows the input's size is remade when it arrives
+    /// (`execute_frame`).
     fn on_resize(&mut self, device: &wgpu::Device, size: helio_core::RenderSize) {
         let [width, height] = size.output;
+        if (width, height) == (self.width, self.height) {
+            return;
+        }
         self.width = width;
         self.height = height;
         self.resize_analysis(device, width, height);
@@ -1611,7 +1622,6 @@ impl PostProcessPass {
     }
 
     fn prepare_frame(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
-        self.exposure_readback.receive();
         // After a camera cut the eye has not adapted to anything yet: the new
         // shot's first metering is taken as it is.
         let cuts = ctx.camera_data.cut_count();
@@ -1634,6 +1644,8 @@ impl PostProcessPass {
             bytemuck::cast_slice(&adaptation),
         );
         self.exposure_history = true;
+        self.exposure_moves = ctx.delta_time > 0.0 && !self.still;
+        self.exposure_readback.collect(ctx.frame_num);
 
         let baseline = ctx
             .ports
@@ -1801,7 +1813,6 @@ impl PostProcessPass {
             cpass.set_bind_group(0, compute_bg, &[]);
             cpass.dispatch_workgroups(1, 1, 1);
         }
-
         // 1b. Local exposure's bilateral grid, from this frame's input and
         // exposure. The kernels return at once while the resolved settings
         // leave it off (fs_uber then skips it too).
@@ -1825,7 +1836,7 @@ impl PostProcessPass {
             }
         }
         self.exposure_readback
-            .request(ctx.device, &mut cmds, &self.avg_luminance_buf);
+            .record(&mut cmds, &self.avg_luminance_buf, ctx.frame_num);
         ctx.end_gpu_scope(&mut cmds, SCOPE_EXPOSURE);
 
         // 2. Bloom, unless no settings source can enable it this frame: then
@@ -1989,7 +2000,7 @@ mod settling_tests {
         let mut pass =
             PostProcessPass::new(&device, &queue, 64, 64, wgpu::TextureFormat::Rgba8Unorm);
         pass.exposure_adapts = true;
-        assert_eq!(pass.settling_frames(), EXPOSURE_SETTLING_FRAMES);
+        assert_eq!(pass.settling_frames(), exposure_readback::READBACK_FRAMES);
         assert_eq!(pass.capture_settling_frames(), 0);
     }
 }

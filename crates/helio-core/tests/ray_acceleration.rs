@@ -545,6 +545,7 @@ fn static_blas_is_compacted_without_waiting_and_the_tlas_follows_the_swap() {
     assert_eq!(built.count, 1);
     assert_eq!(built.bytes, built.bytes_before_compaction);
     assert_eq!(built.bytes, blas.get_blas(1).unwrap().sizes().structure);
+    assert_eq!((blas.final_bytes(1), blas.is_compacting()), (None, true));
     let original = blas.get_blas(1).unwrap().clone();
 
     // Prepared one maintain after the build's frame, compacted once the
@@ -571,6 +572,9 @@ fn static_blas_is_compacted_without_waiting_and_the_tlas_follows_the_swap() {
     assert!(after.bytes < built.bytes, "{after:?} vs {built:?}");
     assert_eq!(after.bytes_before_compaction, built.bytes);
     assert_eq!(after.bytes, blas.get_blas(1).unwrap().sizes().structure);
+    assert_eq!(blas.final_bytes(1), Some(after.bytes));
+    assert!(!blas.is_compacting());
+    assert_eq!(blas.final_bytes(2), None);
     eprintln!(
         "compaction: {} triangles, {} -> {} bytes ({:.0}%)",
         triangles.len() / 3,

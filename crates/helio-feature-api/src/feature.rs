@@ -55,6 +55,21 @@ impl FeatureRegistrar<'_> {
         self.registry.add_preparer(prepare);
     }
 
+    /// Columns the feature's on-request passes write
+    /// ([`NodeRegistry::supplies`]).
+    pub fn supplies(&mut self, columns: &[&'static str]) {
+        self.registry.supplies(columns);
+    }
+
+    /// What presents a graph whose nodes draw no target
+    /// ([`crate::Presenter`]), with the ports `P` it declares.
+    pub fn presenter<P: helio_core::graph::ports::Ports>(&mut self, build: crate::FinishFn) {
+        self.registry.set_presenter(crate::Presenter {
+            ports: P::declared(Vec::new()).0,
+            build,
+        });
+    }
+
     /// Adds a step run once every node of a graph is built (see
     /// [`crate::FinishFn`]).
     pub fn finish(&mut self, finish: crate::FinishFn) {

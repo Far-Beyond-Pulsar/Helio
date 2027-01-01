@@ -119,6 +119,8 @@ struct Counters {
     prepared: AtomicU32,
     left: AtomicU32,
     resized: Mutex<Vec<RenderSize>>,
+    /// The output-sized texture `MainPass` wrote, each frame.
+    presented: Mutex<Vec<wgpu::TextureView>>,
 }
 
 /// Always a member: writes `main` (internal size) and `presented` (output
@@ -170,6 +172,11 @@ impl RenderPass for MainPass {
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let [main, presented] = self.outputs;
         self.views.lock().unwrap().push(ctx.view(main));
+        self.counters
+            .presented
+            .lock()
+            .unwrap()
+            .push(ctx.view(presented));
         let main = ctx.texture(main).expect("main").size();
         let presented = ctx.texture(presented).expect("presented").size();
         self.sizes.lock().unwrap().push((main, presented));
@@ -416,6 +423,14 @@ fn resize_keeps_passes_and_gives_both_resolutions() {
         "internal textures follow the internal size, output ones the output"
     );
     assert_eq!(graph.render_size(), resized);
+
+    // A step of the render scale: the output-sized texture is the same one.
+    graph.resize(RenderSize::new([45, 30], [60, 40]));
+    run(&mut graph, &mut scene, [60, 40], 1);
+    let presented = main.presented.lock().unwrap();
+    assert!(presented[0] != presented[1], "another output size");
+    assert!(presented[1] == presented[2], "the same output size");
+    assert_eq!(sizes.lock().unwrap()[2].0, extent([45, 30]));
 }
 
 /// A pass that is always a member by itself, named for the test.

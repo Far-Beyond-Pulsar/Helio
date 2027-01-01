@@ -369,3 +369,159 @@ fn exposure_reduction_matches_cpu_for_multiple_groups_and_partial_edges() {
         }
     });
 }
+
+/// `cs_exposure_adapt` over a ramp of metered values, a frame at a time: the
+/// adapted value follows `measured + (start - measured) * exp(-t / tau)`, with
+/// the speed up or down, whatever the frame rate.
+#[test]
+fn eye_adaptation_follows_a_luminance_ramp_over_time() {
+    if crate::test_gpu::no_adapter("eye adaptation") {
+        return;
+    }
+    const UP: f32 = 0.5;
+    const DOWN: f32 = 1.0;
+    pollster::block_on(async {
+        let instance = wgpu::Instance::new(helio_core::wgpu_instance_descriptor().with_env());
+        let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor::default())
+            .await
+            .unwrap();
+        let source = PostProcessPass::build_shader_source(&[]);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Eye adaptation test shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                helio_core::shader::resolve(&source).into_owned().into(),
+            ),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_exposure_adapt"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("cs_exposure_adapt"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let settings = GpuPostProcessUniforms {
+            exposure_speed_up: UP,
+            exposure_speed_down: DOWN,
+            ..Default::default()
+        };
+        let uniforms = wgpu::util::DeviceExt::create_buffer_init(
+            &device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("Eye adaptation test settings"),
+                contents: bytemuck::bytes_of(&settings),
+                usage: wgpu::BufferUsages::UNIFORM,
+            },
+        );
+        // [0] metered, [1] adapted, [2] frame seconds, [3] history is valid.
+        let state = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Eye adaptation test state"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Eye adaptation test readback"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Eye adaptation test bindings"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: state.as_entire_binding(),
+                },
+            ],
+        });
+        // One frame: what the CPU writes, then the pass. Returns the adapted value.
+        let frame = |measured: f32, dt: f32, valid: bool| -> f32 {
+            let valid = if valid { 1.0f32 } else { 0.0 };
+            queue.write_buffer(&state, 0, bytemuck::bytes_of(&measured));
+            queue.write_buffer(&state, 8, bytemuck::cast_slice(&[dt, valid]));
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bindings, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&state, 0, &readback, 0, 16);
+            queue.submit([encoder.finish()]);
+            readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let adapted =
+                bytemuck::pod_read_unaligned(&readback.slice(..).get_mapped_range().unwrap()[4..8]);
+            readback.unmap();
+            adapted
+        };
+        let near = |got: f32, want: f32, what: &str| {
+            assert!((got - want).abs() < 1e-3, "{what}: {got}, not {want}");
+        };
+
+        for fps in [30u32, 120] {
+            let dt = 1.0 / fps as f32;
+            // No history yet: the first frame takes the meter as it is.
+            near(frame(-2.0, dt, false), -2.0, "first frame");
+            // A jump to bright, then a second of it.
+            for n in 1..=fps {
+                let t = n as f32 * dt;
+                near(
+                    frame(4.0, dt, true),
+                    4.0 - 6.0 * (-t / UP).exp(),
+                    &format!("brightening at {fps} fps, {t} s"),
+                );
+            }
+            // Back to dark from wherever it got to, which is slower.
+            let start = 4.0 - 6.0 * (-1.0 / UP).exp();
+            for n in 1..=fps {
+                let t = n as f32 * dt;
+                near(
+                    frame(-4.0, dt, true),
+                    -4.0 + (start + 4.0) * (-t / DOWN).exp(),
+                    &format!("darkening at {fps} fps, {t} s"),
+                );
+            }
+        }
+
+        // A ramp that brightens steadily is followed from behind, by about its
+        // rate times the speed once settled.
+        let dt = 1.0 / 60.0;
+        frame(-6.0, dt, false);
+        let mut before = -6.0;
+        let mut lag = 0.0;
+        for n in 1..=300 {
+            let measured = -6.0 + 2.0 * n as f32 * dt;
+            let adapted = frame(measured, dt, true);
+            assert!(adapted >= before, "frame {n}: {adapted} after {before}");
+            assert!(
+                adapted <= measured,
+                "frame {n}: {adapted} ahead of {measured}"
+            );
+            before = adapted;
+            lag = measured - adapted;
+        }
+        assert!((lag - 2.0 * UP).abs() < 0.05, "lag on the ramp: {lag}");
+
+        // A long stall counts as one second.
+        frame(0.0, dt, false);
+        near(
+            frame(3.0, 5.0, true),
+            3.0 - 3.0 * (-1.0 / UP).exp(),
+            "after a stall",
+        );
+        // History that is not a number starts over.
+        queue.write_buffer(&state, 4, bytemuck::bytes_of(&f32::NAN));
+        near(frame(1.5, dt, true), 1.5, "after a broken history");
+    });
+}
