@@ -49,15 +49,8 @@ impl UnlitPass {
             "Unlit",
             helio_core::include_wgsl!("../shaders/unlit.wgsl"),
         );
-        let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
+        let texture = |binding, sample_type| {
+            helio_core::bindings::texture(binding, wgpu::ShaderStages::FRAGMENT, sample_type)
         };
         let colour = wgpu::TextureSampleType::Float { filterable: false };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

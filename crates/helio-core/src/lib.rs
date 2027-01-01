@@ -47,6 +47,7 @@ pub const REFLECTIONS_SUPPORTED: bool = false;
 pub const REFLECTIONS_SUPPORTED: bool = true;
 
 pub mod acceleration;
+pub mod bindings;
 pub mod camera;
 pub mod cmd;
 pub mod compile;

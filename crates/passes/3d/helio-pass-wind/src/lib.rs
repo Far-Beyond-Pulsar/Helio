@@ -30,15 +30,8 @@ impl WindPass {
         let mut io = Io::default();
         let level = io.scene(wind::LEVEL);
         let out = io.publish(wind::FRAME.name, wind::FRAME);
-        let entry = |binding, ty, bytes| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: std::num::NonZeroU64::new(bytes),
-            },
-            count: None,
+        let entry = |binding, ty, bytes| {
+            helio_core::bindings::buffer(binding, wgpu::ShaderStages::COMPUTE, ty, false, bytes)
         };
         let storage = |read_only| wgpu::BufferBindingType::Storage { read_only };
         let entries = [
