@@ -16,7 +16,8 @@ override FROM_HISTORY: bool = false;
 // screen holds (0: none, the reflection keeps what is under this layer).
 fn ssr_radiance(uv: vec2<f32>) -> vec4<f32> {
     if !FROM_HISTORY {
-        return vec4<f32>(textureSampleLevel(scene_color, linear_sampler, uv, 0.0).rgb, 1.0);
+        return vec4<f32>(helio_scene_light(
+            textureSampleLevel(scene_color, linear_sampler, uv, 0.0).rgb, cameras[0].view_info.z), 1.0);
     }
     // One texel each where the frame has no history.
     let size = textureDimensions(history_pixels);

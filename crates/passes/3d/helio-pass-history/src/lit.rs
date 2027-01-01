@@ -186,6 +186,16 @@ impl HistoryKeepLitPass {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let module = helio_core::shader::module_with(
@@ -251,6 +261,7 @@ impl RenderPass for HistoryKeepLitPass {
                 entries: &[
                     super::texture_entry(0, &color),
                     super::texture_entry(1, &lit.view),
+                    super::buffer_entry(2, ctx.camera),
                 ],
             },
         );
@@ -276,14 +287,14 @@ impl RenderPass for HistoryKeepLitPass {
 mod tests {
     #[test]
     fn the_shader_validates() {
-        let text = include_str!("../shaders/history_lit.wgsl");
-        let module = wgpu::naga::front::wgsl::parse_str(text)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(text)));
+        let text = helio_core::shader::resolve(include_str!("../shaders/history_lit.wgsl"));
+        let module = wgpu::naga::front::wgsl::parse_str(&text)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
         wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),
             wgpu::naga::valid::Capabilities::all(),
         )
         .validate(&module)
-        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(text)));
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
     }
 }

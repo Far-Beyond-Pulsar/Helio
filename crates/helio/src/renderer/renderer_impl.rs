@@ -327,6 +327,7 @@ impl Renderer {
         )
         .with_view_id(camera.view_id)
         .with_cut_count(self.view_history.cuts())
+        .with_pre_exposure_ev(self.pre_exposure_ev())
         .with_coordinate_space(camera.coordinate_space);
         uniforms.view_info[0] = self.texture_lod_bias_bits();
         self.queue
@@ -403,7 +404,9 @@ impl Renderer {
                         )
                     });
             camera.prev_view_proj = previous.to_cols_array();
-            *camera = camera.with_cut_count(self.view_history.cuts());
+            *camera = camera
+                .with_cut_count(self.view_history.cuts())
+                .with_pre_exposure_ev(self.pre_exposure_ev());
         }
         // Recorded once both eyes have read what the last frame left.
         for camera in [&left, &right] {
@@ -753,6 +756,14 @@ impl Renderer {
         let scale = self.render_scale.clamp(0.25, 1.0);
         let bias = scale.log2() + self.camera_sampling().texture_bias;
         (self.upscale_options.texture_sharpening.max(0.0) * bias).to_bits()
+    }
+
+    /// What the next frame's scene colour holds light times, in stops
+    /// (`helio_frame_api::color::PreExposure`).
+    fn pre_exposure_ev(&self) -> i32 {
+        self.graph
+            .offered(helio_frame_api::color::PRE_EXPOSURE)
+            .map_or(0, |pre_exposure| pre_exposure.ev())
     }
 
     /// How the running upscaler wants the camera to sample the scene; the

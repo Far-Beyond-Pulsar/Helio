@@ -14,7 +14,10 @@
 use super::*;
 use glam::{Mat4, Vec3};
 use helio_core::graph::ports::{Io, Port, PortDecl, Texture};
-use helio_frame_api::{color, gbuffer};
+use helio_frame_api::{
+    color::{self, PreExposure},
+    gbuffer,
+};
 use std::sync::Arc;
 
 mod followed_objects;
@@ -520,6 +523,9 @@ struct Fixture {
     /// The bar's shift since last frame as its motion vectors say, for the
     /// next frame only (a writer's bad vectors).
     bar_shift_override: Option<f32>,
+    /// The stops the picture is exposed by, which the camera's pre-exposure
+    /// follows.
+    exposure_ev: i32,
     adapter: wgpu::AdapterInfo,
     /// The pass's timestamps (`TsrPass::enable_timing`), where the adapter has them.
     timing: Option<wgpu::QuerySet>,
@@ -708,6 +714,7 @@ impl Fixture {
             previous_view_proj: None,
             previous_bar: None,
             bar_shift_override: None,
+            exposure_ev: 0,
             adapter: adapter.get_info(),
             timing,
         })
@@ -897,7 +904,12 @@ impl Fixture {
             frame as u32,
             ndc,
             previous,
-        );
+        )
+        .with_pre_exposure_ev(self.exposure_ev - PreExposure::HEADROOM_EV);
+        let content = Content {
+            brightness: content.brightness * camera.pre_exposure(),
+            ..content
+        };
         self.queue().write_buffer(
             &self.input.camera,
             0,
@@ -984,6 +996,11 @@ impl Fixture {
         let samples = if content.bevels { 40.0 } else { 8.0 };
         let proj = helio_core::depth::orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
         let view_proj = proj * Self::view(self.eye(content.pan, 0));
+        // As `read` takes it: the scene colour of an exposure of 1.
+        let content = Content {
+            brightness: content.brightness * (-PreExposure::HEADROOM_EV as f32).exp2(),
+            ..content
+        };
         self.draw_scene(
             &self.reference_view,
             &self.reference_depth_view,
@@ -998,6 +1015,7 @@ impl Fixture {
         self.read(&self.reference).iter().map(luma).collect()
     }
 
+    /// The light of a scene colour's texels, for an exposure of 1.
     fn read(&self, texture: &wgpu::Texture) -> Vec<[f32; 4]> {
         let size = texture.size();
         let stride = (size.width * 8).div_ceil(256) * 256;
@@ -1034,7 +1052,9 @@ impl Fixture {
         for row in data.chunks(stride as usize) {
             for texel in row[..(size.width * 8) as usize].chunks(8) {
                 let h: [u16; 4] = bytemuck::pod_read_unaligned(texel);
-                texels.push(h.map(|v| half::f16::from_bits(v).to_f32()));
+                let [r, g, b, a] = h.map(|v| half::f16::from_bits(v).to_f32());
+                let white = (PreExposure::HEADROOM_EV as f32).exp2();
+                texels.push([r * white, g * white, b * white, a]);
             }
         }
         texels
@@ -1966,6 +1986,50 @@ fn a_still_view_does_not_darken() {
     let later = shown(400);
     println!("settled {settled:.3}, 400 frames later {later:.3} of 255");
     assert!((later - settled).abs() < 0.1, "{settled} became {later}");
+}
+
+/// A step of the pre-exposure is no change of the picture: with it divided out,
+/// a still view changes no more in that frame, nor in the ones after it, than in
+/// any other, and keeps its history.
+#[test]
+fn a_step_of_the_pre_exposure_does_not_flicker() {
+    for quality in [TsrQuality::Performance, TsrQuality::Quality] {
+        for step in [1, -1, 4, -4] {
+            let Some(mut fixture) = Fixture::new(quality, [128, 128]) else {
+                eprintln!("skipping: no GPU adapter available");
+                return;
+            };
+            let mut shown = |ev: i32| -> Vec<f32> {
+                fixture.exposure_ev = ev;
+                let scale = (ev as f32).exp2();
+                fixture
+                    .frame(Content::DETAIL)
+                    .iter()
+                    .map(|l| display(l / scale))
+                    .collect()
+            };
+            let mut last = shown(0);
+            let mut usual = 0.0f32;
+            for frame in 1..96 {
+                let now = shown(0);
+                if frame >= 80 {
+                    usual = usual.max(mean_abs_difference(&last, &now));
+                }
+                last = now;
+            }
+            let mut most = 0.0f32;
+            for _ in 0..8 {
+                let now = shown(step);
+                most = most.max(mean_abs_difference(&last, &now));
+                last = now;
+            }
+            println!("{quality:?}, {step} stops: {most:.5} a frame, {usual:.5} without");
+            assert!(
+                most < 1.5 * usual + 0.5 / 255.0,
+                "{quality:?}, {step} stops: {most} a frame, {usual} without"
+            );
+        }
+    }
 }
 
 /// Under water, or any other surface whose motion TSR isn't told, history

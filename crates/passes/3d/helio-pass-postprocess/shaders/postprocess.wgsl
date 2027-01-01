@@ -67,6 +67,7 @@ override OUTPUT_IS_SRGB: bool = false;
 
 @group(0) @binding(0)  var<uniform>            postprocess:  GpuPostProcessUniforms;
 @group(0) @binding(1)  var<storage, read> cameras: array<Camera, 2>;
+// The scene colour: light times the view's pre-exposure (`chain_light`).
 @group(0) @binding(2)  var                     hdr_input:    texture_2d<f32>;
 @group(0) @binding(3)  var                     depth_input:  texture_depth_2d;
 @group(0) @binding(4)  var                     linear_samp:  sampler;
@@ -78,11 +79,12 @@ override OUTPUT_IS_SRGB: bool = false;
 @group(0) @binding(10) var                     bloom_4:      texture_2d<f32>;
 // Every mip, summed coarse to fine at mip-0 resolution (cs_bloom_upsample),
 // so fs_uber upsamples one texture instead of five. bloom_0..bloom_4 stay
-// bound for user effects.
+// bound for user effects. All hold light as hdr_input does (`chain_light`).
 @group(0) @binding(21) var                     bloom_sum: texture_2d<f32>;
 // [0] this frame's mean log2 luminance (cs_exposure_reduce)
 // [1] adapted mean log2 luminance (cs_exposure_adapt; read by fs_uber)
 // [2] frame delta seconds, [3] 1 when [1] holds valid history (CPU-written)
+// [4] the exposure's log2, for the CPU (cs_pre_exposure)
 @group(0) @binding(11) var<storage, read_write> avg_luminance: array<f32>;
 @group(0) @binding(15) var<storage, read_write> exposure_partials: array<vec2<f32>>;
 @group(0) @binding(12) var                     noise_tex:    texture_2d<f32>;
@@ -90,7 +92,7 @@ override OUTPUT_IS_SRGB: bool = false;
 @group(0) @binding(14) var<storage, read>      pp_custom:    array<vec4<f32>>;
 // The frame's glare (fs_uber only; `helio_frame_api::color::glare`): a
 // scene-linear optical response, usually at reduced resolution from the same
-// pre-exposure image. Participating media are already composited into
+// image, holding light as that does. Participating media are already composited into
 // hdr_input. Bound to a 1x1 black fallback when nothing published glare.
 @group(0) @binding(17) var                     glare_input:  texture_2d<f32>;
 // Local exposure's bilateral grid: (sum of EV, weight) per screen cell and
@@ -144,6 +146,11 @@ fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+// The light of a value that `hdr_input`, or what is made of it, holds.
+fn chain_light(color: vec3<f32>) -> vec3<f32> {
+    return helio_scene_light(color, cameras[0].view_info.z);
+}
+
 // ── cs_exposure: metering histograms, then one windowed mean ─────────────────
 //
 // Every 4th pixel's log2 luminance into a 64-bin histogram (half an EV a bin,
@@ -185,7 +192,7 @@ fn cs_exposure(@builtin(global_invocation_id) gid: vec3<u32>,
     if all(pixel < dims) {
         let depth_dims = textureDimensions(depth_input);
         let at = min(pixel * depth_dims / dims, depth_dims - 1u);
-        let light = luminance(textureLoad(hdr_input, vec2<i32>(pixel), 0).rgb);
+        let light = luminance(chain_light(textureLoad(hdr_input, vec2<i32>(pixel), 0).rgb));
         var weight = 1.0;
         if helio_is_sky(textureLoad(depth_input, vec2<i32>(at), 0)) {
             weight = select(0.0, saturate(postprocess.exposure_sky_weight), light > EXPOSURE_EMPTY);
@@ -272,6 +279,12 @@ fn exposure_scale() -> f32 {
     return exp2(ev);
 }
 
+// ── cs_pre_exposure: the exposure for the CPU (src/exposure_readback.rs) ───────────
+@compute @workgroup_size(1)
+fn cs_pre_exposure() {
+    avg_luminance[4] = log2(exposure_scale());
+}
+
 // ── Local exposure: an edge-aware local mean EV per pixel ─────────────────────
 //
 // A bilateral grid (Chen, Paris and Durand, "Real-time Edge-Aware Image
@@ -356,7 +369,8 @@ fn cs_local_exposure_grid(@builtin(local_invocation_id) lid: vec3<u32>,
     workgroupBarrier();
     // A bilinear tap averages 2x2 pixels: at 1080p the lattice covers the cell.
     let uv = (vec2<f32>(cell.xy) + (vec2<f32>(lid.xy) + 0.5) / f32(LE_TAPS)) / vec2<f32>(grid.xy);
-    let ev = local_exposure_ev(textureSampleLevel(hdr_input, linear_samp, uv, 0.0).rgb, local_exposure_pivot());
+    let color = chain_light(textureSampleLevel(hdr_input, linear_samp, uv, 0.0).rgb);
+    let ev = local_exposure_ev(color, local_exposure_pivot());
     let z = (ev - LE_EV_MIN) / LE_EV_PER_BIN;
     let low = min(u32(z), LE_BINS - 1u);
     let high = min(low + 1u, LE_BINS - 1u);
@@ -453,7 +467,7 @@ fn cs_local_exposure_curve(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// Local exposure's multiplier for the pre-exposure colour at `uv`: its
+// Local exposure's multiplier for the light `color` at `uv`: its
 // cell's tone curve, interpolated in position and luminance.
 fn local_exposure_scale(color: vec3<f32>, uv: vec2<f32>) -> f32 {
     if !local_exposure_active() { return 1.0; }
@@ -502,7 +516,7 @@ fn cs_bloom_down_extract(@builtin(global_invocation_id) gid: vec3<u32>) {
     var brights = color;
     // Scatter mode keeps all the light in the pyramid; fs_uber takes its share.
     if postprocess.bloom_mode == 0u {
-        let l = luminance(color);
+        let l = luminance(chain_light(color));
         let knee = postprocess.bloom_knee;
         let thresh = postprocess.bloom_threshold;
         var excess: f32;
@@ -1206,11 +1220,11 @@ fn fs_uber(in: UberOut) -> @location(0) vec4<f32> {
     // extraction below all see scattered light.
     let source = textureSampleLevel(hdr_input, linear_samp, uv, 0.0);
     if DEBUG_VIEW {
-        return source;
+        return vec4<f32>(chain_light(source.rgb), source.a);
     }
     // 0. Motion blur gathers scene radiance, so everything after it (exposure,
     // grade, tone curve) applies to the blurred image.
-    var color = apply_motion_blur(source.rgb, uv, dims);
+    var color = chain_light(apply_motion_blur(source.rgb, uv, dims));
 
     //%P0
 
@@ -1220,11 +1234,11 @@ fn fs_uber(in: UberOut) -> @location(0) vec4<f32> {
     let local_gain = local_exposure_scale(color, uv);
     color *= exposure * local_gain;
 
-    // 2. Bloom composite. Bloom was extracted from pre-exposure radiance, so it
+    // 2. Bloom composite. Bloom was extracted from the same image, so it
     // takes the same exposure as the image it came from.
     if postprocess.bloom_enabled != 0u && postprocess.bloom_intensity > 0.0 {
         var bloom = vec3<f32>(0.0);
-        bloom += sample_bspline(bloom_sum, uv);
+        bloom += chain_light(sample_bspline(bloom_sum, uv));
         // Mean over the chain: every mip carries the same extracted energy, so
         // bloom_intensity is the fraction of it scattered, not five times that.
         if postprocess.bloom_mode == 0u {
@@ -1242,7 +1256,7 @@ fn fs_uber(in: UberOut) -> @location(0) vec4<f32> {
     // once with it. B-spline upsampled from reduced resolution so compact glare
     // around small sources stays round. Without a publisher the texture is the
     // 1x1 black stand-in and adds nothing.
-    color += max(sample_bspline(glare_input, uv), vec3<f32>(0.0)) * exposure;
+    color += max(chain_light(sample_bspline(glare_input, uv)), vec3<f32>(0.0)) * exposure;
 
     // 2c. Natural vignette: the lens's falloff is scene light, so the tone
     // curve takes it with the rest.

@@ -312,7 +312,7 @@ fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> VOut {
 }
 
 struct Composited {
-    // Light to add, and what dims the scene colour.
+    // Light to add as the scene colour holds it, and what dims that.
     @location(0) colour: vec4<f32>,
     // The media up to the first layer: light, and what it lets through.
     @location(1) front_first: vec4<f32>,
@@ -401,6 +401,7 @@ fn composite_media(in: VOut) -> Composited {
         case 3u: { out.colour = vec4<f32>(shown, 0.0); }
         default: { out.colour = vec4<f32>(light, kept); }
     }
+    out.colour = vec4<f32>(helio_scene_color(out.colour.rgb, cameras[0].view_info.z), out.colour.a);
     return out;
 }
 

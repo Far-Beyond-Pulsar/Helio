@@ -37,6 +37,7 @@ use helio_core::graph::ports::{
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
+use helio_frame_api::color::PreExposure;
 use std::sync::{Arc, Mutex};
 
 mod agx_lut;
@@ -50,6 +51,7 @@ mod grading_tables;
 pub use grading_tables::{GradingTables, GRADING_TABLES};
 mod display;
 pub use display::{DisplayEncoder, DisplayEncoding, DisplayOutput, HDR_TARGET, SCRGB_WHITE_NITS};
+
 
 #[cfg(test)]
 mod abi_tests;
@@ -252,6 +254,7 @@ pub struct PostProcessPorts {
     /// The tables the post settings name; none without a publisher.
     tables: Opt<Value<GradingTables>>,
     control: Port<Value<PostProcessControl>>,
+    pre_exposure: Port<Value<PreExposure>>,
 }
 
 impl Ports for PostProcessPorts {
@@ -275,6 +278,7 @@ impl Ports for PostProcessPorts {
             exposure_maybe: io.maybe("auto_exposure_maybe_active", AUTO_EXPOSURE_MAYBE_ACTIVE),
             tables: io.payload(GRADING_TABLES),
             control: io.offer("control", CONTROL),
+            pre_exposure: io.offer("pre_exposure", helio_frame_api::color::PRE_EXPOSURE),
         };
         io.host_write("target", host::TARGET);
         ports
@@ -381,10 +385,12 @@ pub struct PostProcessPass {
     baseline: GpuPostProcessUniforms,
     avg_luminance_buf: wgpu::Buffer,
     exposure_partials_buf: wgpu::Buffer,
+    exposure_readback: ExposureReadback,
 
     exposure_pipeline: wgpu::ComputePipeline,
     exposure_reduce_pipeline: wgpu::ComputePipeline,
     exposure_adapt_pipeline: wgpu::ComputePipeline,
+    pre_exposure_pipeline: wgpu::ComputePipeline,
     local_exposure_grid_pipeline: wgpu::ComputePipeline,
     local_exposure_blur_pipeline: wgpu::ComputePipeline,
     local_exposure_curve_pipeline: wgpu::ComputePipeline,
@@ -451,7 +457,6 @@ pub struct PostProcessPass {
     /// Frame time passes and the meter is not taken as it is: an adaptation
     /// short of its target gets there by drawing on (`needs_frame`).
     exposure_moves: bool,
-    exposure_readback: ExposureReadback,
 
     // ── Bloom gating ───────────────────────────────────────────────────────
     bloom_active: bool,
@@ -620,8 +625,9 @@ impl PostProcessPass {
 
         let avg_luminance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("PostProcess Avg Luminance"),
-            // measured log2, adapted log2, delta seconds, history valid.
-            size: 16,
+            // measured log2, adapted log2, delta seconds, history valid, then
+            // the exposure's log2 (and padding).
+            size: 32,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -918,6 +924,8 @@ impl PostProcessPass {
             "cs_exposure_adapt",
             &exposure_pl,
         );
+        let pre_exposure_pipeline =
+            mk_compute("PostProcess Pre-Exposure", "cs_pre_exposure", &exposure_pl);
         // Zeroes its own bins: naga's zeroing would do it from one invocation.
         let local_exposure_grid_pipeline = helio_core::shader::create_compute_pipeline(
             device,
@@ -1052,6 +1060,7 @@ impl PostProcessPass {
             exposure_pipeline,
             exposure_reduce_pipeline,
             exposure_adapt_pipeline,
+            pre_exposure_pipeline,
             local_exposure_grid_pipeline,
             local_exposure_blur_pipeline,
             local_exposure_curve_pipeline,
@@ -1523,6 +1532,10 @@ impl RenderPass for PostProcessPass {
 
     fn offer(&self, ports: &mut PassIo<'_>) {
         ports.publish(self.io.control, self.control.clone());
+        ports.publish(
+            self.io.pre_exposure,
+            self.exposure_readback.pre_exposure.clone(),
+        );
     }
 
     fn set_debug_mode(&mut self, mode: u32) {
@@ -1800,11 +1813,6 @@ impl PostProcessPass {
             cpass.set_bind_group(0, compute_bg, &[]);
             cpass.dispatch_workgroups(1, 1, 1);
         }
-        if metering && self.exposure_adapts {
-            self.exposure_readback
-                .record(&mut cmds, &self.avg_luminance_buf, ctx.frame_num);
-        }
-
         // 1b. Local exposure's bilateral grid, from this frame's input and
         // exposure. The kernels return at once while the resolved settings
         // leave it off (fs_uber then skips it too).
@@ -1814,6 +1822,8 @@ impl PostProcessPass {
                 timestamp_writes: None,
             });
             cpass.set_bind_group(0, compute_bg, &[]);
+            cpass.set_pipeline(&self.pre_exposure_pipeline);
+            cpass.dispatch_workgroups(1, 1, 1);
             let pipelines = [
                 &self.local_exposure_grid_pipeline,
                 &self.local_exposure_blur_pipeline,
@@ -1825,6 +1835,8 @@ impl PostProcessPass {
                 cpass.dispatch_workgroups(x, y, z);
             }
         }
+        self.exposure_readback
+            .record(&mut cmds, &self.avg_luminance_buf, ctx.frame_num);
         ctx.end_gpu_scope(&mut cmds, SCOPE_EXPOSURE);
 
         // 2. Bloom, unless no settings source can enable it this frame: then

@@ -39,7 +39,7 @@ pub struct UnlitPass {
     io: UnlitPorts,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    bind_group: Option<(Vec<wgpu::TextureView>, wgpu::BindGroup)>,
+    bind_group: Option<(Vec<wgpu::TextureView>, wgpu::Buffer, wgpu::BindGroup)>,
 }
 
 impl UnlitPass {
@@ -66,6 +66,16 @@ impl UnlitPass {
                 texture(0, colour),
                 texture(1, wgpu::TextureSampleType::Uint),
                 texture(2, wgpu::TextureSampleType::Depth),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -153,8 +163,12 @@ impl RenderPass for UnlitPass {
             ctx.view(self.io.emissive),
             ctx.view(self.io.depth),
         ];
-        if self.bind_group.as_ref().map(|(keys, _)| keys) != Some(&views) {
-            let entries: Vec<_> = views
+        if self
+            .bind_group
+            .as_ref()
+            .is_none_or(|(keys, camera, _)| *keys != views || camera != ctx.camera)
+        {
+            let mut entries: Vec<_> = views
                 .iter()
                 .zip(0..)
                 .map(|(view, binding)| wgpu::BindGroupEntry {
@@ -162,14 +176,18 @@ impl RenderPass for UnlitPass {
                     resource: wgpu::BindingResource::TextureView(view),
                 })
                 .collect();
+            entries.push(wgpu::BindGroupEntry {
+                binding: 3,
+                resource: ctx.camera.as_entire_binding(),
+            });
             let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Unlit"),
                 layout: &self.layout,
                 entries: &entries,
             });
-            self.bind_group = Some((views, bind_group));
+            self.bind_group = Some((views, ctx.camera.clone(), bind_group));
         }
-        let Some((_, bind_group)) = &self.bind_group else {
+        let Some((_, _, bind_group)) = &self.bind_group else {
             return Ok(());
         };
         let mut pass = ctx.render_cmds().unwrap();

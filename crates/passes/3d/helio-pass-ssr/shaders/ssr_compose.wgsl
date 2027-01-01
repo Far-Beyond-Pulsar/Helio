@@ -25,5 +25,5 @@
     let v=normalize(cameras[0].position_near.xyz-world);
     let ndv=max(dot(helio_gbuffer_normal(n),v),0.0);
     let f=f0+(max(vec3<f32>(1.0-orm_texel.g),f0)-f0)*pow(1.0-ndv,5.0);
-    return vec4<f32>(premul*f*clamp(orm_texel.r,0.0,1.0),0.0);
+    return vec4<f32>(helio_scene_color(premul*f*clamp(orm_texel.r,0.0,1.0),cameras[0].view_info.z),0.0);
 }

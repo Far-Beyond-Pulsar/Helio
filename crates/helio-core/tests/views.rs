@@ -326,7 +326,7 @@ fn captures_run_their_graphs_nest_and_stop_at_the_budget() {
                 [0, VIEW_MIRRORED | VIEW_CLIPPED, 1, 0]
             );
             assert!(!inner.built_for.mirrored);
-            assert_eq!(inner.camera.view_info[2], 2);
+            assert_eq!(inner.camera.view_depth(), 2);
         }
 
         // Each view graph's probe holds the log. A capture taken out of the

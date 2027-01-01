@@ -76,8 +76,8 @@ impl RenderPass for PerfOverlayAnalyzerPass {
         let color_compare_params = ColorCompareParams {
             screen_width: shared.internal_width,
             screen_height: shared.internal_height,
-            _pad0: 0,
-            _pad1: 0,
+            view_info_z: ctx.camera_data.view_info[2],
+            _pad: 0,
         };
         ctx.write_buffer(
             &shared.color_compare_params_buf,

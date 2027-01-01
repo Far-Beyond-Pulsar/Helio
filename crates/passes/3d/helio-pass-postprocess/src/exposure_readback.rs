@@ -1,8 +1,14 @@
-//! Whether eye adaptation has reached the metered view, read back without
-//! waiting: a host that renders on demand draws until it has
-//! (`RenderPass::needs_frame`), and no longer.
+//! The exposure back on the CPU, read without waiting and so some frames late:
+//! whether eye adaptation has reached the metered view, so that a host that
+//! renders on demand draws until it has (`RenderPass::needs_frame`) and no
+//! longer, and what the pre-exposure of the frames to come follows
+//! (`helio_frame_api::color::PreExposure`). The settings that decide the
+//! exposure may be blended on the GPU, so it is the shader's own
+//! (`cs_pre_exposure`).
 
 use std::sync::{Arc, Mutex};
+
+use helio_frame_api::color::PreExposure;
 
 /// The adapted exposure is there once it is this close to the metered one, in
 /// EV: about 1 % of linear light, under one step of an 8-bit display.
@@ -12,8 +18,9 @@ const SETTLED_EV: f32 = 1.0 / 64.0;
 /// to arrive: two turns of copy, map and read at three frames in flight.
 pub(crate) const READBACK_FRAMES: u32 = 8;
 
-/// `avg_luminance[0..2]`: the metered and the adapted log2 luminance.
-const BYTES: u64 = 8;
+/// `avg_luminance[0..5]`: the metered and the adapted log2 luminance, then the
+/// adaptation's inputs, then the exposure's log2.
+const BYTES: u64 = 20;
 
 type Mapped = Arc<Mutex<Option<bool>>>;
 
@@ -29,6 +36,7 @@ pub(crate) struct ExposureReadback {
     state: State,
     /// The last reading was still short of its target.
     adapting: bool,
+    pub(crate) pre_exposure: PreExposure,
 }
 
 /// A target that is not a number is not one to wait for.
@@ -47,6 +55,7 @@ impl ExposureReadback {
             }),
             state: State::Free,
             adapting: false,
+            pre_exposure: PreExposure::default(),
         }
     }
 
@@ -74,8 +83,10 @@ impl ExposureReadback {
                 };
                 if ok {
                     if let Ok(view) = self.staging.slice(..).get_mapped_range() {
-                        let [measured, adapted]: [f32; 2] = bytemuck::pod_read_unaligned(&view);
+                        let [measured, adapted, _, _, exposure]: [f32; 5] =
+                            bytemuck::pod_read_unaligned(&view);
                         self.adapting = short_of(measured, adapted);
+                        self.pre_exposure.follow(exposure);
                     }
                     self.staging.unmap();
                 }
@@ -85,7 +96,8 @@ impl ExposureReadback {
         }
     }
 
-    /// Copies what `frame` adapted, unless a copy is still on its way.
+    /// Copies what `frame` adapted and exposes by, unless a copy is still on
+    /// its way.
     pub(crate) fn record(
         &mut self,
         cmds: &mut helio_core::CommandRecorder<'_>,
@@ -115,7 +127,7 @@ mod tests {
         });
         let luminance = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });

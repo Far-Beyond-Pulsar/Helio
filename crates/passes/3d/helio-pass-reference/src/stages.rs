@@ -384,7 +384,7 @@ impl RenderPass for ReferenceSnapshot {
         }
         state.snapshot_taken = true;
         drop(state);
-        write_view(ctx.queue, &self.view, &b, &color, 0);
+        write_view(ctx, &self.view, &b, &color, 0);
         let group = self.shared.cache.bind_group(
             ctx.device,
             &wgpu::BindGroupDescriptor {
@@ -417,15 +417,25 @@ impl RenderPass for ReferenceSnapshot {
 /// `DisplayView` for `color`, whose own size it takes (the scene colour is
 /// at the output's resolution once an upscaler ran).
 fn write_view(
-    queue: &wgpu::Queue,
+    ctx: &PassContext<'_>,
     view: &wgpu::Buffer,
     b: &Buffers,
     color: &wgpu::TextureView,
     mode: u32,
 ) {
     let size = color.texture().size();
-    let data = [b.size[0], b.size[1], size.width, size.height, mode, 0, 0, 0];
-    helio_core::upload::write_buffer(queue, view, 0, bytemuck::cast_slice(&data));
+    let view_info_z = ctx.camera_data.view_info[2];
+    let data = [
+        b.size[0],
+        b.size[1],
+        size.width,
+        size.height,
+        mode,
+        view_info_z,
+        0,
+        0,
+    ];
+    helio_core::upload::write_buffer(ctx.queue, view, 0, bytemuck::cast_slice(&data));
 }
 
 /// The mean over the resolved scene colour where one of the views is shown,
@@ -648,7 +658,7 @@ impl RenderPass for ReferenceDisplay {
         let mode = u32::from(state.mode == REFERENCE_DIFFUSE_VIEW);
         drop(state);
         let color = ctx.view(self.io.color);
-        write_view(ctx.queue, &self.view, &b, &color, mode);
+        write_view(ctx, &self.view, &b, &color, mode);
         let format = color.texture().format();
         if self
             .pipeline
