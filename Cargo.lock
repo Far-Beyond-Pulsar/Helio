@@ -883,10 +883,13 @@ version = "0.1.0"
 name = "helio-capture"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "helio",
  "helio-core",
  "helio-pass-reference",
  "image",
+ "pollster",
+ "scenedb_api",
  "wgpu",
 ]
 

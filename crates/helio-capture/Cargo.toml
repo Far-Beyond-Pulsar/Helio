@@ -11,3 +11,8 @@ helio-core = { workspace = true }
 helio-pass-reference = { path = "../passes/3d/helio-pass-reference" }
 wgpu = { workspace = true }
 image = { workspace = true, features = ["png"] }
+
+[dev-dependencies]
+glam = { workspace = true }
+pollster = { workspace = true }
+pulsar_scenedb = { workspace = true }
