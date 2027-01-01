@@ -1,4 +1,6 @@
-//! Parses and validates every `.wgsl` shader in the workspace.
+//! Parses and validates every `.wgsl` shader in the workspace, and translates
+//! each to HLSL and MSL, so one that only DirectX or Metal would refuse fails
+//! here too. A module with pipeline overrides is validated only.
 //!
 //! wgpu only compiles a shader at `create_shader_module`, i.e. at runtime with a
 //! live device. Nothing in `cargo check`, `cargo build`, or `cargo test` looks at
@@ -31,6 +33,7 @@ use std::path::{Path, PathBuf};
 
 const SNIPPETS: &[helio_core::shader::ShaderSnippet] = &[
     helio_pass_hiz::HIZ_SNIPPET,
+    helio_pass_ssr::RADIANCE_SNIPPET,
     helio_frame_api::air_light::SNIPPET,
     helio_frame_api::wind::SNIPPET,
     helio_frame_api::wind::RESOLVE_SNIPPET,
@@ -102,7 +105,30 @@ fn unknown_markers(source: &str) -> Vec<String> {
         .collect()
 }
 
-use naga::valid::{Capabilities, ValidationFlags, Validator};
+use naga::back::{hlsl, msl};
+use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
+
+/// What the DirectX 12 and Metal backends would do with a valid module.
+fn translate(module: &naga::Module, info: &ModuleInfo) -> Result<(), String> {
+    if !module.overrides.is_empty() {
+        return Ok(());
+    }
+    let options = hlsl::Options {
+        shader_model: hlsl::ShaderModel::V6_5,
+        ..Default::default()
+    };
+    let mut out = String::new();
+    hlsl::Writer::new(&mut out, &options, &hlsl::PipelineOptions::default())
+        .write(module, info, None)
+        .map_err(|e| format!("does not translate to HLSL: {e}"))?;
+    let options = msl::Options {
+        lang_version: (3, 0),
+        ..Default::default()
+    };
+    msl::write_string(module, info, &options, &msl::PipelineOptions::default())
+        .map(|_| ())
+        .map_err(|e| format!("does not translate to MSL: {e}"))
+}
 
 fn workspace_root() -> PathBuf {
     // crates/helio -> repo root
@@ -221,15 +247,21 @@ fn every_wgsl_shader_parses_and_validates() {
             }
         };
 
-        if let Err(e) =
-            Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module)
+        let info = match Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
         {
-            failures.push(format!(
-                "{}:{}",
-                rel.display(),
-                describe_location(&source, snippets, &format!("{e:?}"))
-            ));
-            continue;
+            Ok(info) => info,
+            Err(e) => {
+                failures.push(format!(
+                    "{}:{}",
+                    rel.display(),
+                    describe_location(&source, snippets, &format!("{e:?}"))
+                ));
+                continue;
+            }
+        };
+        if let Err(e) = translate(&module, &info) {
+            failures.push(format!("{}: {e}", rel.display()));
         }
 
         // A table indexed through a value is copied whole per invocation
