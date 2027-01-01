@@ -6,8 +6,6 @@
 //! a graph takes them out first ([`without_editor_only`]), where the node
 //! types are still known.
 
-use std::collections::HashSet;
-
 use helio_core::graph::ports::{apply_bypass, Node};
 use helio_feature_api::NodeRegistry;
 
@@ -75,7 +73,9 @@ pub fn without_editor_only(
     drop(nodes);
     write_records(&mut out, &wiring);
 
-    let removed: HashSet<String> = out
+    // In the nodes' order: the wires joined over them are added in it, and
+    // the same graph has to ship as the same bytes every time.
+    let removed: Vec<String> = out
         .nodes
         .iter()
         .filter(|n| editors(&n.kind))
@@ -195,5 +195,42 @@ mod tests {
             Some("color")
         );
         assert!(without_editor_only(&game, &registry).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_same_graph_ships_the_same_way_every_time() {
+        let mut registry = crate::core_registry();
+        for kind in ["t.draw", "t.read"] {
+            registry.register(NodeDescriptor::new(kind, kind, "T", "", |_| Ok(())));
+        }
+        registry
+            .register(NodeDescriptor::new("t.editor", "E", "T", "", |_| Ok(())).editor_only());
+        let mut asset = GraphAsset::default();
+        for i in 0..16 {
+            for (name, kind) in [("d", "t.draw"), ("e", "t.editor"), ("r", "t.read")] {
+                asset.nodes.push(NodeInstance::new(format!("{name}{i}"), kind));
+            }
+            for (a, b) in [("d", "e"), ("e", "r")] {
+                asset.connections.push(Connection {
+                    from: PinRef::new(format!("{a}{i}"), "out"),
+                    to: PinRef::new(format!("{b}{i}"), "in"),
+                });
+            }
+        }
+        let game = without_editor_only(&asset, &registry)
+            .unwrap()
+            .expect("there are editor nodes");
+        let joined: Vec<(&str, &str)> = game
+            .connections
+            .iter()
+            .map(|wire| (wire.from.node.as_str(), wire.to.node.as_str()))
+            .collect();
+        let expected: Vec<(String, String)> =
+            (0..16).map(|i| (format!("d{i}"), format!("r{i}"))).collect();
+        let expected: Vec<(&str, &str)> = expected
+            .iter()
+            .map(|(from, to)| (from.as_str(), to.as_str()))
+            .collect();
+        assert_eq!(joined, expected);
     }
 }
