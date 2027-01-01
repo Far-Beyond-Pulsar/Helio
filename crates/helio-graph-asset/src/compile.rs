@@ -106,6 +106,32 @@ fn scope(flat: &GraphAsset, plan: &Plan, registry: &NodeRegistry, purpose: Purpo
     }
 }
 
+/// Where the presenter goes among the nodes built, each given as its ports'
+/// columns: nowhere when a node writes the target, or when none writes what the
+/// presenter `reads` (there is nothing to present, and the target stays as the
+/// host cleared it for whatever draws over it). Otherwise before the first node
+/// that draws over the target, else after the last.
+fn presenter_position(nodes: &[Vec<(&str, Direction)>], reads: &[&str]) -> Option<usize> {
+    let written = |column: &str| {
+        nodes
+            .iter()
+            .flatten()
+            .any(|&(c, direction)| c == column && direction != Direction::Input)
+    };
+    let target_initialised = nodes
+        .iter()
+        .flatten()
+        .any(|&(c, direction)| c == host::TARGET.name && direction == Direction::Output);
+    if target_initialised || !reads.iter().all(|&column| written(column)) {
+        return None;
+    }
+    let draws_over = |node: &Vec<(&str, Direction)>| {
+        node.iter()
+            .any(|&(c, direction)| c == host::TARGET.name && direction != Direction::Input)
+    };
+    Some(nodes.iter().position(draws_over).unwrap_or(nodes.len()))
+}
+
 fn build_graph(
     asset: &GraphAsset,
     registry: &NodeRegistry,
@@ -150,11 +176,9 @@ fn build_graph(
     for prepare in registry.preparers() {
         prepare(env);
     }
-    // Where the presenter goes, when no node built writes the target: before
-    // the first that draws over it, else after the last.
     let mut present_before = None;
     if let (Purpose::Pipeline, Some(presenter)) = (purpose, registry.presenter()) {
-        let target: Vec<Vec<Direction>> = scope
+        let columns: Vec<Vec<(&str, Direction)>> = scope
             .build
             .iter()
             .map(|&index| {
@@ -163,19 +187,18 @@ fn build_graph(
                     descriptor
                         .ports(&node.params)
                         .iter()
-                        .filter(|port| port.column == host::TARGET.name)
-                        .map(|port| port.direction)
+                        .map(|port| (port.column, port.direction))
                         .collect()
                 })
             })
             .collect();
-        if !target.iter().flatten().any(|d| *d == Direction::Output) {
-            let at = target
-                .iter()
-                .position(|node| node.iter().any(|d| *d != Direction::Input))
-                .unwrap_or(scope.build.len());
-            present_before = Some((at, presenter));
-        }
+        let reads: Vec<&str> = presenter
+            .ports
+            .iter()
+            .filter(|port| port.direction == Direction::Input)
+            .map(|port| port.column)
+            .collect();
+        present_before = presenter_position(&columns, &reads).map(|at| (at, presenter));
     }
     let present = |env: &mut BuildEnv<'_>, graph: &mut RenderGraph, at: usize| match present_before {
         Some((before, presenter)) if before == at => {
@@ -647,5 +670,27 @@ fn build(
             Ok(graph)
         }
         Err(diagnostics) => Err(failure(&asset.name, &diagnostics, rebuilder)),
+    }
+}
+
+#[cfg(test)]
+mod presenter_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_chain_with_nothing_drawing_the_target_is_presented() {
+        use Direction::{Input, Modify, Output};
+        let target = host::TARGET.name;
+        let chain = vec![("color", Output)];
+        let overlay = vec![(target, Modify)];
+        let tone_map = vec![("color", Input), (target, Output)];
+        let at = |nodes: &[Vec<(&str, Direction)>]| presenter_position(nodes, &["color"]);
+
+        assert_eq!(at(&[chain.clone()]), Some(1));
+        assert_eq!(at(&[chain.clone(), overlay.clone()]), Some(1));
+        assert_eq!(at(&[chain, tone_map]), None);
+        // Nothing on the chain: what the host cleared the target to stays.
+        assert_eq!(at(&[overlay]), None);
+        assert_eq!(at(&[]), None);
     }
 }
