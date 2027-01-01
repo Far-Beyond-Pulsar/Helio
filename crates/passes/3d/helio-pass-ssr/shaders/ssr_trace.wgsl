@@ -18,6 +18,8 @@
 // pass — see #147.
 //!use helio_prelude
 //!use helio_hiz
+//!use frame_history
+//!use ssr_radiance
 
 @group(0) @binding(0) var<storage, read> cameras: array<Camera, 2>;
 @group(1) @binding(0) var gbuf_normal:          texture_2d<u32>;
@@ -140,6 +142,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         0.0, 1.0,
     );
 
-    let reflection = textureSampleLevel(scene_color, linear_sampler, hit_uv, 0.0).rgb;
-    textureStore(ssr_output, px, vec4<f32>(reflection, confidence));
+    let radiance = ssr_radiance(hit_uv);
+    textureStore(ssr_output, px, vec4<f32>(radiance.rgb, confidence * radiance.a));
 }

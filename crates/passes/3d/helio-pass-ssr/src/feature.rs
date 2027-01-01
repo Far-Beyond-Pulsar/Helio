@@ -7,9 +7,10 @@
 
 use helio_feature_api::{pass_node, BuildEnv, Feature, FeatureRegistrar, NodeBuild};
 use helio_frame_api::lighting::{claim_specular_layer, specular_layers, SpecularLayers};
+use helio_frame_api::history::{self, Need};
 use helio_frame_api::{FrameNode, Slot};
 
-use crate::{SsrCompositePass, SsrCompositePorts, SsrPass, SsrPorts};
+use crate::{Radiance, SsrCompositePass, SsrCompositePorts, SsrPass, SsrPorts};
 
 const CATEGORY: &str = "Passes: Lighting";
 const UNSUPPORTED: &str = "reflections are not supported on this platform";
@@ -29,7 +30,7 @@ fn enabled(env: &BuildEnv<'_>) -> bool {
 
 /// Adds the trace, an indirect-specular layer of the frame. `false` where
 /// every layer is taken.
-fn add_trace(build: &mut NodeBuild<'_, '_>) -> bool {
+fn add_trace(build: &mut NodeBuild<'_, '_>, radiance: Radiance) -> bool {
     if !claim_specular_layer(build.env) {
         return false;
     }
@@ -41,6 +42,7 @@ fn add_trace(build: &mut NodeBuild<'_, '_>) -> bool {
         iw,
         ih,
         helio_feature_api::ray_queries_supported(build.env),
+        radiance,
     );
     build.graph.add_pass(Box::new(pass));
     true
@@ -70,7 +72,9 @@ impl Feature for SsrFeature {
                 "Traces glossy reflections in screen space, a specular layer lighting composites. One of the most expensive passes.",
                 |build| {
                     if enabled(build.env) && specular_layers(build.env) == SpecularLayers::Read {
-                        add_trace(build);
+                        // Traced before the lighting: hits read the last frame.
+                        history::request(build, Need::Lit)?;
+                        add_trace(build, Radiance::LastFrame);
                     }
                     Ok(())
                 },
@@ -92,7 +96,7 @@ impl Feature for SsrFeature {
                     {
                         return Ok(());
                     }
-                    if !add_trace(build) {
+                    if !add_trace(build, Radiance::Current) {
                         return Ok(());
                     }
                     let pass = SsrCompositePass::new(
