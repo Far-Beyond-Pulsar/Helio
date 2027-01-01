@@ -705,3 +705,108 @@ fn a_graph_with_the_debug_overlay_node_builds_it_over_the_hosts_state() {
         "the visible parameter shows it"
     );
 }
+
+/// Columns that passes added on request write (history, sampling masks) are
+/// not reported as unconnected, and the built graph has nothing left over.
+#[test]
+fn requested_passes_are_not_reported_as_unconnected() {
+    let registry = graphs::base_registry();
+    let asset = graphs::deferred_graph_asset(&registry);
+    let problems: Vec<String> = helio_graph_asset::validate(&asset, &registry)
+        .diagnostics
+        .iter()
+        .map(ToString::to_string)
+        .filter(|text| text.contains("history_") || text.contains("frame_sampling"))
+        .collect();
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+/// A graph that ends on the scene colour chain (no tone map) still draws the
+/// target: the registry's presenter. With a tone map it is not there.
+#[test]
+fn a_graph_ending_on_the_chain_is_presented() {
+    let _gpu = gpu_serial();
+    let Some(fixtures) = fixtures() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: presenter");
+        return;
+    };
+    let registry = Arc::new(graphs::base_registry());
+    let mut asset = graphs::graph_asset(Preset::DeferredFxaa, &registry);
+    let build = |asset: GraphAsset| {
+        let pipeline =
+            helio_graph_asset::GraphAssetPipeline::new(Arc::new(asset), Arc::clone(&registry));
+        Box::new(pipeline)
+            .into_graph(fixtures.context())
+            .expect("the pipeline builds")
+    };
+    assert!(!has::<helio_spine::PresentPass>(&build(asset.clone())));
+
+    let tone_map = asset
+        .nodes
+        .iter_mut()
+        .chain(asset.sections.iter_mut().flat_map(|s| s.nodes.iter_mut()))
+        .find(|node| node.kind.ends_with("post_process"))
+        .expect("the preset tone maps");
+    tone_map.params.insert("enabled".into(), false.into());
+    let graph = build(asset);
+    assert!(has::<helio_pass_fxaa::FxaaPass>(&graph));
+    assert!(has::<helio_spine::PresentPass>(&graph));
+    assert!(graph.bind_errors().is_empty());
+}
+
+/// A node the GPU rejects fails its graph naming the node and the feature that
+/// registered it.
+#[test]
+fn a_node_the_gpu_rejects_is_named_with_its_feature() {
+    struct Broken;
+    impl helio_feature_api::Feature for Broken {
+        fn id(&self) -> &'static str {
+            "test.broken"
+        }
+        fn register(&self, registrar: &mut helio_feature_api::FeatureRegistrar<'_>) {
+            registrar.node(helio_feature_api::NodeDescriptor::new(
+                "test.broken.node",
+                "Broken",
+                "Test",
+                "",
+                |build| {
+                    // A buffer may not be mapped for reading and bound as storage.
+                    let _buffer = build.env.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("broken"),
+                        size: 16,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::STORAGE,
+                        mapped_at_creation: false,
+                    });
+                    Ok(())
+                },
+            ));
+        }
+    }
+
+    let _gpu = gpu_serial();
+    let Some(fixtures) = fixtures() else {
+        eprintln!("GPU_VALIDATION_SKIPPED_NO_ADAPTER: node failure");
+        return;
+    };
+    let ctx = fixtures.context();
+    let mut env = helio_graph_asset::build_env(&ctx);
+    let mut registry = graphs::base_registry();
+    helio_feature_api::FeatureSet::default()
+        .with(Broken)
+        .register_into(&mut registry);
+    let mut asset = GraphAsset::default();
+    asset.nodes.push(chain("broken"));
+    asset.nodes.last_mut().unwrap().kind = "test.broken.node".into();
+    start_and_output(&mut asset);
+    wire(&mut asset, "start", "broken");
+    wire(&mut asset, "broken", "out");
+
+    let Err(errors) = helio_graph_asset::compile(&asset, &registry, &mut env) else {
+        panic!("the graph compiled");
+    };
+    let message = &errors[0].message;
+    assert!(
+        message.contains("`test.broken.node` of feature `test.broken`"),
+        "{message}"
+    );
+}

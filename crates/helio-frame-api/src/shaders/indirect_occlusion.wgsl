@@ -89,13 +89,6 @@ fn indirect_occlusion_cone_angle(v: f32) -> f32 {
     return asin(sqrt(saturate(v)));
 }
 
-// The solid angle of a cone of half-angle `a`, over 2 pi (`1 - cos(a) = 2 sin^2(a / 2)`
-// avoids f32 cancellation for narrow mirror cones).
-fn indirect_occlusion_cone_area(a: f32) -> f32 {
-    let s = sin(0.5 * a);
-    return 2.0 * s * s;
-}
-
 // The share of the specular lobe around `reflected` that sees the sky the
 // diffuse visibility says is open (Jimenez et al. 2016, section on specular
 // occlusion): the visibility cone (half-angle from the visibility, around

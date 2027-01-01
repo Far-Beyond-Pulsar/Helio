@@ -217,9 +217,9 @@ pub mod reflection;
 pub mod reuse;
 mod value_arrays;
 pub use deferred::{
-    batched, build_cancelled, create_compute_pipeline_deferred, create_render_pipeline_deferred,
-    report_build_nodes, set_build_cancel, set_build_counts, Deferred, DeferredCompute,
-    DeferredRender,
+    batched, build_cancelled, checked, create_compute_pipeline_deferred,
+    create_render_pipeline_deferred, report_build_nodes, set_build_cancel, set_build_counts,
+    Deferred, DeferredCompute, DeferredRender,
 };
 pub use directives::{parse as parse_directives, PipelineDirectives};
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
@@ -239,12 +239,27 @@ pub use value_arrays::value_array_copies;
 /// no specific pass (like `PassContext::camera` being a first-class field).
 pub const PRELUDE: &str = include_str!("prelude.wgsl");
 
+/// The calling crate's folder, where its shaders are read from their sources.
+///
+/// Empty when `PULSAR_NO_SOURCE_PATHS` is set while compiling: a program that is
+/// given to other people must not name a folder of the machine that built it.
+#[macro_export]
+macro_rules! source_dir {
+    () => {{
+        const DIR: &str = match option_env!("PULSAR_NO_SOURCE_PATHS") {
+            Some(_) => "",
+            None => env!("CARGO_MANIFEST_DIR"),
+        };
+        DIR
+    }};
+}
+
 /// [`PRELUDE`] with its on-disk identity, so hot reload can watch and
 /// override it like any other shader file.
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
 pub(crate) const PRELUDE_FILE: ShaderFile = ShaderFile {
     embedded: PRELUDE,
-    manifest_dir: env!("CARGO_MANIFEST_DIR"),
+    manifest_dir: crate::source_dir!(),
     module: module_path!(),
     file: file!(),
     rel: "prelude.wgsl",
@@ -287,7 +302,7 @@ macro_rules! include_wgsl {
     ($rel:expr) => {
         $crate::shader::ShaderFile {
             embedded: include_str!($rel),
-            manifest_dir: env!("CARGO_MANIFEST_DIR"),
+            manifest_dir: $crate::source_dir!(),
             module: module_path!(),
             file: file!(),
             rel: $rel,
@@ -653,6 +668,34 @@ pub fn module_with<'a>(
     source: impl Into<ShaderSource<'a>>,
     snippets: &[ShaderSnippet],
 ) -> wgpu::ShaderModule {
+    build_module(device, label, source, snippets, RUNTIME_CHECKS)
+}
+
+/// [`module_with`] for a shader whose arithmetic must not be compiled with fast
+/// math, which the Metal backend turns on otherwise. Ask for it only where a
+/// kernel gives a wrong result without it: the kernel pays in time.
+#[track_caller]
+pub fn module_exact_with<'a>(
+    device: &wgpu::Device,
+    label: &str,
+    source: impl Into<ShaderSource<'a>>,
+    snippets: &[ShaderSnippet],
+) -> wgpu::ShaderModule {
+    let checks = wgpu::ShaderRuntimeChecks {
+        exact_math: true,
+        ..RUNTIME_CHECKS
+    };
+    build_module(device, label, source, snippets, checks)
+}
+
+#[track_caller]
+fn build_module<'a>(
+    device: &wgpu::Device,
+    label: &str,
+    source: impl Into<ShaderSource<'a>>,
+    snippets: &[ShaderSnippet],
+    checks: wgpu::ShaderRuntimeChecks,
+) -> wgpu::ShaderModule {
     let source = source.into();
     #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
     let text = hot::current_source(
@@ -668,12 +711,12 @@ pub fn module_with<'a>(
     #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]
     {
         reuse::module(label, &text, std::panic::Location::caller(), || {
-            compile_module(device, label, &text)
+            compile_module(device, label, &text, checks)
         })
     }
     #[cfg(not(all(feature = "shader-hot-reload", not(target_arch = "wasm32"))))]
     {
-        compile_module(device, label, &text)
+        compile_module(device, label, &text, checks)
     }
 }
 
@@ -686,7 +729,12 @@ const RUNTIME_CHECKS: wgpu::ShaderRuntimeChecks = wgpu::ShaderRuntimeChecks {
     ..wgpu::ShaderRuntimeChecks::checked()
 };
 
-fn compile_module(device: &wgpu::Device, label: &str, text: &str) -> wgpu::ShaderModule {
+fn compile_module(
+    device: &wgpu::Device,
+    label: &str,
+    text: &str,
+    checks: wgpu::ShaderRuntimeChecks,
+) -> wgpu::ShaderModule {
     // The one sanctioned call: every other site goes through here so the
     // shader is hot reloadable (see clippy.toml).
     let started = std::time::Instant::now();
@@ -698,7 +746,7 @@ fn compile_module(device: &wgpu::Device, label: &str, text: &str) -> wgpu::Shade
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(text)),
             },
-            RUNTIME_CHECKS,
+            checks,
         )
     };
     in_flight::note_module(&module, text);

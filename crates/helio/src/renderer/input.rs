@@ -94,7 +94,12 @@ impl<'a> SceneInputAdapter<'a> {
             &mut self.buffers,
             self.world_origin,
         ) {
-            self.queue.submit(std::iter::once(commands));
+            {
+                // Its own scope: it also sends every write queued since the
+                // last submission, whoever made it.
+                helio_core::cpu_scope!("Helio: scene derivations submit");
+                self.queue.submit(std::iter::once(commands));
+            }
             for derivation in derivations {
                 derivation.after_submit();
             }

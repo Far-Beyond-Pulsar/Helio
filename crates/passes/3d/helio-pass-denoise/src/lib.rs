@@ -192,9 +192,9 @@ pub struct DenoiseSettings {
     /// disc of 12 taps leaves in a penumbra stays.
     pub visibility_passes: u32,
     /// The roughest surface whose drawn radiance (a traced reflection) is
-    /// filtered; a rougher one's output holds none, as the sky's. A producer
-    /// that draws no sample past a roughness loses, at that limit, what a
-    /// neighbour past it lent; a lobe estimate is filtered everywhere.
+    /// filtered, where its producer draws them that far
+    /// (`Signal::up_to_roughness`); a rougher one's output holds none, as the
+    /// sky's. A lobe estimate is filtered everywhere.
     pub reflection_roughness: f32,
 }
 
@@ -440,7 +440,7 @@ impl Params {
             roughest: if lobe_estimate {
                 1.0
             } else {
-                settings.reflection_roughness
+                settings.reflection_roughness.min(signal.roughest())
             },
             _pad: [0.0; 2],
         }

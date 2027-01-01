@@ -584,6 +584,13 @@ culled skinned instance drops its BLAS. The standalone projection culls from
 the eye its host gives (`SceneDbRayTracing::set_view`) and traces everything
 without one.
 
+**Memory of the static BLASes**: the engine world's projection can drop those
+of culled meshes (`ray_tracing.stream_structures`) and hold all of them under a
+limit (`ray_tracing.structure_memory_mb`, 0: none), where the meshes that span
+the smallest angle are culled too (`meshes_component`'s `ray_budget`). The
+engine docs' page on video memory describes the rules. The standalone projection
+has neither.
+
 **Foliage**: the foliage plugin places no mesh instances. Its kinds are
 procedural blades and cards and voxel blocks expanded on the GPU each frame
 (`FoliageKind::Mesh` is declared and drawn by nothing), and its feature
@@ -2895,7 +2902,12 @@ records carried their samples' worth): 232 MB at
 sixteenth (216, 164 and 140 at 20 bytes) (the first version: 166 MB at any block).
 `denoise.visibility_passes` (2) at 1 leaves a visibility as its first spatial
 iteration has it, with the disc's grain; `denoise.reflection_roughness` (1)
-is the roughest surface whose drawn radiance is filtered.
+is the roughest surface whose drawn radiance is filtered. A producer that
+draws no sample past a roughness says so (`Signal::up_to_roughness`; the GI's
+reflections: `gi.reflection_max_roughness`), and the lower of the two holds:
+past it the reader takes the probes' light and never reads the denoiser's, so
+those pixels leave each stage at the guide and are not filtered with its
+widest kernel (they hold no sample, which is what widens it).
 
 **What the per-block design replaced, and what it loses.** The first version
 ran a 5x5 fix and four 3x3 a-trous iterations at steps of 1, 2, 4 and 8
@@ -6368,6 +6380,18 @@ radiance cache.
   As Lumen reflections' screen traces and hit-lighting reuse of the last
   frame's scene colour, and UE's and HDRP's screen-space reflections, which
   read the same.
+- **The screen-space trace's hits**: `SsrPass` runs before the lighting, so it
+  reads the same kept colour, found through `PIXELS`
+  (`ssr_radiance.wgsl`): the surface's own previous position, so a moved
+  object's reflection follows it and what the last frame did not show leaves
+  the layer empty there. A trace that runs after the lighting
+  (`SpecularLayers::CompositedAfter`) reads this frame's colour. It read this
+  frame's colour before the lighting too, until 1 January 2027, and so showed
+  black. Traced reflections, where on, composite over it, except on a device
+  without hardware ray queries, where a geometry tracer is absent
+  (`rays::stream::geometry_unseen`) and a traced miss may be a mesh: there the
+  traced layer goes under the others (`TracedSpecular::set_under`), so what
+  the screen reflects shows and the sky fills only the rest.
 - **Hits elsewhere**: the cache's direct and indirect light on the side the ray met,
   as the hit's diffuse lobe reflects it (none for a metal), plus its
   emission and its specular lobe's light (the split sum, as a pixel's):
@@ -6439,8 +6463,10 @@ reflections on):
   (`RenderPass::settling_frames`), and the host draws that many. A still
   capture asks `RenderPass::capture_settling_frames` instead, with
   `Renderer::set_still_capture` on: eye adaptation takes each frame's metering
-  as it is there, so it adds no frames (300 in a viewport, five seconds at
-  60 Hz).
+  as it is there, so it adds no frames. In a viewport it asks for the frames
+  that bring back its meter's reading (8), then `RenderPass::needs_frame`
+  holds until the adapted exposure is within 1/64 EV of the metered one, read
+  back without waiting (`helio-pass-postprocess` `exposure_readback.rs`).
 - A re-traced reservoir scaled its sample by the ratio of the cache's light
   at its hit now to then; a cell sampled while still nearly dark multiplied
   it without bound. It now adds the difference, which cannot exceed what
@@ -8273,7 +8299,11 @@ bless and gate run held the build slot). No renderer behaviour changed.
   `Group::choices` (`ReferenceSettings::with_choices`, through the one place a
   key meets its field, which `from_settings` now uses too). `MAX_DEPTH=1` is a
   direct-light reference: a hit's light sample and its shadow ray, nothing
-  bounced.
+  bounced. A host that renders offscreen and judges a picture (the lens
+  reference) draws through `helio_capture::settle` first: it returns once a few
+  frames in a row started no compile and asked for nothing more. Before it,
+  the lens reference drew a fixed count of frames, and a run on an empty driver
+  cache saved black pictures while the material pipelines were still compiling.
 - The regression tool's `path_traced` metric measures regions of the image
   (`regions`): masks another case stores, by a channel's level or excess
   (Pulsar `docs/public/docs/engine-dev/rendering/render-regression.md`).
@@ -12505,8 +12535,9 @@ short leans on the probes' irradiance, which has met none of the occluders finer
 than a probe's cell: gaps and creases glowed while the view moved. It is
 multiplied by the near field's own visibility there, as the gathered light is.
 
-**Automatic upscaling is one scale.** `render.tsr_quality = auto` is Balanced
-(67%) for every scene and every size. The editor used to turn TSR on by itself
+**Automatic upscaling starts at one scale.** `render.tsr_quality = auto` is Balanced
+(67%) for every scene and every size, and less only where a frame would take longer
+than a 60th of a second (r9, "As built"). The editor used to turn TSR on by itself
 for voxel worlds alone, and drew every other level at 75% with no temporal
 resolve. At 75% with one, the resolve and what runs at the display's size after
 it came on top of the same pixels; at 67% there are a fifth fewer of them.
@@ -12726,7 +12757,15 @@ render pixels are read by their old size.
   the host's, a preset's, or for `TsrQuality::Dynamic` that of
   `renderer/dynamic_resolution.rs`, which goes by the GPU time of the frames
   drawn against the host's `set_frame_budget` (the engine gives its output's
-  frame interval). Without a budget it stays at 67 %, what "Automatic" draws.
+  frame interval). Without a budget it stays at 67 %.
+- **"Automatic" holds 60 frames a second.** `TsrQuality::Automatic` starts at
+  Balanced, never goes above it, and goes down the same ladder, to 50 % at the
+  lowest, against the host's budget or a 60th of a second, whichever is longer.
+  So it goes by what the GPU does and not by its name or kind: an Apple M4
+  draws fewer pixels where it has to, a fast card draws Balanced as before,
+  also on a 165 Hz display. An M4 needs 23.1 ms for Coin Run at 1920x1080 at
+  Balanced, 9.2 of them bounced light and reflections, almost all of it per
+  internal pixel.
 - **A ladder, not a slider.** Histories in render pixels start again at a new
   scale, so a step has to be worth it. Eight scales from 50 to 100 %, 19 to
   25 % of the pixels apart. Down after 32 frames of which a quarter miss the
@@ -12749,15 +12788,20 @@ render pixels are read by their old size.
   constant in display pixels times a uniform, so one that is 0 still compiles
   away. What a shadow map holds does not depend on the scale: its drawer
   compares in display pixels, and a step redraws no cached face.
-- **The picture stays.** TSR's histories are in output pixels and stay, and so
-  do the views history is reprojected with. Histories in render pixels (the
-  direct light's and the gather's reservoirs, the denoiser's) start again: the
-  first frames after a step are noisier, under TSR's history.
+- **The picture stays.** What is at the output's size keeps its texture and
+  views through a step: the graph's targets (`TexturePool::retire`), the
+  full-size depth, TSR's histories, the post pass's bloom chain and its adapted
+  exposure. So do the views history is reprojected with. Histories in render
+  pixels (the direct light's and the gather's reservoirs, the denoiser's) start
+  again: the first frames after a step are noisier, under TSR's history.
 
 ### What is open
 
 - Carrying the reservoirs and the denoiser's histories to another size.
-- Drawing into a part of larger targets, so a step also makes no textures.
+- Drawing into a part of larger targets, so a step also makes nothing at the
+  render size. It needs `RenderSize` to tell a target's size from the part
+  drawn, and every screen pass and shader, the plugins' included, to keep to
+  that part. A step's hitch has not been measured.
 
 ## As built: No sample passes between pixels
 
@@ -13323,3 +13367,54 @@ computed in closed form and shadowed by the atlas, so a lit surface carries no
 sampling noise. `resampled` (ReSTIR DI) remains a choice for scenes with more
 lamps than the closed form affords. Where an earlier section calls the
 resampled pass the default, it describes the state before this change.
+
+## As built: TSR checks its history once per input texel
+
+Whether history can be trusted is asked of this frame's input: motion,
+disocclusion, changes of the light, thin features, the reactive mask. TSR asked
+it once per output pixel, so upscaling from a quarter of the texels cost almost
+as much as resolving at native. The resolve now runs over 8x8 tiles of input
+texels (`tsr_main.wgsl`):
+
+- **`judge`**, once per input texel, returns a `Verdict`: where history is, how
+  much of its weight stays, how it is relit, how far the clip yields. What the
+  checks learn (depths, noise, locks) is kept at the input's resolution.
+- **`accumulate`**, once per output pixel, blends the four samples nearest the
+  pixel with history by the verdict of the texel under it, clipped to the box
+  around its nearest sample. Colour history stays at the output's resolution.
+
+**The nearest sample has a say too.** The jitter can make another texel's sample
+the nearest to a pixel than the one under it, and that texel may have seen a
+change which the other did not. A pixel keeps the smaller of the two shares of
+its history. With the texel under it alone, a bar passing an object the camera
+follows left 7.8 pixels of light a frame at Balanced; it leaves 4.9 (4.8 with a
+check per output pixel). Everything else stays with the texel under the pixel:
+its running means assume that its own relighting reached its own pixels, and
+taking the nearest sample's instead made still wires flicker three times as much
+and left steps in light that settles.
+
+**An input as large as the output has an entry point of its own**, `cs_native`,
+of the same `judge` and `accumulate`. There each texel has one pixel, so the
+thread that judged it goes on to that pixel, and the verdict and the box do not
+pass through workgroup memory or wait for the tile's other threads.
+`native_draws_what_the_general_resolve_draws` holds the two to one picture.
+
+**What it costs**, to 4K on an RTX 4090, in milliseconds. "Before" is main at
+a564a538, with a check per output pixel; "after" is 20fd89a7. Each is the mean
+of two runs in the order before, after, after, before. Moving pans 3.3 pixels a
+frame. Remote desktop was connected and took about a quarter of the card.
+
+| Quality | Vulkan still, before / after | Vulkan moving | DX12 still | DX12 moving |
+|---|---|---|---|---|
+| Native | 0.76 / 0.77 | 0.82 / 0.81 | 0.98 / 0.88 | 1.00 / 0.92 |
+| Quality | 0.68 / 0.65 | 0.71 / 0.69 | 0.84 / 0.69 | 0.88 / 0.73 |
+| Balanced | 0.65 / 0.56 | 0.68 / 0.60 | 0.82 / 0.62 | 0.86 / 0.66 |
+| Performance | 0.61 / 0.37 | 0.63 / 0.40 | 0.76 / 0.39 | 0.78 / 0.42 |
+| Ultra Performance | 0.58 / 0.25 | 0.59 / 0.30 | 0.71 / 0.26 | 0.72 / 0.30 |
+
+Two runs of one version differ by up to 0.03 ms, so Native on Vulkan is level.
+Without `cs_native` it was 1.03 ms on Vulkan and 1.11 ms on DX12. `cost_at_4k`
+in `helio-pass-tsr` measures this.
+
+FSR 2 computes its depth clip and locks at the input's resolution, and Unreal's
+TSR its history rejection; both accumulate at the output's.

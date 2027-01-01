@@ -557,7 +557,8 @@ pub trait RenderPass: AsAny + MaybeSend + MaybeSync {
     /// scene: content questions answer "none" then.
     ///
     /// Whether the pass needs more frames to finish what it shows (content
-    /// streaming in, a request it answers a few frames later): a host that
+    /// streaming in, a request it answers a few frames later, a change it
+    /// measures as still going on, such as eye adaptation): a host that
     /// renders on demand keeps rendering while any pass says so.
     fn needs_frame(&self) -> bool {
         false

@@ -93,6 +93,7 @@
 //! Profiling data is available via [`Profiler::export_timings()`] for integration
 //! with external telemetry or custom debug overlays.
 
+pub(crate) mod boundary;
 mod cpu;
 mod gpu;
 
@@ -349,6 +350,11 @@ impl Profiler {
         self.cpu.record_external(name, duration);
     }
 
+    /// Where this frame's passes write their own times, when scopes cannot.
+    pub(crate) fn pass_times(&self) -> Option<&boundary::PassTimes> {
+        self.gpu.pass_times().filter(|_| self.enabled)
+    }
+
     pub(crate) const fn gpu_timing_supported(&self) -> bool {
         self.gpu.supported()
     }
@@ -456,6 +462,15 @@ impl Profiler {
                     name: timing.name,
                     cpu_ms: None,
                     gpu_ms: Some(timing.duration_ns as f32 / 1_000_000.0),
+                });
+            }
+        }
+        for name in GRAPH_CPU_SCOPES {
+            if let Some(duration) = self.cpu.get_timings().get(name) {
+                self.snapshot.passes.push(RenderPassTiming {
+                    name,
+                    cpu_ms: Some(duration.as_secs_f64() as f32 * 1_000.0),
+                    gpu_ms: None,
                 });
             }
         }
@@ -634,7 +649,9 @@ impl Profiler {
                 gpu_ms,
             });
 
-            total_cpu_ms += cpu_ms as f32;
+            if !GRAPH_CPU_SCOPES.contains(name) {
+                total_cpu_ms += cpu_ms as f32;
+            }
         }
 
         // Add any GPU-only passes that don't have CPU timings (shouldn't happen in practice)
@@ -658,6 +675,19 @@ impl Profiler {
         )
     }
 }
+
+/// GPU scope around the copies of the writes the graph defers
+/// (`FrameUploads::record_deferred`), which run ahead of every pass.
+pub const UPLOADS_SCOPE: &str = "__graph_uploads";
+/// CPU scope of finishing the graph's encoders, waits for finish threads
+/// included.
+pub const FINISH_SCOPE: &str = "__graph_finish";
+/// CPU scope of handing the graph's command buffers to the queue.
+pub const SUBMIT_SCOPE: &str = "__graph_submit";
+
+/// Graph-level CPU scopes: exported by name, and left out of the CPU total,
+/// which is the passes'.
+const GRAPH_CPU_SCOPES: [&str; 2] = [FINISH_SCOPE, SUBMIT_SCOPE];
 
 /// Pass timing data for export to external debug overlays or telemetry systems.
 #[derive(Clone, Debug)]

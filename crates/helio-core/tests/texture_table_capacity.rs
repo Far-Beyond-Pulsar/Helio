@@ -32,12 +32,7 @@ fn vulkan_descriptor_indexing() -> wgpu::Limits {
     }
 }
 
-#[cfg(not(any(
-    target_arch = "wasm32",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "android"
-)))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[test]
 fn desktop_binding_arrays_hold_thousands_of_textures() {
     const { assert!(TEXTURE_TABLE_LIMIT >= 4096) };
@@ -115,12 +110,7 @@ fn one_binding_per_texture_stays_under_the_bindings_limit() {
     );
 }
 
-#[cfg(any(
-    target_arch = "wasm32",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "android"
-))]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 #[test]
 fn mobile_and_browser_keep_the_baseline_table() {
     const { assert!(TEXTURE_TABLE_LIMIT == 16) };

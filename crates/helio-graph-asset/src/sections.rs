@@ -163,14 +163,24 @@ pub fn sectionize(asset: &mut GraphAsset, registry: &NodeRegistry) {
         if members.is_empty() {
             continue;
         }
-        box_nodes(asset, format!("section_{lane_index}"), lane.text.clone(), &members);
+        box_nodes(
+            asset,
+            format!("section_{lane_index}"),
+            lane.text.clone(),
+            &members,
+        );
     }
     crate::layout::auto_layout(asset, registry);
 }
 
 /// Moves `members` into a new section named `name`, placed by one node in
 /// their stead: the flow wires crossing its edge go through its ports.
-pub(crate) fn box_nodes(asset: &mut GraphAsset, id: String, name: String, members: &HashSet<String>) {
+pub(crate) fn box_nodes(
+    asset: &mut GraphAsset,
+    id: String,
+    name: String,
+    members: &HashSet<String>,
+) {
     let wires = std::mem::take(&mut asset.connections);
     let mut section = GraphSection {
         id: id.clone(),
@@ -225,13 +235,14 @@ pub(crate) fn box_nodes(asset: &mut GraphAsset, id: String, name: String, member
     outer.dedup();
     asset.connections = outer;
 
-    let (moved, kept): (Vec<NodeInstance>, Vec<NodeInstance>) =
-        std::mem::take(&mut asset.nodes)
-            .into_iter()
-            .partition(|n| members.contains(&n.id));
+    let (moved, kept): (Vec<NodeInstance>, Vec<NodeInstance>) = std::mem::take(&mut asset.nodes)
+        .into_iter()
+        .partition(|n| members.contains(&n.id));
     asset.nodes = kept;
     section.nodes = moved;
-    asset.nodes.push(NodeInstance::new(node_id, section_kind(&id)));
+    asset
+        .nodes
+        .push(NodeInstance::new(node_id, section_kind(&id)));
     asset.sections.push(section);
 }
 

@@ -363,6 +363,8 @@ pub struct CommandRecorder<'a> {
     _marker: PhantomData<&'a mut wgpu::CommandEncoder>,
     /// The frame's stats, handed to the render passes it opens.
     stats: Option<crate::stats::FrameStats>,
+    /// Where the passes it opens write their own times.
+    times: Option<crate::profiling::boundary::PassTimes>,
 }
 
 /// Encodes `$wgpu` into the wgpu encoder.
@@ -384,19 +386,30 @@ impl<'a> CommandRecorder<'a> {
             encoder: NonNull::from(encoder),
             _marker: PhantomData,
             stats: None,
+            times: None,
         }
     }
 
+    /// Counts the passes it opens into the scopes `profiler` has open on this
+    /// encoder, where only passes take timestamps.
+    pub fn timed_by(mut self, profiler: &crate::Profiler) -> Self {
+        self.times = profiler.pass_times().cloned();
+        self
+    }
+
     /// For the graph: a recorder over one of its wgpu streams that does not
-    /// borrow the context, counting into the frame's `stats`.
+    /// borrow the context, counting into the frame's `stats` and timing its
+    /// passes into `times` where only passes take timestamps.
     pub(crate) fn from_ptr(
         ptr: *mut wgpu::CommandEncoder,
         stats: Option<crate::stats::FrameStats>,
+        times: Option<crate::profiling::boundary::PassTimes>,
     ) -> CommandRecorder<'a> {
         CommandRecorder {
             encoder: NonNull::new(ptr).expect("graph command stream pointer is null"),
             _marker: PhantomData,
             stats,
+            times,
         }
     }
 
@@ -406,8 +419,15 @@ impl<'a> CommandRecorder<'a> {
         &'b mut self,
         desc: &wgpu::RenderPassDescriptor<'_>,
     ) -> RenderCmds<'b> {
-        let stats = self.stats.clone();
-        RenderCmds::owned(encoder!(self, |e| e.begin_render_pass(desc)), stats)
+        let (stats, times) = (self.stats.clone(), self.times.clone());
+        RenderCmds::owned(
+            encoder!(self, |e| crate::profiling::boundary::begin_render_pass(
+                times.as_ref(),
+                e,
+                desc
+            )),
+            stats,
+        )
     }
 
     /// Opens a compute pass on this stream. Ends when dropped.
@@ -415,7 +435,16 @@ impl<'a> CommandRecorder<'a> {
         &'b mut self,
         desc: &wgpu::ComputePassDescriptor<'_>,
     ) -> ComputeCmds<'b> {
-        ComputeCmds::from_wgpu(encoder!(self, |e| e.begin_compute_pass(desc)))
+        let times = self.times.clone();
+        ComputeCmds::from_wgpu(encoder!(self, |e| {
+            crate::profiling::boundary::begin_compute_pass(times.as_ref(), e, desc)
+        }))
+    }
+
+    /// The encoder it records into, for the scopes that time its passes.
+    pub(crate) fn encoder(&self) -> &wgpu::CommandEncoder {
+        // SAFETY: as in `encoder!`; borrowed no longer than the recorder.
+        unsafe { self.encoder.as_ref() }
     }
 
     pub fn copy_buffer_to_buffer(
