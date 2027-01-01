@@ -83,8 +83,16 @@ pub fn without_editor_only(
         .collect();
     for id in &removed {
         let (into, out_of): (Vec<Connection>, Vec<Connection>) = (
-            out.connections.iter().filter(|c| &c.to.node == id).cloned().collect(),
-            out.connections.iter().filter(|c| &c.from.node == id).cloned().collect(),
+            out.connections
+                .iter()
+                .filter(|c| &c.to.node == id)
+                .cloned()
+                .collect(),
+            out.connections
+                .iter()
+                .filter(|c| &c.from.node == id)
+                .cloned()
+                .collect(),
         );
         out.connections
             .retain(|c| &c.to.node != id && &c.from.node != id);
@@ -135,7 +143,10 @@ mod tests {
             let color = io.read("color", COLOR);
             let out = io.write(
                 "outlined",
-                Contract::texture("outlined", TextureType::internal(wgpu::TextureFormat::Rgba8Unorm)),
+                Contract::texture(
+                    "outlined",
+                    TextureType::internal(wgpu::TextureFormat::Rgba8Unorm),
+                ),
                 Access::ColorAttachment,
             );
             io.bypass(color, out);
@@ -148,7 +159,10 @@ mod tests {
         fn declare(io: &mut Io) -> Self {
             Self(io.read(
                 "in",
-                Contract::texture("outlined", TextureType::internal(wgpu::TextureFormat::Rgba8Unorm)),
+                Contract::texture(
+                    "outlined",
+                    TextureType::internal(wgpu::TextureFormat::Rgba8Unorm),
+                ),
             ))
         }
     }
@@ -156,17 +170,15 @@ mod tests {
     #[test]
     fn consumers_of_an_editor_node_read_what_it_read() {
         let mut registry = crate::core_registry();
-        registry.register(
-            NodeDescriptor::new("t.draw", "D", "T", "", |_| Ok(())).with_ports::<Draw>(),
-        );
+        registry
+            .register(NodeDescriptor::new("t.draw", "D", "T", "", |_| Ok(())).with_ports::<Draw>());
         registry.register(
             NodeDescriptor::new("t.outline", "O", "T", "", |_| Ok(()))
                 .with_ports::<Outline>()
                 .editor_only(),
         );
-        registry.register(
-            NodeDescriptor::new("t.read", "R", "T", "", |_| Ok(())).with_ports::<Read>(),
-        );
+        registry
+            .register(NodeDescriptor::new("t.read", "R", "T", "", |_| Ok(())).with_ports::<Read>());
         let mut asset = GraphAsset::default();
         for (id, kind) in [("d", "t.draw"), ("o", "t.outline"), ("r", "t.read")] {
             asset.nodes.push(NodeInstance::new(id, kind));
@@ -203,12 +215,13 @@ mod tests {
         for kind in ["t.draw", "t.read"] {
             registry.register(NodeDescriptor::new(kind, kind, "T", "", |_| Ok(())));
         }
-        registry
-            .register(NodeDescriptor::new("t.editor", "E", "T", "", |_| Ok(())).editor_only());
+        registry.register(NodeDescriptor::new("t.editor", "E", "T", "", |_| Ok(())).editor_only());
         let mut asset = GraphAsset::default();
         for i in 0..16 {
             for (name, kind) in [("d", "t.draw"), ("e", "t.editor"), ("r", "t.read")] {
-                asset.nodes.push(NodeInstance::new(format!("{name}{i}"), kind));
+                asset
+                    .nodes
+                    .push(NodeInstance::new(format!("{name}{i}"), kind));
             }
             for (a, b) in [("d", "e"), ("e", "r")] {
                 asset.connections.push(Connection {
@@ -225,8 +238,9 @@ mod tests {
             .iter()
             .map(|wire| (wire.from.node.as_str(), wire.to.node.as_str()))
             .collect();
-        let expected: Vec<(String, String)> =
-            (0..16).map(|i| (format!("d{i}"), format!("r{i}"))).collect();
+        let expected: Vec<(String, String)> = (0..16)
+            .map(|i| (format!("d{i}"), format!("r{i}")))
+            .collect();
         let expected: Vec<(&str, &str)> = expected
             .iter()
             .map(|(from, to)| (from.as_str(), to.as_str()))
