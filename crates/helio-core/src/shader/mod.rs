@@ -217,9 +217,9 @@ pub mod reflection;
 pub mod reuse;
 mod value_arrays;
 pub use deferred::{
-    batched, build_cancelled, create_compute_pipeline_deferred, create_render_pipeline_deferred,
-    report_build_nodes, set_build_cancel, set_build_counts, Deferred, DeferredCompute,
-    DeferredRender,
+    batched, build_cancelled, checked, create_compute_pipeline_deferred,
+    create_render_pipeline_deferred, report_build_nodes, set_build_cancel, set_build_counts,
+    Deferred, DeferredCompute, DeferredRender,
 };
 pub use directives::{parse as parse_directives, PipelineDirectives};
 #[cfg(all(feature = "shader-hot-reload", not(target_arch = "wasm32")))]

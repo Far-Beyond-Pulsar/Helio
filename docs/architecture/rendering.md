@@ -6373,6 +6373,18 @@ radiance cache.
   As Lumen reflections' screen traces and hit-lighting reuse of the last
   frame's scene colour, and UE's and HDRP's screen-space reflections, which
   read the same.
+- **The screen-space trace's hits**: `SsrPass` runs before the lighting, so it
+  reads the same kept colour, found through `PIXELS`
+  (`ssr_radiance.wgsl`): the surface's own previous position, so a moved
+  object's reflection follows it and what the last frame did not show leaves
+  the layer empty there. A trace that runs after the lighting
+  (`SpecularLayers::CompositedAfter`) reads this frame's colour. It read this
+  frame's colour before the lighting too, until 1 January 2027, and so showed
+  black. Traced reflections, where on, composite over it, except on a device
+  without hardware ray queries, where a geometry tracer is absent
+  (`rays::stream::geometry_unseen`) and a traced miss may be a mesh: there the
+  traced layer goes under the others (`TracedSpecular::set_under`), so what
+  the screen reflects shows and the sky fills only the rest.
 - **Hits elsewhere**: the cache's direct and indirect light on the side the ray met,
   as the hit's diffuse lobe reflects it (none for a metal), plus its
   emission and its specular lobe's light (the split sum, as a pixel's):
