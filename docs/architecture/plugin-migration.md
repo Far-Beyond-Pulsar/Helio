@@ -292,8 +292,9 @@ As built, A4 (2026-11-02):
   - `set_ies_texture_view` -> `helio_pass_deferred_light::IesProfiles`
     (handed to the lighting node; the renderer no longer publishes
     `ies_textures`).
-  - `set_color_grading_lut` -> `helio_pass_postprocess::ColorGradingLut`
-    (handed to the tone map node; no `color_grading_lut` resource).
+  - `set_color_grading_lut` -> `helio_pass_postprocess::GRADING_TABLES`, a
+    payload a host publishes each frame (the post plugin's, from the tables
+    its settings name); no `color_grading_lut` resource.
   - `set_material_sampler` -> `helio_mats::MaterialSampler` (the renderer's
     material bindings rebuild their sampler when it changes).
   - `template_registry_mut` / `transparent_template_registry_mut` ->
@@ -2712,7 +2713,7 @@ post-settings prefix); a `//!use` marker nobody provides passes
 `resolve_with` silently and fails later as an unknown identifier. Now each
 crate that composes shaders offers `validation_sources()` (the file's path
 and its source, built by the same function its pass compiles with:
-`lut_build_source`, `profile_source`, `row_join_source`), the test takes
+`profile_source`, `row_join_source`), the test takes
 those instead of re-implementing them, lists every snippet the repo
 declares, and fails on any marker its list does not provide.
 
@@ -2796,13 +2797,13 @@ kernel; `docs/public/docs/engine-dev/foundations/crates.md` there, "The layers")
   per texture: samplers are filter states, not per-texture resources, so the
   table's size never counts against a device's sampler limits. A table bound
   as a binding array is sized from `max_binding_array_elements_per_shader_stage`
-  alone, capped at `TEXTURE_TABLE_LIMIT` (4096 on desktop, 16 on
-  wasm/macOS/iOS/Android): D3D12 (2048-sampler shader-visible heap) and Vulkan
+  alone, capped at `TEXTURE_TABLE_LIMIT` (4096 on desktop, macOS
+  included, 16 on wasm/iOS/Android): D3D12 (2048-sampler shader-visible heap) and Vulkan
   with descriptor indexing both hold the cap. A table bound one binding per
   texture keeps the per-stage sampled-texture limit (one sampler binding,
   whatever its size), capped at `TEXTURE_TABLE_BINDINGS_LIMIT` (256 native,
   16 baseline). Hosts ask devices for `STAGE_TEXTURES_LIMIT` sampled textures
-  a stage: a Mac's table is small, but its passes bind up to the 96 it offers.
+  a stage: passes bind up to the 96 a Mac offers, beside its table.
   Per-texture sampler states (`TextureSamplerDesc` on an upload) do not
   reach the GPU table; when they do, they become a small indexed sampler set
   (a sampler index per slot in `MaterialTextureData`), still not one per

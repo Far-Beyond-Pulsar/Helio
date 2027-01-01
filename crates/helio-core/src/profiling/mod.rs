@@ -93,6 +93,7 @@
 //! Profiling data is available via [`Profiler::export_timings()`] for integration
 //! with external telemetry or custom debug overlays.
 
+pub(crate) mod boundary;
 mod cpu;
 mod gpu;
 
@@ -347,6 +348,11 @@ impl Profiler {
         duration: std::time::Duration,
     ) {
         self.cpu.record_external(name, duration);
+    }
+
+    /// Where this frame's passes write their own times, when scopes cannot.
+    pub(crate) fn pass_times(&self) -> Option<&boundary::PassTimes> {
+        self.gpu.pass_times().filter(|_| self.enabled)
     }
 
     pub(crate) const fn gpu_timing_supported(&self) -> bool {

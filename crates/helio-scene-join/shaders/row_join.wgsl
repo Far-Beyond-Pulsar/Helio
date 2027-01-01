@@ -25,8 +25,8 @@
 //
 // Hooks read the bindings and helpers below (`u`, `owners`, `transforms`,
 // `sources`, `rows_out`, `directional_light`, `owner_bounds`, `source_base`,
-// `source_size`, `placed_position`, `placed_altitude`, the `object_*`
-// helpers of `scene_join_common.wgsl`).
+// `source_size`, `placed_position`, `placed_altitude`, `owner_space`, the
+// `object_*` helpers of `scene_join_common.wgsl`).
 
 struct JoinUniforms {
     rows: u32,
@@ -75,6 +75,10 @@ const WORKGROUP: u32 = 64u;
 @group(0) @binding(7) var<storage, read> directional_light: array<vec4<f32>>;
 // The owners' content's local bounding spheres, keyed like `owners`.
 @group(0) @binding(8) var<storage, read> owner_bounds: array<vec4<f32>>;
+// The coordinate-space slot of each object (`helio_scene_join::OBJECT_SPACE_KEY`,
+// by object). Bindings 7 to 9 are in a join's layout only when one of its
+// placements says that it reads them.
+@group(0) @binding(9) var<storage, read> object_spaces: array<u32>;
 
 // The record of its source row the invocation is placing.
 var<private> join_record: u32 = 0u;
@@ -142,6 +146,15 @@ fn placed_altitude(y: f32) -> f32 {
 /// subtracted pair-wise, so it is exact however far the owner is.
 fn placed_position(t: ObjectTransform) -> vec3<f32> {
     return object_relative(t, u.origin_hi, u.origin_lo);
+}
+
+/// The coordinate-space slot the owner is authored in (0: the world), for a
+/// placement that is `spaced`. What a restricted camera does not see
+/// (`helio_camera_sees_space`) is told by it.
+fn owner_space(row: u32) -> u32 {
+    let owner = owners[row].owner_index;
+    if owner >= arrayLength(&object_spaces) { return 0u; }
+    return object_spaces[owner];
 }
 
 /// Writes placed source `row` as output row `slot`.

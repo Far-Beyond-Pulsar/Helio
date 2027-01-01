@@ -145,8 +145,7 @@ impl Renderer {
         }
         self.pending_rebuild |= self.tsr_quality.is_some() != quality.is_some();
         self.tsr_quality = quality;
-        self.dynamic_resolution = (quality == Some(TsrQuality::Dynamic))
-            .then(|| DynamicResolution::starting_at(TsrQuality::Dynamic.render_scale()));
+        self.dynamic_resolution = DynamicResolution::of(quality);
         self.choose_render_scale();
     }
 
@@ -157,7 +156,7 @@ impl Renderer {
         self.render_scale
     }
 
-    /// Under [`TsrQuality::Dynamic`], moves the scale by the GPU time of the
+    /// Under [`TsrQuality::Automatic`] and [`TsrQuality::Dynamic`], moves the scale by the GPU time of the
     /// frames measured since the last call, against the host's budget
     /// ([`Self::set_frame_budget`]). Without a budget it stays.
     pub(crate) fn follow_frame_budget(&mut self) {
