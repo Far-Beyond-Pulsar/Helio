@@ -188,16 +188,7 @@ impl HierarchyResolve {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Hierarchy Resolve"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                helio_core::bindings::uniform(0, wgpu::ShaderStages::COMPUTE),
                 storage(1, true),
                 storage(2, true),
                 storage(3, false),

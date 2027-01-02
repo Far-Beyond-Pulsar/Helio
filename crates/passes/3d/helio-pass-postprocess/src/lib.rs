@@ -653,45 +653,32 @@ impl PostProcessPass {
 
         // ── Shared BGL entry helpers ────────────────────────────────────────
 
-        let uniform_entry =
-            |binding: u32, vis: wgpu::ShaderStages| helio_core::bindings::uniform(binding, vis);
-        let sampled_tex_entry =
-            |binding: u32, vis: wgpu::ShaderStages, depth: bool| wgpu::BindGroupLayoutEntry {
+        use helio_core::bindings::uniform as uniform_entry;
+        let sampled_tex_entry = |binding: u32, vis: wgpu::ShaderStages, depth: bool| {
+            helio_core::bindings::texture(
                 binding,
-                visibility: vis,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: if depth {
-                        wgpu::TextureSampleType::Depth
-                    } else {
-                        wgpu::TextureSampleType::Float { filterable: true }
-                    },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
+                vis,
+                if depth {
+                    wgpu::TextureSampleType::Depth
+                } else {
+                    wgpu::TextureSampleType::Float { filterable: true }
                 },
-                count: None,
-            };
-        let sampler_entry =
-            |binding: u32, vis: wgpu::ShaderStages, filtering: bool| wgpu::BindGroupLayoutEntry {
+            )
+        };
+        let sampler_entry = |binding: u32, vis: wgpu::ShaderStages, filtering: bool| {
+            helio_core::bindings::sampler(
                 binding,
-                visibility: vis,
-                ty: wgpu::BindingType::Sampler(if filtering {
+                vis,
+                if filtering {
                     wgpu::SamplerBindingType::Filtering
                 } else {
                     wgpu::SamplerBindingType::NonFiltering
-                }),
-                count: None,
-            };
-        let storage_buf_entry =
-            |binding: u32, vis: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: vis,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
                 },
-                count: None,
-            };
+            )
+        };
+        let storage_buf_entry = |binding: u32, vis: wgpu::ShaderStages| {
+            helio_core::bindings::storage(binding, vis, false)
+        };
         let storage_ro_entry = |binding: u32, vis: wgpu::ShaderStages| {
             helio_core::bindings::storage(binding, vis, true)
         };
@@ -719,16 +706,15 @@ impl PostProcessPass {
                 storage_ro_entry(14, cfv),
                 storage_buf_entry(23, cv),
                 storage_buf_entry(26, cv),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 24,
-                    visibility: cv,
-                    ty: wgpu::BindingType::StorageTexture {
+                helio_core::bindings::entry(
+                    24,
+                    cv,
+                    wgpu::BindingType::StorageTexture {
                         access: wgpu::StorageTextureAccess::WriteOnly,
                         format: wgpu::TextureFormat::Rgba16Float,
                         view_dimension: wgpu::TextureViewDimension::D3,
                     },
-                    count: None,
-                },
+                ),
             ],
         });
 
@@ -756,38 +742,31 @@ impl PostProcessPass {
                 // Reduced-resolution scene-linear glare.
                 sampled_tex_entry(17, fv, false),
                 // Velocity buffer (Rg16Float) for per-pixel motion blur
-                wgpu::BindGroupLayoutEntry {
-                    binding: 18,
-                    visibility: fv,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                helio_core::bindings::texture(
+                    18,
+                    fv,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                ),
                 // The colour-grading tables, a 3D texture
-                wgpu::BindGroupLayoutEntry {
-                    binding: 19,
-                    visibility: fv,
-                    ty: wgpu::BindingType::Texture {
+                helio_core::bindings::entry(
+                    19,
+                    fv,
+                    wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D3,
                         multisampled: false,
                     },
-                    count: None,
-                },
+                ),
                 // Local exposure's blurred bilateral grid.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 25,
-                    visibility: fv,
-                    ty: wgpu::BindingType::Texture {
+                helio_core::bindings::entry(
+                    25,
+                    fv,
+                    wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D3,
                         multisampled: false,
                     },
-                    count: None,
-                },
+                ),
                 // Baked AgX base / punchy contrast LUT (1024x2 R16Float).
                 sampled_tex_entry(27, vfv, false),
             ],
@@ -797,26 +776,12 @@ impl PostProcessPass {
         let bloom_compute_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("PostProcess Bloom Compute BGL"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: cv,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: cv,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
+                helio_core::bindings::texture(
+                    0,
+                    cv,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                ),
+                helio_core::bindings::storage_texture(1, cv, wgpu::TextureFormat::Rgba16Float),
             ],
         });
 
@@ -827,16 +792,7 @@ impl PostProcessPass {
                 entries: &[
                     sampled_tex_entry(0, cv, false),
                     sampled_tex_entry(1, cv, false),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: cv,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: wgpu::TextureFormat::Rgba16Float,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                        },
-                        count: None,
-                    },
+                    helio_core::bindings::storage_texture(2, cv, wgpu::TextureFormat::Rgba16Float),
                 ],
             });
         let bloom_upsample_bgs = Self::make_bloom_upsample_bgs(

@@ -392,10 +392,7 @@ impl TsrPass {
             entries: &[
                 tex_entry(10, wgpu::TextureSampleType::Float { filterable: true }),
                 // tsr (the sharpening's share), read by the draw.
-                wgpu::BindGroupLayoutEntry {
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ..uniform_entry(6)
-                },
+                helio_core::bindings::uniform(6, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let sharpen_bind_groups = histories
