@@ -84,7 +84,7 @@ fn the_committed_fit_is_within_its_bound() {
 /// The committed region is what the generator writes (minutes in a debug
 /// build: run with `--release -- --ignored`).
 #[test]
-#[ignore]
+#[ignore = "takes minutes in a debug build: run with --release"]
 fn the_committed_fit_is_the_generators() {
     assert_eq!(wgsl(&helio_bsdf_fit::fit()), committed());
 }

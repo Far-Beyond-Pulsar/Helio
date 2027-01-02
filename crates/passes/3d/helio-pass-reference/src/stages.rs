@@ -275,16 +275,7 @@ fn buffer_entry(
     visibility: wgpu::ShaderStages,
     ty: wgpu::BufferBindingType,
 ) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: wgpu::BindingType::Buffer {
-            ty,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
+    helio_core::bindings::buffer(binding, visibility, ty, false, 0)
 }
 
 fn display_module(device: &wgpu::Device) -> wgpu::ShaderModule {
@@ -317,16 +308,11 @@ impl ReferenceSnapshot {
             label: Some("Reference snapshot"),
             entries: &[
                 buffer_entry(2, compute, wgpu::BufferBindingType::Uniform),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: compute,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                helio_core::bindings::texture(
+                    3,
+                    compute,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                ),
                 buffer_entry(
                     4,
                     compute,

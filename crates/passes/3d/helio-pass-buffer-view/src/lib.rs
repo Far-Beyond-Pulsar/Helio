@@ -65,15 +65,8 @@ impl BufferViewPass {
             "Buffer View Shader",
             helio_core::include_wgsl!("../shaders/buffer_view.wgsl"),
         );
-        let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
+        let texture = |binding, sample_type| {
+            helio_core::bindings::texture(binding, wgpu::ShaderStages::FRAGMENT, sample_type)
         };
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Buffer View BGL"),
@@ -82,27 +75,15 @@ impl BufferViewPass {
                 texture(0, wgpu::TextureSampleType::Float { filterable: false }),
                 texture(1, wgpu::TextureSampleType::Uint),
                 // 2: cameras
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                helio_core::bindings::storage(2, wgpu::ShaderStages::FRAGMENT, true),
                 // 3: which view
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(16),
-                    },
-                    count: None,
-                },
+                helio_core::bindings::buffer(
+                    3,
+                    wgpu::ShaderStages::FRAGMENT,
+                    wgpu::BufferBindingType::Uniform,
+                    false,
+                    16,
+                ),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

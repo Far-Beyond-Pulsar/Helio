@@ -1,4 +1,5 @@
-//! Frame-graph transient buffer aliasing pool (Frostbite FrameGraph / UE5 RDG).
+//! Frame-graph transient aliasing pool for buffers and textures (Frostbite
+//! FrameGraph / UE5 RDG).
 //!
 //! Disjoint stages in the same frame (ray streams `v1`/`v2`, exact-emission
 //! scratch, `DirectInfinite` stream/meta) do not overlap in lifetime. Instead of
@@ -22,12 +23,80 @@
 //! last given for as long as no pass writes it, so the graph takes the dropped
 //! ones out of its columns too: the passes that would have written them may
 //! have left with the content they drew.
+//!
+//! Textures work the same way, for what a pass sizes per view or makes only
+//! when it runs: [`TransientBufferPool::acquire_texture`] with a key and
+//! [`TransientBufferPool::release_texture`] once the commands that read it are
+//! recorded, or [`TransientBufferPool::lease_texture`] for a column the pass
+//! publishes. A free texture is taken only at its exact size and format, and
+//! one nothing took for [`TEXTURE_IDLE_FRAMES`] frames is dropped. It holds
+//! whatever its last user left: its writer writes every texel that is read.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// Frames an unused backing buffer stays pooled before being freed.
 pub const IDLE_FRAMES: u64 = 120;
+
+/// Frames a free texture stays pooled. It is only taken at its exact size, so
+/// one left this long is of a size or a user that is gone.
+pub const TEXTURE_IDLE_FRAMES: u64 = 4;
+
+/// A 2D texture of one mip level and layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransientTextureDesc {
+    pub label: &'static str,
+    pub size: [u32; 2],
+    pub format: wgpu::TextureFormat,
+    pub usage: wgpu::TextureUsages,
+}
+
+/// A texture and its whole view, the same view for as long as the texture
+/// lives (so bind groups over it can be cached).
+#[derive(Clone, Debug)]
+pub struct TransientTexture {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+}
+
+impl TransientTextureDesc {
+    /// A new texture of this description, for one the caller keeps itself
+    /// (read next frame) in the same shape as the pooled ones.
+    pub fn create(&self, device: &wgpu::Device) -> TransientTexture {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(self.label),
+            size: wgpu::Extent3d {
+                width: self.size[0],
+                height: self.size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: self.usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&Default::default());
+        TransientTexture { texture, view }
+    }
+}
+
+struct PooledTexture {
+    held: TransientTexture,
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+    last_used: u64,
+    holder: Option<TransientKey>,
+}
+
+impl PooledTexture {
+    fn serves(&self, desc: &TransientTextureDesc) -> bool {
+        self.size == desc.size && self.format == desc.format && self.usage.contains(desc.usage)
+    }
+}
 
 /// Description of a transient GPU buffer requested for a frame stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,6 +120,17 @@ struct PooledBuffer {
     in_use: bool,
 }
 
+/// One buffer lease of the last recorded frame
+/// ([`TransientBufferPool::leased`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeasedBuffer {
+    pub key: TransientKey,
+    /// Which allocation it was given: equal numbers share memory.
+    pub memory: usize,
+    /// The allocation's size, which may be more than was asked for.
+    pub size: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     frame: u64,
@@ -60,6 +140,27 @@ struct Inner {
     last_uses: HashMap<TransientKey, usize>,
     /// The names leased this frame and the pass each ends after.
     leases: Vec<(TransientKey, usize)>,
+    /// Every name that leased a buffer this frame and the buffer's slot,
+    /// ended leases included: what a capture lists.
+    leased: Vec<(TransientKey, usize)>,
+    textures: Vec<PooledTexture>,
+}
+
+impl Inner {
+    fn record_lease(&mut self, name: TransientKey) {
+        if !self.leases.iter().any(|(leased, _)| *leased == name) {
+            let last = self.last_uses.get(&name).copied().unwrap_or(usize::MAX);
+            self.leases.push((name, last));
+        }
+    }
+
+    fn free_texture(&mut self, key: TransientKey) {
+        for slot in &mut self.textures {
+            if slot.holder == Some(key) {
+                slot.holder = None;
+            }
+        }
+    }
 }
 
 /// What a pooled buffer is held under: a pass's own scratch name, or the
@@ -82,7 +183,7 @@ impl From<usize> for TransientKey {
     }
 }
 
-/// Graph-owned pool of reusable GPU buffers aliased across disjoint stages.
+/// Graph-owned pool of reusable GPU buffers and textures aliased across disjoint stages.
 #[derive(Default)]
 pub struct TransientBufferPool {
     inner: Mutex<Inner>,
@@ -116,12 +217,25 @@ impl TransientBufferPool {
         let inner = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
         inner.frame = inner.frame.wrapping_add(1);
         inner.leases.clear();
+        inner.leased.clear();
         for (_, idx) in inner.active.drain() {
             if let Some(slot) = inner.slots.get_mut(idx) {
                 slot.in_use = false;
             }
         }
         let frame = inner.frame;
+        for slot in &mut inner.textures {
+            slot.holder = None;
+        }
+        let idle_textures: Vec<wgpu::Texture> = inner
+            .textures
+            .extract_if(.., |slot| {
+                frame.saturating_sub(slot.last_used) > TEXTURE_IDLE_FRAMES
+            })
+            .map(|slot| slot.held.texture)
+            .collect();
+        // A bind group over one would keep its memory.
+        crate::gpu_cache::release_replaced(&idle_textures, &[]);
         let idle: Vec<wgpu::Buffer> = inner
             .slots
             .extract_if(.., |slot| {
@@ -165,11 +279,101 @@ impl TransientBufferPool {
             },
         );
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if !inner.leases.iter().any(|(leased, _)| *leased == name) {
-            let last = inner.last_uses.get(&name).copied().unwrap_or(usize::MAX);
-            inner.leases.push((name, last));
+        inner.record_lease(name);
+        if let Some(&slot) = inner.active.get(&name) {
+            match inner.leased.iter_mut().find(|(leased, _)| *leased == name) {
+                Some(entry) => entry.1 = slot,
+                None => inner.leased.push((name, slot)),
+            }
         }
         buffer
+    }
+
+    /// The buffers leased in the frame recorded last, in the order they were
+    /// first leased.
+    pub fn leased(&self) -> Vec<LeasedBuffer> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .leased
+            .iter()
+            .filter_map(|&(key, memory)| {
+                inner.slots.get(memory).map(|slot| LeasedBuffer {
+                    key,
+                    memory,
+                    size: slot.size,
+                })
+            })
+            .collect()
+    }
+
+    /// A texture for the graph resource `name`, held as a [`Self::lease`]d
+    /// buffer is.
+    pub fn lease_texture(
+        &self,
+        device: &wgpu::Device,
+        name: impl Into<TransientKey>,
+        desc: TransientTextureDesc,
+    ) -> TransientTexture {
+        let name = name.into();
+        let texture = self.acquire_texture(device, name, desc);
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.record_lease(name);
+        texture
+    }
+
+    /// The texture held under `key`, or else a free one of `desc`'s size,
+    /// format and usage (or a new one), held until [`Self::release_texture`]
+    /// or the next frame.
+    pub fn acquire_texture(
+        &self,
+        device: &wgpu::Device,
+        key: impl Into<TransientKey>,
+        desc: TransientTextureDesc,
+    ) -> TransientTexture {
+        let key = key.into();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let frame = inner.frame;
+        // The first that fits: a frame that asks in the same order gets the
+        // same textures, and its bind groups stay cached.
+        let found = inner
+            .textures
+            .iter()
+            .position(|s| s.holder == Some(key) && s.serves(&desc))
+            .or_else(|| {
+                inner.free_texture(key);
+                inner
+                    .textures
+                    .iter()
+                    .position(|s| s.holder.is_none() && s.serves(&desc))
+            });
+        let index = found.unwrap_or_else(|| {
+            inner.textures.push(PooledTexture {
+                held: desc.create(device),
+                size: desc.size,
+                format: desc.format,
+                usage: desc.usage,
+                last_used: frame,
+                holder: None,
+            });
+            inner.textures.len() - 1
+        });
+        let slot = &mut inner.textures[index];
+        slot.holder = Some(key);
+        slot.last_used = frame;
+        slot.held.clone()
+    }
+
+    /// Releases the texture held under `key`: what is recorded from here on
+    /// may write over it.
+    pub fn release_texture(&self, key: impl Into<TransientKey>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.free_texture(key.into());
+    }
+
+    /// Textures currently retained.
+    pub fn texture_count(&self) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.textures.len()
     }
 
     /// Ends the leases no pass after `pass` declares.
@@ -179,6 +383,7 @@ impl TransientBufferPool {
             slots,
             active,
             leases,
+            textures,
             ..
         } = inner;
         leases.retain(|&(name, last)| {
@@ -187,6 +392,11 @@ impl TransientBufferPool {
             }
             if let Some(slot) = active.remove(&name).and_then(|index| slots.get_mut(index)) {
                 slot.in_use = false;
+            }
+            for slot in textures.iter_mut() {
+                if slot.holder == Some(name) {
+                    slot.holder = None;
+                }
             }
             false
         });
@@ -352,6 +562,48 @@ mod tests {
             assert_eq!(rays, last, "`later` ended, the undeclared one is held");
             assert_eq!(pool.allocation_count(), 2, "every frame the same two");
         }
+    }
+
+    /// Passes that take textures one after another get the same ones, ones
+    /// held together never do, a leased one waits for its last reader, and one
+    /// nothing takes any more is dropped.
+    #[test]
+    fn textures_are_shared_between_users_that_do_not_overlap() {
+        let (device, _queue) = wgpu::Device::noop(&Default::default());
+        let mut pool = TransientBufferPool::new();
+        pool.set_last_uses(HashMap::from([(7.into(), 1)]));
+        let desc = TransientTextureDesc {
+            label: "scratch",
+            size: [64, 32],
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING,
+        };
+        assert!(pool.begin_frame().is_empty());
+        let out = pool.lease_texture(&device, 7, desc);
+        let a = pool.acquire_texture(&device, "a", desc);
+        assert_ne!(out.texture, a.texture);
+        pool.release_texture("a");
+        pool.end_pass(0);
+        let b = pool.acquire_texture(&device, "b", desc);
+        assert_eq!(a.texture, b.texture);
+        assert_eq!(a.view, b.view, "bind groups over it stay");
+        let c = pool.acquire_texture(&device, "c", desc);
+        assert_ne!(c.texture, out.texture, "read until pass 1");
+        pool.end_pass(1);
+        assert_eq!(
+            pool.acquire_texture(&device, "d", desc).texture,
+            out.texture
+        );
+        let other = TransientTextureDesc {
+            size: [32, 32],
+            ..desc
+        };
+        pool.acquire_texture(&device, "e", other);
+        assert_eq!(pool.texture_count(), 4);
+        for _ in 0..=TEXTURE_IDLE_FRAMES {
+            let _ = pool.begin_frame();
+        }
+        assert_eq!(pool.texture_count(), 0);
     }
 
     #[test]

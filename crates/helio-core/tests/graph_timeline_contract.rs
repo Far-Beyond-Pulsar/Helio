@@ -4,7 +4,7 @@
 //! may render these values in any host UI, but Helio-core must not depend on a
 //! UI framework or expose live GPU state through this API.
 
-use helio_core::{DebugResourceInfo, GraphTimelineData, GraphTimelinePass};
+use helio_core::{DebugBufferInfo, DebugResourceInfo, GraphTimelineData, GraphTimelinePass};
 
 #[test]
 fn graph_timeline_payload_is_owned_and_cloneable() {
@@ -32,6 +32,14 @@ fn graph_timeline_payload_is_owned_and_cloneable() {
             size_kb: 16_200,
             alias: "color_alias".to_owned(),
             chain_local: false,
+            first_write_pass: 0,
+            last_read_pass: 0,
+            kept: false,
+        }],
+        buffers: vec![DebugBufferInfo {
+            name: "rays".to_owned(),
+            size_kb: 4096,
+            memory: 0,
             first_write_pass: 0,
             last_read_pass: 0,
             kept: false,

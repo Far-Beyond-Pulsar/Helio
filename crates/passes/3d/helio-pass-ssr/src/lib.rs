@@ -22,11 +22,11 @@ pub use feature::{SsrFeature, SsrSettings};
 mod compose;
 pub use compose::{SsrCompositePass, SsrCompositePorts};
 
-use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Texture, Value};
 use helio_core::gpu_cache::GpuCache;
+use helio_core::graph::ports::{Buffer, Io, Opt, Port, PortDecl, Ports, Texture, Value};
 use helio_core::graph::Demands;
-use helio_core::shader::ShaderSnippet;
 use helio_core::render_environment::{RenderEnvironment, ENVIRONMENT};
+use helio_core::shader::ShaderSnippet;
 use helio_core::{PassContext, PortReads, PrepareContext, RenderPass, Result as HelioResult};
 use helio_frame_api::{color, depth, gbuffer, history, lighting};
 
@@ -232,24 +232,14 @@ impl SsrPass {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("SSR BGL2 (RT)"),
                 entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::AccelerationStructure {
+                    helio_core::bindings::entry(
+                        0,
+                        wgpu::ShaderStages::COMPUTE,
+                        wgpu::BindingType::AccelerationStructure {
                             vertex_return: false,
                         },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
+                    ),
+                    helio_core::bindings::storage(2, wgpu::ShaderStages::COMPUTE, true),
                 ],
             })
         });
@@ -305,9 +295,9 @@ impl SsrPass {
                     module: &rt_shader,
                     entry_point: Some("cs_rt"),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &constants,
-                    ..Default::default()
-                },
+                        constants: &constants,
+                        ..Default::default()
+                    },
                     cache: None,
                 },
             )
@@ -483,90 +473,55 @@ impl RenderPass for SsrPass {
 }
 
 fn buffer_uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
+    helio_core::bindings::storage(binding, wgpu::ShaderStages::COMPUTE, true)
 }
 
 fn texture_float_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
+    helio_core::bindings::texture(
         binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
+        wgpu::ShaderStages::COMPUTE,
+        wgpu::TextureSampleType::Float { filterable: true },
+    )
 }
 
 fn texture_depth_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
+    helio_core::bindings::texture(
         binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Depth,
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
+        wgpu::ShaderStages::COMPUTE,
+        wgpu::TextureSampleType::Depth,
+    )
 }
 
 fn texture_uint_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
+    helio_core::bindings::texture(
         binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Uint,
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
+        wgpu::ShaderStages::COMPUTE,
+        wgpu::TextureSampleType::Uint,
+    )
 }
 
 fn texture_unfiltered_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
+    helio_core::bindings::texture(
         binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
+        wgpu::ShaderStages::COMPUTE,
+        wgpu::TextureSampleType::Float { filterable: false },
+    )
 }
 
 fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
+    helio_core::bindings::sampler(
         binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-        count: None,
-    }
+        wgpu::ShaderStages::COMPUTE,
+        wgpu::SamplerBindingType::Filtering,
+    )
 }
 
 fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
+    helio_core::bindings::storage_texture(
         binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::StorageTexture {
-            access: wgpu::StorageTextureAccess::WriteOnly,
-            format: wgpu::TextureFormat::Rgba16Float,
-            view_dimension: wgpu::TextureViewDimension::D2,
-        },
-        count: None,
-    }
+        wgpu::ShaderStages::COMPUTE,
+        wgpu::TextureFormat::Rgba16Float,
+    )
 }
 
 fn texture_view_entry<'a>(binding: u32, view: &'a wgpu::TextureView) -> wgpu::BindGroupEntry<'a> {

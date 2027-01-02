@@ -26,8 +26,8 @@ pub use attachments::{
 pub use binding::{host, HostColumn};
 pub use execution::{PassState, RunState};
 pub use executor::{
-    DebugPassInfo, DebugResourceInfo, FinishSegment, FrameDebugData, GraphTimelineData,
-    GraphTimelinePass, RenderGraph,
+    DebugBufferInfo, DebugPassInfo, DebugResourceInfo, FinishSegment, FrameDebugData,
+    GraphTimelineData, GraphTimelinePass, RenderGraph,
 };
 pub use finish::{EncoderFinisher, FinishedCommands};
 pub(crate) use membership::SceneRows;
@@ -45,4 +45,7 @@ pub use swap::{
     align_pass_sequences, plan_selective_swap, type_in_crate, type_name_of, PassIdentity, SwapPlan,
     SwapPolicy,
 };
-pub use transient_pool::{TransientBufferDesc, TransientBufferPool, IDLE_FRAMES, LEASE_USAGE};
+pub use transient_pool::{
+    LeasedBuffer, TransientBufferDesc, TransientBufferPool, TransientTexture, TransientTextureDesc,
+    IDLE_FRAMES, LEASE_USAGE, TEXTURE_IDLE_FRAMES,
+};

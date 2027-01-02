@@ -1616,26 +1616,10 @@ pub fn evaluation(env: &mut BuildEnv<'_>, group: u32) -> Option<LightEvaluation>
     let wgsl = intern_evaluation_wgsl(group, &pairs);
     let snippet = ShaderSnippet::new(EVALUATE_MARKER, wgsl);
 
-    let storage_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    };
-    let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    };
+    let storage_entry =
+        |binding: u32| helio_core::bindings::storage(binding, wgpu::ShaderStages::COMPUTE, true);
+    let uniform_entry =
+        |binding: u32| helio_core::bindings::uniform(binding, wgpu::ShaderStages::COMPUTE);
 
     let mut layout_entries = vec![
         storage_entry(0),
@@ -1658,12 +1642,11 @@ pub fn evaluation(env: &mut BuildEnv<'_>, group: u32) -> Option<LightEvaluation>
     for (id, sampler) in &samplers {
         let first_binding = next_binding;
         for b in sampler.evaluation.bindings {
-            layout_entries.push(wgpu::BindGroupLayoutEntry {
-                binding: next_binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: b.ty,
-                count: None,
-            });
+            layout_entries.push(helio_core::bindings::entry(
+                next_binding,
+                wgpu::ShaderStages::COMPUTE,
+                b.ty,
+            ));
             match b.ty {
                 wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { .. },

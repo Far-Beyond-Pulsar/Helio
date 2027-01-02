@@ -392,10 +392,7 @@ impl TsrPass {
             entries: &[
                 tex_entry(10, wgpu::TextureSampleType::Float { filterable: true }),
                 // tsr (the sharpening's share), read by the draw.
-                wgpu::BindGroupLayoutEntry {
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ..uniform_entry(6)
-                },
+                helio_core::bindings::uniform(6, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let sharpen_bind_groups = histories
@@ -591,38 +588,15 @@ const VISIBILITY: wgpu::ShaderStages =
     wgpu::ShaderStages::COMPUTE.union(wgpu::ShaderStages::FRAGMENT);
 
 fn tex_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: VISIBILITY,
-        ty: wgpu::BindingType::Texture {
-            sample_type,
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
+    helio_core::bindings::texture(binding, VISIBILITY, sample_type)
 }
 
 fn sampler_entry(binding: u32, ty: wgpu::SamplerBindingType) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: VISIBILITY,
-        ty: wgpu::BindingType::Sampler(ty),
-        count: None,
-    }
+    helio_core::bindings::sampler(binding, VISIBILITY, ty)
 }
 
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
+    helio_core::bindings::uniform(binding, wgpu::ShaderStages::COMPUTE)
 }
 
 // The engine-wide camera buffer (`GpuCameraBuffer`, label "Camera Storage") is a
@@ -630,42 +604,15 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 // `var<storage, read> cameras: array<CameraUniforms, 2>`. Bindings that reference
 // it must use this, not `uniform_entry`.
 fn camera_storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
+    helio_core::bindings::storage(binding, wgpu::ShaderStages::COMPUTE, true)
 }
 
 fn buffer_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
+    helio_core::bindings::storage(binding, wgpu::ShaderStages::COMPUTE, read_only)
 }
 
 fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::StorageTexture {
-            access: wgpu::StorageTextureAccess::WriteOnly,
-            format: HISTORY_FORMAT,
-            view_dimension: wgpu::TextureViewDimension::D2,
-        },
-        count: None,
-    }
+    helio_core::bindings::storage_texture(binding, wgpu::ShaderStages::COMPUTE, HISTORY_FORMAT)
 }
 
 fn make_sharpen_bg(

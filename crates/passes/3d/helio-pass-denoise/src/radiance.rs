@@ -19,11 +19,15 @@
 //! workgroup shares").
 //! Memory: the radiance three times (history, temporal result, the spatial
 //! stage's ping: `Rgba16Float`) and the hit distance twice (last frame's and
-//! this one's: `R32Float`), 32 bytes a pixel a view. Nothing scales with the scene.
+//! this one's: `R32Float`), 32 bytes a pixel. A view keeps the history and the
+//! hit distances (16 bytes a pixel); the temporal result and the ping are the
+//! graph's transient textures, which signals use one after another. Nothing
+//! scales with the scene.
 
 use std::sync::{Arc, Mutex};
 
 use helio_core::graph::ports::{Buffer, Contract, Io, Opt, Port, PortDecl, Texture, Value};
+use helio_core::graph::TransientTexture;
 use helio_core::{
     PassContext, PassIo, PortReads, PrepareContext, RenderPass, Result as HelioResult,
 };
@@ -31,8 +35,8 @@ use helio_frame_api::denoise::{self, RadianceSample, Signal, SignalKind};
 use helio_frame_api::history;
 
 use crate::{
-    buffer_entry, signal_constants, texture_entry, DenoiseSettings, Params, HALF, IDLE_VIEW_FRAMES,
-    PARAMS_BYTES,
+    buffer_entry, signal_constants, texture_desc, texture_entry, DenoiseSettings, Params, HALF,
+    IDLE_VIEW_FRAMES, PARAMS_BYTES,
 };
 
 /// The snippets `radiance.wgsl` is built with.
@@ -55,61 +59,34 @@ const SPATIAL_ITERATIONS: usize = 2;
 /// reads and does not change.
 const HIT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 
-/// One view's textures.
+/// The keys of the textures that live within one signal's pass.
+const SCRATCH: [&str; 2] = ["denoise.radiance_temp", "denoise.radiance_ping"];
+
+/// What one view keeps for its next frame.
 struct Targets {
     size: [u32; 2],
-    /// Radiance and length: the signal's output and the next frame's history,
-    /// the temporal result, and the spatial stage's first iteration.
-    history: wgpu::TextureView,
-    temp: wgpu::TextureView,
-    ping: wgpu::TextureView,
+    /// Radiance and length: the signal's output and the next frame's history.
+    history: TransientTexture,
     /// Hit distances, one the last frame's and the other this one's (an
     /// output, too).
-    hits: [wgpu::TextureView; 2],
+    hits: [TransientTexture; 2],
     /// The one of `hits` the last frame wrote.
     latest: usize,
     primed: bool,
-    /// The textures behind `history` and `hits` (tests read them back).
-    textures: [wgpu::Texture; 3],
 }
 
 impl Targets {
     fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
-        let make = |label: &str, format: wgpu::TextureFormat| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: size[0],
-                    height: size[1],
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                // Copies: tests read the output back.
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-        };
-        let view = |texture: &wgpu::Texture| texture.create_view(&Default::default());
-        let textures = [
-            make("Denoise radiance history", HALF),
-            make("Denoise radiance hits A", HIT),
-            make("Denoise radiance hits B", HIT),
-        ];
+        let texture = |label, format| texture_desc(label, size, format).create(device);
         Self {
             size,
-            history: view(&textures[0]),
-            temp: view(&make("Denoise radiance temporal", HALF)),
-            ping: view(&make("Denoise radiance ping", HALF)),
-            hits: [view(&textures[1]), view(&textures[2])],
+            history: texture("Denoise radiance history", HALF),
+            hits: [
+                texture("Denoise radiance hits A", HIT),
+                texture("Denoise radiance hits B", HIT),
+            ],
             latest: 0,
             primed: false,
-            textures,
         }
     }
 }
@@ -134,12 +111,8 @@ struct Kernels {
 
 impl Kernels {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, signal: &Signal) -> Self {
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
+        let entry =
+            |binding, ty| helio_core::bindings::entry(binding, wgpu::ShaderStages::COMPUTE, ty);
         let texture = |binding| {
             entry(
                 binding,
@@ -177,13 +150,12 @@ impl Kernels {
             })
         };
         // The drawn face (`history::FACE`).
-        let face = |binding| wgpu::BindGroupLayoutEntry {
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Uint,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            ..texture(binding)
+        let face = |binding| {
+            helio_core::bindings::texture(
+                binding,
+                wgpu::ShaderStages::COMPUTE,
+                wgpu::TextureSampleType::Uint,
+            )
         };
         let shared_layout = layout(
             "Denoise radiance shared",
@@ -391,6 +363,14 @@ impl RenderPass for RadianceDenoisePass {
         }
     }
 
+    /// As an irradiance signal's: every view's textures go with the signal.
+    fn on_leave(&mut self, _device: &wgpu::Device) {
+        *self.probe.0.lock().unwrap() = None;
+        self.views.get_mut().unwrap().clear();
+        self.active = None;
+        self.cache = helio_core::gpu_cache::GpuCache::new();
+    }
+
     fn prepare(&mut self, ctx: &PrepareContext) -> HelioResult<()> {
         let id = ctx.camera_data.jitter_frame[3].to_bits();
         let size = [ctx.width.max(1), ctx.height.max(1)];
@@ -463,6 +443,9 @@ impl RenderPass for RadianceDenoisePass {
             .get_or_insert_with(|| Targets::new(ctx.device, size));
         let k = &self.kernels;
         let (had, has) = (targets.latest, targets.latest ^ 1);
+        let pool = ctx.transient_buffers;
+        let [temp, ping] = SCRATCH
+            .map(|key| pool.acquire_texture(ctx.device, key, texture_desc("Denoise", size, HALF)));
         self.cache.end_frame();
         let device = ctx.device;
         let group = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry<'_>]| {
@@ -490,13 +473,13 @@ impl RenderPass for RadianceDenoisePass {
             &[
                 texture_entry(0, &signal0),
                 texture_entry(1, &signal1),
-                texture_entry(2, &targets.history),
-                texture_entry(3, &targets.hits[had]),
+                texture_entry(2, &targets.history.view),
+                texture_entry(3, &targets.hits[had].view),
                 texture_entry(4, &previous_depth),
                 texture_entry(5, &previous_normal),
                 buffer_entry(6, &reprojection),
-                texture_entry(7, &targets.temp),
-                texture_entry(8, &targets.hits[has]),
+                texture_entry(7, &temp.view),
+                texture_entry(8, &targets.hits[has].view),
             ],
         );
         let step = |i: usize, input: &wgpu::TextureView, output: &wgpu::TextureView| {
@@ -504,15 +487,15 @@ impl RenderPass for RadianceDenoisePass {
                 &k.spatial_layout,
                 &[
                     texture_entry(9, input),
-                    texture_entry(10, &targets.hits[has]),
+                    texture_entry(10, &targets.hits[has].view),
                     texture_entry(11, output),
                     buffer_entry(13, &k.iterations[i]),
                 ],
             )
         };
         let spatial_groups = [
-            step(0, &targets.temp, &targets.ping),
-            step(1, &targets.ping, &targets.history),
+            step(0, &temp.view, &ping.view),
+            step(1, &ping.view, &targets.history.view),
         ];
         let groups = [targets.size[0].div_ceil(8), targets.size[1].div_ceil(8)];
         let mut cmds = ctx.graphics_cmds();
@@ -537,13 +520,44 @@ impl RenderPass for RadianceDenoisePass {
         }
         targets.primed = true;
         targets.latest = has;
-        let outputs = [targets.history.clone(), targets.hits[has].clone()];
-        let textures = [0, 1 + has].map(|i| targets.textures[i].clone());
+        let outputs = [targets.history.view.clone(), targets.hits[has].view.clone()];
+        let textures = [&targets.history, &targets.hits[has]].map(|t| t.texture.clone());
+        // All of it is recorded: the next signal may write over these.
+        for key in SCRATCH {
+            pool.release_texture(key);
+        }
         drop(views);
         for (port, view) in self.io.out.into_iter().zip(&outputs) {
             ctx.publish_view(port, view);
         }
         *self.probe.0.lock().unwrap() = Some(textures);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_that_leaves_keeps_no_view_and_no_probe_texture() {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let signal = Signal::radiance("test_radiance", helio_frame_api::denoise::TraceBlock::One);
+        let mut pass = RadianceDenoisePass::new(&device, &queue, signal, Default::default());
+        let targets = Targets::new(&device, [64, 64]);
+        let t = targets.history.texture.clone();
+        *pass.probe.0.lock().unwrap() = Some([t.clone(), t]);
+        pass.views.get_mut().unwrap().push(View {
+            id: 0,
+            used: 1,
+            size: [64, 64],
+            targets: Some(targets),
+        });
+        pass.active = Some(0);
+        pass.on_leave(&device);
+        // No view: the one the next `prepare` makes has no history to read.
+        assert!(pass.views.get_mut().unwrap().is_empty());
+        assert!(pass.active.is_none());
+        assert!(pass.probe.textures().is_none());
     }
 }

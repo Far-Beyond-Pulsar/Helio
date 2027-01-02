@@ -212,25 +212,13 @@ impl EditorMarkersPass {
             helio_core::include_wgsl!("../shaders/editor_markers.wgsl"),
         );
         let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
-        let storage = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: both,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let texture = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: both,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
+        let storage = |binding| helio_core::bindings::storage(binding, both, true);
+        let texture = |binding| {
+            helio_core::bindings::texture(
+                binding,
+                both,
+                wgpu::TextureSampleType::Float { filterable: false },
+            )
         };
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Editor Markers BGL"),
@@ -240,16 +228,7 @@ impl EditorMarkersPass {
                 storage(1),
                 texture(2),
                 texture(3),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: both,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                helio_core::bindings::uniform(4, both),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

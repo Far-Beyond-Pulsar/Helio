@@ -124,16 +124,7 @@ impl ExternalUpscalerPass {
             entries: &[
                 texture_entry(0, wgpu::TextureSampleType::Depth),
                 texture_entry(1, wgpu::TextureSampleType::Float { filterable: false }),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                helio_core::bindings::uniform(2, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         // The two pipelines read different bindings, so what each would
@@ -282,16 +273,7 @@ impl ExternalUpscalerPass {
 }
 
 fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type,
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
+    helio_core::bindings::texture(binding, wgpu::ShaderStages::FRAGMENT, sample_type)
 }
 
 fn draw(
