@@ -1763,6 +1763,8 @@ impl RenderGraph {
                 .device()
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
         };
+        // The owners of the passes in the open segment, kept for the breakdown.
+        let mut segment_owners: Vec<&'static str> = Vec::new();
         // Close the current segment and carry on recording into fresh
         // encoders. Only valid while no chain render pass is open.
         macro_rules! cut_segment {
@@ -1786,6 +1788,8 @@ impl RenderGraph {
                                 passes.join(" + ")
                             ))
                         });
+                        let _owners = finishing_scopes(&segment_owners);
+                        segment_owners.clear();
                         let start = std::time::Instant::now();
                         compute_segments.push(done_compute.finish());
                         let compute = start.elapsed();
@@ -1805,9 +1809,11 @@ impl RenderGraph {
                                 &mut compute_encoder,
                                 new_encoder("Compute Graph"),
                             );
+                            let _owner = crate::vram::root_scope(COMPUTE_STREAM);
                             compute_segments.push(done_compute.finish());
                         }
-                        graphics_segments.push(finisher.finish(done_graphics));
+                        graphics_segments
+                            .push(finisher.finish_owned(done_graphics, GRAPHICS_STREAM));
                     }
                 }
             };
@@ -1939,6 +1945,9 @@ impl RenderGraph {
                     segment_recording = std::time::Duration::ZERO;
                 }
                 segment_passes.push(pass.name());
+                if finish_breakdown {
+                    segment_owners.push(pass_owner(&self.pass_owners, &**pass));
+                }
                 if let Some(bundle) = &self.gpu_render_bundles[pass_index] {
                     let pass_name = pass.name();
                     let execute_start = std::time::Instant::now();
@@ -2431,10 +2440,11 @@ impl RenderGraph {
             profiling::profile_scope!("RenderGraph: encoder.finish");
             // The compute encoder is small; a finish thread takes it while this
             // one finishes the last graphics segment.
-            let compute_last = finisher.finish(compute_encoder);
+            let compute_last = finisher.finish_owned(compute_encoder, COMPUTE_STREAM);
             let graphics_last = {
                 #[cfg(not(target_arch = "wasm32"))]
                 profiling::profile_scope!("RenderGraph: graphics encoder.finish (last segment)");
+                let _owner = crate::vram::root_scope(GRAPHICS_STREAM);
                 encoder.finish()
             };
             #[cfg(not(target_arch = "wasm32"))]
@@ -3413,6 +3423,23 @@ impl crate::view::ViewRunner for GraphViews<'_> {
 /// A pass's key in [`RenderGraph::pass_owners`]: its address.
 fn pass_key(pass: &dyn RenderPass) -> usize {
     pass as *const dyn RenderPass as *const () as usize
+}
+
+/// Whose work the frame's compute stream is while it is finished whole. One
+/// encoder holds many passes' work, so no one node can be named.
+const COMPUTE_STREAM: &str = "Helio/frame compute (HELIO_FINISH_BREAKDOWN=1 names the node)";
+/// [`COMPUTE_STREAM`], of the graphics stream.
+const GRAPHICS_STREAM: &str = "Helio/frame graphics (HELIO_FINISH_BREAKDOWN=1 names the node)";
+
+/// The owner of a segment while it is finished: its passes' node, or their
+/// nodes joined by `/` where passes share the segment (a fused chain).
+fn finishing_scopes(owners: &[&'static str]) -> Vec<crate::vram::OwnerScope> {
+    let Some((first, rest)) = owners.split_first() else {
+        return vec![crate::vram::root_scope(GRAPHICS_STREAM)];
+    };
+    std::iter::once(crate::vram::root_scope(*first))
+        .chain(rest.iter().map(|owner| crate::vram::scope(*owner)))
+        .collect()
 }
 
 /// The video-memory owner `pass` was built under ([`RenderGraph::add_pass`]).
