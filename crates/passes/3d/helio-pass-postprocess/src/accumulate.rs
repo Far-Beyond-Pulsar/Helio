@@ -122,26 +122,12 @@ impl AccumulatePass {
             entries: &[
                 texture_entry(0, compute_stage),
                 texture_entry(1, compute_stage),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: compute_stage,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: compute_stage,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                helio_core::bindings::storage_texture(
+                    2,
+                    compute_stage,
+                    wgpu::TextureFormat::Rgba32Float,
+                ),
+                helio_core::bindings::uniform(3, compute_stage),
             ],
         });
         let write_back_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

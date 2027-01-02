@@ -508,22 +508,20 @@ impl Kernels {
         // The sky a miss takes (`sky_radiance_eval`): the radiance table and
         // its sampler.
         entries.extend([
-            wgpu::BindGroupLayoutEntry {
-                binding: 22,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
+            helio_core::bindings::entry(
+                22,
+                wgpu::ShaderStages::COMPUTE,
+                wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
                     view_dimension: wgpu::TextureViewDimension::D3,
                     multisampled: false,
                 },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 25,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
+            ),
+            helio_core::bindings::sampler(
+                25,
+                wgpu::ShaderStages::COMPUTE,
+                wgpu::SamplerBindingType::Filtering,
+            ),
         ]);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Reference"),

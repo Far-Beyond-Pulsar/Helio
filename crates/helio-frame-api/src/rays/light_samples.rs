@@ -1642,12 +1642,11 @@ pub fn evaluation(env: &mut BuildEnv<'_>, group: u32) -> Option<LightEvaluation>
     for (id, sampler) in &samplers {
         let first_binding = next_binding;
         for b in sampler.evaluation.bindings {
-            layout_entries.push(wgpu::BindGroupLayoutEntry {
-                binding: next_binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: b.ty,
-                count: None,
-            });
+            layout_entries.push(helio_core::bindings::entry(
+                next_binding,
+                wgpu::ShaderStages::COMPUTE,
+                b.ty,
+            ));
             match b.ty {
                 wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { .. },

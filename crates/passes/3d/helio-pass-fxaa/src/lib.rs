@@ -27,11 +27,7 @@ impl Ports for FxaaPorts {
         let color = io.read("pre_aa", color::SCENE_COLOR);
         io.any_extent();
         // At the input's resolution: the upscale is the tone map's.
-        let out = io.write(
-            "fxaa_color",
-            color::SCENE_COLOR,
-            Access::ColorAttachment,
-        );
+        let out = io.write("fxaa_color", color::SCENE_COLOR, Access::ColorAttachment);
         io.bypass(color, out);
         Self { color, out }
     }
@@ -74,23 +70,17 @@ impl FxaaPass {
             label: Some("FXAA BGL"),
             entries: &[
                 // 0: input_tex
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                helio_core::bindings::texture(
+                    0,
+                    wgpu::ShaderStages::FRAGMENT,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                ),
                 // 1: input_sampler
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                helio_core::bindings::sampler(
+                    1,
+                    wgpu::ShaderStages::FRAGMENT,
+                    wgpu::SamplerBindingType::Filtering,
+                ),
             ],
         });
 
