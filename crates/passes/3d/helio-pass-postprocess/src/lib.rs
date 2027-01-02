@@ -653,16 +653,8 @@ impl PostProcessPass {
 
         // ── Shared BGL entry helpers ────────────────────────────────────────
 
-        let uniform_entry = |binding: u32, vis: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: vis,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
+        let uniform_entry =
+            |binding: u32, vis: wgpu::ShaderStages| helio_core::bindings::uniform(binding, vis);
         let sampled_tex_entry =
             |binding: u32, vis: wgpu::ShaderStages, depth: bool| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -700,15 +692,8 @@ impl PostProcessPass {
                 },
                 count: None,
             };
-        let storage_ro_entry = |binding: u32, vis: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: vis,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
+        let storage_ro_entry = |binding: u32, vis: wgpu::ShaderStages| {
+            helio_core::bindings::storage(binding, vis, true)
         };
 
         let cv = wgpu::ShaderStages::COMPUTE;

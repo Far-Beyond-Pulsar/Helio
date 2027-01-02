@@ -184,6 +184,21 @@ fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+// Which side of a hit's surface the unit direction `wi` lies on, against
+// `dot(face, wo)` for the side the path came from: the face's own, so that a
+// normal bent off a wall (a normal map, a bevel) brings no light through it.
+// A filtered normal (`scene_surface_filtered`) is the slope the face stands
+// for among finer geometry, whose shade of itself it holds already
+// (`docs/architecture/rendering.md`, part 6, "The steps' shadowing"): the
+// slope's side is asked for, and the face, turned from the sun or not, is lit
+// as the slope. The ray along `wi` still leaves on the side the path came
+// from, names the surface, and passes only that geometry. `s`: the surface
+// as seen from `wo` (`bsdf_facing`).
+fn surface_side(row: SceneSurface, s: SurfaceData, face: vec3<f32>, wo: vec3<f32>, wi: vec3<f32>) -> f32 {
+    if scene_surface_is_filtered(row) { return sign(dot(face, wo)) * dot(s.normal, wi); }
+    return dot(face, wi);
+}
+
 // The cone a reference ray is sent with, in coordinate space `space`: no
 // width and no spread, so every tracer answers with its exact geometry (a
 // tracer may meet coarser geometry where a ray's footprint covers it, as the
@@ -475,7 +490,7 @@ fn reference_shade(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
             if depth < frame.info.w {
                 let b = bsdf_sample(s, wo, vec3<f32>(random(pixel, depth, 4u), random(pixel, depth, 5u), random(pixel, depth, 6u)));
                 let side_o = dot(face, wo);
-                let side_i = dot(face, b.wi);
+                let side_i = surface_side(row, s, face, wo, b.wi);
                 // A reflection stays on the side it came from, light through
                 // a thin surface crosses it: a sample past the face its lobe
                 // allows is lost (the shading normal's leak).
@@ -606,7 +621,7 @@ fn reference_shadow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local
                 let wo = -ray.dir;
                 let s = settled(bsdf_facing(scene_surface_unpack(row), face, wo), o.cone);
                 let side_o = dot(face, wo);
-                let side_i = dot(face, dir);
+                let side_i = surface_side(row, s, face, wo, dir);
                 let crosses = side_o * side_i < 0.0;
                 if !crosses || (s.flags & SURFACE_FLAG_TWO_SIDED) != 0u {
                     density = bsdf_pdf(s, wo, dir);

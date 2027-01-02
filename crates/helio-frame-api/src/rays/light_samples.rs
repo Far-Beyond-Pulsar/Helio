@@ -1620,26 +1620,10 @@ pub fn evaluation(env: &mut BuildEnv<'_>, group: u32) -> Option<LightEvaluation>
     let wgsl = intern_evaluation_wgsl(group, &pairs);
     let snippet = ShaderSnippet::new(EVALUATE_MARKER, wgsl);
 
-    let storage_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    };
-    let uniform_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    };
+    let storage_entry =
+        |binding: u32| helio_core::bindings::storage(binding, wgpu::ShaderStages::COMPUTE, true);
+    let uniform_entry =
+        |binding: u32| helio_core::bindings::uniform(binding, wgpu::ShaderStages::COMPUTE);
 
     let mut layout_entries = vec![
         storage_entry(0),

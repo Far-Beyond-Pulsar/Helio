@@ -1241,8 +1241,9 @@ The table-driven program is built with the graph, as the trace kernels are.
 tangents and the bitangent's sign, turned with a two-sided back face as the
 G-buffer's fragment turns them; a skinned instance's normals and tangents
 from the skin cache; a proxy's tangent from its triangle's UV directions).
-Meshes carry no vertex colour (`PackedVertex` has none, and no drawer reads
-one), so neither does a hit.
+The vertex colours are blended across the triangle as the drawers blend them,
+and tint the base colour where the row has `FLAG_VERTEX_COLOR`. A proxy keeps
+none, so its hits read white.
 
 **Virtual-geometry proxies** (Pulsar-Native#1744). A proxy LOD keeps its
 triangles grouped by material section (`helio_vg_stream::ProxySection`: the
@@ -7762,7 +7763,13 @@ which tracer answers for meshes, not the path.
      lose is the view dependence (the facets seen from the eye are not lit
      as the average): a term of a filtered surface's BSDF with mean 1 over
      views, not visibility; not built. One rule for every asker that names
-     its surface (the occlusion row's origin word, below). An earlier form
+     its surface (the occlusion row's origin word, below). It holds
+     whichever way the facet met is turned: a riser facing away from the
+     sun is part of the plane that n . l counts, so a tracer that lights
+     the facet by n lights it on n's side, not the facet's. The surface's
+     row says when its normal is of this kind (`scene_surface_filtered`);
+     a normal bent off a wall (a normal map, a bevel) is not, and brings no
+     light through the wall. An earlier form
      of this item multiplied by the staircase's V-cavity share and called
      the reference's exact walk of the steps the truth: both take the
      steps' shadows away a second time. Where it was measured the amount is
@@ -9684,6 +9691,18 @@ private sun path against its own tracer, the path step 8b deletes. Step 8b's
 gate (the ground's direct light within 2% of the reference with the pixels
 on rays) is the one run that confirms or refutes that; nothing is adjusted
 before it.
+
+Found later: the reference did miss half of the rule. Its rays passed the
+steps, but it threw away light arriving from behind the face a path had met
+(`crosses` in `reference.wgsl`, there to stop a bent normal's leak), so a
+riser turned from the sun stayed black where the slope it stands for is lit.
+A row now says when its normal is a filtered one
+(`scene_surface_filtered`), and the reference asks which side of that normal
+the light is on (`surface_side`). Measured (release, RTX 4090, DirectX 12, both
+references traced on one build; the image's light over the reference's, and
+the mean relative error): the ground 1.040 before and 0.994 after, its error
+0.267 and 0.097; the crowns 0.995 and 0.989, 0.171 and 0.167; the image 1.029
+and 0.998, 0.185 and 0.096. So this was the ground's other cause.
 
 **Verified** (release, RTX 3060, the machine shared with the integration
 re-record). The rule's tests and the changed chunks tests (the surface
@@ -13418,3 +13437,15 @@ in `helio-pass-tsr` measures this.
 
 FSR 2 computes its depth clip and locks at the input's resolution, and Unreal's
 TSR its history rejection; both accumulate at the output's.
+## As built: The denoiser shares what lives within a frame
+
+A view of a signal keeps only what its next frame reads: the two history
+lengths, and the two temporal results, or the outputs where those are the
+history (`Signal::filtered_history`); for a radiance, the history and the two
+hit distances. Records, tiles, a filtered history's temporal result, the other
+signals' outputs and a radiance's temporal result and ping are the graph's
+transient textures (`TransientBufferPool::acquire_texture`,
+`lease_texture`): signals use them one after another, an output is held until
+its last reader has recorded, and a free texture is dropped after
+`TEXTURE_IDLE_FRAMES`. Where an earlier section counts a signal's memory, those
+textures are now counted once for all the signals that do not overlap.

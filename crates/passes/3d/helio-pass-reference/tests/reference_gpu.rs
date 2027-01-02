@@ -86,7 +86,10 @@ fn read(gpu: &Gpu, buffer: &wgpu::Buffer) -> Vec<[f32; 4]> {
 }
 
 /// The scene the test's tracer and sampler see (`kind` 0: a room from
-/// `lo` to `hi`; 1: ground at `lo.y`), and its lights.
+/// `lo` to `hi`; 1: ground at `lo.y`), and its lights. `lo.w` tilts the faces
+/// its surfaces report, toward -x, by that tangent off the normal they are
+/// lit by (as a step's side stands off its slope); `hi.w` 1 says that normal
+/// is a filtered one.
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Scene {
@@ -143,7 +146,11 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     // Pure Lambert: no specular reflectance at all (F0 0, so F90 0 too).
     var s = surface_data(scene.albedo.rgb, n, 1.0, 0.0, scene.emission.rgb);
     s.specular_f0 = vec3<f32>(0.0);
-    surfaces[row] = scene_surface_pack(s, n);
+    // Tilted along the surface, where the ray still meets the face's front.
+    let along = vec3<f32>(-1.0, 0.0, 0.0) + n * n.x;
+    let tilted = normalize(n + along * scene.lo.w);
+    surfaces[row] = scene_surface_pack(s, select(n, tilted, dot(tilted, ray.dir) < 0.0));
+    if scene.hi.w > 0.5 { surfaces[row] = scene_surface_filtered(surfaces[row]); }
     surfaces[row].way = scene_stopped(surfaces[row].way, 1.0 - scene.range.yzw);
 }
 "#;
@@ -1214,6 +1221,84 @@ fn a_sampled_light_the_first_bounce_meets_is_direct_light() {
             "{diffuse} against {indirect}"
         );
     }
+}
+
+/// The mean radiance of the image.
+fn mean(image: &[Vec3]) -> f32 {
+    image.iter().map(|c| c.x).sum::<f32>() / image.len() as f32
+}
+
+/// A face turned from the sun, lit by a slope that faces it: where the tracer
+/// says the normal is a filtered one (a terrain's step standing for its
+/// slope) it takes the slope's light, `rho / pi E cos`, and where it does not
+/// (a wall whose normal map or bevel leans into the sun) it stays black.
+#[test]
+fn a_step_turned_from_the_sun_is_lit_as_its_slope_and_a_wall_is_not() {
+    let Some(gpu) = gpu() else {
+        return skipped("a step turned from the sun");
+    };
+    let rho = 153.0f32 / 255.0;
+    let sun = Vec3::new(3f32.sqrt() / 2.0, 0.5, 0.0);
+    let e_sun = 2.0f32;
+    let (camera, _) = camera(
+        Vec3::new(0.0, 3.0, 0.0),
+        Vec3::new(0.0, 0.0, -0.01),
+        Vec3::NEG_Z,
+    );
+    let lit = |tilt: f32, filtered: f32| {
+        let scene = Scene {
+            lo: [0.0, 0.0, 0.0, tilt],
+            hi: [0.0, 0.0, 0.0, filtered],
+            albedo: [rho, rho, rho, 1.0],
+            emission: [0.0; 4],
+            point: [0.0; 4],
+            range: [1.0, 0.0, 0.0, 0.0],
+            sun: [sun.x, sun.y, sun.z, e_sun],
+        };
+        render(gpu, scene, camera, 1, 64).0
+    };
+    let analytic = rho / std::f32::consts::PI * e_sun * sun.y;
+    let near = |image: &[Vec3]| {
+        image
+            .iter()
+            .all(|c| (c.x - analytic).abs() < 0.02 * analytic)
+    };
+    // The sun stands 30 degrees up: a face leaning 45 away is turned from it.
+    assert!(near(&lit(0.0, 0.0)), "a level face is lit");
+    let step = lit(1.0, 1.0);
+    assert!(near(&step), "a step: {} for {analytic}", mean(&step));
+    let wall = lit(1.0, 0.0);
+    assert!(
+        wall.iter().all(|c| *c == Vec3::ZERO),
+        "a wall turned from the sun: {}",
+        mean(&wall)
+    );
+}
+
+/// Bounced light keeps the same rule: a furnace whose faces lean off their
+/// filtered normals holds the furnace's energy, no sample lost to the face
+/// (`E (1 + a)` with two surfaces); with the same normals bent, not filtered,
+/// the samples past the face are lost.
+#[test]
+fn a_furnace_of_steps_holds_its_energy() {
+    let Some(gpu) = gpu() else {
+        return skipped("a furnace of steps");
+    };
+    let (albedo, emission) = (153.0f32 / 255.0, 1.0f32);
+    let of = |filtered: f32| {
+        let mut scene = furnace(albedo, emission);
+        scene.lo[3] = 1.0;
+        scene.hi[3] = filtered;
+        mean(&render(gpu, scene, room_camera(), 2, 256).0)
+    };
+    let analytic = emission * (1.0 + albedo);
+    let (steps, bent) = (of(1.0), of(0.0));
+    println!("furnace of steps: {steps} for {analytic}; of bent normals {bent}");
+    assert!(
+        (steps - analytic).abs() < 0.01 * analytic,
+        "{steps} for {analytic}"
+    );
+    assert!(bent < 0.97 * analytic, "the leak guard: {bent}");
 }
 
 /// In the furnace with glass on every ray's way, which lets `T` through per
