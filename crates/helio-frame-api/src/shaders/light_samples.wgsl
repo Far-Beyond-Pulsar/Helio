@@ -53,6 +53,9 @@ const LIGHT_QUERY_ANY_SIDE: u32 = 0x80000000u;
 const LIGHT_QUERY_AT: u32 = 0x40000000u;
 // `LightQuery::space` bit: skip infinite records flagged `LIGHT_RECORD_DIRECT_INFINITE`.
 const LIGHT_QUERY_NO_DIRECT_INFINITE: u32 = 0x20000000u;
+// `LightQuery::space` bit: a light that may move gives the point nothing (a
+// bake's question: `light_query_takes`).
+const LIGHT_QUERY_FIXED_LIGHTS: u32 = 0x10000000u;
 // `LightQuery::space` bit: a point whose light goes on to others
 // (`light_query_bounced`).
 const LIGHT_QUERY_BOUNCED: u32 = 0x08000000u;
@@ -88,6 +91,11 @@ fn light_query_holds(q: LightQuery, unhindered: f32, finite: f32) -> f32 {
     if samples == 0u || finite <= 0.0 { return unhindered; }
     let known = select(exp2(f32(i32((q.space >> 16u) & 31u) + LIGHT_KNOWN_LEAST)), 0.0, samples == 1u);
     return min(unhindered, max(known, finite * exp2(1.0 - f32(samples))));
+}
+
+// Whether query `q` takes light from a light that may move (`movable`) or not.
+fn light_query_takes(q: LightQuery, movable: bool) -> bool {
+    return !movable || (q.space & LIGHT_QUERY_FIXED_LIGHTS) == 0u;
 }
 
 // Query `q` of a point that passes the light it gets on to other surfaces (a hit

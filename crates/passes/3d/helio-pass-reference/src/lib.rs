@@ -51,6 +51,13 @@
 //! and batches are exact (`rays::exact`): a kind shades no hit with a
 //! stand-in for its material.
 //!
+//! **From a host's points.** Built with [`ReferenceSettings::starts`], its
+//! paths leave points a host gives ([`ReferenceHandle::trace_starts`])
+//! instead of the eye: a lightmap's texels, a reflection capture's
+//! directions. The image is then a row of sums a start, over the same kinds,
+//! lights and surfaces as every other view of the scene, and neither the camera
+//! nor a change of the scene restarts it: the host says when it has enough.
+//!
 //! **Only while shown.** The node's passes, and the passes it brings in
 //! through its contracts (each kind's tracer passes for its streams, the
 //! samplers' passes for its batches), are under one member gate
@@ -66,7 +73,7 @@
 use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3, Vec4};
+use glam::{DVec3, Mat4, Vec3, Vec4};
 use helio_core::graph::ports::{
     Buffer, Contract, Io, Layout, Opt, Port, PortDecl, Ports, Texture, Value,
 };
@@ -136,6 +143,68 @@ pub struct ReferenceSettings {
     /// importance sampling when `light_samples` is also true; false: light
     /// sampling alone, suppressing BSDF-hit emission on lights samplers own).
     pub bsdf_samples: bool,
+    /// Its paths leave a host's points ([`ReferenceHandle::trace_starts`]),
+    /// never the eye: for a renderer made to bake.
+    pub starts: bool,
+}
+
+/// A point paths leave in place of the eye ([`PathStarts`]), 32 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct PathStart {
+    /// Metres from [`PathStarts::origin`].
+    pub position: [f32; 3],
+    /// [`Self::SURFACE`], or the tangent of the half-angle about `direction`
+    /// the paths spread over.
+    pub cone: f32,
+    /// The surface's unit normal, or the unit direction looked in.
+    pub direction: [f32; 3],
+    pub _pad: f32,
+}
+
+impl PathStart {
+    /// [`Self::cone`] of a diffuse surface's point.
+    pub const SURFACE: f32 = -1.0;
+
+    /// A point of a diffuse surface facing `normal`: the mean of its paths is
+    /// the light that arrives there less what the lights shine on it directly
+    /// (its irradiance over pi), and [`ReferenceImage::diffuse`] that less the
+    /// emitting surfaces a light sampler draws.
+    pub fn surface(position: [f32; 3], normal: [f32; 3]) -> Self {
+        Self {
+            position,
+            cone: Self::SURFACE,
+            direction: normal,
+            _pad: 0.0,
+        }
+    }
+
+    /// A look from `position` along `direction`, `spread` (a tangent) to each
+    /// side: the mean of its paths is the radiance from there, the lights' own
+    /// shapes left out.
+    pub fn look(position: [f32; 3], direction: [f32; 3], spread: f32) -> Self {
+        Self {
+            position,
+            cone: spread.max(0.0),
+            direction,
+            _pad: 0.0,
+        }
+    }
+}
+
+/// What a host has traced in place of the camera's image
+/// ([`ReferenceHandle::trace_starts`]).
+#[derive(Clone, Debug)]
+pub struct PathStarts {
+    /// The world point the starts' positions are measured from.
+    pub origin: DVec3,
+    pub rows: Arc<[PathStart]>,
+    /// The most paths a frame (at most one a start and
+    /// [`ReferenceSettings::paths_per_frame`]): what keeps a frame short on a
+    /// GPU something else draws with.
+    pub paths_per_frame: u32,
+    /// Only what never moves: no caster and no light that may.
+    pub fixed_only: bool,
 }
 
 impl Default for ReferenceSettings {
@@ -147,6 +216,7 @@ impl Default for ReferenceSettings {
             roulette_depth: 3,
             light_samples: true,
             bsdf_samples: true,
+            starts: false,
         }
     }
 }
@@ -248,6 +318,7 @@ impl ReferenceSettings {
             roulette_depth: self.roulette_depth.max(1),
             light_samples: self.light_samples,
             bsdf_samples: self.bsdf_samples,
+            starts: self.starts,
         }
     }
 }
@@ -275,6 +346,8 @@ struct GpuFrame {
     info: [u32; 4],
     sky: [f32; 4],
     ground: [f32; 4],
+    start: [f32; 4],
+    casters: [u32; 4],
 }
 
 /// Where a depth's uniform holds its stage's four words, after the frame.
@@ -312,7 +385,7 @@ impl Streams {
                 .with_origins()
                 .meeting_lights()
                 .through_media();
-            if d == 0 {
+            if d == 0 && !settings.starts {
                 // Every camera ray leaves the eye: one run.
                 s = s.with_run(capacity);
             }
@@ -340,6 +413,8 @@ impl Streams {
 struct Buffers {
     capacity: u32,
     size: [u32; 2],
+    /// Pixels the image has room for.
+    room: u32,
     paths: wgpu::Buffer,
     /// The two nearest streams the stages alternate, their rows' paths.
     rays: [StreamBuffers; 2],
@@ -355,10 +430,19 @@ struct Buffers {
     image: wgpu::Buffer,
     diffuse: wgpu::Buffer,
     snapshot: wgpu::Buffer,
+    /// [`PathStart`] rows, one a pixel (one zero row in the camera's image).
+    starts: wgpu::Buffer,
 }
 
 impl Buffers {
-    fn new(device: &wgpu::Device, streams: &Streams, capacity: u32, size: [u32; 2]) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        streams: &Streams,
+        capacity: u32,
+        size: [u32; 2],
+        room: u32,
+        starts: u32,
+    ) -> Self {
         let storage = |label: &str, bytes: u64, extra: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -368,11 +452,12 @@ impl Buffers {
             })
         };
         let rows = u64::from(capacity);
-        let pixels = u64::from(size[0]) * u64::from(size[1]);
+        let pixels = u64::from(room);
         let copy = wgpu::BufferUsages::COPY_SRC;
         Self {
             capacity,
             size,
+            room,
             paths: storage(
                 "Reference paths",
                 rows * PATH_BYTES,
@@ -400,6 +485,11 @@ impl Buffers {
             image: storage("Reference image", pixels * 16, copy),
             diffuse: storage("Reference indirect diffuse", pixels * 16, copy),
             snapshot: storage("Reference snapshot", pixels * 16, copy),
+            starts: storage(
+                "Reference starts",
+                u64::from(starts.max(1)) * std::mem::size_of::<PathStart>() as u64,
+                wgpu::BufferUsages::empty(),
+            ),
         }
     }
 }
@@ -410,8 +500,10 @@ struct State {
     /// What the sum was taken under (camera, origin, image, scene); a
     /// change restarts it.
     key: Option<Vec<u64>>,
-    /// Frames since the sum restarted, and the window's first pixel.
+    /// Frames since the sum restarted, the paths in it, and the window's
+    /// first pixel.
     frames: u32,
+    summed: u64,
     cursor: u32,
     /// Paths this frame (0: nothing to do).
     paths: u32,
@@ -424,11 +516,23 @@ struct State {
     /// A host measuring against it ([`ReferenceHandle::keep_tracing`]):
     /// traced and summed while no view shows it.
     measuring: bool,
+    /// The host's starts ([`ReferenceHandle::trace_starts`]), and how many
+    /// times it gave some.
+    starts: Option<PathStarts>,
+    given: u64,
 }
 
 impl State {
     fn active(&self) -> bool {
-        self.shown() || self.measuring
+        self.shown() || self.measuring || self.starts.is_some()
+    }
+
+    /// A new sum.
+    fn restart(&mut self) {
+        self.frames = 0;
+        self.summed = 0;
+        self.cursor = 0;
+        self.clear = true;
     }
 
     /// Whether one of its views covers the scene colour.
@@ -440,7 +544,8 @@ impl State {
 /// The pipelines every pass of a graph's reference shares.
 struct Kernels {
     layout: wgpu::BindGroupLayout,
-    camera: DeferredCompute,
+    /// The first rays: the camera's, or the starts'.
+    begin: DeferredCompute,
     shade: DeferredCompute,
     shade_headers: DeferredCompute,
     shadow: DeferredCompute,
@@ -568,7 +673,11 @@ impl Kernels {
             })
         };
         Self {
-            camera: pipeline("reference_camera"),
+            begin: pipeline(if settings.starts {
+                "reference_start"
+            } else {
+                "reference_camera"
+            }),
             shade: pipeline("reference_shade"),
             shade_headers: pipeline("reference_shade_headers"),
             shadow: pipeline("reference_shadow"),
@@ -590,14 +699,31 @@ impl Kernels {
 }
 
 impl Shared {
+    /// The first rays' bind group: depth 0's, a host's starts in the surfaces'
+    /// slot (`reference_start`).
+    fn begin_group(&self, device: &wgpu::Device, b: &Buffers, sky: &Sky) -> wgpu::BindGroup {
+        self.group_reading(device, b, 0, sky, &b.starts)
+    }
+
     /// Depth `d`'s bind group: its stream (`d % 2`) current, the other next.
     fn group(&self, device: &wgpu::Device, b: &Buffers, d: u32, sky: &Sky) -> wgpu::BindGroup {
-        let k = &self.kernels;
-        let (cur, next) = ((d % 2) as usize, ((d + 1) % 2) as usize);
-        let surfaces = b.rays[cur]
+        let surfaces = b.rays[(d % 2) as usize]
             .surfaces
             .as_ref()
             .expect("nearest streams have surfaces");
+        self.group_reading(device, b, d, sky, surfaces)
+    }
+
+    fn group_reading(
+        &self,
+        device: &wgpu::Device,
+        b: &Buffers,
+        d: u32,
+        sky: &Sky,
+        surfaces: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        let k = &self.kernels;
+        let (cur, next) = ((d % 2) as usize, ((d + 1) % 2) as usize);
         let cur_origins = b.rays[cur]
             .origins
             .as_ref()
@@ -787,6 +913,7 @@ fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
             buffers: None,
             key: None,
             frames: 0,
+            summed: 0,
             cursor: 0,
             paths: 0,
             clear: true,
@@ -794,6 +921,8 @@ fn build(build: &mut NodeBuild<'_, '_>) -> Result<(), String> {
             snapshot_requested: false,
             snapshot_taken: false,
             measuring: false,
+            starts: None,
+            given: 0,
         }),
         cache: helio_core::gpu_cache::GpuCache::new(),
     });
@@ -1047,28 +1176,44 @@ impl RenderPass for ReferenceBegin {
         }
         let mut state = shared.state.lock().unwrap();
         state.paths = 0;
-        if !state.active() {
+        let starts = state.starts.clone();
+        if !state.active() || (shared.settings.starts && starts.is_none()) {
             state.buffers = None;
             state.key = None;
             return Ok(());
         }
         let scale = shared.settings.resolution_scale;
-        let size = [
-            ((ctx.width as f32 * scale).round() as u32).max(1),
-            ((ctx.height as f32 * scale).round() as u32).max(1),
-        ];
+        let size = match &starts {
+            Some(starts) => [starts.rows.len() as u32, 1],
+            None => [
+                ((ctx.width as f32 * scale).round() as u32).max(1),
+                ((ctx.height as f32 * scale).round() as u32).max(1),
+            ],
+        };
         let capacity = shared.settings.paths_per_frame;
-        if state
-            .buffers
-            .as_ref()
-            .is_none_or(|b| b.size != size || b.capacity != capacity)
-        {
-            state.buffers = Some(Arc::new(Buffers::new(
-                ctx.device,
-                &shared.streams,
-                capacity,
-                size,
-            )));
+        let needed = size[0] * size[1];
+        // A host gives other starts every few frames: their image has room for
+        // the next. The camera's is as large as the frame.
+        let has_room = |b: &Buffers| match &starts {
+            Some(_) => needed <= b.room,
+            None => size == b.size,
+        };
+        // No stage holds them between frames.
+        let held = state.buffers.as_mut().and_then(Arc::get_mut);
+        if let Some(held) = held.filter(|b| b.capacity == capacity && has_room(b)) {
+            if held.size != size {
+                held.size = size;
+                state.key = None;
+            }
+        } else {
+            let room = if starts.is_some() {
+                needed.max(capacity)
+            } else {
+                needed
+            };
+            let starts = if starts.is_some() { room } else { 0 };
+            let buffers = Buffers::new(ctx.device, &shared.streams, capacity, size, room, starts);
+            state.buffers = Some(Arc::new(buffers));
             state.key = None;
         }
         let camera = ctx.camera_data;
@@ -1086,6 +1231,9 @@ impl RenderPass for ReferenceBegin {
             u64::from(camera.view_info[3]),
         ]);
         key.push(ctx.scene_signature);
+        if starts.is_some() {
+            key = vec![state.given];
+        }
         if state.key.as_ref() != Some(&key) {
             if let Some(old) = &state.key {
                 let scene = old.last() != key.last();
@@ -1100,12 +1248,22 @@ impl RenderPass for ReferenceBegin {
                 );
             }
             state.key = Some(key);
-            state.frames = 0;
-            state.cursor = 0;
-            state.clear = true;
+            state.restart();
+            if let (Some(starts), Some(buffers)) = (&starts, &state.buffers) {
+                helio_core::upload::write_buffer(
+                    ctx.queue,
+                    &buffers.starts,
+                    0,
+                    bytemuck::cast_slice(&starts.rows),
+                );
+            }
         }
         let pixels = size[0] * size[1];
-        let paths = capacity.min(pixels);
+        let paths = capacity.min(pixels).min(
+            starts
+                .as_ref()
+                .map_or(u32::MAX, |starts| starts.paths_per_frame.max(1)),
+        );
         // A pixel's spread: the angle between neighbouring pixels' rays at
         // the image's centre.
         let ray = |ndc: Vec4| {
@@ -1138,6 +1296,19 @@ impl RenderPass for ReferenceBegin {
             ],
             sky: sky.extend(shared.settings.roulette_depth as f32).to_array(),
             ground: (sky * 0.15).extend(shared.media as f32).to_array(),
+            start: starts.as_ref().map_or([0.0; 4], |starts| {
+                (starts.origin - origin).as_vec3().extend(1.0).to_array()
+            }),
+            casters: if starts.as_ref().is_some_and(|starts| starts.fixed_only) {
+                [
+                    u32::from(stream::MASK_STATIC | stream::MASK_PARTIAL),
+                    light_samples::QUERY_FIXED_LIGHTS,
+                    0,
+                    0,
+                ]
+            } else {
+                [u32::from(stream::MASK_ALL), 0, 0, 0]
+            },
         };
         for frame in &shared.kernels.frames {
             helio_core::upload::write_buffer(ctx.queue, frame, 0, bytemuck::bytes_of(&gpu));
@@ -1149,7 +1320,6 @@ impl RenderPass for ReferenceBegin {
             .stats_handle
             .add(shared.kernels.stat, u64::from(paths));
         state.paths = paths;
-        state.cursor = (state.cursor + paths) % pixels;
         state.frames += 1;
         Ok(())
     }
@@ -1163,7 +1333,7 @@ impl RenderPass for ReferenceBegin {
         let sky = shared.sky(ctx, self.sky);
         let buffers = state.buffers.as_ref().unwrap();
         shared.cache.end_frame();
-        let group = shared.group(ctx.device, buffers, 0, &sky);
+        let group = shared.begin_group(ctx.device, buffers, &sky);
         let mut cmds = ctx.graphics_cmds();
         if state.clear {
             cmds.clear_buffer(&buffers.image, 0, None);
@@ -1172,11 +1342,11 @@ impl RenderPass for ReferenceBegin {
         let paths = state.paths;
         {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Reference camera"),
+                label: Some("Reference first rays"),
                 timestamp_writes: None,
             });
             pass.set_bind_group(0, Some(&group), &[]);
-            pass.set_pipeline(&shared.kernels.camera);
+            pass.set_pipeline(&shared.kernels.begin);
             let [x, y, z] = stream::groups(paths);
             pass.dispatch_workgroups(x, y, z);
         }
@@ -1228,7 +1398,7 @@ mod tests {
     /// The shader's rows are the sizes the buffers are made for.
     #[test]
     fn rows_have_their_sizes() {
-        assert_eq!(STAGE_OFFSET, 144);
+        assert_eq!(STAGE_OFFSET, 176);
         let module = wgpu::naga::front::wgsl::parse_str(&helio_core::shader::resolve_with(
             include_str!("../shaders/reference.wgsl"),
             &SNIPPETS,
@@ -1240,6 +1410,7 @@ mod tests {
             ("Path", PATH_BYTES),
             ("Owner", OWNER_BYTES),
             ("ReferenceFrame", FRAME_BYTES),
+            ("PathStart", std::mem::size_of::<PathStart>() as u64),
         ] {
             let (handle, _) = module
                 .types
@@ -1258,18 +1429,19 @@ mod tests {
             &SNIPPETS,
         ))
         .unwrap();
+        // The slots, as the layout has them: `starts` shares the surfaces'.
         let buffers = module
             .global_variables
             .iter()
             .filter(|(_, v)| {
-                v.binding.is_some()
-                    && matches!(
-                        v.space,
-                        wgpu::naga::AddressSpace::Uniform
-                            | wgpu::naga::AddressSpace::Storage { .. }
-                    )
+                matches!(
+                    v.space,
+                    wgpu::naga::AddressSpace::Uniform | wgpu::naga::AddressSpace::Storage { .. }
+                )
             })
-            .count();
+            .filter_map(|(_, v)| v.binding.as_ref().map(|b| (b.group, b.binding)))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
         assert!(
             buffers <= helio_core::METAL_STAGE_BUFFERS as usize,
             "{buffers} buffers"

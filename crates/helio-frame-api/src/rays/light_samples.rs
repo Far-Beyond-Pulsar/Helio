@@ -187,6 +187,10 @@ pub const QUERY_AT: u32 = 0x4000_0000;
 /// [`RECORD_DIRECT_INFINITE`] during light-tree selection (`direct`'s
 /// budgeted infinite lights are sampled directly instead of through ReSTIR).
 pub const QUERY_NO_DIRECT_INFINITE: u32 = 0x2000_0000;
+/// `LightQuery::space` bit: only what lights that never move give the point (a
+/// bake's question). The choice among lights is as any query's; a sampler
+/// answers one that chose a light which may move with no light.
+pub const QUERY_FIXED_LIGHTS: u32 = 0x1000_0000;
 /// `LightQuery::space` bit: a point whose light goes on to other surfaces (a hit
 /// of global illumination's rays); a light may be authored to bounce more or less
 /// than it lights.

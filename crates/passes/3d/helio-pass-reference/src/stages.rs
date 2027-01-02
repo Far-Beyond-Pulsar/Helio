@@ -215,18 +215,22 @@ impl RenderPass for ReferenceAccumulate {
 
     fn execute(&mut self, ctx: &mut PassContext) -> HelioResult<()> {
         let shared = &self.shared;
-        let state = shared.state.lock().unwrap();
-        let (Some(b), true) = (state.buffers.as_ref(), state.paths > 0) else {
+        let mut state = shared.state.lock().unwrap();
+        let (Some(b), true) = (state.buffers.clone(), state.paths > 0) else {
             return Ok(());
         };
         // A frame a tracer answered short of (geometry it could not trace
-        // yet) would sum misses where that geometry is: not summed.
+        // yet) would sum misses where that geometry is: not summed, and the
+        // window stays for the next frame to trace again.
         if !shared.answers.iter().all(|a| a.complete()) {
             log::debug!("reference: a frame answered short is not summed");
             return Ok(());
         }
+        let pixels = b.size[0] * b.size[1];
+        state.cursor = (state.cursor + state.paths) % pixels;
+        state.summed += u64::from(state.paths);
         let sky = shared.sky(ctx, self.sky);
-        let group = shared.group(ctx.device, b, 0, &sky);
+        let group = shared.group(ctx.device, &b, 0, &sky);
         let mut cmds = ctx.graphics_cmds();
         let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Reference accumulate"),
@@ -251,7 +255,12 @@ pub struct ReferenceImage {
     pub size: [u32; 2],
     /// Frames since the sum restarted.
     pub frames: u32,
+    /// Paths in the sum: the pixels take them in turn, so each has
+    /// `paths / pixels` of them at least.
+    pub paths: u64,
     pub image: wgpu::Buffer,
+    /// Of a host's starts, the count leaves out the paths that began inside
+    /// something solid.
     pub diffuse: wgpu::Buffer,
     /// The scene colour, once a snapshot was taken.
     pub snapshot: Option<wgpu::Buffer>,
@@ -540,6 +549,7 @@ impl ReferenceHandle {
         state.buffers.as_ref().map(|b| ReferenceImage {
             size: b.size,
             frames: state.frames,
+            paths: state.summed,
             image: b.image.clone(),
             diffuse: b.diffuse.clone(),
             snapshot: state.snapshot_taken.then(|| b.snapshot.clone()),
@@ -561,6 +571,22 @@ impl ReferenceHandle {
     /// members while it does.
     pub fn keep_tracing(&self, measuring: bool) {
         self.0.state.lock().unwrap().measuring = measuring;
+    }
+
+    /// Traces paths from `starts` each frame from the next on, into a new sum
+    /// ([`Self::image`]: a pixel a start, `size[0]` of them), or stops
+    /// (`None`). For a reference built with
+    /// [`ReferenceSettings::starts`](crate::ReferenceSettings::starts); false
+    /// on any other, which does nothing.
+    pub fn trace_starts(&self, starts: Option<crate::PathStarts>) -> bool {
+        if !self.0.settings.starts {
+            return false;
+        }
+        let mut state = self.0.state.lock().unwrap();
+        state.starts = starts.filter(|starts| !starts.rows.is_empty());
+        state.given += 1;
+        state.summed = 0;
+        true
     }
 }
 
