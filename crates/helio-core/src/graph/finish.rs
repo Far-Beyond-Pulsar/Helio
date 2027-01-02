@@ -72,6 +72,10 @@ impl FinishedCommands {
 enum Job {
     Finish {
         encoder: wgpu::CommandEncoder,
+        /// Whose work a rejection while finishing is ([`finish_owned`]).
+        ///
+        /// [`finish_owned`]: EncoderFinisher::finish_owned
+        owner: Option<&'static str>,
         reply: Reply,
     },
     /// See [`EncoderFinisher::record`]. It may take long, so a thread that
@@ -93,8 +97,12 @@ type Reply = mpsc::Sender<std::thread::Result<wgpu::CommandBuffer>>;
 impl Job {
     fn run(self) {
         match self {
-            Self::Finish { encoder, reply } => finish(move || encoder, &reply),
-            Self::Record { record, reply } => finish(record, &reply),
+            Self::Finish {
+                encoder,
+                owner,
+                reply,
+            } => finish(move || encoder, owner, &reply),
+            Self::Record { record, reply } => finish(record, None, &reply),
             Self::Retire(device) => {
                 profiling::profile_scope!("RenderGraph: retire finished frames");
                 let _ = device.poll(wgpu::PollType::Poll);
@@ -104,9 +112,15 @@ impl Job {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn finish(record: impl FnOnce() -> wgpu::CommandEncoder, reply: &Reply) {
+fn finish(
+    record: impl FnOnce() -> wgpu::CommandEncoder,
+    owner: Option<&'static str>,
+    reply: &Reply,
+) {
     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let encoder = record();
+        // The error handler runs inside `finish`, while the scope lives.
+        let _owner = owner.map(crate::vram::root_scope);
         profiling::profile_scope!("RenderGraph: encoder.finish (segment)");
         encoder.finish()
     }));
@@ -175,7 +189,28 @@ impl EncoderFinisher {
     /// Finishes `encoder` on the next free thread.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn finish(&self, encoder: wgpu::CommandEncoder) -> FinishedCommands {
-        self.push(|reply| Job::Finish { encoder, reply })
+        self.push(|reply| Job::Finish {
+            encoder,
+            owner: None,
+            reply,
+        })
+    }
+
+    /// [`Self::finish`], with `owner` as the thread's owner
+    /// ([`crate::vram::current`]) meanwhile. A binding, draw or dispatch that
+    /// wgpu rejects is reported by `finish`, not where it was recorded, so the
+    /// error handler learns from this whose it was.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn finish_owned(
+        &self,
+        encoder: wgpu::CommandEncoder,
+        owner: &'static str,
+    ) -> FinishedCommands {
+        self.push(|reply| Job::Finish {
+            encoder,
+            owner: Some(owner),
+            reply,
+        })
     }
 
     /// Records an encoder with `record` on the next free thread, and finishes
@@ -212,6 +247,16 @@ impl EncoderFinisher {
 
     #[cfg(target_arch = "wasm32")]
     pub fn finish(&self, encoder: wgpu::CommandEncoder) -> FinishedCommands {
+        encoder.finish().into()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn finish_owned(
+        &self,
+        encoder: wgpu::CommandEncoder,
+        owner: &'static str,
+    ) -> FinishedCommands {
+        let _owner = crate::vram::root_scope(owner);
         encoder.finish().into()
     }
 
