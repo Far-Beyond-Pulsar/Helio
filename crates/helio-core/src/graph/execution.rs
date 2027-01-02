@@ -17,6 +17,7 @@ use super::resource_lifetime::{pass_uses, ResourceLifetime};
 use super::scheduling::{compute_parallel_layers, CachedPass};
 use super::slots::{Demands, PassIo, PassRead, PortMap, Slot};
 use super::stepping;
+use super::transient_pool::TransientKey;
 use super::{DebugPassInfo, DebugResourceInfo, FrameDebugData};
 use crate::context::DescriptorContext;
 
@@ -1445,6 +1446,7 @@ impl RenderGraph {
         }
         data.total_vram_kb = total_bytes / 1024;
         data.physical_vram_kb = self.pool.physical_vram_bytes() / 1024;
+        data.buffers = self.debug_buffers();
 
         for (group, members) in &alias_groups {
             let t: u64 = members
@@ -1547,6 +1549,46 @@ impl RenderGraph {
         data
     }
 
+    /// The last frame's buffer leases, with the scheduled passes that declare
+    /// each resource. A lease under a pass's own name has no declaration and
+    /// spans the frame.
+    fn debug_buffers(&self) -> Vec<crate::graph::executor::DebugBufferInfo> {
+        // First writer, last declaring pass and whether last frame's is read.
+        let mut uses: HashMap<ColumnId, (Option<usize>, usize, bool)> = HashMap::new();
+        for (pass, map) in self.port_maps.iter().enumerate() {
+            for (column, decl, previous) in pass_uses(&map.decls, &map.bound, &map.lists) {
+                let entry = uses.entry(column).or_default();
+                if decl.direction != Direction::Input {
+                    entry.0.get_or_insert(pass);
+                }
+                entry.1 = pass;
+                entry.2 |= previous;
+            }
+        }
+        let whole = self.passes.len().saturating_sub(1);
+        self.transient_buffers
+            .leased()
+            .into_iter()
+            .map(|lease| {
+                let (name, (first, last, kept)) = match lease.key {
+                    TransientKey::Column(column) => (
+                        self.table.columns[column].name.clone(),
+                        uses.get(&column).copied().unwrap_or_default(),
+                    ),
+                    TransientKey::Scratch(name) => (name.to_owned(), (None, whole, false)),
+                };
+                crate::graph::executor::DebugBufferInfo {
+                    name,
+                    size_kb: lease.size / 1024,
+                    memory: lease.memory,
+                    first_write_pass: first.unwrap_or(0),
+                    last_read_pass: last,
+                    kept,
+                }
+            })
+            .collect()
+    }
+
     /// Combine the current graph capture with the latest CPU/GPU timing
     /// snapshot into an owned host-facing payload.
     ///
@@ -1587,6 +1629,7 @@ impl RenderGraph {
             physical_vram_kb: debug.physical_vram_kb,
             passes,
             resources: debug.resources,
+            buffers: debug.buffers,
         }
     }
 

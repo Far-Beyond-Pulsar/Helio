@@ -39,10 +39,27 @@ pub struct DebugPassInfo {
     pub after: Vec<usize>,
 }
 
+/// A buffer the graph lent a resource for one frame.
+#[derive(Clone, Debug)]
+pub struct DebugBufferInfo {
+    pub name: String,
+    pub size_kb: u64,
+    /// Which allocation it was given: equal numbers share memory.
+    pub memory: usize,
+    /// Index of the pass that first writes this resource.
+    pub first_write_pass: usize,
+    /// Index of the last pass that declares it.
+    pub last_read_pass: usize,
+    /// Read as last frame's value, so its lease lasts the whole frame.
+    pub kept: bool,
+}
+
 /// All owned debug data for a single frame.
 #[derive(Clone, Default)]
 pub struct FrameDebugData {
     pub resources: Vec<DebugResourceInfo>,
+    /// The buffers leased in the frame recorded last.
+    pub buffers: Vec<DebugBufferInfo>,
     pub total_vram_kb: u64,
     pub physical_vram_kb: u64,
     pub passes: Vec<DebugPassInfo>,
@@ -64,6 +81,9 @@ pub struct GraphTimelineData {
     pub physical_vram_kb: u64,
     pub passes: Vec<GraphTimelinePass>,
     pub resources: Vec<DebugResourceInfo>,
+    /// The buffers leased in the frame recorded last. Buffers a pass makes
+    /// for itself are not the graph's and are not listed.
+    pub buffers: Vec<DebugBufferInfo>,
 }
 
 #[derive(Clone, Debug)]
