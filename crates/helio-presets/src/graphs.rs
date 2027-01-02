@@ -212,7 +212,9 @@ mod tests {
     #[test]
     fn the_reference_is_shown_after_anti_aliasing() {
         use crate::presets::Preset;
-        let registry = base_registry();
+        let with_reference =
+            helio_feature_api::FeatureSet::new().with(helio_pass_reference::ReferenceFeature);
+        let registry = registry_with(&with_reference);
         for (preset, resolve) in [
             (Preset::Deferred, "antialiasing"),
             (Preset::DeferredFxaa, "fxaa"),
