@@ -138,7 +138,7 @@ Slots (`helio_frame_api::Slot`): `Prepare`, `Visibility`, `Geometry`, `Feedback`
 
 ### Draw phases
 
-A phase (`helio_frame_api::Phase`) is a place in the frame where every kind with something to draw there draws into attachments the frame owns: `ShadowCasters`, `DepthPrepass`, `GBuffer`, `Forward`, `Transparent`, `Overlay`, `SelectionMask`. A phase has three stages: compute before it (`before_phase`), one opener that clears its attachments (`opens`), and drawers that load them (`drawer`). Adjacent drawers with the same attachments fuse into one render pass. A drawer's declared attachments are checked against the phase's formats when it builds. The lighting model a preset uses decides which phases run (`Preset::phases`).
+A phase (`helio_frame_api::Phase`) is a place in the frame where every kind with something to draw there draws into attachments the frame owns: `ShadowCasters`, `DepthPrepass`, `GBuffer`, `Forward`, `Transparent`, `Overlay`, `SelectionMask`. A phase has three stages: compute before it (`before_phase`), one opener that clears its attachments (`opens`), and drawers that load them (`drawer`). Adjacent drawers with the same attachments fuse into one render pass. A drawer's declared attachments are checked against the phase's formats when it builds. What a `Forward` drawer writes (the lit colour and the pixel's motion) is `helio_frame_api::forward`: its ports, colour targets and the `//!use forward_output` snippet. The lighting model a preset uses decides which phases run (`Preset::phases`).
 
 ### The scene-driven graph
 

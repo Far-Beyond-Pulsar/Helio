@@ -33,7 +33,7 @@ pub mod presets;
 /// The denoiser's settings, for a host's `RendererConfig::with_feature`.
 pub use helio_pass_denoise::DenoiseSettings;
 /// The ambient occlusion feature's settings, for a host's `RendererConfig::with_feature`.
-pub use helio_pass_gtao::AoSettings;
+pub use helio_pass_gtao::{AoQuality, AoSettings};
 pub use presets::{deferred, deferred_fxaa, forward, registry, Preset, PresetGraph};
 
 pub(crate) fn convert_perf_mode(

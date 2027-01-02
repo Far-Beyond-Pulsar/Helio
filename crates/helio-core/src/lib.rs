@@ -144,9 +144,9 @@ pub use frame_storage::RenderFrameStorage;
 pub use graph::{
     host, DebugBufferInfo, DebugPassInfo, DebugResourceInfo, Demands, DisplayPixels,
     EncoderFinisher, FinishSegment, FinishedCommands, FrameDebugData, GraphTimelineData,
-    GraphTimelinePass, HostColumn, MemberGate, PassIdentity, PassIo, PassRead, PassState,
-    PipelineFormatCache, PipelineFormatKey, PortReads, RenderGraph, RenderSize, RunState,
-    SceneContent, SharedGate, StandalonePorts, SwapPlan, SwapPolicy,
+    GraphTimelinePass, HostColumn, MemberGate, MemberGroup, PassIdentity, PassIo, PassRead,
+    PassState, PipelineFormatCache, PipelineFormatKey, PortReads, RenderGraph, RenderSize,
+    RunState, SceneContent, SharedGate, StandalonePorts, SwapPlan, SwapPolicy,
 };
 pub use instance::wgpu_instance_descriptor;
 

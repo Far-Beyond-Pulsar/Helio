@@ -13,8 +13,8 @@ mod settings;
 pub use feature::{ContractUse, Feature, FeatureRegistrar, FeatureSet};
 pub use registry::{
     missing, param_values, pass_kind, pass_node, ray_queries_supported, BuildEnv, BuildFn, CheckFn,
-    ExtensionPoint, FinishFn, FrameDesc, HardwareRayQueries, MarkerFn, NodeBuild, NodeDescriptor,
-    NodeRegistry, ParamDesc, ParamType, Params, PlannedNodes, PrepareFn, Presenter,
+    ExtensionPoint, FinishFn, FrameDesc, GateFn, HardwareRayQueries, MarkerFn, NodeBuild,
+    NodeDescriptor, NodeRegistry, ParamDesc, ParamType, Params, PlannedNodes, PrepareFn, Presenter,
     SceneColorFormat, DEFAULT_SCENE_FORMAT,
 };
 pub use settings::FeatureSettings;
