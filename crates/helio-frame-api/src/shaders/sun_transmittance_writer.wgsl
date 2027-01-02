@@ -62,3 +62,47 @@ fn sun_low_texel(begin: f32, end: f32, depth: f32) -> vec4<f32> {
 fn sun_low_nothing() -> vec4<f32> {
     return vec4<f32>(-60000.0, -60000.0, 0.0, 0.0);
 }
+
+// ── The haze ─────────────────────────────────────────────────────────────────
+
+// How much higher than its middle height the haze's height `index` is (m).
+fn sun_haze_height(index: u32) -> f32 {
+    let steps = f32(index) - SUN_HAZE_MIDDLE;
+    return sign(steps) * (exp2(abs(steps) / SUN_HAZE_EACH_DOUBLING) - 1.0) * SUN_HAZE_METRES;
+}
+
+// The share of a sun `cos_zenith` from straight up that reaches level ground
+// under a layer of optical depth `depth` (straight up), albedo `albedo` and
+// phase anisotropy `g`, straight or scattered: the delta-Eddington two-stream
+// (Joseph, Wiscombe and Weinman 1976; Meador and Weaver 1980). What the ground
+// sends back up is not in it. Against a path tracer it is 0.05 off at most,
+// down to a sun 11 degrees up (the fog's `tests/haze.rs`).
+fn sun_haze_share(depth: f32, albedo: f32, g: f32, cos_zenith: f32) -> f32 {
+    if depth <= 0.0 { return 1.0; }
+    // The light a grain bends least counts as not scattered. The albedo is
+    // short of 1, where the solution divides by nothing.
+    let forward = g * g;
+    let taken = 1.0 - albedo * forward;
+    let w = min(albedo * (1.0 - forward) / taken, 0.9995);
+    let turn = g / (1.0 + g);
+    let gamma1 = 0.25 * (7.0 - w * (4.0 + 3.0 * turn));
+    let gamma2 = -0.25 * (1.0 - w * (4.0 - 3.0 * turn));
+    let k = sqrt(max(gamma1 * gamma1 - gamma2 * gamma2, 1e-6));
+    // Nor is there one for the sun whose light falls off as fast as what is
+    // scattered: one next to it stands for it.
+    var mu = clamp(cos_zenith, 0.05, 1.0);
+    if abs(1.0 - k * mu) < 0.01 { mu = select(1.01, 0.99, k * mu < 1.0) / k; }
+    let kmu = k * mu;
+    let gamma3 = 0.25 * (2.0 - 3.0 * turn * mu);
+    let gamma4 = 1.0 - gamma3;
+    let alpha1 = gamma1 * gamma4 + gamma2 * gamma3;
+    // Each term over exp(k t), so that none grows without end.
+    let t = min(depth * taken, 80.0);
+    let straight = exp(-t / mu);
+    let fades = exp(-k * t);
+    let below = (1.0 - kmu * kmu) * ((k + gamma1) + (k - gamma1) * fades * fades);
+    let scattered = w * (2.0 * (k * gamma4 + alpha1 * kmu) * fades
+        - straight * ((1.0 + kmu) * (alpha1 + k * gamma4)
+            - (1.0 - kmu) * (alpha1 - k * gamma4) * fades * fades)) / below;
+    return clamp(straight + scattered, 0.0, 1.0);
+}
