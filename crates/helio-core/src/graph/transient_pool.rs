@@ -120,6 +120,17 @@ struct PooledBuffer {
     in_use: bool,
 }
 
+/// One buffer lease of the last recorded frame
+/// ([`TransientBufferPool::leased`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeasedBuffer {
+    pub key: TransientKey,
+    /// Which allocation it was given: equal numbers share memory.
+    pub memory: usize,
+    /// The allocation's size, which may be more than was asked for.
+    pub size: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     frame: u64,
@@ -129,6 +140,9 @@ struct Inner {
     last_uses: HashMap<TransientKey, usize>,
     /// The names leased this frame and the pass each ends after.
     leases: Vec<(TransientKey, usize)>,
+    /// Every name that leased a buffer this frame and the buffer's slot,
+    /// ended leases included: what a capture lists.
+    leased: Vec<(TransientKey, usize)>,
     textures: Vec<PooledTexture>,
 }
 
@@ -203,6 +217,7 @@ impl TransientBufferPool {
         let inner = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
         inner.frame = inner.frame.wrapping_add(1);
         inner.leases.clear();
+        inner.leased.clear();
         for (_, idx) in inner.active.drain() {
             if let Some(slot) = inner.slots.get_mut(idx) {
                 slot.in_use = false;
@@ -265,7 +280,30 @@ impl TransientBufferPool {
         );
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.record_lease(name);
+        if let Some(&slot) = inner.active.get(&name) {
+            match inner.leased.iter_mut().find(|(leased, _)| *leased == name) {
+                Some(entry) => entry.1 = slot,
+                None => inner.leased.push((name, slot)),
+            }
+        }
         buffer
+    }
+
+    /// The buffers leased in the frame recorded last, in the order they were
+    /// first leased.
+    pub fn leased(&self) -> Vec<LeasedBuffer> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .leased
+            .iter()
+            .filter_map(|&(key, memory)| {
+                inner.slots.get(memory).map(|slot| LeasedBuffer {
+                    key,
+                    memory,
+                    size: slot.size,
+                })
+            })
+            .collect()
     }
 
     /// A texture for the graph resource `name`, held as a [`Self::lease`]d

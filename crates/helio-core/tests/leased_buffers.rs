@@ -141,11 +141,31 @@ fn a_leased_buffer_is_its_readers_then_the_next_stage_s() {
         assert_eq!(of("beside's reader"), beside);
         assert_eq!(of("second's reader"), first);
         frames.push([first, beside]);
+        assert_capture_lists_leases(&graph);
     }
     // The same two buffers every frame, whichever stage has which.
     for frame in &frames[1..] {
         assert!(frame.iter().all(|buffer| frames[0].contains(buffer)));
     }
+}
+
+/// The host's capture lists each lease with the passes it lasts and which
+/// share an allocation.
+fn assert_capture_lists_leases(graph: &RenderGraph) {
+    let buffers = graph.collect_graph_timeline().buffers;
+    let named = |name: &str| {
+        let found: Vec<_> = buffers.iter().filter(|b| b.name == name).collect();
+        assert_eq!(found.len(), 1, "{name} once in {buffers:?}");
+        found[0].clone()
+    };
+    assert_eq!(buffers.len(), 3, "{buffers:?}");
+    let (first, beside, second) = (named("first"), named("beside"), named("second"));
+    assert_eq!((first.first_write_pass, first.last_read_pass), (0, 2));
+    assert_eq!((beside.first_write_pass, beside.last_read_pass), (1, 4));
+    assert_eq!((second.first_write_pass, second.last_read_pass), (3, 5));
+    assert_eq!(second.memory, first.memory, "taken over");
+    assert_ne!(beside.memory, first.memory);
+    assert!(buffers.iter().all(|b| b.size_kb >= 4096 && !b.kept));
 }
 
 /// A column keeps what it was last given, but not past the pool's own keeping:
