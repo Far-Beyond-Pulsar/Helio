@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 default = []
 
 [dependencies]
-openxr = { version = "0.21", features = [] }
+openxr = { version = "0.23", features = [] }
 libloading = "0.9"
 # Matches the ash version wgpu-hal 30.0.0 is built against. Only the handle
 # types / `vk::Handle` trait are used to convert raw u64 handles.
@@ -19,3 +19,6 @@ glam = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }
 helio-core = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-context = "0.1"

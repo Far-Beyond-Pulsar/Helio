@@ -52,12 +52,18 @@ impl XrInstance {
     /// The loader is loaded dynamically (`openxr_loader` on the dynamic
     /// loader search path).
     pub fn create(application_name: &str) -> Result<Self> {
-        let entry = load_entry()?;
         // An Android loader has to be told the process's Java VM and activity
         // before anything else is asked of it. Both come from `ndk_context`,
         // which the application has pointed at its activity by now.
         #[cfg(target_os = "android")]
-        entry.initialize_android_loader()?;
+        let platform = {
+            let context = ndk_context::android_context();
+            // SAFETY: the application's own VM and activity, which outlive the instance.
+            unsafe { openxr::AndroidPlatformInfo::new(context.vm(), context.context()) }
+        };
+        #[cfg(not(target_os = "android"))]
+        let platform = ();
+        let entry = load_entry(&platform)?;
 
         let supported = entry.enumerate_extensions()?;
 
@@ -114,18 +120,20 @@ impl XrInstance {
             api_version,
         };
 
-        let instance =
-            match entry.create_instance(&app_info(openxr::CURRENT_API_VERSION), &extensions, &[]) {
-                Ok(instance) => instance,
-                Err(newest_error) => {
-                    log::info!(
-                        "OpenXR runtime rejected API {} ({newest_error}); retrying at {}",
-                        openxr::CURRENT_API_VERSION,
-                        OPENXR_1_0,
-                    );
-                    entry.create_instance(&app_info(OPENXR_1_0), &extensions, &[])?
-                }
-            };
+        let create = |api_version| {
+            entry.create_instance(&app_info(api_version), &extensions, &[], &platform)
+        };
+        let instance = match create(openxr::CURRENT_API_VERSION) {
+            Ok(instance) => instance,
+            Err(newest_error) => {
+                log::info!(
+                    "OpenXR runtime rejected API {} ({newest_error}); retrying at {}",
+                    openxr::CURRENT_API_VERSION,
+                    OPENXR_1_0,
+                );
+                create(OPENXR_1_0)?
+            }
+        };
 
         let system = instance
             .system(openxr::FormFactor::HEAD_MOUNTED_DISPLAY)
@@ -239,9 +247,9 @@ impl Drop for XrInstance {
 /// Load the OpenXR loader an Android application ships among its native
 /// libraries (`libopenxr_loader.so`, from Khronos's Android loader package).
 #[cfg(target_os = "android")]
-fn load_entry() -> Result<openxr::Entry> {
+fn load_entry(platform: &openxr::AndroidPlatformInfo) -> Result<openxr::Entry> {
     // SAFETY: the loader is a library of the application's own package.
-    unsafe { openxr::Entry::load() }.map_err(|error| {
+    unsafe { openxr::Entry::load(platform) }.map_err(|error| {
         XrError::Load(format!(
             "libopenxr_loader.so could not be loaded from the application ({error}). The \
              app's native libraries must include Khronos's Android OpenXR loader."
@@ -252,12 +260,12 @@ fn load_entry() -> Result<openxr::Entry> {
 #[cfg(not(target_os = "android"))]
 // Looks for this machine's OpenXR loader (std-fs-allowed.txt).
 #[allow(clippy::disallowed_methods)]
-fn load_entry() -> Result<openxr::Entry> {
+fn load_entry(platform: &()) -> Result<openxr::Entry> {
     use std::path::PathBuf;
 
     let mut attempts: Vec<String> = Vec::new();
 
-    match unsafe { openxr::Entry::load() } {
+    match unsafe { openxr::Entry::load(platform) } {
         Ok(entry) => return Ok(entry),
         Err(e) => attempts.push(format!("system search path ({e})")),
     }
@@ -294,7 +302,7 @@ fn load_entry() -> Result<openxr::Entry> {
 
     for path in candidates {
         if path.exists() {
-            match unsafe { openxr::Entry::load_from(&path) } {
+            match unsafe { openxr::Entry::load_from(&path, platform) } {
                 Ok(entry) => {
                     log::info!("[XR] loaded OpenXR loader from {}", path.display());
                     return Ok(entry);
