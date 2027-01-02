@@ -534,3 +534,30 @@ impl RenderPass for RadianceDenoisePass {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_that_leaves_keeps_no_view_and_no_probe_texture() {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let signal = Signal::radiance("test_radiance", helio_frame_api::denoise::TraceBlock::One);
+        let mut pass = RadianceDenoisePass::new(&device, &queue, signal, Default::default());
+        let targets = Targets::new(&device, [64, 64]);
+        let t = targets.history.texture.clone();
+        *pass.probe.0.lock().unwrap() = Some([t.clone(), t]);
+        pass.views.get_mut().unwrap().push(View {
+            id: 0,
+            used: 1,
+            size: [64, 64],
+            targets: Some(targets),
+        });
+        pass.active = Some(0);
+        pass.on_leave(&device);
+        // No view: the one the next `prepare` makes has no history to read.
+        assert!(pass.views.get_mut().unwrap().is_empty());
+        assert!(pass.active.is_none());
+        assert!(pass.probe.textures().is_none());
+    }
+}
