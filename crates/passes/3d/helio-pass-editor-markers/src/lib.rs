@@ -228,16 +228,7 @@ impl EditorMarkersPass {
                 storage(1),
                 texture(2),
                 texture(3),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: both,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                helio_core::bindings::uniform(4, both),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

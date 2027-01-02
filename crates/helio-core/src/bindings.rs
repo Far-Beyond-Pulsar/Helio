@@ -101,3 +101,75 @@ pub const fn sampler(
 ) -> wgpu::BindGroupLayoutEntry {
     entry(binding, visibility, wgpu::BindingType::Sampler(ty))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STAGES: wgpu::ShaderStages = wgpu::ShaderStages::COMPUTE;
+
+    /// The entry a pass would write out by hand: each helper must be exactly it.
+    fn written(ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: STAGES,
+            ty,
+            count: None,
+        }
+    }
+
+    fn written_buffer(
+        ty: wgpu::BufferBindingType,
+        has_dynamic_offset: bool,
+        min_binding_size: Option<wgpu::BufferSize>,
+    ) -> wgpu::BindGroupLayoutEntry {
+        written(wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset,
+            min_binding_size,
+        })
+    }
+
+    #[test]
+    fn buffers() {
+        let uniform_ty = wgpu::BufferBindingType::Uniform;
+        assert_eq!(uniform(3, STAGES), written_buffer(uniform_ty, false, None));
+        for read_only in [false, true] {
+            assert_eq!(
+                storage(3, STAGES, read_only),
+                written_buffer(wgpu::BufferBindingType::Storage { read_only }, false, None)
+            );
+        }
+        assert_eq!(
+            buffer(3, STAGES, uniform_ty, true, 16),
+            written_buffer(uniform_ty, true, wgpu::BufferSize::new(16))
+        );
+    }
+
+    #[test]
+    fn textures_and_samplers() {
+        let sample_type = wgpu::TextureSampleType::Uint;
+        assert_eq!(
+            texture(3, STAGES, sample_type),
+            written(wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            })
+        );
+        let format = wgpu::TextureFormat::Rgba16Float;
+        assert_eq!(
+            storage_texture(3, STAGES, format),
+            written(wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            })
+        );
+        let filtering = wgpu::SamplerBindingType::Filtering;
+        assert_eq!(
+            sampler(3, STAGES, filtering),
+            written(wgpu::BindingType::Sampler(filtering))
+        );
+    }
+}

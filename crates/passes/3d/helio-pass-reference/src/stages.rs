@@ -308,16 +308,11 @@ impl ReferenceSnapshot {
             label: Some("Reference snapshot"),
             entries: &[
                 buffer_entry(2, compute, wgpu::BufferBindingType::Uniform),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: compute,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                helio_core::bindings::texture(
+                    3,
+                    compute,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                ),
                 buffer_entry(
                     4,
                     compute,
