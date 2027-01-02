@@ -130,7 +130,8 @@ Each seam is a place in the frame or a contract in `helio-frame-api`:
 | Shadows & ray tracing | Every kind registers a `Tracer` (`helio_frame_api::rays::stream`: `RayClass::Nearest` and `RayClass::Occlusion`, plus `helio_frame_api::rays::SCENE_RAYS` for the TLAS); `Phase::ShadowCasters` is opened by `lights` (`ShadowViewsFeature`) and drawn by casters only where the shadow atlas is built (no-ray-query tier, `Analytic`, captures, or explicit `ShadowAtlasDemand`) |
 | Participating media | A publisher of `helio_frame_api::media` at `Slot::Media` |
 | Post effects | A node on the scene colour chain at `Slot::Resolved`: it reads one link and writes the next (`helio_frame_api::color::SCENE_COLOR`, or `SCENE_COLOR_OUTPUT` after the upscaler) |
-| Denoisers and upscalers | `helio_frame_api::denoise` and `helio_frame_api::upscale`: a feature registers one, and consumers and hosts name none |
+| Denoisers and upscalers | `helio_frame_api::denoise` and `helio_frame_api::upscale`: a feature registers one, and consumers name none. Helio's (`helio_pass_denoise::DenoiseFeature`) is not in the presets' feature list: the owner of a signal adds it |
+| The reference path tracer | `helio_pass_reference::ReferenceFeature` (debug views 62 and 63) is not in the presets' feature list either: a host that shows those views adds it |
 | Surface queries | No frame seam: a kind that offers its surface implements the reader's api (foliage's ground, `helio-foliage-api`, which voxel terrain and meshes implement) |
 | History & reprojection | Frame pixel history (`helio_frame_api::history`: `HistoryReprojection`, `HistoryPixels`) plus the upscaler's own (`helio_frame_api::upscale`, `UpscaleControl::reset_history`) and the reactive mask (`color::REACTIVE_MASK`). A camera cut is one signal, the camera's cut count (`GpuCameraUniforms::cut_count`, raised by `Renderer::cut` or a change of `Camera::identity`): a temporal pass keeps its history under `history_key()` |
 
