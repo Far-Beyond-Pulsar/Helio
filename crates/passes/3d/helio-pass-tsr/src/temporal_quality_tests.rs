@@ -2107,3 +2107,93 @@ fn cost_at_4k() {
         }
     }
 }
+
+/// What is left of the detail scene's fence (0.6 px slats every 3 px) and of
+/// its near-horizontal wires under a camera that moves `speed` output pixels a
+/// frame: the output's deviation projected on the truth's, over each region,
+/// averaged over the last 16 frames.
+fn panning_past_a_fence(quality: TsrQuality, speed: f32) -> Option<[f32; 2]> {
+    let mut fixture = Fixture::new(quality, [128, 128])?;
+    let px = world_per_pixel(fixture.output);
+    const FRAMES: usize = 48;
+    const MEASURED: usize = 16;
+    let mut kept = [0.0; 2];
+    for frame in 0..FRAMES {
+        // Ends where a still camera would see it, so every speed is measured
+        // on the same part of the scene.
+        let content = Content {
+            pan: (FRAMES - frame) as f32 * speed * px,
+            ..Content::DETAIL
+        };
+        let output = fixture.frame(content);
+        if frame < FRAMES - MEASURED {
+            continue;
+        }
+        let truth = fixture.reference(content);
+        for (region, kept) in kept.iter_mut().enumerate() {
+            let pairs: Vec<(f32, f32)> = output
+                .iter()
+                .zip(&truth)
+                .enumerate()
+                .filter(|(i, _)| {
+                    let x = ((i % 128) as f32 + 0.5) * px - 1.0 + content.pan;
+                    let y = 1.0 - ((i / 128) as f32 + 0.5) * px;
+                    // The fence lies lower right, the wires upper right.
+                    x > 0.25 && if region == 0 { y < -0.15 } else { y > 0.05 }
+                })
+                .map(|(_, (o, t))| (*o, *t))
+                .collect();
+            let n = pairs.len() as f32;
+            let mean = pairs
+                .iter()
+                .fold((0.0, 0.0), |m, p| (m.0 + p.0 / n, m.1 + p.1 / n));
+            let (along, norm) = pairs.iter().fold((0.0, 0.0), |(a, b), (o, t)| {
+                (
+                    a + (o - mean.0) * (t - mean.1),
+                    b + (t - mean.1) * (t - mean.1),
+                )
+            });
+            *kept += along / norm / MEASURED as f32;
+        }
+    }
+    Some(kept)
+}
+
+/// Thin geometry keeps what a still view of it shows while the camera moves by
+/// whole pixels or fast. The wires, which run along the motion, keep it at any
+/// speed.
+///
+/// Open: at a slow pan the fence, which runs across the motion, does not. It
+/// keeps 0.6 still but 0.07 to 0.08 at 0.13 px a frame, as history read between
+/// texels frame after frame blurs it. That speed is printed here and not
+/// asserted until the resolve holds it.
+#[test]
+fn thin_wires_stay_as_the_camera_moves_and_a_fence_at_speed() {
+    for (quality, fast_fence) in [
+        (TsrQuality::Native, 0.4),
+        (TsrQuality::Quality, 0.28),
+        (TsrQuality::Performance, 0.17),
+    ] {
+        // Still, a slow drift, one pixel a frame and a fast pan.
+        for (speed, least_fence) in [
+            (0.0, Some(0.55)),
+            (0.13, None),
+            (1.0, Some(0.45)),
+            (7.3, Some(fast_fence)),
+        ] {
+            let Some([fence, wires]) = panning_past_a_fence(quality, speed) else {
+                return;
+            };
+            eprintln!(
+                "TSR {quality:?} at {speed} px a frame: fence keeps {fence:.2}, wires {wires:.2}"
+            );
+            assert!(wires > 0.5, "{quality:?} at {speed}: wires keep {wires:.2}");
+            if let Some(least) = least_fence {
+                assert!(
+                    fence > least,
+                    "{quality:?} at {speed}: fence keeps {fence:.2}"
+                );
+            }
+        }
+    }
+}
